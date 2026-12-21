@@ -6,10 +6,11 @@ each keep their own move history.
 * Set up
 
 Use Node.js 26 and [[https://ak-coram.github.io/miricl/bin/miriclj][miriclj]] on your =PATH=.
-Run the commands below in your copy of =goclj/=.
+Run the commands below in your copy of =goclj/=, in PowerShell or a Unix
+shell. The directory can live outside the miricl checkout.
 
 Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]], [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]] and [[https://ak-coram.github.io/miricl/miriclj/DEPENDENCY-LICENSES.txt][DEPENDENCY-LICENSES.txt]]
-into this directory. Keep the image compressed.
+from the same distribution into this directory. Keep the image compressed.
 
 #+begin_src sh
 miriclj --prepare-deps
@@ -33,14 +34,15 @@ game. Reload the page to start over.
 
 #+begin_src sh
 miriclj --bundle model.clj dom.clj app.clj --native --output study.wasm
+node package.mjs
 #+end_src
 
-The build embeds the prepared JavaScript in =study.wasm=. Rebuild after
-editing the source. Open [[http://127.0.0.1:8000/index.html][index.html]] on the same server to try the compiled game.
-
-For static hosting, keep =index.html=, =go.css=, =miricl-loader.mjs=,
-=miriclj-image.wasm.gz= and =study.wasm= at their current relative paths.
-Include the license notices.
+The launcher bundles the prepared JavaScript with the Clojure code in
+=study.wasm=. [[file:package.mjs][The packager]] writes two versions of the game.
+Open =build/index.html= directly to play offline. For static hosting,
+publish =build/site/= including =LICENSES.txt=. Serve the gzip files as
+ordinary downloads. The loader decompresses them in the browser.
+Rebuild after editing the source.
 
 * Try a variation
 
@@ -70,10 +72,7 @@ terminal running =miriclj --dev-server= and enter these forms.
 Return to the browser. C3 is still selected in History. Hover over the
 two branches to see =Edited A2= and =Edited C3=.
 
-* Test and distribute from the checkout
+* Test in the miricl checkout
 
-Run =just test-goclj= to build and test or =just build-goclj= to build.
-Open =build/goclj/index.html= directly for a single-file, offline game.
-For HTTP deployment serve the contents of =build/goclj/site/= together.
-Keep the license notices with the application. Neither deployment needs
-the source checkout, npm or =node_modules/=.
+From the repository root, =just test-goclj= runs the rules, browser and
+live editing checks. The checkout uses =build/goclj/= for its output.

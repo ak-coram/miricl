@@ -1,63 +1,86 @@
-* Game of Life
+#+title: Game of Life
 
-From the repository root, prepare the runtime and ASDF artifacts and Quicklisp
-source symlinks:
+Draw or erase cells by dragging on a 24×16 grid. Step one generation
+at a time or press Run to watch the simulation. The edges wrap.
+The colors follow Plan 9 and Acme.
+
+* Set up
+
+Use Node.js 26 and the [[https://ak-coram.github.io/miricl/bin/miricl][miricl launcher]] on =PATH=. This directory can
+live outside the miricl checkout. Run the commands from this directory
+in PowerShell or a Unix shell.
+
+Place [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]] and [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]] from the same distribution beside
+[[file:game-of-life.asd][game-of-life.asd]]. For live development, add [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]].
 
 #+begin_src sh
-just setup-game-of-life
-cd game-of-life
-just dev
+miricl --script prepare.lisp
 #+end_src
 
-Open http://127.0.0.1:8000/dev.html. Click and drag to draw or erase cells;
-Run/Pause and Step control the simulation. The 24×16 grid wraps at its edges.
-The colors follow Plan 9 / Acme.
+[[file:prepare.lisp][The preparation script]] installs FSet and its ASDF dependencies under
+=deps/quicklisp/=. It adds miricl locks and readtable iteration to private
+copies in =deps/ports/= and omits the optional PAX documentation from
+named-readtables. The upstream files stay intact. Repeat preparation
+after changing dependencies or the [[file:ports/][ports]].
 
-=just dev= accepts HTTP and WebSocket ports, followed by additional REPL
-flags. For example, =just dev 8001 4007 --repl-bridge= also enables the
-TCP REPL. Open =http://127.0.0.1:8001/dev.html?ws=4007= in that case.
-Wasmtime's command derives its directory preopens from the symlinks.
+* Build for production
 
-The browser and terminal share the same Lisp state:
+#+begin_src sh
+miricl --optimize game-of-life --native --entry LIFE:START --output build/game-of-life.wasm --report build/retention.txt
+node package.mjs
+#+end_src
+
+The launcher compiles the retained functions and initializers to Wasm.
+=build/retention.txt= explains which definitions it keeps. The packager
+adds license notices to the page and versions the assets together.
+Publish the following files from =build/= in one directory.
+
+- =index.html=
+- =miricl-loader.mjs=
+- =miricl.wasm.gz=
+- =game-of-life.wasm.gz=
+
+Serve the gzip files as ordinary downloads. The browser loader
+decompresses them. To try the production build locally, start the
+server below and open [[http://127.0.0.1:8000/build/index.html][build/index.html]].
+
+* Edit the running simulation
+
+#+begin_src sh
+miricl --dev-server
+#+end_src
+
+Open [[http://127.0.0.1:8000/dev.html][dev.html]]. It loads the sources through ASDF. The terminal now
+evaluates Lisp inside the browser. Try these forms.
 
 #+begin_src lisp
-life:*world*                 ; prints the current world as an ASCII grid
-(life:print-grid)            ; just the grid, with # for life and . for empty
+life:*world*
+(life:print-grid)
 (life:world-generation life:*world*)
 (fset2:size (life:world-cells life:*world*))
 
 (defparameter *snapshot* life:*world*)
 (setf life:*world* (life:paint life:*world* 4 5))
 (life:render)
-*snapshot*                  ; the old world is unchanged
+*snapshot*
 #+end_src
 
 =life:paint=, =life:seed= and =life:next-generation= return new values using
-FSet 2 persistent sets. Only the UI boundary replaces =life:*world*=.
-ASDF can reload edits with =(asdf:load-system "game-of-life")=.
+FSet 2 persistent sets. The old snapshot remains unchanged. Reload edits
+with =(asdf:load-system "game-of-life")=. Set
+=miricl-compiler:*compile-evaluations*= to =nil= to interpret REPL forms.
 
-Build the production application:
+To change ports and expose the TCP REPL, run the following command and
+open [[http://127.0.0.1:8001/dev.html?ws=4007][dev.html?ws=4007]] on port 8001.
 
 #+begin_src sh
-just build
+miricl --dev-server --http-port=8001 --websocket-port=4007 --repl-bridge
 #+end_src
 
-Development loads =miricl.wasm= in the browser. The shipped WASI
-command serves files and forwards REPL forms; the browser selects compilation
-or interpretation using =miricl-compiler:*compile-evaluations*=, initially =t=.
-Production builds run the precompiled compiler image in Node.
-The build prunes the ASDF system and compiles its retained functions and
-initializers to WASM with =--native=, then copies
-the production HTML, image loader and runtime into =build/=. Publish
-=index.html=, =miricl-loader.mjs=, =miricl.wasm.gz= and
-=game-of-life.wasm.gz= together. The runtime contains its matching adapter.
-=build/retention.txt= explains which definitions the optimizer keeps.
-=dev.html= loads source files through the development server instead.
+* Optional shortcuts
 
-The application uses the =fset2= package from Quicklisp's FSet system.
-Setup links the runtime distribution, compiled ASDF and dependency sources;
-it does not require copying MIRICL's repository into the application.
-A small MIRICL locking port is appended to FSet's =port.lisp= in the guest
-filesystem; the Quicklisp checkout is untouched.
-The named-readtables port omits its PAX documentation component and dependency,
-so the production FASL needs no ASDF/UIOP library.
+With Bash and just, use =just prepare=, =just build= and =just dev=.
+For a Wasmtime relay, download [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] into this directory and
+run =just dev-wasi=. Both development recipes accept the HTTP and
+WebSocket ports followed by extra flags, as in
+=just dev-wasi 8001 4007 --repl-bridge=.

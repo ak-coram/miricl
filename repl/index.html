@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="theme-color" content="#9999cc">
+<link rel="icon" href="data:,">
+<meta name="description" content="A standalone @@LANGUAGE@@ REPL with a code editor, debugger and saved sessions, running locally in WebAssembly.">
+<title>@@TITLE@@</title>
+<style>@@STYLE@@</style>
+</head>
+<body>
+<main class="desktop">
+  <header>@@HEADER@@</header>
+  <section class="window session" aria-label="Session">
+    <div class="titlebar">
+      <span class="handle" aria-hidden="true"></span>
+      <input id="session-name" aria-label="Session name" value="Untitled session" maxlength="100">
+      <button id="new" type="button">New</button>
+      <button id="saved-button" popovertarget="saved">Sessions</button>
+    </div>
+  </section>
+  <section class="window input-window" aria-label="Input">
+    <form id="form">
+      <div class="editor-label titlebar">
+        <span class="handle" aria-hidden="true"></span>
+        <span id="source-label">Input <output id="namespace" aria-label="Namespace"></output></span>
+        <small>Ctrl + Space complete · Alt + ↑ / ↓ history · F12 definition</small>
+        <button type="button" popovertarget="shelf">Examples</button>
+      </div>
+      <worksheet-input id="source"></worksheet-input>
+      <textarea id="answers" hidden aria-label="Answers"></textarea>
+      <div class="actions">
+        <button id="evaluate" disabled>Evaluate <kbd>⌘ / Ctrl ↵</kbd></button>
+        <button id="stop" type="button" disabled title="Cancel evaluation and start fresh">Stop</button>
+        <button id="restart" type="button" title="Start a fresh session">Restart</button>
+        <span id="status" role="status" aria-live="polite">Loading assets…</span>
+      </div>
+      <p id="example-note" hidden></p>
+    </form>
+  </section>
+  <section class="window output-window" aria-label="Output">
+    <div class="toolbar titlebar">
+      <span class="handle" aria-hidden="true"></span>
+      <span>Output</span> <span id="entry-count">0 inputs</span>
+      <button id="record" type="button" aria-pressed="true">Recording</button>
+      <button id="clear" type="button" title="Clear the transcript and keep your definitions">Clear</button>
+      <button id="export" type="button">Export</button>
+      <button id="share" type="button" aria-label="Copy link to current session">Copy link</button>
+      <span id="save-status" role="status">Recording is on.</span>
+    </div>
+    <section id="startup-panel" aria-label="Session startup">
+      <span id="startup-message" role="status">Starting @@LANGUAGE@@…</span>
+      <details id="startup-details" hidden><summary>Loading output</summary><pre id="startup-output"></pre></details>
+    </section>
+    <div id="empty"><strong>Ready for input</strong>
+      Write a form above. Evaluate the selection or the whole input with <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd>.
+    </div>
+    <ol id="history" aria-live="polite" aria-label="REPL history" tabindex="0"></ol>
+    <div id="resume-bar" hidden>
+      <p>Resume re-runs completed inputs and their recorded answers to restore your definitions.</p>
+      <button id="resume" type="button" disabled>Resume session</button>
+      <button id="remove" type="button">Delete saved session</button>
+    </div>
+    <section id="prompt" hidden aria-label="Question"><p id="question"></p><div class="answer-row"><label for="answer-text">Answer</label><input id="answer-text" autocomplete="off"><button id="answer" type="button">Send answer</button></div></section>
+  </section>
+  <section class="popup" id="saved" popover aria-labelledby="saved-title">
+    <h2 id="saved-title">Saved sessions <button popovertarget="saved" popovertargetaction="hide">Close</button></h2>
+    <ul id="sessions"></ul>
+  </section>
+  <section class="popup" id="shelf" popover aria-labelledby="example-title">
+    <h2 id="example-title">@@LANGUAGE@@ examples <button popovertarget="shelf" popovertargetaction="hide">Close</button></h2>
+    <div class="examples" id="examples"></div>
+  </section>
+@@DEBUGGER@@
+@@INSPECTOR@@
+</main>
+<noscript>This REPL needs JavaScript and WebAssembly.</noscript>
+<script id="miricl-wasm" type="application/gzip">@@IMAGE@@</script>
+<script id="miricl-lsp" type="application/gzip">@@LSP@@</script>
+<script id="miricl-chess" type="application/gzip">@@CHESS@@</script>
+<script id="miricl-connect" type="text/plain">@@CONNECT@@</script>
+<script id="miricl-examples" type="application/json">@@EXAMPLES@@</script>
+<script id="miricl-worker" type="text/plain">@@WORKER@@</script>
+<script type="module">@@CLIENT@@</script>
+<!--
+@@NOTICES@@
+-->
+</body>
+</html>

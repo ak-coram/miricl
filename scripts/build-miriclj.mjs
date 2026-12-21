@@ -4,13 +4,10 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {parseArgs} from 'node:util';
 import path from 'node:path';
-import {versionAssets} from './version-assets.mjs';
 import {gzipImage} from './image-gzip.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
 import {initializeMiriclj} from './snapshot-miriclj.mjs';
 import {loaderSource} from './build-adapter.mjs';
-import {chessModule} from './build-repl-modules.mjs';
-import {examples} from '../miriclj/examples.mjs';
 
 const root = path.resolve(import.meta.dirname, '..'), app = path.join(root, 'miriclj');
 const directory = path.join(root, 'build/miriclj');
@@ -31,7 +28,7 @@ if (!options['reuse-bundle']) {
 const output = path.join(directory, 'miriclj.wasm');
 const runtime = await fs.readFile(path.join(app, 'miricl.wasm'));
 await fs.mkdir(directory, {recursive: true});
-const dependencyFiles = ['dependencies-portable.wasm', 'dependencies-native.wasm'];
+const dependencyFile = 'dependencies-native.wasm';
 
 async function prepareDependencies() {
   const [original, recipe] = await Promise.all([
@@ -42,7 +39,7 @@ async function prepareDependencies() {
   for (const bytes of [runtime, original, recipe]) hash.update(createHash('sha256').update(bytes).digest());
   const cache = path.join(directory, 'dependencies', hash.digest('hex'));
   try {
-    return await Promise.all(dependencyFiles.map(name => fs.readFile(path.join(cache, name))));
+    return await fs.readFile(path.join(cache, dependencyFile));
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
@@ -51,29 +48,29 @@ async function prepareDependencies() {
     compiler.mountFile('/dependencies.wasm', original);
     compiler.mountFile('/prepare-dependencies.lisp', recipe);
     await compiler.evaluateAsync('(progn (setq miricl-compiler:*compile-evaluations* nil) (load "/prepare-dependencies.lisp") (values))', {eof: true});
-    const outputs = await Promise.all(dependencyFiles.map(name => compiler.readFile('/' + name)));
+    const bytes = await compiler.readFile('/' + dependencyFile);
     await fs.mkdir(path.dirname(cache), {recursive: true});
     const temporary = await fs.mkdtemp(cache + '-');
     try {
-      await Promise.all(dependencyFiles.map((name, i) => fs.writeFile(path.join(temporary, name), outputs[i])));
+      await fs.writeFile(path.join(temporary, dependencyFile), bytes);
       try {await fs.rename(temporary, cache);}
       catch (error) {if (error.code !== 'EEXIST' && error.code !== 'ENOTEMPTY') throw error;}
     } finally {await fs.rm(temporary, {recursive: true, force: true});}
-    return outputs;
+    return bytes;
   } catch (error) {
     console.error(error.message, error.output, error.backtrace);
     throw new Error('Could not prepare the miriclj dependencies.', {cause: error});
   } finally {compiler.close();}
 }
 
-async function buildOverlays(dependencies) {
+async function buildOverlay(dependencies) {
   const compiler = await loadMiricl(runtime);
   try {
     for (const name of ['packages.lisp', 'data.lisp', 'diagnostics.lisp', 'reader.lisp', 'builder.lisp', 'lower.lisp', 'string.lisp', 'regex.lisp', 'edn.lisp', 'refs.lisp', 'async.lisp', 'macros.lisp',
-      'type-runtime.lisp', 'type-frontend.lisp', 'hierarchies.lisp', 'transients.lisp', 'arrays.lisp', 'interop.lisp', 'io.lisp', 'core.clj', 'load-core.lisp', 'build-bundle.lisp', 'miricl-asdf.wasm']) {
+      'type-runtime.lisp', 'type-frontend.lisp', 'hierarchies.lisp', 'transients.lisp', 'arrays.lisp', 'interop.lisp', 'io.lisp', 'core.clj', 'load-core.lisp', 'wasi-repl.lisp', 'build-bundle.lisp', 'miricl-asdf.wasm']) {
       compiler.mountFile('/' + name, await fs.readFile(path.join(app, name)));
     }
-    dependencyFiles.forEach((name, i) => compiler.mountFile('/' + name, dependencies[i]));
+    compiler.mountFile('/' + dependencyFile, dependencies);
     const sources = [];
     for (const [index, file] of options.source.entries()) {
       const guest = `/sources/${index}/${path.basename(file)}`;
@@ -83,36 +80,23 @@ async function buildOverlays(dependencies) {
     compiler.mountFile('/build-options.sexp', `(${linking} ${sources.join(' ')})`);
     await compiler.evaluateAsync('(progn (setq miricl-compiler:*compile-evaluations* nil) (load "/build-bundle.lisp"))', {eof: true});
     await fs.writeFile(output, await compiler.readFile('/miriclj.wasm'));
-    await fs.writeFile(path.join(directory, 'miriclj-portable.wasm'), await compiler.readFile('/miriclj-portable.wasm'));
   } catch (error) {
     console.error(error.message, error.output, error.backtrace);
     throw new Error('Could not build miriclj.wasm.', {cause: error});
   } finally {compiler.close();}
 }
-await buildOverlays(await prepareDependencies());
+await buildOverlay(await prepareDependencies());
 const imageName = 'miriclj-image.wasm.gz';
 const image = await initializeMiriclj(runtime, await fs.readFile(output));
 const site = await fs.mkdtemp(path.join(directory, 'site-'));
-await fs.mkdir(path.join(site, 'examples'));
-const local = ['index.html', 'client.mjs', 'examples.mjs', 'worker.mjs',
-  ...new Set(examples.map(example => example.file))];
-const shared = ['repl-debugger.mjs', 'repl-diagnostics.mjs', 'miricl-loader.mjs',
-  'dev-status.mjs', 'repl-development.mjs'];
-const worksheet = ['app.mjs', 'session-store.mjs', 'worksheet.css', 'repl-modules.mjs'];
-const chess = 'examples/chess.mjs';
 await Promise.all([
-  chessModule().then(bytes => fs.writeFile(path.join(site, chess), bytes)),
-  ...local.map(name => fs.copyFile(path.join(app, name), path.join(site, name))),
   fs.writeFile(path.join(directory, 'miriclj-image.wasm'), image),
-  ...shared.map(name => name === 'miricl-loader.mjs'
-    ? loaderSource().then(code => fs.writeFile(path.join(site, name), code))
-    : fs.copyFile(path.join(root, 'scripts', name), path.join(site, name))),
-  ...worksheet.map(name => fs.copyFile(path.join(root, 'app-common', name), path.join(site, name))),
+  loaderSource().then(code => fs.writeFile(path.join(site, 'miricl-loader.mjs'), code)),
   fs.copyFile(path.join(root, 'LICENSE'), path.join(site, 'LICENSE')),
   fs.writeFile(path.join(site, imageName), gzipImage(image)),
 ]);
 const dependencies = await fs.readdir(path.join(app, 'quicklisp'));
-// chess.mjs carries its own license. These notices also ship with the CLI.
+// These notices also ship with the CLI.
 const notices = [];
 for (const name of dependencies.sort()) {
   const dir = path.join(app, 'quicklisp', name);
@@ -130,9 +114,6 @@ for (const name of dependencies.sort()) {
   }
 }
 await fs.writeFile(path.join(site, 'DEPENDENCY-LICENSES.txt'), notices.join('\n\n'));
-const assets = [...local, ...shared, ...worksheet, chess, imageName, 'LICENSE', 'DEPENDENCY-LICENSES.txt'];
-const assetVersion = await versionAssets(site, assets);
-await fs.writeFile(path.join(site, 'build.json'), JSON.stringify({assetVersion, dependencies, assets}, null, 2) + '\n');
 const destination = path.join(directory, 'site');
 await fs.rm(destination, {recursive: true, force: true});
 await fs.rename(site, destination);

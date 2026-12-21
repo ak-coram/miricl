@@ -8,6 +8,7 @@
 (defvar *installed* nil)
 (unless *installed*
   (defun width (character)
+    "Return the UTF-8 byte count for CHARACTER. Signal an error for an invalid scalar."
     (let ((code (char-code character)))
       (cond ((< code #x80) 1)
             ((< code #x800) 2)
@@ -23,6 +24,7 @@
       end))
 
   (defun encode (text &key (start 0) end)
+    "Encode the characters from START up to END in TEXT as UTF-8 octets."
     (check-type text string)
     (let* ((end (checked-end text start end))
            (size (loop for i from start below end sum (width (char text i))))
@@ -42,6 +44,7 @@
       bytes))
 
   (defun decode (octets &key (start 0) end)
+    "Decode UTF-8 from START up to END in OCTETS. Signal an error for malformed input."
     (check-type octets vector)
     (let* ((end (checked-end octets start end))
            (size (- end start))

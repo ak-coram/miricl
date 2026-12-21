@@ -1,0 +1,6 @@
+/deps/
+/build/
+/miricl-loader.mjs
+/DEPENDENCY-LICENSES.txt
+/editor-NOTICE.txt
+/.cache/

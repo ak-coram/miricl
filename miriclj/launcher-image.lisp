@@ -1,7 +1,8 @@
 ;;;; Install the terminal save operation once in the launcher image.
 (progn
   (defvar miriclj::*launcher-argument-binding* nil)
-  (miriclj::install-var "miriclj" "save-image"
+  (miriclj::install-extension "miriclj/save-image" '((path))
+    "Save the current session to a file that the miriclj launcher can reopen."
     (lambda (&rest args)
       (unless (= (length args) 1) (miriclj::raise-clj :arity "save-image takes one filename"))
       (let ((path (first args)) (binding miriclj::*launcher-argument-binding*))

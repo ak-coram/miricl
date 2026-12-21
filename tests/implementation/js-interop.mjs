@@ -372,7 +372,7 @@ async function nodeCases() {
   assert.doesNotMatch(before, /only-on-demand/u);
   assert.match(after, /"detail"\s+"only-on-demand".*JS String/su);
   assert.match(terminal.stdout, /#<JS:VALUE \(Object "detail" "only-on-demand"\)>.*\bT\b.*exited/su);
-  const example = await fs.readFile(new URL('../../scripts/examples/inspection.lisp', import.meta.url), 'utf8');
+  const example = await fs.readFile(new URL('../../repl/miricl/examples/inspection.lisp', import.meta.url), 'utf8');
   for (const [index, filename] of images.entries()) {
     console.log('Checking JavaScript interop in ' + filename);
     const binary = await fs.readFile(filename);

@@ -1,0 +1,23 @@
+#+title: TODO
+
+Open =build/todo.html= directly in a browser. Add tasks, double-click a title
+to edit it, and use the filters to see unfinished work. The list stays in
+this browser. When storage is unavailable, the list lasts until you close
+or reload the page.
+
+* Build from this directory
+
+This directory can live outside the miricl checkout. Use Node.js 26
+and the [[https://ak-coram.github.io/miricl/bin/miricl][miricl launcher]] on =PATH=. Place [[https://ak-coram.github.io/miricl/miricl-interpreter.wasm][miricl-interpreter.wasm]] and
+[[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]] from the same distribution beside [[file:build.lisp][build.lisp]].
+Run this command in PowerShell or a Unix shell.
+
+#+begin_src sh
+miricl --script build.lisp
+#+end_src
+
+ASDF supplies the source order from [[file:todo.asd][todo.asd]]. The packager embeds
+[[file:todo.lisp][the CLOS application]], the compiler-free interpreter and the loader in one
+offline HTML file. Rebuild after editing the source or [[file:index.html][page template]].
+Expand *View the Common Lisp source* in the page to inspect the code
+that runs in the browser.

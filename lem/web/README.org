@@ -1,0 +1,24 @@
+#+title: LEM browser page
+
+This directory builds independently of the editor and compiler checkouts.
+Use Node.js 26 and the [[https://ak-coram.github.io/miricl/bin/miricl][miricl launcher]] on =PATH=.
+Download these files from the same distribution into this directory.
+
+- [[https://ak-coram.github.io/miricl/lem/miricl-lem.wasm.gz][miricl-lem.wasm.gz]] contains the initialized editor, its Lisp sources and services.
+- [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]] loads the image.
+- Save [[https://ak-coram.github.io/miricl/support/version-assets.mjs][version-assets.mjs]] as =support/version-assets.mjs=.
+
+Run the following commands here.
+
+#+begin_src sh
+miricl --script build.lisp
+miricl --dev-server --directory build/site
+#+end_src
+
+Open [[http://127.0.0.1:8000/index.html][the editor]] in a browser with WasmGC and asynchronous Wasm support.
+The =lem-page= ASDF system lists the static files to publish. After editing
+=index.html= or =app.mjs=, rebuild the page and reload. The editor runs
+entirely in the browser once the assets have loaded.
+
+Deploy =build/site/= to any static HTTP server. Serve the compressed Wasm
+file as a binary file without a =Content-Encoding= header.

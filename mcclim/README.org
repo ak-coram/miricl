@@ -1,6 +1,13 @@
 * McCLIM browser port
 
-The port lives here, with upstream McCLIM and its dependencies pinned as
+For a standalone build, copy [[file:web/README.org][web/]] anywhere and use the published
+application image, loader and asset module. Run =miricl --script build.lisp=
+in that directory to produce =build/site/=. Edit =web/startup.lisp= to change
+the initial application without rebuilding McCLIM.
+
+** Prepare a new application image from the miricl checkout
+
+The port lives here, with upstream McCLIM and its dependencies as
 submodules. The browser backend uses Common Lisp and MIRICL-JS interop.
 It draws through Canvas and measures the fonts supplied by the browser.
 

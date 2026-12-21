@@ -1,8 +1,30 @@
 #+title: Run Coalton in a web page
 
 The browser image contains the Coalton compiler, its standard library and the
-matching MIRICL JavaScript adapter. You can try it in the [[https://ak-coram.github.io/miricl/coalton/][Coalton REPL]] or
+matching miricl JavaScript adapter. You can try it in the [[https://ak-coram.github.io/miricl/coalton/][Coalton REPL]] or
 embed it in your own page.
+
+* Build the worksheet from this directory
+
+Use Node.js 26 and the =miricl= launcher on =PATH=. Copy this directory
+anywhere and download [[https://ak-coram.github.io/miricl/support/worksheet.tar.gz][worksheet.tar.gz]] into it. The archive contains
+the editor, browser support modules and the ASDF build script.
+
+Run these commands in PowerShell or a Unix shell.
+
+#+begin_src sh
+tar -xzf worksheet.tar.gz
+miricl --script support/build.lisp coalton-repl --download
+miricl --dev-server --directory build
+#+end_src
+
+Open [[http://127.0.0.1:8000/index.html][the local worksheet]]. The first build saves the initialized image,
+guide and licenses under =runtime/=. After editing the [[file:index.html][page]],
+[[file:examples.mjs][examples]] or [[file:startup.lisp][printer defaults]], rebuild offline with
+=miricl --script support/build.lisp coalton-repl=. Publish =build/= as a
+static site.
+
+* Embed the image in another page
 
 Download [[https://ak-coram.github.io/miricl/coalton/coalton-image.wasm.gz][coalton-image.wasm.gz]] and [[https://ak-coram.github.io/miricl/coalton/miricl-loader.mjs][miricl-loader.mjs]]. Keep the image compressed.
 Save the following as =index.html= beside both downloads, serve that directory
@@ -29,5 +51,5 @@ over HTTP, and open the page. It displays =Hello, world!=.
 </script>
 #+end_src
 
-=coalton:coalton= compiles and runs a Coalton expression inside MIRICL.
+=coalton:coalton= compiles and runs a Coalton expression inside miricl.
 Here Coalton's =print= writes a line to the output returned by =evaluateAsync=.

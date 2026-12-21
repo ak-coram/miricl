@@ -1,6 +1,6 @@
 * Check the miriclj listener with a stock client
 
-The guest implements the [[https://github.com/nrepl/nrepl/blob/16cc5cb0f2adae44d389ba23c864a02eaa4e71a5/doc/modules/ROOT/pages/ops.adoc][nREPL 1.8.0 operations]] over bencode.
+The guest implements the [[https://nrepl.org/nrepl/ops.html][nREPL operations]] over bencode.
 [[file:client.clj][The client check]] uses the unmodified =nrepl.core= and =nrepl.transport=
 libraries. It opens two sessions, evaluates multiple forms, loads unsaved
 source, supplies Unicode input and interrupts a busy evaluation. It closes

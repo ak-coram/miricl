@@ -1,4 +1,4 @@
-import {devStatusIndicator} from './dev-status.mjs';
+import {devStatusIndicator} from '../repl/dev-status.mjs';
 import {Loopback} from './loopback.mjs';
 
 // One binary WebSocket message per record. The header is an opcode and a

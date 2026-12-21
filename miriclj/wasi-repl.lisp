@@ -80,7 +80,9 @@
     (when (plusp (length text)) (write-line text)))
   nil)
 
-(install-var "miriclj.repl" "trace" #'print-terminal-trace)
+(install-extension "miriclj.repl/trace" '(() (detail))
+  "Print the most recent terminal error trace. Pass :all to include internal frames."
+  #'print-terminal-trace)
 
 (defun terminal-attempt (function &optional allow-pending)
   ;; HANDLER-CASE alone runs too late to locate the active Clojure calls.

@@ -68,8 +68,8 @@
       <section id="startup-panel" aria-label="ACL2 startup"><p id="startup-message" role="status">Starting ACL2…</p><details id="startup-details" hidden><summary>Startup details</summary><pre id="startup-output"></pre></details></section>
       <ol id="history" aria-live="polite" aria-label="ACL2 transcript"></ol>
       <div id="resume-bar" hidden><p>This is a saved transcript. Resume re-runs completed inputs in a fresh logical world, including proofs. This can take time.</p><button id="resume" type="button" disabled>Resume session</button><button id="remove" type="button">Delete saved session</button></div>
-      <form id="form"><div class="editor-label"><label for="source">Input</label><small>Ctrl / ⌘ + Enter to evaluate</small></div>
-        <textarea id="source" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off">(+ 1 2)</textarea>
+      <form id="form"><div class="editor-label"><span id="source-label">Input</span><small>Ctrl / ⌘ + Enter to evaluate</small></div>
+        <worksheet-input id="source">(+ 1 2)</worksheet-input>
         <div class="actions"><button id="evaluate" disabled>Evaluate</button><button id="restart" type="button">Restart</button><span id="status" role="status" aria-live="polite">Loading assets…</span></div>
         <details hidden><summary>Provide answers in advance</summary><textarea id="answers" rows="2" spellcheck="false" aria-label="Answers" placeholder="pos; integer;"></textarea></details>
         <p id="example-note" hidden></p>

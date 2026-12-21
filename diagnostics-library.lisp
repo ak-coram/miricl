@@ -1,11 +1,17 @@
 ;;;; Short-lived source provenance and detached condition descriptions.
 (in-package #:miricl-debugger)
 
-(defvar *diagnostic-context* nil)
-(defvar *diagnostic-observer* nil)
-(defvar *diagnostic-provider* nil)
-(defvar *diagnostic-excerpts* t)
-(defvar *diagnostic-values* t)
+(defvar *diagnostic-context* nil
+  "Property list mapping a compiled :PATH back to :SOURCE and :TEXT.
+Supply :REVISION, :START, :LINE and :COLUMN for a region of a larger buffer.")
+(defvar *diagnostic-observer* nil
+  "Function called with a copy of each diagnostic and its condition.")
+(defvar *diagnostic-provider* nil
+  "Function of a condition and a diagnostic that can supply a replacement diagnostic.")
+(defvar *diagnostic-excerpts* t
+  "When true, include source excerpts in diagnostics when available.")
+(defvar *diagnostic-values* t
+  "When true, allow diagnostics to include previews of Lisp values.")
 (defvar *frame-role* nil)
 (defvar *origin* nil)
 (defvar *definition* nil)
@@ -57,6 +63,8 @@
     (unwind-protect (funcall function) (miricl::%%debugger 15))))
 
 (defmacro with-diagnostic-input ((stream &rest options) &body body)
+  "Track source locations read from STREAM while running BODY. OPTIONS can supply
+:SOURCE, :TEXT, :REVISION, :START, :LINE, :COLUMN and :OPERATION."
   (list* '%call-with-input stream (list 'function (list* 'lambda nil body)) options))
 
 (defun %computed-origin (operation form)

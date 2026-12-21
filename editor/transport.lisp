@@ -6,12 +6,14 @@
 (defvar *transport-installed* nil)
 (unless *transport-installed*
   (defun deadline (timeout)
+    "Convert a timeout in seconds to an internal deadline. T means now and NIL allows an indefinite wait."
     (cond ((null timeout) nil)
           ((eq timeout t) (get-internal-real-time))
           (t (check-type timeout (real 0 *))
              (+ (get-internal-real-time) (* timeout internal-time-units-per-second)))))
 
   (defun seconds-remaining (deadline)
+    "Return the nonnegative seconds left until DEADLINE, or NIL for an indefinite wait."
     (when deadline (max 0 (/ (- deadline (get-internal-real-time)) internal-time-units-per-second))))
 
   (defclass socket-stream (miricl-gray:fundamental-binary-input-stream
@@ -22,11 +24,13 @@
              :reader stream-writer)))
 
   (defun make-listener (host port)
+    "Listen for editor connections on the loopback interface at PORT."
     (unless (member host '("127.0.0.1" "localhost") :test #'equal)
       (error "Only a loopback editor server is supported. Got ~S." host))
     (miricl-net:listen-loopback port))
 
   (defun accept-client (listener timeout)
+    "Accept a client and return a binary stream, or NIL if the wait times out."
     (let ((client (miricl-net:accept listener :timeout timeout)) (stream nil))
       (when client
         (unwind-protect
@@ -34,6 +38,7 @@
           (unless stream (miricl-net:close-socket client))))))
 
   (defun set-timeout (stream timeout)
+    "Set the timeout for socket reads and writes in seconds. Use NIL to wait indefinitely."
     (check-type timeout (or null (real 0 *)))
     (setf (stream-timeout stream) timeout))
 
@@ -49,6 +54,7 @@
     t)
 
   (defun ready-p (stream)
+    "Test whether STREAM has input ready or its socket has closed."
     (if (typep stream 'socket-stream)
         (let ((client (client stream))) (or (not client) (miricl-net:ready-p client)))
         (listen stream)))
@@ -91,6 +97,7 @@
     byte)
 
   (defun write-packet (stream bytes)
+    "Write one length-prefixed editor packet and flush STREAM."
     (let ((length (length bytes)))
       (unless (<= 1 length +packet-limit+) (error "Invalid outgoing editor packet length ~D." length))
       ;; A complete packet enters the stream as one WRITE-SEQUENCE operation.

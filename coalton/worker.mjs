@@ -36,6 +36,7 @@ onmessage = async ({data}) => {
         },
         progress: message => postMessage({type: 'status', message}),
         onOutput: output => postMessage({type: 'output', output})});
+      await session.evaluate('@@STARTUP@@');
       postMessage({type: 'ready', output: session.startup});
     } else if (data.type === 'evaluate') {
       if (!session) throw new Error('Coalton has not finished loading.');

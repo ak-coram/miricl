@@ -1,7 +1,7 @@
 (in-package :cl-user)
 
 (load "/miricl-asdf.wasm")
-(load "/dependencies-portable.wasm")
+(load "/dependencies-native.wasm")
 
 ;; Establish packages before the loader reconstructs the sealed block's literals.
 ;; All DEFUNs retain entries for generated Clojure HIR and named FSet callbacks.
@@ -9,12 +9,12 @@
     (compile-file '("/packages.lisp" "/data.lisp" "/diagnostics.lisp" "/reader.lisp" "/builder.lisp"
                     "/lower.lisp" "/refs.lisp" "/async.lisp" "/string.lisp" "/regex.lisp" "/edn.lisp" "/macros.lisp" "/type-runtime.lisp" "/type-frontend.lisp"
                     "/hierarchies.lisp" "/transients.lisp" "/arrays.lisp" "/interop.lisp" "/io.lisp")
-                  :block-compile t :output-file "/frontend-portable.wasm")
+                  :block-compile t :output-file "/frontend-hir.wasm")
   (declare (ignore warnings))
   (unless (and file (not failed)) (error "Failed to compile the miriclj frontend."))
   (load file))
 
-(miricl-compiler:compile-native-bundle "/frontend-portable.wasm" "/frontend-native.wasm")
+(miricl-compiler:compile-native-bundle "/frontend-hir.wasm" "/frontend-native.wasm")
 
 (load "/load-core.lisp")
 (destructuring-bind (direct-linking &rest sources)
@@ -26,9 +26,14 @@
   (when sources
     (miriclj:compile-library sources "/application-hir.wasm" :native "/application-native.wasm"
                              :direct-linking direct-linking))
-  (uiop:combine-fasls (append '("/dependencies-portable.wasm" "/frontend-portable.wasm" "/core-hir.wasm")
-                              (when sources '("/application-hir.wasm")))
-                      "/miriclj-portable.wasm")
+  ;; Both terminal hosts use this driver. Its initializers resolve Vars in
+  ;; the namespace established by the core and any application sources.
+  (multiple-value-bind (file warnings failed)
+      (compile-file "/wasi-repl.lisp" :block-compile t :output-file "/terminal-hir.wasm")
+    (declare (ignore warnings))
+    (unless (and file (not failed)) (error "Failed to compile the miriclj terminal."))
+    (miricl-compiler:compile-native-bundle file "/terminal-native.wasm"))
   (uiop:combine-fasls (append '("/dependencies-native.wasm" "/frontend-native.wasm" "/core-native.wasm")
-                              (when sources '("/application-native.wasm")))
+                              (when sources '("/application-native.wasm"))
+                              '("/terminal-native.wasm"))
                       "/miriclj.wasm"))

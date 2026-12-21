@@ -1,0 +1,28 @@
+#+title: ACL2 browser worksheet
+
+The [[https://ak-coram.github.io/miricl/acl2/][ACL2 worksheet]] restores an initialized logical world in a local
+worker. The worker fetches the optional math books from the same
+site when you first use them.
+
+* Build from this directory
+
+Use Node.js 26 and the =miricl= launcher on =PATH=. Copy this directory
+anywhere and download [[https://ak-coram.github.io/miricl/support/worksheet.tar.gz][worksheet.tar.gz]] into it. The archive contains
+the editor, browser support modules and the ASDF build script.
+
+Run these commands in PowerShell or a Unix shell.
+
+#+begin_src sh
+tar -xzf worksheet.tar.gz
+miricl --script support/build.lisp acl2-repl --download
+miricl --dev-server --directory build
+#+end_src
+
+Open [[http://127.0.0.1:8000/index.html][the local worksheet]]. The first build saves the initialized prover,
+book archive, catalog data and license under =runtime/=. Keep these
+files together. The [[file:package.mjs][packager]] checks that the book manifest matches
+the prover revision and renders the catalog into the page.
+
+After editing the [[file:index.html][page]], [[file:examples.mjs][examples]] or [[file:worker.mjs][worker]], rebuild offline with
+=miricl --script support/build.lisp acl2-repl=. Publish =build/= as a
+static site, including =books/=.

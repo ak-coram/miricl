@@ -111,6 +111,18 @@
     (register-core-link (symbol-key qualified) function)
     var))
 
+(defun install-extension (qualified arglists doc function)
+  ;; Give host-defined extensions the same Var metadata as a written defn.
+  (let* ((parameters (loop for args in arglists
+                           collect (make-data :vector
+                                     (loop for arg in args
+                                           collect (%name :symbol (string-downcase arg))))))
+         (meta (assoc-pair (assoc-pair nil (keyword-value "doc") doc)
+                           (keyword-value "arglists") (make-data :list parameters))))
+    (if (equal (subseq qualified 0 (position #\/ qualified)) "clojure.core")
+        (install-core-function qualified meta function)
+        (define-var qualified meta function))))
+
 (defun install-library-function (qualified meta function link)
   (let ((var (define-var qualified meta function)))
     ;; The definition initializer and its callers share LINK in the FASL.
@@ -1888,6 +1900,9 @@
 (defun eval-source (source &key (mode (default-evaluation-mode)) (file "<repl>")
                                 revision (start 0) (line 1) (column 1) print-result
                                 consume (read-cond :allow))
+  "Read and evaluate Clojure SOURCE in order and return the last result.
+MODE selects :NATIVE or :HIR. PRINT-RESULT returns the result as text.
+When supplied, CONSUME receives each form and a thunk that evaluates it."
   (unless (and (stringp source) (stringp file))
     (raise-clj :reader "eval-source requires source text and a file name string"))
   (unless (and (typep start '(unsigned-byte 30)) (typep (+ start (length source)) '(unsigned-byte 30))
@@ -1920,7 +1935,10 @@
                            (funcall consume current (lambda () (eval-form current mode))))
                          (eval-form form mode))))
       (if print-result
-          (let ((*diagnostic-phase* :print-eval-result)) (pr-value result))
+          (let ((*diagnostic-phase* :print-eval-result))
+            (if *print-pretty*
+                (with-output-to-string (stream) (write-pprint result stream nil))
+                (pr-value result)))
           result))))
 
 (export 'eval-source)

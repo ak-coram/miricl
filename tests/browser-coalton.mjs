@@ -90,7 +90,7 @@ try {
     assert.ok(!requested.has(`${prefix}/coalton.wasm.gz`), 'Snapshot startup must not replay the native bundle.');
     assert.ok(!requested.has(`${prefix}/miricl.wasm.gz`), 'The snapshot includes its matching runtime.');
   }
-  assert.equal(await js('document.querySelectorAll("#examples .example").length'), 6);
+  assert.equal(await js('document.querySelectorAll("#examples .example").length'), build.examples);
   assert.equal(await js('document.querySelectorAll("#source").length'), 1);
   const run = async (source, mode, failed = false) => {
     const count = await js('document.querySelectorAll("#history li").length');
@@ -102,6 +102,7 @@ try {
     assert.equal(await js('!!document.querySelector("#history li:last-child .error")'), failed);
     return js('[...document.querySelectorAll("#history li:last-child pre:not(.input)")].map(node => node.textContent).join("\\n")');
   };
+  assert.equal((await run('*print-pretty*', 'lisp')).trim(), 'T');
   assert.equal((await run('(+ 20 22)', 'lisp')).trim(), '42');
   assert.equal((await run('(+ 20 22)', 'expression')).trim(), '42');
   assert.equal((await run('(values 20 22) (values) (values 42)', 'lisp')).trim(), '20\n22\n42');

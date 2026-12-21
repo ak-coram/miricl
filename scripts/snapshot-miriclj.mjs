@@ -30,8 +30,7 @@ export async function initializeMiriclj(runtime, overlay) {
   const vm = await loadMiricl(runtime);
   try {
     await vm.evaluateAsync('(setq miricl-compiler:*compile-evaluations* nil)');
-    for (const [file, bytes] of [['miriclj.wasm', overlay], ['wasi-repl.lisp', await asset('wasi-repl.lisp')],
-      ['session.lisp', await asset('session.lisp')]]) {
+    for (const [file, bytes] of [['miriclj.wasm', overlay], ['session.lisp', await asset('session.lisp')]]) {
       vm.mountFile('/' + file, bytes);
       await vm.evaluateAsync(`(progn (load "/${file}") (delete-file "/${file}") (values))`, {eof: true});
     }

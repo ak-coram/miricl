@@ -2,10 +2,10 @@
 ;;;; encoded positions. All source spans are half-open CL character offsets.
 (defpackage #:miricl-lsp
   (:use #:cl)
-  (:export #:start-server #:stop-server #:serve-stdio))
+  (:export #:start-server #:stop-server #:serve-stdio #:connect))
 (in-package #:miricl-lsp)
 
-(defstruct session socket stdio (state :new) (encoding "utf-16") pull publish-version hierarchy
+(defstruct session socket stdio send (state :new) (encoding "utf-16") pull publish-version hierarchy
   (documents (make-hash-table :test 'equal)) (size 0))
 
 (defstruct document uri version text lines columns forms comments definitions problems contexts exports)

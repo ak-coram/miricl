@@ -2,8 +2,9 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
-(defun repl-command-wat (&key application (prompt "miricl> "))
+(defun repl-command-wat (&key application modules (prompt "miricl> "))
   (let* ((relay (repl-bridge-wat :prompt prompt))
+         (units (loop for index below (length modules) collect (make-symbol (format nil "$unit~D" index))))
          (imports (subseq relay (length "(component ") (search "(core module $storage" relay))))
     #@(component
       ,(wat-fragment imports)
@@ -26,12 +27,17 @@
       ;; The same native interpreter supplies the default local terminal REPL.
       (core module $interpreter)
       ,@(when application (list (wat-fragment #@(core module $application))))
+      ,@(loop for unit in units collect (wat-fragment #@(core module ,unit)))
       ,(repl-terminal-instance-wat
         (when application
-          (wat-fragment (concatenate 'string
-            #@(core instance $application (instantiate $application
-                (with "runtime" (instance $interpreter)) (with "terminal" (instance $storage))))
-            #@(alias core export $application "start" (core func $native-start))))))
+          (wat-fragment (with-output-to-string (out)
+            (dolist (unit units)
+              (write-string #@(core instance ,unit (instantiate ,unit (with "runtime" (instance $interpreter)))) out))
+            (write-string #@(core instance $application (instantiate $application
+                (with "runtime" (instance $interpreter)) (with "terminal" (instance $storage))
+                ,@(loop for unit in units for index from 0
+                        collect (wat-fragment #@(with ,(format nil "unit~D" index) (instance ,unit)))))) out)
+            (write-string #@(alias core export $application "start" (core func $native-start)) out)))))
       (instance $relay (instantiate $relay
         (with "wasi:sockets/types@0.3.0" (instance $sockets))
         (with "wasi:filesystem/types@0.3.0" (instance $filesystem))
@@ -80,15 +86,24 @@
 (defun component-with-core-module (component index core)
   (wasm-with-section component 1 index core))
 
-(defun repl-application-component (command application &key (prompt "miricl> "))
+(defun repl-application-component (command application &key modules (prompt "miricl> "))
   (unless (and (>= (length command) 8) (equalp (subseq command 0 8) #(0 97 115 109 13 0 1 0)))
     (error "Expected a MIRICL WASI command component."))
   ;; Both command templates place the runtime immediately after the storage module.
   (multiple-value-bind (start payload end) (wasm-section-bounds command 1 1)
     (declare (ignore start))
-    (let ((component (wt:wat-to-wasm (repl-command-wat :application t :prompt prompt))))
-      (component-with-core-module
-        (component-with-core-module component 1 (subseq command payload end)) 2 application))))
+    ;; Replace the empty core module declarations in a single pass so the
+    ;; linker need not recopy the whole command for each compilation unit.
+    (let ((component (wt:wat-to-wasm (repl-command-wat :application t :modules modules :prompt prompt)))
+          (position 0))
+      (miricl-compiler::with-wasm-bytes
+        (loop for code in (list* (subseq command payload end) application modules) for index from 1 do
+          (multiple-value-bind (start payload end) (wasm-section-bounds component 1 index)
+            (declare (ignore payload))
+            (miricl-compiler::wasm-append component position start)
+            (miricl-compiler::wasm-section 1 code)
+            (setq position end)))
+        (miricl-compiler::wasm-append component position)))))
 
 (defun repl-command-driver-wat (application)
   (wat-fragment #@(core module $driver

@@ -13,6 +13,12 @@
                (if (stringp message) (write-string message stream)
                    (princ (clj-error-category condition) stream))))))
 
+(setf (documentation 'clj-error 'type) "A Clojure error with a category, message and optional data or cause."
+      (documentation 'clj-error-category 'function) "Return the keyword identifying the kind of Clojure error."
+      (documentation 'clj-error-message 'function) "Return the message associated with a Clojure error."
+      (documentation 'clj-error-data 'function) "Return the error's attached data, or NIL if absent."
+      (documentation 'clj-error-cause 'function) "Return the cause of the Clojure error, or NIL if absent.")
+
 (defun raise-clj (category control &rest arguments)
   (error 'clj-error :category category :message (apply #'format nil control arguments)))
 

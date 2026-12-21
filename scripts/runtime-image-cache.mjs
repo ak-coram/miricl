@@ -22,9 +22,9 @@ export async function runtimeInputKey({workspace = root, execute = run} = {}) {
   // so an application-only edit can reuse the matching compiler distribution.
   const tracked = (await run('git', ['ls-files', '-z'], {cwd: root, maxBuffer: 4 * 1024 * 1024})).stdout.split('\0');
   for (const name of tracked.filter(name => /^[^/]+\.(?:lisp|asd)$/.test(name)).sort()) add(name, await read(name));
-  const scripts = new Set(['build-wasm.lisp', 'html-builder.lisp', 'build-runtime-pages.lisp', 'runtime-cache-host-inputs.lisp',
+  const scripts = new Set(['build-wasm.lisp', 'runtime-cache-host-inputs.lisp',
     'runtime-image-cache.mjs', 'build-asdf.mjs', 'prepare-compiler-image.mjs', 'compiler-image-bootstrap.lisp',
-    'build-adapter.mjs', 'miricl.mjs', 'dev-repl.mjs', 'dev-status.mjs', 'dev-filesystem.mjs', 'loopback.mjs',
+    'build-adapter.mjs', 'miricl.mjs', 'dev-repl.mjs', 'dev-filesystem.mjs', 'loopback.mjs',
     'repl.mjs', 'npm-worker.mjs', 'host-filesystem.mjs', 'host-loopback.mjs',
     'terminal-debugger.mjs', 'repl-bridge.mjs', 'compilation-statistics.mjs', 'version-assets.mjs', 'compress-images.mjs',
     'miricl-loader.mjs']);
@@ -32,8 +32,8 @@ export async function runtimeInputKey({workspace = root, execute = run} = {}) {
     add(name, await read(name));
   // Include static and dynamic relative JS import closure of the build tools.
   async function module(name) {
-    const file = `scripts/${name}`, bytes = await read(file); add(file, bytes);
-    for (const match of bytes.toString().matchAll(/(?:from\s*|import\s*\()\s*['"](\.\/[^'"]+\.mjs)['"]/g)) {
+    const file = path.posix.join('scripts', name), bytes = await read(file); add(file, bytes);
+    for (const match of bytes.toString().matchAll(/(?:from\s*|import\s*\()\s*['"](\.\.?\/[^'"]+\.mjs)['"]/g)) {
       const relative = path.posix.normalize(path.posix.join(path.posix.dirname(name), match[1]));
       scripts.add(relative);
     }

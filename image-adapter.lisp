@@ -99,7 +99,7 @@
   (let* ((names '("package.json" "package-lock.json"
                   "scripts/build-adapter.mjs" "scripts/image-gzip.mjs" "scripts/miricl.mjs" "scripts/javascript-inspection.mjs"
                   "scripts/dev-repl.mjs" "scripts/dev-filesystem.mjs"
-                  "scripts/dev-status.mjs" "scripts/loopback.mjs"))
+                  "repl/dev-status.mjs" "scripts/loopback.mjs"))
          (reader (javascript-string-module-wat))
          (sources (cons reader
                         (loop for name in names collect

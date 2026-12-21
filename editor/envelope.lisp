@@ -11,6 +11,7 @@
 (defvar *envelope-installed* nil)
 (unless *envelope-installed*
   (defun packet-length (octets)
+    "Decode the six hexadecimal header octets and validate the incoming packet length."
     ;; Header whitespace and signs are never valid. Check the bound before
     ;; READ-CHUNK allocates a body, even during the optional secret exchange.
     (let ((length 0))
@@ -87,6 +88,7 @@
              (:write-done (and (not slynk) (= count 2) thread))))))
 
   (defun read-envelope (text package slynk)
+    "Read and validate one editor event in PACKAGE using the Slynk or Swank protocol."
     (check-envelope text)
     (with-standard-io-syntax
       (let ((*read-eval* nil) (*package* package))
@@ -97,6 +99,7 @@
           message))))
 
   (defun wire-form (object)
+    "Convert OBJECT to a bounded editor response, preserving the request ID if conversion fails."
     ;; Preserve dotted pairs and Emacs's double-float convention. Bound
     ;; traversal of user results, including cycles through CAR and shared
     ;; trees that could otherwise expand exponentially while printing.

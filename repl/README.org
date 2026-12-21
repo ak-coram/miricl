@@ -1,0 +1,87 @@
+#+title: Common Lisp and Clojure worksheets
+
+Open =build/miricl.html= or =build/miriclj.html= directly in a modern
+browser. Each file contains the editor, examples, language server and
+evaluator. It works offline. The input stays above a scrolling transcript.
+
+* Editing
+
+| Key | Action |
+|-----+--------|
+| Ctrl+Enter or Command+Enter | Evaluate the selection or the full input |
+| Ctrl+Space | Show completions and the selected item's documentation |
+| F12 | Jump to a definition in the input |
+| Alt+Up or Alt+Down | Recall a previous input or return to the draft |
+| Ctrl+A or Ctrl+E | Move to the beginning or end of the line |
+| Ctrl+P or Ctrl+N | Move up or down a line |
+| Ctrl+K | Delete to the end of the line |
+
+Both editors enable CodeMirror's [[https://codemirror.net/docs/ref/#commands.emacsStyleKeymap][Emacs-style keymap]] on all platforms.
+Hover over an operator for documentation. Type a space after the operator
+to see its signature. For example, try =(js:invoke= in Common Lisp.
+The language server sees live definitions as well as the current input.
+
+Both worksheets pretty-print results by default. In Common Lisp, use
+=(setq *print-pretty* nil)= to switch to compact printing. In Clojure,
+=pprint= accepts formatting options such as =:width= and =:length=.
+
+Opening a worksheet starts a blank session. *Sessions* lets you open,
+copy a link to or delete a recording. A shared link opens a transcript.
+*Resume session* executes the completed inputs again, so review them
+first. Deleting the recording of a live session pauses recording and
+keeps your definitions available. *Examples* fills the editor without
+running the example.
+
+* Build from this directory
+
+This directory can live outside the miricl checkout. Use Node.js 26
+and the =miricl= launcher on =PATH= for both ASDF systems. The Clojure
+worksheet runs the precompiled miriclj image. The build uses the
+Common Lisp launcher for ASDF and npm dependency preparation.
+
+Place the following files from the same distribution beside =build.lisp=.
+
+| Target | Files |
+|--------+-------|
+| Both | [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]], [[https://ak-coram.github.io/miricl/editor-NOTICE.txt][editor-NOTICE.txt]] |
+| Common Lisp | [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]], [[https://ak-coram.github.io/miricl/miricl-lsp.wasm][miricl-lsp.wasm]] |
+| Clojure | [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]], [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]], [[https://ak-coram.github.io/miricl/miriclj/DEPENDENCY-LICENSES.txt][DEPENDENCY-LICENSES.txt]] |
+
+Use the commands for the desired language. These commands work in
+PowerShell and Unix shells.
+
+#+begin_src sh
+miricl --prepare-deps miricl-repl
+miricl --script build.lisp miricl-repl
+
+miricl --prepare-deps miriclj-repl
+miricl --script build.lisp miriclj-repl
+#+end_src
+
+The first preparation fetches the packages declared in [[file:worksheet.asd][worksheet.asd]]
+and the language system. The launcher keeps the installation and npm
+lockfile under =deps/=. Repeat just the script command after editing the
+page. [[file:package.mjs][The packager]] uses that installation of Rolldown to bundle the
+editor, the worker and the chess example separately.
+
+The Clojure build also writes =build/miriclj/= for hosting with a
+separately cached runtime. To offer the terminal download there, add
+=miriclj-repl.wasm= from the same distribution. To connect a worksheet to
+a local development bridge, serve its page on localhost and append
+=?dev= or a port override such as ~?dev=4007~. Development
+connections are optional. CodeMirror talks to the worker directly.
+
+* Other application editors
+
+The main Common Lisp build also produces =build/app.mjs= for applications
+that provide their own page, examples and worker. To build just that
+file without any runtime downloads, run
+
+#+begin_src sh
+miricl --prepare-deps worksheet
+miricl --script build.lisp worksheet
+#+end_src
+
+Maxima, FriCAS, ACL2 and Coalton use this editor with the same key
+bindings, line wrapping and bracket matching. They retain their own
+input syntax, evaluation commands and session handling.

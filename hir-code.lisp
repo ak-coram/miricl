@@ -906,6 +906,7 @@
               (copy-seq recipe))))))
 
 (defun load-hir-code (payload)
+  "Validate a payload produced by EMIT-HIR-CODE and return a callable function."
   ;; The primitive also validates direct calls, before creating a callable.
   (miricl::%%hir-function payload))
 

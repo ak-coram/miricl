@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
-import {diagnosticUI} from '../../scripts/repl-diagnostics.mjs';
+import {diagnosticUI} from '../../repl/repl-diagnostics.mjs';
 import {TerminalDebugger} from '../../scripts/terminal-debugger.mjs';
 import {DevRepl} from '../../scripts/dev-repl.mjs';
 

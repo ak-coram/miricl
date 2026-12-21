@@ -172,10 +172,18 @@
   (%%set-named-class name new) new)
 (defun class-name (class) (%get class :name))
 (defun (setf class-name) (name class) (setf (%get class :name) name))
-(defun class-direct-superclasses (class) (%get class :direct-superclasses))
-(defun class-direct-subclasses (class) (%get class :direct-subclasses))
-(defun class-direct-slots (class) (%get class :direct-slots))
-(defun class-direct-default-initargs (class) (%get class :direct-default-initargs))
+(defun class-direct-superclasses (class)
+  "Return the immediate superclasses of CLASS in local precedence order."
+  (%get class :direct-superclasses))
+(defun class-direct-subclasses (class)
+  "Return the classes that name CLASS as a direct superclass."
+  (%get class :direct-subclasses))
+(defun class-direct-slots (class)
+  "Return the slot definitions declared directly on CLASS."
+  (%get class :direct-slots))
+(defun class-direct-default-initargs (class)
+  "Return the default initialization arguments declared directly on CLASS."
+  (%get class :direct-default-initargs))
 (defun %check-default-initargs (defaults)
   (%proper-list-length defaults "default initialization arguments")
   (let ((scan defaults) (names nil))
@@ -187,19 +195,25 @@
           (error 'program-error))
         (push (car entry) names)))) defaults)
 (defun class-default-initargs (class)
+  "Return the effective default initialization arguments of a finalized CLASS."
   (unless (and (not (eq (class-of class) (find-class 'forward-referenced-class)))
                (class-finalized-p class))
     (error "Class ~S has not been finalized." (class-name class)))
   (%get class :default-initargs))
 (defun class-prototype (class)
+  "Return the prototype instance of a finalized CLASS."
   (unless (class-finalized-p class)
     (error "Class ~S has not been finalized." (class-name class)))
   (or (%get class :prototype) (setf (%get class :prototype) (allocate-instance class))))
 (defun class-slots (class)
+  "Return the effective slots of CLASS, including inherited slots."
   (unless (class-finalized-p class) (finalize-inheritance class)) (%get class :slots))
 (defun class-precedence-list (class)
+  "Return CLASS and its superclasses in precedence order, most specific first."
   (unless (class-finalized-p class) (finalize-inheritance class)) (%get class :cpl))
-(defun class-finalized-p (class) (%get class :finalized))
+(defun class-finalized-p (class)
+  "Return true if inheritance has been finalized for CLASS."
+  (%get class :finalized))
 (defun %has-forward-superclass-p (class)
   ;; During DEFCLASS a user-defined CPL may omit a forward reference.
   ;; Check the actual superclass graph through the same validated reader.
@@ -224,9 +238,11 @@
     (let ((scan supers))
       (%%while scan (add-direct-subclass (pop scan) class))) class))
 (defun add-direct-subclass (super sub)
+  "Record SUB as an immediate subclass of SUPER."
   (unless (%member sub (%get super :direct-subclasses))
     (setf (%get super :direct-subclasses) (cons sub (%get super :direct-subclasses)))) nil)
 (defun remove-direct-subclass (super sub)
+  "Remove SUB from the immediate subclasses of SUPER."
   (setf (%get super :direct-subclasses) (%remove sub (%get super :direct-subclasses))) nil)
 (defun %instancep (object class) (%%instance-type-p object class))
 (defun type-of (object)
@@ -390,18 +406,41 @@
     (when known (return-from subtypep (values sub t))))
   (%cons-subtypep a b environment)))
 
-(defun slot-definition-name (slot) (%get slot :name))
-(defun slot-definition-allocation (slot) (%get slot :allocation))
-(defun slot-definition-initargs (slot) (%get slot :initargs))
-(defun slot-definition-initform (slot) (%get slot :initform))
-(defun slot-definition-initfunction (slot) (%get slot :initfunction))
-(defun slot-definition-type (slot) (%get slot :type))
-(defun slot-definition-readers (slot) (%get slot :readers))
-(defun slot-definition-writers (slot) (%get slot :writers))
-(defun slot-definition-location (slot) (%get slot :location))
-(defun direct-slot-definition-class (class &rest initargs) (find-class 'standard-direct-slot-definition))
-(defun effective-slot-definition-class (class &rest initargs) (find-class 'standard-effective-slot-definition))
+(defun slot-definition-name (slot)
+  "Return the symbol naming SLOT."
+  (%get slot :name))
+(defun slot-definition-allocation (slot)
+  "Return the allocation of SLOT, normally :INSTANCE or :CLASS."
+  (%get slot :allocation))
+(defun slot-definition-initargs (slot)
+  "Return the initialization argument names accepted for SLOT."
+  (%get slot :initargs))
+(defun slot-definition-initform (slot)
+  "Return the initialization form of SLOT, or NIL if none was supplied."
+  (%get slot :initform))
+(defun slot-definition-initfunction (slot)
+  "Return the zero-argument initializer for SLOT, or NIL if no initform was supplied."
+  (%get slot :initfunction))
+(defun slot-definition-type (slot)
+  "Return the declared type of values stored in SLOT."
+  (%get slot :type))
+(defun slot-definition-readers (slot)
+  "Return the reader function names specified for the direct SLOT."
+  (%get slot :readers))
+(defun slot-definition-writers (slot)
+  "Return the writer function names specified for the direct SLOT."
+  (%get slot :writers))
+(defun slot-definition-location (slot)
+  "Return the storage location assigned to an effective SLOT."
+  (%get slot :location))
+(defun direct-slot-definition-class (class &rest initargs)
+  "Choose the class used to represent a direct slot of CLASS."
+  (find-class 'standard-direct-slot-definition))
+(defun effective-slot-definition-class (class &rest initargs)
+  "Choose the class used to represent an effective slot of CLASS."
+  (find-class 'standard-effective-slot-definition))
 (defun validate-superclass (class superclass)
+  "Return true if CLASS may directly inherit from SUPERCLASS."
   (or (eq (class-name superclass) 'standard-object)
       (and (eq (class-of class) (find-class 'structure-class))
            (eq (class-name superclass) 'structure-object))
@@ -436,6 +475,7 @@
       (apply 'initialize-instance slot plist))
     slot))
 (defun compute-effective-slot-definition (class name direct-slots)
+  "Combine direct definitions of the slot named NAME into one effective slot for CLASS."
   (let* ((first (car direct-slots))
          (slot (%make-slot class (list :name name :allocation (slot-definition-allocation first)
            :type (slot-definition-type first)) nil))
@@ -458,6 +498,7 @@
     (when init (setf (%get slot :initfunction) (slot-definition-initfunction init)
                     (%get slot :initform) (slot-definition-initform init))) slot))
 (defun compute-slots (class)
+  "Compute the effective slot definitions for CLASS from its precedence list."
   (let ((cpl (%get class :cpl)) (all nil) (names nil) (result nil) (index 0))
     (%%while cpl (setq all (append all (class-direct-slots (pop cpl)))))
     (setq names (%map 'slot-definition-name all))
@@ -475,6 +516,7 @@
           (setf (%get slot :location) index) (incf index))
         (push slot result))) (reverse result)))
 (defun compute-default-initargs (class)
+  "Combine direct default initargs in precedence order, keeping the most specific for each key."
   ;; Finalization has already installed the precedence list. Do not request
   ;; CLASS-PRECEDENCE-LIST here: its lazy finalization would recurse.
   (let ((cpl (%get class :cpl)) (names nil) (result nil))
@@ -486,6 +528,7 @@
               (push (car entry) names) (push entry result))))))
     (reverse result)))
 (defun finalize-inheritance (class)
+  "Compute and install the precedence list, effective slots and default initargs of CLASS."
   (when (%get class :finalizing) (error 'error))
   (when (eq (class-name (class-of class)) 'forward-referenced-class) (error 'error))
   (setf (%get class :finalizing) t)
@@ -563,18 +606,22 @@
       (%cell (%get (%get slot :owner) :shared-slots) (slot-definition-name slot))
       (%cell (%%raw-slots (%%generic-info object)) (slot-definition-name slot))))
 (defun slot-value-using-class (class object slot)
+  "Read the effective SLOT of OBJECT, invoking SLOT-UNBOUND when needed."
   (let ((cell (%slot-cell class object slot)))
     (if (or (not cell) (eq (car cell) %unbound))
         (slot-unbound class object (slot-definition-name slot)) (car cell))))
 (defun (setf slot-value-using-class) (value class object slot)
+  "Store VALUE in the effective SLOT of OBJECT and return VALUE."
   (unless (typep value (slot-definition-type slot))
     (error 'type-error :datum value :expected-type (slot-definition-type slot)))
   (let ((cell (%slot-cell class object slot)))
     (if cell (rplaca cell value)
         (setf (%get (%%generic-info object) (slot-definition-name slot)) value))) value)
 (defun slot-boundp-using-class (class object slot)
+  "Return true if the effective SLOT of OBJECT has a value."
   (let ((cell (%slot-cell class object slot))) (and cell (not (eq (car cell) %unbound)))))
 (defun slot-makunbound-using-class (class object slot)
+  "Make the effective SLOT of OBJECT unbound and return OBJECT."
   (let ((cell (%slot-cell class object slot)))
     (when cell (rplaca cell %unbound))) object)
 (defun slot-value (object name) (%%slot-operation 0 object name nil))
@@ -603,7 +650,9 @@
          (cell (%slot-cell class object slot)))
     (if (or (not cell) (eq (car cell) %unbound))
         (slot-unbound class object (slot-definition-name slot)) (car cell))))
-(defun standard-instance-access (object location) (%raw-instance-access-general object location))
+(defun standard-instance-access (object location)
+  "Read the instance slot at numeric LOCATION in a standard instance."
+  (%raw-instance-access-general object location))
 (defun %set-raw-instance-access-general (value object location)
   ;; Raw storage bypasses both customized slot access and declared slot types.
   ;; Metaclasses may store a box here and expose its contents through the MOP.
@@ -611,9 +660,13 @@
     (if cell (rplaca cell value)
         (setf (%get (%%generic-info object) (slot-definition-name slot)) value))) value)
 (defun (setf standard-instance-access) (value object location)
+  "Store VALUE at the instance slot LOCATION of a standard instance."
   (%set-raw-instance-access-general value object location))
-(defun funcallable-standard-instance-access (object location) (standard-instance-access object location))
+(defun funcallable-standard-instance-access (object location)
+  "Read the instance slot at numeric LOCATION in a funcallable standard instance."
+  (standard-instance-access object location))
 (defun (setf funcallable-standard-instance-access) (value object location)
+  "Store VALUE at the instance slot LOCATION of a funcallable standard instance."
   (setf (standard-instance-access object location) value))
 
 (defun allocate-instance (class &rest initargs)
@@ -709,12 +762,14 @@
     (apply 'update-instance-for-different-class previous object initargs)) object)
 
 (defun ensure-class (name &rest initargs)
+  "Create or redefine the class named NAME using INITARGS and return the class."
   (let ((class (find-class name nil)))
     (apply 'ensure-class-using-class (and class (eq (class-name class) name) class) name initargs)))
 (defun %resolve-super (name)
   (if (%classp name) name
       (or (find-class name nil) (%boot-class name nil (find-class 'forward-referenced-class)))))
 (defun ensure-class-using-class (class name &rest initargs)
+  "Create the class named NAME if CLASS is NIL, or update the existing CLASS."
   (unless (evenp (%proper-list-length initargs "class initialization arguments")) (error 'program-error))
   (%proper-list-length (car (%cell initargs :direct-superclasses)) "direct superclasses")
   (%proper-list-length (car (%cell initargs :direct-slots)) "direct slots")
@@ -833,25 +888,47 @@
     (append (list 'ensure-class (%quote name) :direct-superclasses (%quote supers)
                   :direct-slots (cons 'list (%map '%expand-slot slots))) result)))
 
-(defun generic-function-name (gf) (%get gf :name))
-(defun generic-function-lambda-list (gf) (%generic-lambda-syntax (%get gf :lambda-list)))
-(defun generic-function-methods (gf) (%copy-checked-spine (%get gf :methods) "generic function method list"))
+(defun generic-function-name (gf)
+  "Return the function name of GF."
+  (%get gf :name))
+(defun generic-function-lambda-list (gf)
+  "Return the lambda list describing calls to GF."
+  (%generic-lambda-syntax (%get gf :lambda-list)))
+(defun generic-function-methods (gf)
+  "Return a list of the methods attached to GF."
+  (%copy-checked-spine (%get gf :methods) "generic function method list"))
 (defun generic-function-argument-precedence-order (gf)
+  "Return the required parameter names in the order used to compare methods of GF."
   (%copy-checked-spine (%get gf :argument-precedence-order) "generic function argument precedence order"))
-(defun generic-function-method-class (gf) (%get gf :method-class))
-(defun generic-function-method-combination (gf) (%get gf :method-combination))
-(defun method-function (method) (%get method :function))
-(defun method-generic-function (method) (%get method :generic-function))
-(defun method-specializers (method) (%get method :specializers))
-(defun method-lambda-list (method) (%get method :lambda-list))
+(defun generic-function-method-class (gf)
+  "Return the class used to create methods for GF."
+  (%get gf :method-class))
+(defun generic-function-method-combination (gf)
+  "Return the method combination used by GF."
+  (%get gf :method-combination))
+(defun method-function (method)
+  "Return the implementation function of METHOD, which takes arguments and next methods."
+  (%get method :function))
+(defun method-generic-function (method)
+  "Return the generic function to which METHOD belongs, or NIL if unattached."
+  (%get method :generic-function))
+(defun method-specializers (method)
+  "Return the specializer metaobject for each required argument of METHOD, in order."
+  (%get method :specializers))
+(defun method-lambda-list (method)
+  "Return the lambda list of METHOD without specializers."
+  (%get method :lambda-list))
 (defun method-qualifiers (method) (%get method :qualifiers))
 (defun function-keywords (method)
   (let* ((ll (method-lambda-list method))
          (info (or (%%clos-initarg-metadata 28 method ll)
                    (%%clos-initarg-metadata 30 ll nil))))
     (values (%%reverse-onto (car info) nil t) (not (null (cdr info))))))
-(defun eql-specializer-object (specializer) (%get specializer :object))
+(defun eql-specializer-object (specializer)
+  "Return the object matched by this EQL specializer."
+  (%get specializer :object))
 (defun intern-eql-specializer (object)
+  "Return the shared specializer that matches arguments EQL to OBJECT."
   (let ((scan %eql-specializers) (found nil))
     (%%while scan
       (when (eql object (%get (car scan) :object)) (setq found (car scan)))
@@ -859,13 +936,18 @@
     (unless found
       (setq found (%%allocate (find-class 'eql-specializer) (list :object object)))
       (push found %eql-specializers)) found))
-(defun specializer-direct-methods (specializer) (%get specializer :direct-methods))
+(defun specializer-direct-methods (specializer)
+  "Return the methods that use SPECIALIZER directly."
+  (%get specializer :direct-methods))
 (defun specializer-direct-generic-functions (specializer)
+  "Return the generic functions with methods that use SPECIALIZER directly."
   (%unique (%map 'method-generic-function (specializer-direct-methods specializer))))
 (defun add-direct-method (specializer method)
+  "Record METHOD as directly specialized on SPECIALIZER."
   (unless (%member method (%get specializer :direct-methods))
     (setf (%get specializer :direct-methods) (cons method (%get specializer :direct-methods)))) nil)
 (defun remove-direct-method (specializer method)
+  "Remove METHOD from the direct methods of SPECIALIZER."
   (setf (%get specializer :direct-methods) (%remove method (%get specializer :direct-methods))) nil)
 (defun %set-generic-discriminator (gf function)
   ;; Method changes rebuild the discriminator without dropping an active trace.
@@ -878,6 +960,7 @@
     (when (and existing (eq existing (%%generic-info existing))) (error 'program-error))
     (apply 'ensure-generic-function-using-class existing name initargs)))
 (defun ensure-generic-function-using-class (gf name &rest initargs)
+  "Create the generic function named NAME when GF is NIL, or reinitialize the existing GF."
   (when gf (%invalidate-dispatch gf))
   (let* ((llcell (%cell initargs :lambda-list))
          (ll (%generic-lambda-syntax
@@ -1074,6 +1157,7 @@
     result))
 (defun compute-applicable-methods (gf args) (%compute-applicable gf args))
 (defun compute-applicable-methods-using-classes (gf classes)
+  "Return applicable methods in precedence order and T when CLASSES suffice. Return NIL and NIL if dispatch needs argument values."
   (let ((scan (%get gf :methods)) (eqlp nil) (objects nil))
     (%%while scan
       (let ((specs (%get (pop scan) :specializers)))
@@ -1170,6 +1254,7 @@
       (if (eq (car (%get gf :method-combination-name)) 'standard)
           (%execute-standard gf methods args) (%short-combination gf methods args))))
 (defun compute-effective-method (gf combination methods)
+  "Build the effective method form for GF by combining the applicable METHODS."
   (let* ((options (%get gf :method-combination-name))
          (long (cadddr (get (car options) '%combination))))
     (when long (return-from compute-effective-method
@@ -1486,11 +1571,13 @@
                               (%%structure-function #'identity gf (car next) 8)))))
       (apply body (list gf method next (copy-list arguments) continuation) arguments))))
 (defun compute-discriminating-function (gf)
+  "Return a function that dispatches calls to GF on the supplied arguments."
   (%%generic-discriminator gf (lambda (args) (%invoke-effective gf args))))
 (defun %dispatch-generic (gf args)
   (let ((function (%get gf :discriminating-function)))
     (if function (funcall function args) (%invoke-effective gf args))))
 (defun set-funcallable-instance-function (object function)
+  "Set FUNCTION as the function invoked when OBJECT is called."
   (unless (and (= (%%tag object) 8) (not (eq object (%%generic-info object)))) (error 'type-error))
   (%set-generic-discriminator object (lambda (args) (apply function args))) object)
 
@@ -1542,8 +1629,10 @@
       (%normalize-lambda ll nil nil)
       (values ll (reverse specializers)))))
 (defun extract-lambda-list (specialized-lambda-list)
+  "Remove required parameter specializers from SPECIALIZED-LAMBDA-LIST."
   (values (%method-lambda-parts specialized-lambda-list)))
 (defun extract-specializer-names (specialized-lambda-list)
+  "Return the specializers of required parameters, using T for unspecialized parameters."
   (nth-value 1 (%method-lambda-parts specialized-lambda-list)))
 
 (defun %canonical-method-lambda-list (ll)
@@ -2265,6 +2354,33 @@
     ((setf documentation) (value object type) (t t t)))))
   (%%while protocols
     (let ((entry (pop protocols))) (%promote (car entry) (cadr entry) (caddr entry) (cadddr entry)))))
+
+;; These classes are allocated by %BOOTSTRAP-CLOS. The precedence
+;; computation is installed directly from the native implementation.
+(setf (documentation 'compute-class-precedence-list 'function)
+      "Compute the linear order of CLASS and its superclasses, most specific first."
+      (documentation 'slot-definition 'type)
+      "A metaobject describing a slot in a class."
+      (documentation 'direct-slot-definition 'type)
+      "Description of a slot declared directly on a class."
+      (documentation 'effective-slot-definition 'type)
+      "Description of a slot after combining the applicable direct definitions."
+      (documentation 'standard-slot-definition 'type)
+      "Common superclass of standard direct and effective slot definitions."
+      (documentation 'standard-direct-slot-definition 'type)
+      "Default class for a slot declared directly by DEFCLASS."
+      (documentation 'standard-effective-slot-definition 'type)
+      "Default class for an effective slot computed during inheritance."
+      (documentation 'specializer 'type)
+      "Metaobject determining which arguments a method accepts."
+      (documentation 'eql-specializer 'type)
+      "Specializer that accepts arguments EQL to a particular object."
+      (documentation 'funcallable-standard-class 'type)
+      "Metaclass for standard instances that can be called as functions."
+      (documentation 'funcallable-standard-object 'type)
+      "Base class for instances of FUNCALLABLE-STANDARD-CLASS."
+      (documentation 'forward-referenced-class 'type)
+      "Placeholder for a superclass referenced before its definition.")
 
 (defparameter %standard-class-slots-method (car (%get #'class-slots :methods)))
 (defparameter %standard-slot-location-protocol

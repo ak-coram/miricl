@@ -9,6 +9,8 @@
 (defvar *installed* nil)
 (unless *installed*
   (define-condition mop-adaptation-error (package-error simple-condition) ())
+  (setf (documentation 'mop-adaptation-error 'type)
+        "The target package cannot safely adopt the requested MOP definitions.")
 
   (defgeneric slot-definition-documentation (slot)
     (:documentation "Return retained slot documentation. Effective slots do not merge direct documentation."))

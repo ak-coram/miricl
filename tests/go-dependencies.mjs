@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {gunzipSync} from 'node:zlib';
-import {readPreparedJs} from '../scripts/prepare-js.mjs';
+import {readPreparedJs} from '../scripts/js-project.mjs';
 
 const releases = new Set();
 for (const app of ['gocl', 'goclj']) {

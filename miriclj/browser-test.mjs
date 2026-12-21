@@ -7,7 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {StringDecoder} from 'node:string_decoder';
 import {connectTerminal, startHost, testPorts, waitFor} from '../tests/repl-bridge-fixture.mjs';
-import {examples} from './examples.mjs';
+import {examples} from '../repl/miriclj/examples.mjs';
 import {readForms} from './tests/nrepl/wire.mjs';
 import {checkOrangutan} from '../tests/helpers/chess-example.mjs';
 import {checkProjectWorksheet} from '../tests/helpers/worksheet-project.mjs';
@@ -107,6 +107,7 @@ try {
   const lastEntry = selector => js(`document.querySelector('#history li:last-child ${selector}')?.textContent`);
   const selectExample = async id => {
     const group = await js(`(() => {
+      document.querySelector('[popovertarget="shelf"]').click();
       const button = document.querySelector('[data-example="${id}"]');
       const section = button.closest('details'), summary = section.querySelector('summary');
       if (!section.open) summary.click();
@@ -177,7 +178,8 @@ try {
   };
   for (const [id, value] of Object.entries(expected)) {
     await selectExample(id);
-    assert.equal(await submit(), value, id);
+    // The worksheet pretty-printer wraps long collections at element boundaries.
+    assert.equal((await submit()).replace(/\n +/gu, ' '), value, id);
   }
   await selectExample('inspection');
   assert.equal(await submit(), 'true');
@@ -328,8 +330,14 @@ try {
     result.text = '(value) ' + result.text;
     localStorage.setItem(key, JSON.stringify(saved));
   })()`});
+  const beforeReload = await js('performance.timeOrigin');
   await run('Page.reload', {ignoreCache: true});
-  await until("document.querySelector('#resume')?.disabled === false");
+  await until(`performance.timeOrigin !== ${beforeReload} && document.querySelector('#evaluate')?.disabled === false`);
+  assert.equal(await content('history'), '');
+  assert.equal(await js(byId('source') + '.value'), '');
+  await click('saved-button');
+  await js("document.querySelector('#sessions .session-open').click()");
+  await until("document.querySelector('#resume-bar')?.hidden === false && !document.querySelector('#resume').disabled");
   await run('Page.removeScriptToEvaluateOnNewDocument', {identifier});
   assert.match(await content('history'), /refund/u);
   assert.equal(await lastEntry('.result'), '{:cash 0 :hotel 8 :audit :frozen}');
@@ -401,9 +409,8 @@ try {
           await run('Page.reload', {ignoreCache: true});
           await waitFor(() => terminal.output.length > before && terminal.output.endsWith('user=> '),
             'fresh worksheet prompt on the same plain socket', 60000);
-          // A saved worksheet opens as a transcript. Leave it unplayed so
-          // the fresh worker must have lost all old editor sessions and Vars.
-          await until('document.querySelector("#resume")?.disabled === false');
+          await until('document.querySelector("#evaluate")?.disabled === false');
+          assert.equal(await content('history'), '');
           await until('document.querySelector("[data-miricl-status=live]")');
         }
         await editor.exercise({runtime: runtime + ' browser relay', host, plain: terminal, submit, reload});

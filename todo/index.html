@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A TODO application written in Common Lisp with CLOS, running locally in WebAssembly.">
+  <link rel="icon" href="data:,">
+  <title>miricl — TODO</title>
+  <style>
+    :root { color-scheme: light; --paper: #ffffea; --tag: #eaffff; --select: #eeee9e;
+      --border: #8888cc; --ink: #000; --muted: #454557; --error: #8b2020; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 20px; background: var(--border); color: var(--ink);
+      font: 15px/1.5 "Lucida Console", "DejaVu Sans Mono", monospace; }
+    ::selection { background: var(--select); color: var(--ink); }
+    main { max-width: 900px; margin: 0 auto; border: 1px solid black; background: var(--paper);
+      min-height: calc(100dvh - 40px); display: flex; flex-direction: column; }
+    header, .tag, footer, summary { background: var(--tag); }
+    header { padding: 8px 14px; border-bottom: 1px solid black; display: flex;
+      align-items: baseline; gap: 10px 20px; flex-wrap: wrap; }
+    header strong { margin-right: auto; }
+    a { color: #000099; }
+    button, input { font: inherit; color: inherit; border-radius: 0; }
+    button { padding: 3px 8px; border: 1px solid var(--border); background: var(--tag); cursor: pointer; }
+    button:hover:enabled { background: var(--select); }
+    button:disabled { opacity: .45; cursor: default; }
+    :focus-visible { outline: 2px solid #000099; outline-offset: 2px; }
+    h1 { font-size: 28px; font-weight: normal; margin: 0 0 20px; }
+    .workspace { padding: 32px; flex: 1; }
+    .window { border: 1px solid black; }
+    .tag { border-bottom: 1px solid black; display: flex; align-items: center; gap: 8px; padding: 5px 10px; }
+    .handle { width: 12px; height: 18px; border: 1px solid black; background: var(--border); }
+    #status { margin-left: auto; color: var(--muted); font-size: 12px; }
+    #new-todo-form { display: flex; gap: 10px; padding: 16px; border-bottom: 1px solid var(--border); }
+    #new-todo { min-width: 0; flex: 1; padding: 8px 10px; background: var(--paper); border: 1px solid var(--border); }
+    .tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 16px; }
+    .tools label { display: flex; align-items: center; gap: 8px; }
+    input[type="checkbox"] { width: 18px; height: 18px; accent-color: #666699; cursor: pointer; }
+    #todo-list { list-style: none; margin: 0; padding: 0; }
+    .todo { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--border); }
+    .todo-title { flex: 1; min-width: 0; overflow-wrap: anywhere; cursor: text; }
+    .completed .todo-title { text-decoration: line-through; color: var(--muted); }
+    .delete { background: transparent; border-color: transparent; color: var(--error); }
+    .edit { min-width: 0; flex: 1; padding: 5px; border: 1px solid var(--border); background: var(--paper); }
+    .editing .todo-title, .editing .toggle, .editing .delete { display: none; }
+    [hidden] { display: none !important; }
+    #empty { padding: 30px 16px; margin: 0; color: var(--muted); text-align: center; }
+    .bottom { border-top: 1px solid black; background: var(--tag); }
+    #remaining { margin-right: auto; }
+    .filters { display: flex; gap: 4px; }
+    .filters button[aria-pressed="true"] { background: var(--select); border-color: black; }
+    .hint { margin: 12px 0 24px; color: var(--muted); font-size: 12px; }
+    details { border: 1px solid var(--border); }
+    summary { cursor: pointer; padding: 6px 10px; }
+    pre { margin: 0; padding: 16px; border-top: 1px solid var(--border); max-height: 500px;
+      overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 12px; }
+    footer { border-top: 1px solid black; padding: 8px 14px; color: var(--muted); font-size: 12px; }
+    .error { color: var(--error) !important; }
+    noscript p { padding: 16px; }
+    @media (max-width: 600px) {
+      body { padding: 6px; font-size: 14px; }
+      main { min-height: calc(100dvh - 12px); }
+      .workspace { padding: 20px 12px; }
+      #status { width: 100%; margin-left: 20px; }
+      .bottom { gap: 10px; }
+      .filters { order: 3; width: 100%; }
+      #new-todo-form { padding: 12px; gap: 6px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header><strong>miricl / TODO</strong><a href="https://ak-coram.github.io/miricl/">REPL</a><a href="https://ak-coram.github.io/miricl/image-sizes.html">Image sizes</a><a href="https://ak-coram.github.io/miricl/ansi-results.html">ANSI results</a><a href="https://github.com/ak-coram/miricl">miricl GitHub</a></header>
+  <noscript><p>Enable JavaScript to run this application.</p></noscript>
+  <section class="workspace">
+    <h1>Things to do</h1>
+    <div class="window">
+      <div class="tag"><span class="handle" aria-hidden="true"></span><span>todo.lisp</span>
+        <span id="status" role="status" aria-live="polite">Loading interpreter…</span></div>
+      <form id="new-todo-form">
+        <input id="new-todo" placeholder="What needs to be done?" autocomplete="off" disabled>
+        <button id="add-todo" type="submit" disabled>Add</button>
+      </form>
+      <div class="tools"><label><input id="toggle-all" type="checkbox" disabled>Complete all</label></div>
+      <ul id="todo-list"></ul>
+      <p id="empty">Your list is empty.</p>
+      <div class="tools bottom">
+        <span id="remaining" aria-live="polite">0 items left</span>
+        <nav class="filters">
+          <button id="filter-all" type="button" aria-pressed="true" disabled>All</button>
+          <button id="filter-active" type="button" aria-pressed="false" disabled>Active</button>
+          <button id="filter-completed" type="button" aria-pressed="false" disabled>Completed</button>
+        </nav>
+        <button id="clear-completed" type="button" disabled>Clear completed</button>
+      </div>
+    </div>
+    <p class="hint">Double-click a task to edit it. Enter saves; Escape cancels. An empty title deletes the task.</p>
+    <details><summary>View the Common Lisp source</summary><pre id="lisp-source" tabindex="0"></pre></details>
+  </section>
+  <footer>Common Lisp + CLOS, running in WebAssembly. Your list stays in this browser. No server or account needed.</footer>
+</main>
+
+@@SCRIPTS@@
+<script id="miricl-wasm" type="application/octet-stream">@@IMAGE@@</script>
+<script>
+// Application state, DOM rendering, persistence and events are all in Lisp.
+// Evaluate all embedded Common Lisp scripts in document order.
+let todoInterpreter;
+(async () => {
+  const scripts = Array.from(document.querySelectorAll('script[type="text/x-common-lisp"]'));
+  document.getElementById('lisp-source').textContent = scripts.map(script => script.textContent.trim()).join('\n\n');
+  try {
+    const bytes = Uint8Array.from(atob(document.getElementById('miricl-wasm').textContent.trim()), c => c.charCodeAt(0));
+    const {loadMiricl} = await import('data:text/javascript;base64,@@LOADER@@');
+    todoInterpreter = await loadMiricl(new Blob([bytes]));
+    for (const script of scripts) todoInterpreter.evaluate(script.textContent, {eof: true});
+  } catch (error) {
+    const status = document.getElementById('status');
+    status.className = 'error';
+    status.textContent = `Could not start: ${error.message}`;
+  }
+})();
+</script>
+</body>
+</html>
+<!--
+@@LICENSE@@
+-->

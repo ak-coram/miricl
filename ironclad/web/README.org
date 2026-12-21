@@ -1,0 +1,25 @@
+#+title: Ironclad benchmark page
+
+Use this directory anywhere with Node.js 26 and the
+[[https://ak-coram.github.io/miricl/bin/miricl][miricl launcher]] on =PATH=. Download the following files from the same
+[[https://ak-coram.github.io/miricl/ironclad/][Ironclad build]] and place them beside =build.lisp=.
+
+- [[https://ak-coram.github.io/miricl/ironclad/miricl-loader.mjs][miricl-loader.mjs]] and [[https://ak-coram.github.io/miricl/ironclad/miricl.wasm.gz][miricl.wasm.gz]]
+- [[https://ak-coram.github.io/miricl/ironclad/ironclad.wasm.gz][ironclad.wasm.gz]] and [[https://ak-coram.github.io/miricl/ironclad/build.json][build.json]]
+- [[https://ak-coram.github.io/miricl/ironclad/upstream-benchmarks.lisp][upstream-benchmarks.lisp]] and [[https://ak-coram.github.io/miricl/ironclad/IRONCLAD-LICENSE][IRONCLAD-LICENSE]]
+
+Save [[https://ak-coram.github.io/miricl/support/version-assets.mjs][version-assets.mjs]] as =support/version-assets.mjs=, then run the
+following commands here.
+
+#+begin_src sh
+miricl --script build.lisp
+miricl --dev-server --directory build/site
+#+end_src
+
+Open [[http://127.0.0.1:8000/index.html][the benchmarks]] in a browser with WasmGC and asynchronous Wasm support.
+The =ironclad-page= ASDF system lists the files deployed together.
+The browser worker loads the native bundle and compiles the benchmark
+drivers in the running image.
+
+Serve =build/site/= over HTTP. Serve the compressed files as binary
+downloads without a =Content-Encoding= header.

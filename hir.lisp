@@ -55,6 +55,12 @@
     (cons 'progn (nreverse forms))))
 
 (define-hir-record hir-unit functions)
+(setf (documentation 'hir-unit 'type)
+      "A compilation unit containing functions in high-level intermediate representation."
+      (documentation 'hir-unit-functions 'function)
+      "Return the functions in a high-level intermediate representation unit."
+      (documentation '(setf hir-unit-functions) 'function)
+      "Replace the functions in a high-level intermediate representation unit.")
 ;; The packed default has COMPILATION-SPEED 1, SPACE 2 and SPEED 1.
 (define-hir-record hir-function name parent parameters environment entry blocks captures bindings values
   (value-count 0) (block-count 0) (debug-level 1) (optimization-policy 25))
@@ -2932,6 +2938,7 @@ global definitions. Internal calls refer to this group's lexical definitions."
   t)
 
 (defun verify-hir (unit)
+  "Validate the structure and control flow of UNIT, refresh predecessors and return T."
   (declare (optimize (safety 3)))
   (validate-hir-shapes unit)
   (verify-hir-contents unit)

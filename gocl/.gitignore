@@ -1,0 +1,5 @@
+/build/
+/miricl-loader.mjs
+/*.wasm
+/deps/
+/.cache/

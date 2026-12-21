@@ -1,0 +1,23 @@
+#+title: McCLIM browser demonstrations
+
+Build this directory anywhere with Node.js 26 and the
+[[https://ak-coram.github.io/miricl/bin/miricl][miricl launcher]] on =PATH=. Download these files from the same distribution.
+
+- Place [[https://ak-coram.github.io/miricl/mcclim/miricl-mcclim.wasm.gz][miricl-mcclim.wasm.gz]] and [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]] beside =build.lisp=.
+- Save [[https://ak-coram.github.io/miricl/support/version-assets.mjs][version-assets.mjs]] as =support/version-assets.mjs=.
+
+Run the following commands here.
+
+#+begin_src sh
+miricl --script build.lisp
+miricl --dev-server --directory build/site
+#+end_src
+
+Open [[http://127.0.0.1:8000/index.html][the demonstrations]] in a browser with WasmGC and asynchronous Wasm support.
+The precompiled image contains the examples and Canvas backend. Edit
+=startup.lisp= to change what runs after the browser loads the image.
+Rebuild the page to publish the files listed in the =mcclim-page= ASDF
+system. This step reuses the precompiled application image.
+
+The output in =build/site/= works on a static HTTP server. Serve the
+compressed image without a =Content-Encoding= header.

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import {createInterface} from 'node:readline/promises';
 import {pathToFileURL, fileURLToPath} from 'node:url';
 import path from 'node:path';
-import {diagnosticUI} from '../scripts/repl-diagnostics.mjs';
+import {diagnosticUI} from '../repl/repl-diagnostics.mjs';
 
 export async function openNodeSession({site = new URL('../build/miriclj/site/', import.meta.url), ...options} = {}) {
   const base = site instanceof URL ? site : pathToFileURL(path.resolve(site) + path.sep);

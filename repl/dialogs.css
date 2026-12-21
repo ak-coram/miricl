@@ -1,0 +1,23 @@
+    #debugger { width: min(900px, calc(100vw - 32px)); max-height: 90dvh; padding: 0;
+      border: 2px solid black; background: var(--paper); color: var(--ink); }
+    #debugger::backdrop { background: rgb(0 0 0 / 35%); }
+    #debug-threads { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; border-bottom: 1px solid black; }
+    #debug-threads [aria-selected="true"] { background: var(--select); font-weight: bold; }
+    .debug-evaluation { border-top: 1px solid var(--border); padding: 10px 0; }
+    .debug-evaluation pre { margin: 0; }
+    .debug-evaluation .input { margin-bottom: 6px; }
+    #debug-result { margin-top: 12px; }
+    #debug-stack-details { border-top: 1px solid black; margin-top: 12px; padding-top: 8px; }
+    #debug-stack { margin-top: 8px; }
+    #debugger[hidden] { display: none; }
+    .debug-content { padding: 12px 18px; }
+    #debugger textarea { min-height: 70px; padding: 8px; border: 1px solid var(--border); resize: vertical; }
+    #debugger pre { max-height: 240px; overflow: auto; }
+    #debugger #debug-locals button { font: inherit; color: #005580; background: transparent;
+      border: 0; padding: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; text-align: left; }
+    #debugger #debug-locals button:is(:hover, :focus-visible) { background: #eeee9e; text-decoration: underline; }
+    #debug-frame { width: 100%; margin-bottom: 8px; }
+    #debugger input { font: inherit; width: 100%; padding: 5px; }
+    .debug-actions { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0; }
+    #debugger .tag {display:flex;align-items:center;gap:8px;padding:8px;background:#eaffff;border-bottom:1px solid black}
+    #debugger .filename {margin-right:auto} #debugger button {border-color:#000}

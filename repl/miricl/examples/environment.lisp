@@ -1,0 +1,17 @@
+;; Open your browser's developer console to inspect the logged object.
+(let* ((navigator (js:global "navigator"))
+       (formatter (js:new (js:property (js:global "Intl") "DateTimeFormat")))
+       (options (js:invoke formatter "resolvedOptions"))
+       (info (js:new (js:global "Object"))))
+  (dolist (key '("timeZone" "locale" "calendar" "numberingSystem"))
+    (setf (js:property info key) (js:property options key)))
+  (setf (js:property info "preferredLocales") (js:property navigator "languages"))
+  (dolist (key '("language" "userAgent" "hardwareConcurrency" "onLine"))
+    (setf (js:property info key) (js:property navigator key)))
+  (setf (js:property info "origin") (js:property (js:global "location") "origin"))
+  (setf (js:property info "isSecureContext") (js:global "isSecureContext"))
+  (setf (js:property info "crossOriginIsolated") (js:global "crossOriginIsolated"))
+  (js:invoke (js:global "console") "log" "Browser environment" info)
+  (format t "Browser environment (also logged to the browser console):~%~A~%"
+    (js:from-js (js:invoke (js:global "JSON") "stringify" info js:+null+ 2)))
+  (values))

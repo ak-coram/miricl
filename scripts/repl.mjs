@@ -5,7 +5,7 @@ import path from 'node:path';
 import {loadMiricl} from './miricl-loader.mjs';
 import {clojureEntries, runPreparation, projectPreparation, readPreparedJs} from './js-project.mjs';
 import {HostLoopback, checkPorts} from './host-loopback.mjs';
-import {diagnosticUI} from './repl-diagnostics.mjs';
+import {diagnosticUI} from '../repl/repl-diagnostics.mjs';
 import {collectCompilationStatistics, writeCompilationStatistics} from './compilation-statistics.mjs';
 
 export {Miricl, MiriclError} from './miricl.mjs';

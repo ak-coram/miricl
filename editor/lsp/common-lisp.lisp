@@ -83,7 +83,7 @@
          (if (constantp symbol) :constant :variable))
         ((or (special-operator-p symbol) (macro-function symbol)) :macro)
         ((fboundp symbol) :function)
-        ((find-class symbol nil) :class)
+        ((or (find-class symbol nil) (documentation symbol 'type)) :class)
         ((boundp symbol) (if (constantp symbol) :constant :variable))))
 
 (defun signature-text (name)

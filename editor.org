@@ -58,9 +58,19 @@ Document symbols and structural diagnostics work on incomplete source.
 The scanner recognizes common binding forms without invoking project
 readers or macros. It does not evaluate, compile or load edited files.
 Custom syntax and generated definitions can therefore be missing.
-The client can request diagnostics or receive them on edits.
+The client can request diagnostics or receive them on edits. Completion
+and signature help include short documentation when available. Hover
+provides the longer description.
 
-For a browser guest, authorize the port on the relay with =--editor-port=
+The [[file:repl/README.org][browser worksheets]] run the language server in the evaluation worker.
+After loading the library, =(miricl-lsp:connect send)= accepts a
+JavaScript function that receives one JSON string per outgoing message.
+It returns a JavaScript function for incoming JSON strings. This
+transport uses the same dispatcher as the stream servers. A client
+can send =shutdown= and =exit= to end its session. Closing the worksheet
+terminates the worker and its session together.
+
+For an external editor connecting to a browser guest, authorize the port on the relay with =--editor-port=
 and make the matching library available in the guest filesystem. Enter
 the forms separately. These examples start and then stop a listener.
 
@@ -557,7 +567,7 @@ environment for local inspection and evaluation.
 
 * What the Common Lisp patches do
 
-The build checks the pinned SLIME 2.32.git and SLY 1.0.43 sources, then
+The build checks the SLIME and SLY sources, then
 applies [[file:patches/swank/][Swank]] and [[file:patches/slynk/][Slynk]] patches to temporary copies. The Emacs clients
 and vendor checkouts remain unchanged. The miriclj server implements
 nREPL directly in the guest.
@@ -607,7 +617,7 @@ Common Lisp LSP downloads carry the rendered help.
 
 Start with matching runtime and ASDF images. Both Clojure builds also use
 the miriclj image from =just build-miriclj=. Each recipe creates one
-portable library. Swank and Slynk require the pinned client sources.
+portable library. Swank and Slynk require the client sources in the submodules.
 All Common Lisp editor builds verify the cached MetaSpec data. To build offline,
 set =MIRICL_METASPEC= to the verified =.sdoc= file.
 
@@ -632,7 +642,7 @@ The [[https://ak-coram.github.io/miricl/image-sizes.html][image size report]] re
 Release validation uses the full interpreted then native compiler bootstrap.
 Run =just test-editor-libraries= and =just test-nrepl=. For each of
 =node= and =wasmtime=, run the following checks. The browser checks use
-Chromium. The client and reconnect checks use Emacs and the pinned clients.
+Chromium. The client and reconnect checks use Emacs with SLIME and SLY.
 
 #+begin_src sh
 just test-editor-transport node

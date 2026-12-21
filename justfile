@@ -27,9 +27,13 @@ editor_node := 'MIRICL_TEST_LAUNCHER=' + quote(build_dir / 'miricl.js') + ' ' + 
 default:
     @just --list
 
-# Package the browser and WASI Clojure REPLs using matching MIRICL artifacts.
+# Build the Clojure images before packaging the standalone worksheet.
 [positional-arguments]
-build-miriclj *options: setup-miriclj && build-miriclj-wasi
+build-miriclj *options: setup-miriclj && build-miriclj-wasi build-miriclj-lsp build-miriclj-html
+    {{ quote(node) }} scripts/build-miriclj.mjs "$@"
+
+[positional-arguments]
+build-miriclj-image *options: setup-miriclj && build-miriclj-wasi
     {{ quote(node) }} scripts/build-miriclj.mjs "$@"
 
 setup-miriclj: build asdf-init build-asdf
@@ -46,11 +50,13 @@ miriclj-dev:
     @echo 'Open http://127.0.0.1:8000/index.html?dev to connect the Clojure worksheet.'
     {{ quote(wasmtime) }} run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y --dir build/miriclj/site::. build/miriclj/miriclj-repl.wasm --dev-server --repl-bridge
 
-test-miriclj:
+test-miriclj-runtime:
     {{ quote(node) }} miriclj/tests/run.mjs
     {{ quote(node) }} miriclj/tests/library.mjs
     {{ quote(node) }} miriclj/tests/snapshot.mjs
     {{ quote(node) }} miriclj/tests/wasi.mjs
+
+test-miriclj: test-miriclj-runtime
     {{ quote(node) }} miriclj/browser-test.mjs
 
 # Initialize every submodule recursively at the revisions pinned by this repository.
@@ -67,7 +73,7 @@ build: _js-tools
 
 # Build tooling is local to this checkout. Applications install their own copies.
 _js-tools:
-    @if [[ ! -f node_modules/rolldown/package.json || ! -f node_modules/chess.js/package.json || ! -f node_modules/@npmcli/arborist/package.json ]]; then npm ci --ignore-scripts; fi
+    @if [[ ! -f node_modules/rolldown/package.json || ! -f node_modules/@npmcli/arborist/package.json ]]; then npm ci --ignore-scripts; fi
 
 # Report the base images and any optional libraries present in the same directory.
 size: build image-sizes
@@ -175,13 +181,31 @@ test-nrepl:
 runtime-rewrite-progress output='build/runtime-rewrite-progress.json':
     {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/runtime-rewrite-progress.lisp {{ quote(output) }}
 
-# Build a self-contained browser REPL (miricl.html), including the interpreter.
-build-html: _js-tools
-    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-html.lisp {{ quote(build_dir) }}
+# The checkout stages distribution files. The app builds with a public launcher.
+_worksheet system:
+    cd repl && export PATH="$PWD/../build/launchers:$PATH" NODE={{ quote(node) }} && miricl --prepare-deps {{system}} && miricl --script build.lisp {{system}}
+
+# Build the CodeMirror editor for Maxima, FriCAS, ACL2 and Coalton.
+build-worksheet-input: (_worksheet 'worksheet')
+
+# Use existing, matching runtime and LSP images for both worksheets.
+build-html:
+    cp {{ quote(build_dir) }}/{miricl-loader.mjs,miricl.wasm,miricl-lsp.wasm} repl/
+    cp editor/NOTICE repl/editor-NOTICE.txt
+    {{quote(just_executable())}} _worksheet miricl-repl
+    cp repl/build/miricl.html {{ quote(build_dir) }}/miricl.html
+
+build-miriclj-html:
+    cp {{ quote(build_dir) }}/miriclj-lsp.wasm {{ quote(clojure_dir) }}/site/{miricl-loader.mjs,miriclj-image.wasm.gz,DEPENDENCY-LICENSES.txt} repl/
+    cp editor/NOTICE repl/editor-NOTICE.txt
+    {{quote(just_executable())}} _worksheet miriclj-repl
+    cp repl/build/miriclj/{index.html,build.json} {{ quote(clojure_dir) }}/site/
 
 # Build the standalone CLOS TODO application (todo.html).
-build-todo: _js-tools
-    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/build-todo.lisp {{ quote(build_dir) }}
+build-todo:
+    cp {{ quote(interpreter_only) }} {{ quote(build_dir / 'miricl-loader.mjs') }} todo/
+    cd todo && PATH="$PWD/../build/launchers:$PATH" NODE={{ quote(node) }} miricl --script build.lisp
+    cp todo/build/todo.html {{ quote(build_dir / 'todo.html') }}
 
 # Package Clysm sources; opening the standalone page bootstraps its REPL in MIRICL.
 build-clysm:
@@ -200,9 +224,10 @@ test-clysm:
     {{ quote(node) }} tests/clysm-packaging.mjs
     {{ quote(node) }} tests/browser-clysm.mjs build/clysm/site/index.html
 
-# Prepare an independent application directory with runtime and library symlinks.
-setup-game-of-life: build asdf-init build-asdf
-    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/setup-application.lisp {{ quote(absolute_path("game-of-life")) }} game-of-life {{ quote(absolute_path(build_dir)) }} {{ quote(node) }}
+# Stage the distribution and install the app's local Quicklisp dependencies.
+setup-game-of-life:
+    cp --remove-destination {{ quote(build_dir) }}/{miricl.wasm,miricl-asdf.wasm,miricl-repl.wasm,miricl-loader.mjs} game-of-life/
+    cd game-of-life && PATH="$PWD/../build/launchers:$PATH" NODE={{ quote(node) }} miricl --script prepare.lisp
 
 # Prepare each Go study with its own local npm project and matching launcher.
 setup-gocl:
@@ -211,9 +236,9 @@ setup-gocl:
     cp {{ quote(precompiled) }} {{ quote(asdf_image) }} {{ quote(build_dir) }}/miricl-loader.mjs gocl/
 
 setup-goclj:
-    @if [[ ! -s build/launchers/miriclj ]]; then {{quote(just_executable())}} build-miriclj build-nrepl build-miriclj-lsp build-miriclj-launcher; fi
+    @if [[ ! -s build/launchers/miriclj ]]; then {{quote(just_executable())}} build-miriclj-image build-nrepl build-miriclj-lsp build-miriclj-launcher; fi
     cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --prepare-deps
-    cp build/miriclj/site/{miriclj-image.wasm.gz,miricl-loader.mjs} goclj/
+    cp build/miriclj/site/{miriclj-image.wasm.gz,miricl-loader.mjs,DEPENDENCY-LICENSES.txt} goclj/
 
 dev-gocl:
     @echo 'Open http://127.0.0.1:8000/dev.html'
@@ -224,18 +249,12 @@ dev-goclj:
     NODE={{ quote(node) }} build/launchers/miriclj --directory goclj --dev-server
 
 build-gocl: setup-gocl
-    mkdir -p build/gocl/site
     cd gocl && NODE={{ quote(node) }} ../build/launchers/miricl --bundle gocl --output study.wasm
-    cp gocl/{index.html,go.css,miricl-loader.mjs,miricl.wasm,study.wasm} build/gocl/site/
-    cd gocl && cat LICENSE deps/gocl-npm-modules/node_modules/{react,react-dom,scheduler}/LICENSE > ../build/gocl/site/LICENSES.txt
-    {{ quote(node) }} scripts/package-go.mjs build/gocl/site miricl.wasm
+    cd gocl && {{ quote(node) }} package.mjs ../build/gocl
 
 build-goclj: setup-goclj
-    mkdir -p build/goclj/site
     cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle model.clj dom.clj app.clj --native --output study.wasm
-    cp goclj/{index.html,go.css,miricl-loader.mjs,miriclj-image.wasm.gz,study.wasm} build/goclj/site/
-    cd goclj && cat LICENSE ../build/miriclj/site/DEPENDENCY-LICENSES.txt deps/@entries-npm-modules/node_modules/{react,react-dom,scheduler}/LICENSE > ../build/goclj/site/LICENSES.txt
-    {{ quote(node) }} scripts/package-go.mjs build/goclj/site miriclj-image.wasm.gz
+    cd goclj && {{ quote(node) }} package.mjs ../build/goclj
 
 test-gocl: build-gocl
     {{ quote(node) }} tests/go-model.mjs gocl {{ quote(build_dir) }}
@@ -247,7 +266,7 @@ test-goclj: build-goclj
 
 # Build Game of Life with separate HTML, adapter, runtime and application files.
 build-game-of-life: setup-game-of-life
-    {{quote(just_executable())}} --justfile game-of-life/justfile wasmtime={{quote(wasmtime)}} build
+    PATH="$PWD/build/launchers:$PATH" NODE={{quote(node)}} {{quote(just_executable())}} --justfile game-of-life/justfile build
 
 # Benchmark real application and runtime sizes, including a fresh optimized load.
 benchmark-game-of-life: build-game-of-life
@@ -262,7 +281,7 @@ prepare-coalton:
     {{ quote(node) }} scripts/prepare-coalton.mjs
 
 # Build the complete interactive compiler and standard library as native Wasm.
-build-coalton: build build-asdf prepare-coalton
+build-coalton: build-worksheet-input build build-asdf prepare-coalton
     {{ quote(node) }} scripts/probe-coalton.mjs {{ quote(precompiled) }} build/coalton/compile.json
     {{ quote(node) }} scripts/optimize-coalton.mjs {{ quote(precompiled) }}
     {{ quote(node) }} scripts/snapshot-coalton.mjs {{ quote(precompiled) }} build/coalton/coalton.wasm build/coalton/coalton-image.wasm
@@ -275,7 +294,7 @@ test-coalton:
     {{ quote(node) }} tests/coalton-repl-session.mjs build/coalton/coalton-image.wasm --snapshot
 
 # Build raw, gzip and Brotli size reports for the Wasm images and HTML pages.
-build-sizes: build build-asdf build-html build-todo build-game-of-life build-maxima build-fricas
+build-sizes: build build-asdf build-lsp build-html build-todo build-game-of-life build-maxima build-fricas
     {{ quote(node) }} scripts/build-size-html.mjs {{ quote(build_dir) }} {{ quote(build_dir / 'image-sizes.html') }} miricl.html {{ quote(absolute_path('game-of-life')) }}
 
 # Check size accounting and the standalone report in a browser.
@@ -389,12 +408,12 @@ compile-acl2-native: build
     {{ quote(node) }} scripts/probe-acl2.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/acl2/fasl.json') }} fasl {{ quote(build_dir / 'build/acl2/acl2.wasm') }} {{ quote(build_dir / 'build/acl2/acl2-native.wasm') }}
 
 # Initialize and verify the native prover before packaging it for the browser.
-build-acl2: compile-acl2-native build-acl2-books
+build-acl2: build-worksheet-input compile-acl2-native build-acl2-books
     {{ quote(node) }} tests/acl2-native.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/acl2/acl2-native.wasm') }} {{ quote(build_dir / 'build/acl2/native-tests.json') }} {{ quote(build_dir / 'build/acl2/acl2-image.wasm') }}
     {{ quote(node) }} scripts/build-acl2.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/acl2/acl2-native.wasm') }} {{ quote(build_dir / 'build/acl2/site') }} --initialized-image {{ quote(build_dir / 'build/acl2/acl2-image.wasm') }} {{ quote(build_dir / 'build/acl2/native-tests.json') }}
 
 # Build the UI without a prover core; evaluation stays disabled in this preview.
-preview-acl2: build build-acl2-books
+preview-acl2: build-worksheet-input build build-acl2-books
     {{ quote(node) }} scripts/build-acl2.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/acl2/acl2.wasm') }} {{ quote(build_dir / 'build/acl2/preview') }} --frontend-only
 
 test-acl2-frontend: preview-acl2
@@ -426,7 +445,7 @@ test-maxima-examples: build-maxima
     MIRICL_MAXIMA_CORE={{ quote(build_dir / 'build/maxima/maxima-optimized.wasm') }} {{ quote(node) }} scripts/probe-maxima.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/maxima/core-tests.json') }} suite rtest13s
 
 # Compile Maxima and assemble a static browser REPL without docs or tests.
-build-maxima: (probe-maxima 'compile')
+build-maxima: build-worksheet-input (probe-maxima 'compile')
     {{ quote(node) }} scripts/optimize-maxima.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/maxima/maxima.wasm') }} {{ quote(build_dir / 'build/maxima/maxima-optimized.wasm') }}
     {{ quote(node) }} scripts/build-maxima.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/maxima/maxima-optimized.wasm') }} {{ quote(build_dir / 'build/maxima/site') }}
 
@@ -446,7 +465,7 @@ probe-fricas: build prepare-fricas
     {{ quote(node) }} scripts/probe-fricas.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/fricas/native') }} {{ quote(build_dir / 'build/fricas/compile.json') }}
 
 # Optimize the dynamic interpreter and assemble the browser workbench.
-build-fricas: probe-fricas
+build-fricas: build-worksheet-input probe-fricas
     {{ quote(node) }} scripts/optimize-fricas.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/fricas/fricas.wasm') }} {{ quote(build_dir / 'build/fricas/fricas-optimized.wasm') }} {{ quote(build_dir / 'build/fricas/native') }}
     {{ quote(node) }} scripts/build-fricas.mjs {{ quote(precompiled) }} {{ quote(build_dir / 'build/fricas/fricas-optimized.wasm') }} {{ quote(build_dir / 'build/fricas/native') }} {{ quote(build_dir / 'build/fricas/site') }}
 

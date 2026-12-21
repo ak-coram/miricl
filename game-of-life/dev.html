@@ -55,7 +55,7 @@
 </main>
 <noscript>This simulation needs JavaScript and WebAssembly.</noscript>
 <script type="module">
-  import {loadMiricl} from "./runtime/miricl-loader.mjs";
+  import {loadMiricl} from "./miricl-loader.mjs";
   const report = error => {
     document.getElementById("status").textContent = error.message;
     document.getElementById("status").classList.add("error");
@@ -66,15 +66,10 @@
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     url.port = new URLSearchParams(location.search).get("ws") ?? "4006";
     url.pathname = "/repl"; url.search = ""; url.hash = "";
-    const lisp = globalThis.miriclInterpreter = await loadMiricl("./images/miricl.wasm", {
+    const lisp = globalThis.miriclInterpreter = await loadMiricl("./miricl.wasm", {
       dev: {url: url.href}, onThreadError: report
     });
-    await lisp.evaluateAsync(`
-      (miricl-bundle:initialize)
-      (asdf:load-asd "/game-of-life.asd")
-      (asdf:load-system "game-of-life")
-      (life:start)
-    `, {eof: true});
+    await lisp.evaluateAsync('(load "/dev.lisp")', {eof: true});
   } catch (error) { report(error); }
 </script>
 </body>

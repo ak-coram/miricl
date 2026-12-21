@@ -3,6 +3,6 @@
 
 ;; Custom FSet collections resolve live comparison and hash functions by name.
 ;; Compact all definitions and initializers, including those reached by lookup.
-(miricl-compiler:shake-file "/dependencies.wasm" "/dependencies-portable.wasm" :strip nil)
-(load "/dependencies-portable.wasm")
-(miricl-compiler:compile-native-bundle "/dependencies-portable.wasm" "/dependencies-native.wasm")
+(miricl-compiler:shake-file "/dependencies.wasm" "/dependencies-hir.wasm" :strip nil)
+(load "/dependencies-hir.wasm")
+(miricl-compiler:compile-native-bundle "/dependencies-hir.wasm" "/dependencies-native.wasm")

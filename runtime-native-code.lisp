@@ -10,7 +10,8 @@
 (define-runtime-function $native-install
     (($code :nullable-object) ($literals :nullable-object) ($name :nullable-object)) (:nullable-object)
   (:locals ($bank (ref $native-bank)) ($size i32) ($done i32) ($strip i32))
-  (wat-fail-when #@(ref.is_null (table.get $native-services (i32.const 0))) :unsupported)
+  (wat-fail-when #@(ref.is_null (table.get ,(if *wasi-static-linking* '$wasi-linked '$native-services)
+                                 (i32.const 0))) :unsupported)
   ;; EMIT-NATIVE-MODULE returns its literal vector to callers. Own the pool's
   ;; container before installing code whose proofs depend on constant entries;
   ;; preserve the identity and mutability of the literal objects themselves.
@@ -41,10 +42,12 @@
         ;; No prefix escaped. Restart the checked kernel from the live vector.
         (local.set $literals (ref.as_non_null
           (call $vector-slice-cl (local.get $literals) (call $int (i32.const 0)) (call $int (local.get $size))))))))
-  #@(ref.cast (ref null eq) (any.convert_extern
-    (call_indirect $native-services (type $native-service)
-      (extern.convert_any (local.get $code)) (extern.convert_any (local.get $literals))
-      (extern.convert_any (local.get $name)) (i32.const 0)))))
+  (if *wasi-static-linking*
+      #@(return_call $wasi-install (local.get $code) (local.get $literals) (local.get $name))
+      #@(ref.cast (ref null eq) (any.convert_extern
+        (call_indirect $native-services (type $native-service)
+          (extern.convert_any (local.get $code)) (extern.convert_any (local.get $literals))
+          (extern.convert_any (local.get $name)) (i32.const 0))))))
 
 (define-runtime-function $compiler-image-function
     (($index i32) ($literals :nullable-object) ($name :nullable-object)) (:nullable-object)
@@ -316,8 +319,10 @@
     (then (local.set $code (ref.as_non_null (global.get $native-debug-code)))
       (local.set $data (global.get $native-debug-data)))
     (else
-      (local.set $info (call $apply ,(clos-library-reference 'miricl-compiler::copy-native-debug-info)
-        (call $cons (local.get $descriptor) (ref.null eq))))
+      (local.set $info ,(if *wasi-static-linking*
+                            (wat-fragment #@(call $wasi-native-debug-info (local.get $descriptor) (local.get $slots)))
+                            (wat-fragment #@(call $apply ,(clos-library-reference 'miricl-compiler::copy-native-debug-info)
+                              (call $cons (local.get $descriptor) (ref.null eq))))))
       (local.set $slots (call $vector-data (local.get $info)))
       (local.set $source (call $vector-slot (local.get $slots) (i32.const 3)))
       (if (i32.eqz (ref.is_null (local.get $source))) (then

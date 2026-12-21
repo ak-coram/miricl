@@ -32,9 +32,11 @@
     ("reify*" "Construct an implementation of interfaces.")
     ("monitor-enter" "Acquire a monitor." "object")
     ("monitor-exit" "Release a monitor." "object")
-    ("clojure.core/import*" "Import a class." "name")))
+    ("clojure.core/import*" "Import a class." "name"))
+  "Clojure special form names, help text and argument lists for editor queries.")
 
 (defun stored-meta-fields (meta &optional limit)
+  "Collect keyword metadata without calling user lookup methods. Treat opaque or oversized metadata as private."
   ;; Looking up or associating a key in user metadata can invoke a
   ;; comparator or a record's ILookup. Read the stored entries directly.
   ;; Opaque metadata cannot establish that a declaration is public.
@@ -58,13 +60,16 @@
     fields))
 
 (defun stored-var-meta (var &optional limit)
+  "Return the stored metadata fields of VAR, optionally inspecting at most LIMIT entries."
   (stored-meta-fields (miriclj::reference-state-meta (miriclj::clj-var-state var)) limit))
 
 (defun var-visible-p (meta owner namespace &key completion private)
+  "Test whether a Var in OWNER is visible from NAMESPACE under the requested completion and privacy rules."
   (and (or private (equal namespace owner) (not (miriclj::truthy-p (gethash "private" meta))))
        (not (and completion (miriclj::truthy-p (gethash "completion/hidden" meta))))))
 
 (defun var-display-fields (var)
+  "Return metadata for display, including the name, namespace and macro status of VAR."
   ;; Mirror VAR-METADATA's synthetic fields in a fresh dictionary. The
   ;; wire format uses text for both the symbol and its owning namespace.
   (let* ((fields (stored-var-meta var))
@@ -79,6 +84,7 @@
   (and (<= (length prefix) (length text)) (string= prefix text :end2 (length prefix))))
 
 (defun registry-vars (&optional ns)
+  "List registered Vars, optionally restricting the result to namespace NS."
   (let ((prefix (and ns (concatenate 'string ns "/"))))
     (miricl-threads:without-interrupts
       (loop for var being the hash-values of miriclj::*vars*
@@ -87,12 +93,14 @@
               collect var))))
 
 (defun var-kind (var meta)
+  "Classify VAR for display as a macro, function or ordinary Var."
   (let ((root (miriclj::clj-var-root var)))
     (cond ((miriclj::clj-var-macro-p var) "macro")
           ((or (gethash "arglists" meta) (functionp root) (miriclj::clj-function-p root)) "function")
           (t "var"))))
 
 (defun alias-target (ns alias &optional aliases)
+  "Resolve ALIAS in NS, giving local ALIASES precedence over the live registry."
   (or (cdr (assoc alias aliases :test #'equal))
       (gethash (miriclj::qualified-name ns alias) miriclj::*namespace-aliases*)))
 
@@ -103,12 +111,15 @@
           when (prefix-p name base) collect (subseq name (length base)))))
 
 (defun local-aliases (ns)
+  "List the namespace aliases available in NS."
   (local-mappings ns miriclj::*namespace-aliases*))
 
 (defun local-refers (ns)
+  "List names referred into NS from other namespaces."
   (local-mappings ns miriclj::*namespace-refers*))
 
 (defun map-keywords (prefix ns callback &optional aliases)
+  "Call CALLBACK with matching keyword spellings, resolving auto-qualified prefixes relative to NS."
   ;; For ::alias/k search the alias target but retain the caller's spelling
   ;; in the completion. Bare ::k searches the current namespace.
   (let* ((auto (prefix-p prefix "::"))

@@ -1,0 +1,10 @@
+;; The timer returns immediately; the Lisp closure runs one second later.
+(let ((message "Hello from a Lisp callback!"))
+  (js:call (js:global "setTimeout")
+    (js:callback (lambda ()
+      (format t "~A~%" message)
+      (js:invoke (js:global "console") "log" message)
+      js:+undefined+))
+    1000)
+  (format t "Timer scheduled. You can keep using the REPL while it waits.~%")
+  (values))

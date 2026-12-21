@@ -2,6 +2,97 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
+(define-runtime-function $wasi-finish-linked (($path externref)) ()
+  (:export-raw "finish-linked")
+  ;; Revoke the resolver before any further guest code runs, even if LOAD
+  ;; failed. Only the private in-memory mount is removed, never a preopen.
+  #@(table.set $wasi-linked (i32.const 0) (ref.null func))
+  #@(global.set $wasi-code (ref.null eq))
+  #@(global.set $wasi-unit (i32.const 0))
+  #@(if (i32.eqz (ref.is_null (local.get $path))) (then
+    (call $file-unlink (call $local-source-file (ref.cast (ref eq)
+      (any.convert_extern (call $filesystem-name (local.get $path) (i32.const 0)))))))))
+
+(define-runtime-function $wasi-fasl-execute
+    (($roots :nullable-object) ($print :nullable-object)) (:nullable-object)
+  (:locals ($records (ref $vector)) ($index i32))
+  ;; Only the outermost LOAD of the embedded bundle advances the unit.
+  ;; Resolve its passive code record before executing any initializer.
+  ;; Nested loads cannot select linked code by supplying similar bytes.
+  #@(if (i32.or (ref.is_null (table.get $wasi-linked (i32.const 0)))
+                (i32.eqz (ref.is_null (global.get $wasi-code))))
+    (then (return_call $fasl-execute (local.get $roots) (local.get $print))))
+  #@(call_indirect $wasi-linked (type $wasi-lookup)
+    (global.get $wasi-unit) (i32.const -1) (i32.const 0))
+  #@(drop) #@(drop) #@(local.set $index) #@(drop)
+  #@(local.set $records (call $vector-data (call $symbol-value ,(clos-library-reference '%fasl-records))))
+  (wat-fail-when #@(i32.ge_u (local.get $index) (call $vector-length (local.get $records))) :malformed-form)
+  (wat-fail-when #@(i32.ne (call $natural-count
+    (call $car (array.get $vector (local.get $records) (local.get $index)))) (i32.const 3)) :malformed-form)
+  #@(global.set $wasi-code (call $fasl-object (call $int (local.get $index))))
+  #@(drop (call $fasl-execute (local.get $roots) (local.get $print)))
+  #@(global.set $wasi-code (ref.null eq))
+  #@(global.set $wasi-unit (i32.add (global.get $wasi-unit) (i32.const 1)))
+  #@(ref.null eq))
+
+(define-runtime-function $wasi-install
+    (($code :nullable-object) ($literals :nullable-object) ($name :nullable-object)) (:nullable-object)
+  (:locals ($entry funcref) ($size i32) ($worker funcref) ($arity i32) ($body externref))
+  (wat-fail-when #@(i32.or (ref.is_null (global.get $wasi-code))
+                           (i32.eqz (ref.test (ref $cons) (local.get $code)))) :unsupported)
+  (wat-fail-when #@(i32.eqz (ref.eq (global.get $wasi-code) (call $car (local.get $code)))) :unsupported)
+  #@(call_indirect $wasi-linked (type $wasi-lookup)
+    (global.get $wasi-unit) (call $natural-count (call $cdr (local.get $code))) (i32.const 0))
+  #@(local.set $arity) #@(local.set $worker) #@(local.set $size) #@(local.set $entry)
+  (wat-fail-when #@(i32.eqz (ref.test (ref $native-entry) (local.get $entry))) :malformed-form)
+  #@(local.set $body (call $native-function (local.get $entry) (extern.convert_any (local.get $literals))
+                       (extern.convert_any (local.get $name)) (local.get $size)))
+  #@(if (i32.eqz (ref.is_null (local.get $worker)))
+    (then (local.set $body (if (result externref) (i32.eq (local.get $arity) (i32.const -1))
+      (then (call $native-attach-scalar-root (local.get $body) (local.get $worker)))
+      (else (call $native-attach-direct-root (local.get $body) (local.get $worker) (local.get $arity)))))))
+  #@(ref.cast (ref null eq) (any.convert_extern (local.get $body))))
+
+(define-runtime-function $wasi-native-debug-info
+    (($descriptor :nullable-object) ($slots (ref $vector))) (:nullable-object)
+  (:locals ($source :nullable-object) ($indices (ref $vector)) ($maps (ref $vector))
+           ($copies (ref $vector)) ($pool :nullable-object) ($map :nullable-object)
+           ($owner :nullable-object) ($count i32) ($i i32))
+  ;; The component linker checks the original directory before replacing
+  ;; unlisted code with a private empty string. Keep full listings on
+  ;; the ordinary path. No application link is active after startup.
+  #@(block $ordinary
+    (br_if $ordinary (ref.is_null (global.get $wasi-code)))
+    (local.set $source (call $vector-slot (local.get $slots) (i32.const 0)))
+    (br_if $ordinary (i32.eqz (ref.eq (local.get $source) (global.get $wasi-code))))
+    (br_if $ordinary (call $simple-string-length (local.get $source)))
+    (local.set $indices (call $vector-data (call $vector-slot (local.get $slots) (i32.const 1))))
+    (local.set $maps (call $vector-data (call $vector-slot (local.get $slots) (i32.const 3))))
+    (local.set $count (call $vector-length (local.get $indices)))
+    ,(wat-fail-when #@(i32.or (i32.gt_u (local.get $count) (i32.const 1048576))
+      (i32.ne (call $vector-length (local.get $maps)) (local.get $count))) :malformed-form)
+    ;; Recheck and privately copy the actual maps on the guest, using the
+    ;; same retention and per-unit work limits as COPY-NATIVE-DEBUG-INFO.
+    (local.set $pool (call $cons (call $int (i32.const 65536)) (ref.null eq)))
+    (local.set $copies (call $vector-allocate (local.get $count)))
+    (block $done (loop $next
+      (br_if $done (i32.eq (local.get $i) (local.get $count)))
+      ,(wat-fail-when #@(i32.eqz (ref.is_null (call $vector-slot (local.get $indices) (local.get $i)))) :malformed-form)
+      (local.set $map (call $vector-slot (local.get $maps) (local.get $i)))
+      (if (i32.eqz (ref.is_null (local.get $map)))
+        (then
+          (local.set $owner (call $vector-slot (call $vector-data (local.get $map)) (i32.const 0)))
+          (drop (call $natural-count (local.get $owner)))
+          (array.set $vector (local.get $copies) (local.get $i)
+            (call $apply ,(clos-library-reference 'miricl-compiler::copy-location-map)
+              (call $cons (local.get $map) (call $cons (local.get $owner) (call $cons (ref.null eq)
+                (call $cons (local.get $pool) (call $cons (call $int (i32.const 1)) (ref.null eq))))))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $next)))
+    (return (array.new_fixed $vector 5 (call $vector-allocate (local.get $count))
+      (local.get $copies) (ref.null eq) (ref.null eq) (ref.null eq))))
+  #@(return_call $apply ,(clos-library-reference 'miricl-compiler::copy-native-debug-info)
+    (call $cons (local.get $descriptor) (ref.null eq))))
+
 (define-runtime-function $wasi-host-service (($operation i32) ($argument f64)) (f64)
   (:locals ($p i32) ($error i32) ($time f64))
   ;; Scratch space follows live printer output, so TIME can query clocks in the
@@ -273,6 +364,13 @@
   #@(tag $guest-error))
 
 (define-runtime-section wasi-repl-wat ()
+  ;; Keep dynamic native services empty. EVAL and CLOS compile new forms
+  ;; to HIR even while installing the statically linked startup bundle.
+  #@(type $wasi-lookup (func (param i32 i32) (result funcref i32 funcref i32)))
+  #@(table $wasi-linked (export "linked-entries") 1 1 funcref)
+  #@(global $wasi-unit (mut i32) (i32.const 0))
+  #@(global $wasi-code (mut (ref null eq)) (ref.null eq))
+  ($wasi-finish-linked) ($wasi-fasl-execute) ($wasi-install) ($wasi-native-debug-info)
   #@(elem (table $host-services) (i32.const 0) func $wasi-host-service)
   ($wasi-host-service)
   #@(elem (table $debug-terminal-services) (i32.const 0) func $terminal-query)

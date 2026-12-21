@@ -2,6 +2,8 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
+(defvar *wasi-static-linking* nil)
+
 ;; Lexical functions and macros share a namespace (tags 30/31), with a
 ;; separate namespace for SETF functions (tag 32).
 (define-runtime-function $lexical-function (($name :nullable-object) ($env :nullable-object)) (:nullable-object)
@@ -1615,7 +1617,7 @@
   #@(local.set $b (call $car (call $cdr (local.get $args))))
   #@(local.set $c (call $car (call $cdr (call $cdr (local.get $args)))))
   ;; A host that loads executable native modules also checks their source
-  ;; markers. WASI rejects the native install itself as usual.
+  ;; markers. The WASI command linker checks its embedded modules offline.
   #@(if (i32.eq (local.get $mode) (i32.const 58))
     (then
       (if (ref.is_null (table.get $native-services (i32.const 0))) (then (return (ref.null eq))))
@@ -1737,7 +1739,8 @@
   #@(if (i32.eq (local.get $mode) (i32.const 34))
     (then (return (call $native-debug-attach (local.get $a) (local.get $b) (call $natural-count (local.get $c))))))
   #@(if (i32.eq (local.get $mode) (i32.const 31))
-    (then (return (call $fasl-execute (local.get $a) (local.get $b)))))
+    (then (return (call ,(if *wasi-static-linking* '$wasi-fasl-execute '$fasl-execute)
+                   (local.get $a) (local.get $b)))))
   #@(if (i32.eq (local.get $mode) (i32.const 30))
     (then (return (call $native-with-arity (local.get $a) (call $natural-count (local.get $b))))))
   #@(if (i32.eq (local.get $mode) (i32.const 27)) (then (return (call $fasl-object (local.get $a)))))

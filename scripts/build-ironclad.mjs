@@ -8,6 +8,7 @@ import {gzipImage} from './image-gzip.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
 import {applicationLoaderPath} from './application-loader.mjs';
 import {collectCompilationStatistics} from './compilation-statistics.mjs';
+import {stageAssets} from './version-assets.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const upstream = path.join(root, 'vendor/ironclad');
@@ -19,7 +20,8 @@ const [image, buildSource, {stdout: revisionText}, {stdout: sourceList}] = await
   fs.readFile(imageFile),
   fs.readFile(path.join(app, 'build.lisp')),
   run('git', ['-C', upstream, 'rev-parse', '--verify', 'HEAD']),
-  run(process.env.SBCL ?? 'sbcl', ['--noinform', '--script', path.join(app, 'sources.lisp'), upstream]),
+  run(process.env.SBCL ?? 'sbcl', ['--dynamic-space-size', process.env.MIRICL_SBCL_DYNAMIC_SPACE_SIZE ?? '8192',
+    '--noinform', '--script', path.join(app, 'sources.lisp'), upstream]),
 ]);
 const revision = revisionText.trim();
 const files = sourceList.trim().split(/\r?\n/u);
@@ -68,19 +70,18 @@ try {
       }
     });
 } finally { vm.close(); }
-await fs.mkdir(output, {recursive: true});
-for (const filename of ['index.html', 'app.mjs', 'worker.mjs', 'runner.lisp'])
-  await fs.copyFile(path.join(app, filename), path.join(output, filename));
-await fs.copyFile(applicationLoaderPath(imageFile), path.join(output, 'miricl-loader.mjs'));
-await fs.copyFile(path.join(upstream, 'benchmark/benchmark-implementation.lisp'), path.join(output, 'upstream-benchmarks.lisp'));
-await fs.copyFile(path.join(upstream, 'LICENSE'), path.join(output, 'IRONCLAD-LICENSE'));
-await fs.copyFile(path.join(root, 'LICENSE'), path.join(output, 'MIRICL-LICENSE'));
 const runtimeGzip = gzipImage(image);
 const coreGzip = gzipImage(core);
-await fs.writeFile(path.join(output, 'miricl.wasm.gz'), runtimeGzip);
-await fs.writeFile(path.join(output, 'ironclad.wasm.gz'), coreGzip);
-await fs.writeFile(path.join(output, 'build.json'), JSON.stringify({
-  revision, backend: 'native-wasm', imageSha256: sha(image), coreSha256: sha(core),
-}, null, 2) + '\n');
+await stageAssets(path.join(app, 'web'), output,
+  ['index.html', 'app.mjs', 'worker.mjs', 'runner.lisp', 'MIRICL-LICENSE'], {
+    'miricl-loader.mjs': await fs.readFile(applicationLoaderPath(imageFile)),
+    'miricl.wasm.gz': runtimeGzip,
+    'ironclad.wasm.gz': coreGzip,
+    'build.json': JSON.stringify({
+      revision, backend: 'native-wasm', imageSha256: sha(image), coreSha256: sha(core),
+    }, null, 2) + '\n',
+    'upstream-benchmarks.lisp': await fs.readFile(path.join(upstream, 'benchmark/benchmark-implementation.lisp')),
+    'IRONCLAD-LICENSE': await fs.readFile(path.join(upstream, 'LICENSE')),
+  });
 console.log(`Built Ironclad benchmarks in ${output}`);
 console.log(`MIRICL runtime ${image.length} bytes (${runtimeGzip.length} gzip), native Ironclad ${core.length} bytes (${coreGzip.length} gzip).`);

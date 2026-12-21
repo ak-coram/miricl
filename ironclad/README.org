@@ -1,9 +1,15 @@
 * Ironclad browser benchmarks
 
 Run the [[https://ak-coram.github.io/miricl/ironclad/][Ironclad benchmarks on GitHub Pages]]. CI builds the site with the
-shared MIRICL runtime and the pinned Ironclad sources.
+shared miricl runtime and the Ironclad sources.
 
-To build locally, initialize =vendor/ironclad= and package the app using an
+To build the page independently, copy [[file:web/README.org][web/]] anywhere and follow its
+instructions for the published native bundle. Run =miricl --script build.lisp=
+in that directory to produce =build/site/=.
+
+** Prepare a new native bundle from the miricl checkout
+
+Initialize =vendor/ironclad= and package the app using an
 existing matching precompiled compiler image.
 
 #+begin_src sh

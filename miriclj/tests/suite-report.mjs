@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {fork, execFile} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {promisify} from 'node:util';
 import fs from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
@@ -311,8 +312,9 @@ export async function runUpstream(site, selected = []) {
   // even when a developer is editing the next iteration in the working tree.
   const [suite, fixture] = await Promise.all(['suite.lisp', 'suite-soundness.clj'].map(name =>
     fs.readFile(new URL(name, import.meta.url), 'utf8')));
-  const build = JSON.parse(await fs.readFile(new URL('build.json', site), 'utf8'));
-  const report = {revision, assetVersion: build.assetVersion, features: [':miriclj', ':default'],
+  const image = await fs.readFile(new URL('miriclj-image.wasm.gz', site));
+  const assetVersion = createHash('sha256').update(image).digest('hex').slice(0, 16);
+  const report = {revision, assetVersion, features: [':miriclj', ':default'],
     conditionalSelection: 'Expected selection from source, including sites the guest never reached.',
     inventory, modes: {}};
   const regressions = [];

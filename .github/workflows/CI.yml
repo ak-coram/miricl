@@ -95,7 +95,7 @@ jobs:
         with:
           lisp: 'true'
           c-api: 'true'
-      - name: Install Rolldown and the browser REPL example
+      - name: Install runtime build tools
         run: npm ci --ignore-scripts
       - name: Build runtime images and ASDF for this revision
         run: |
@@ -103,23 +103,10 @@ jobs:
           ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --disable-debugger --load scripts/build-wasm.lisp --quit
           node tests/build-identity.mjs "$GITHUB_SHA" miricl-interpreter.wasm miricl.wasm
           node scripts/build-asdf.mjs build/asdf miricl.wasm miricl-asdf.wasm
-      - name: Generate the standalone pages
-        run: ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --disable-debugger --load scripts/build-runtime-pages.lisp --quit
-      - name: Check the offline REPL, TODO and shared application UI
-        env:
-          CHROMIUM: google-chrome
-        run: |
-          node tests/browser-repl-modules.mjs miricl.html
-          node tests/browser-inspector.mjs miricl.html
-          node tests/browser-todo.mjs todo.html
-          node tests/session-sharing.mjs
-          node tests/browser-session-sharing.mjs miricl.html
-      - name: Compress runtime images for distribution
-        run: |
-          node scripts/wasm-size.mjs --write-compressed miricl.wasm miricl-interpreter.wasm miricl-cold.wasm miricl-repl.wasm miricl-asdf.wasm
+      # Start compiler users as soon as the raw images are available.
       - uses: actions/upload-artifact@v7
         with:
-          name: miricl-runtime
+          name: miricl-images
           path: |
             miricl.js
             miricl-loader.mjs
@@ -128,20 +115,11 @@ jobs:
             miricl-cold.wasm
             miricl-repl.wasm
             miricl-asdf.wasm
-            miricl*.wasm.gz
-            miricl*.wasm.br
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: miricl-interpreter
           path: miricl-interpreter.wasm
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        with:
-          name: runtime-pages
-          path: |
-            miricl.html
-            todo.html
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
@@ -160,6 +138,36 @@ jobs:
           path: build/compiler-statistics/*.json
           if-no-files-found: warn
 
+  runtime-distribution:
+    name: Compress runtime downloads
+    needs: runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
+      - &runtime-images
+        uses: actions/download-artifact@v8
+        with:
+          name: miricl-images
+      - name: Compress runtime images for distribution
+        run: |
+          node scripts/wasm-size.mjs --write-compressed miricl.wasm miricl-interpreter.wasm miricl-cold.wasm miricl-repl.wasm miricl-asdf.wasm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: miricl-runtime
+          path: |
+            miricl.js
+            miricl-loader.mjs
+            miricl.wasm
+            miricl-interpreter.wasm
+            miricl-cold.wasm
+            miricl-repl.wasm
+            miricl-asdf.wasm
+            miricl*.wasm.gz
+            miricl*.wasm.br
+          if-no-files-found: error
+
   clysm:
     name: Application / clysm browser bootstrap
     needs: runtime
@@ -172,9 +180,7 @@ jobs:
       - name: Checkout Clysm sources
         run: git submodule update --init -- clysm/upstream
       - uses: ./.github/actions/setup-miricl
-      - uses: actions/download-artifact@v8
-        with:
-          name: miricl-runtime
+      - *runtime-images
       - name: Package and check browser-bootstrapped Clysm
         env:
           CHROMIUM: google-chrome
@@ -198,11 +204,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-miricl
-        with:
-          cli: 'true'
-      - uses: actions/download-artifact@v8
-        with:
-          name: miricl-runtime
+      - *runtime-images
       - name: Check soundness beyond ANSI conformance
         run: node tests/soundness.mjs miricl.wasm
       - name: Check optimization capabilities on Node
@@ -211,11 +213,42 @@ jobs:
         env:
           MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
         run: node tests/compiler-decisions.mjs miricl.wasm
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: compiler-statistics-core-checks-attempt-${{ github.run_attempt }}
+          path: build/compiler-statistics/*.json
+          if-no-files-found: ignore
+
+  implementation:
+    name: Node and WASI implementation checks
+    needs: runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
+        with:
+          cli: 'true'
+      - *runtime-images
       - name: Check Node and WASI implementation behavior
         run: |
           npm ci --ignore-scripts
           node --unhandled-rejections=strict tests/implementation.mjs miricl.wasm miricl-repl.wasm
           node tests/implementation/js-dependencies.mjs
+
+  browser-modules:
+    name: Browser modules and Quicklisp
+    needs: runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
+        with:
+          cli: 'true'
+      - *runtime-images
+      - run: npm ci --ignore-scripts
       - name: Check module loading on a page and in a worker
         env:
           CHROMIUM: google-chrome
@@ -224,12 +257,6 @@ jobs:
           node tests/implementation/js-interop.mjs miricl.wasm --browser
       - name: Check Quicklisp installation and offline reuse
         run: node tests/quicklisp.mjs
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: compiler-statistics-core-checks-attempt-${{ github.run_attempt }}
-          path: build/compiler-statistics/*.json
-          if-no-files-found: ignore
 
   miriclj:
     name: Application / miriclj
@@ -238,46 +265,29 @@ jobs:
     timeout-minutes: 360
     env:
       LISP: sbcl-bin
-      CHROMIUM: google-chrome
       MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
       MIRICL_STATISTICS_JOB: application-miriclj
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout pinned miriclj sources
-        run: git submodule update --init --depth 1 -- vendor/asdf miriclj/upstream
+      - name: Checkout ASDF
+        run: git submodule update --init --depth 1 -- vendor/asdf
       - uses: ./.github/actions/setup-miricl
         with:
           lisp: 'true'
           c-api: 'true'
-          cli: 'true'
-          just: 'true'
-      - uses: actions/download-artifact@v8
-        with:
-          name: miricl-runtime
+      - *runtime-images
       - uses: actions/download-artifact@v8
         with:
           name: build-support
-      - name: Package and test miriclj
+      - name: Build miriclj and its WASI component
         run: |
           npm ci --ignore-scripts
           ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script scripts/setup-application.lisp "$PWD/miriclj" miriclj "$PWD" node
           node scripts/build-miriclj.mjs
           ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script miriclj/build-wasi.lisp miricl-repl.wasm
-          just test-miriclj
-      - name: Save miriclj suite accounting
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: miriclj-conformance
-          path: |
-            build/miriclj/suite-report.json
-            build/miriclj/suite-report.jsonl
-          if-no-files-found: ignore
-      - name: Compress miriclj payloads for distribution
-        run: node scripts/wasm-size.mjs --write-compressed build/miriclj/site/*.wasm.gz build/miriclj/site/miriclj-repl.wasm
       - uses: actions/upload-artifact@v7
         with:
-          name: application-miriclj
+          name: miriclj-images
           path: build/miriclj/site/
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
@@ -309,29 +319,98 @@ jobs:
           path: build/compiler-statistics/*.json
           if-no-files-found: warn
 
+  miriclj-tests:
+    name: Clojure conformance, libraries and WASI
+    needs: miriclj
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - name: Checkout the upstream Clojure suite
+        run: git submodule update --init --depth 1 -- miriclj/upstream
+      - uses: ./.github/actions/setup-miricl
+        with:
+          cli: 'true'
+          just: 'true'
+      - *runtime-images
+      - &clojure-images
+        uses: actions/download-artifact@v8
+        with:
+          name: miriclj-images
+          path: build/miriclj/site
+      - uses: actions/download-artifact@v8
+        with:
+          name: miriclj-wasm
+          path: build/miriclj
+      - name: Test miriclj with the runtime used to build the saved image
+        run: |
+          npm ci --ignore-scripts
+          cp miricl.wasm miriclj/
+          just test-miriclj-runtime
+      - name: Save miriclj suite accounting
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: miriclj-conformance
+          path: |
+            build/miriclj/suite-report.json
+            build/miriclj/suite-report.jsonl
+          if-no-files-found: ignore
+
+  miriclj-distribution:
+    name: Compress Clojure downloads
+    needs: miriclj
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
+      - *clojure-images
+      - name: Compress miriclj payloads for distribution
+        run: node scripts/wasm-size.mjs --write-compressed build/miriclj/site/*.wasm.gz build/miriclj/site/miriclj-repl.wasm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: miriclj-runtime
+          path: build/miriclj/site/
+          if-no-files-found: error
+
   applications:
     name: Application / ${{ matrix.app }}
-    needs: runtime
+    needs: [runtime-distribution, common-lisp-editors]
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        app: [game-of-life, maxima, fricas, mcclim, lem, ironclad]
-    env:
+        app: [game-of-life, maxima, fricas]
+    env: &application-env
       LISP: sbcl-bin
       CHROMIUM: google-chrome
       MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
       MIRICL_STATISTICS_JOB: application-${{ matrix.app }}
-    steps:
+    steps: &application-steps
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        if: matrix.app == 'maxima' || matrix.app == 'fricas'
+        with:
+          name: worksheet-input
+          path: repl/build
+      - uses: actions/download-artifact@v8
+        if: matrix.app == 'game-of-life' || matrix.app == 'maxima' || matrix.app == 'fricas'
+        with:
+          name: miricl-editors
+      - name: Use the Common Lisp launcher for application packaging
+        if: matrix.app == 'game-of-life' || matrix.app == 'maxima' || matrix.app == 'fricas'
+        run: |
+          chmod +x build/launchers/miricl
+          echo "$PWD/build/launchers" >> "$GITHUB_PATH"
       - name: Checkout pinned application sources
         env:
           APPLICATION: ${{ matrix.app }}
         run: |
           checkout_sources() { git submodule update --init --depth 1 "$@"; }
           case "$APPLICATION" in
-            game-of-life) checkout_sources -- vendor/asdf ;;
+            game-of-life) ;;
             maxima|fricas|ironclad) checkout_sources --recursive -- "vendor/$APPLICATION" ;;
             mcclim) checkout_sources --recursive -- mcclim/deps ;;
             lem)
@@ -354,7 +433,6 @@ jobs:
           path: ext/closer-closer-mop
       - uses: ./.github/actions/setup-miricl
         with:
-          lisp: ${{ matrix.app == 'game-of-life' && 'true' || 'false' }}
           native-tools: ${{ (matrix.app == 'maxima' || matrix.app == 'fricas' || matrix.app == 'lem' || matrix.app == 'ironclad') && 'true' || 'false' }}
           just: 'true'
       - uses: actions/download-artifact@v8
@@ -366,8 +444,7 @@ jobs:
       - name: Build and test Game of Life
         if: matrix.app == 'game-of-life'
         run: |
-          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script scripts/setup-application.lisp "$PWD/game-of-life" game-of-life "$PWD" node
-          just --justfile game-of-life/justfile build
+          just build-game-of-life
           node tests/application-setup.mjs
           node tests/browser-game-of-life.mjs game-of-life/build/index.html
           node tests/browser-game-of-life.mjs game-of-life/dev.html --dev
@@ -537,23 +614,40 @@ jobs:
           path: build/compiler-statistics/*.json
           if-no-files-found: warn
 
+  # These ports package their pages without a launcher or the worksheet.
+  browser-ports:
+    name: Application / ${{ matrix.app }}
+    needs: runtime-distribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [mcclim, lem, ironclad]
+    env: *application-env
+    steps: *application-steps
+
+  # Build the initialized world while the books and worksheet are prepared.
   acl2:
     name: Application / acl2
     needs: runtime
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
-      CHROMIUM: google-chrome
       MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
       MIRICL_STATISTICS_JOB: application-acl2
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout ACL2 and its books
-        run: git submodule update --init --depth 1 -- vendor/acl2
+      # Only the books job needs the large subdirectories. The prover and
+      # its browser packager use the top-level files at that same revision.
+      - &acl2-sources
+        name: Checkout the ACL2 system
+        run: |
+          revision=$(git rev-parse HEAD:vendor/acl2)
+          url=$(git config -f .gitmodules --get submodule.vendor/acl2.url)
+          git clone --sparse --filter=blob:none --depth 1 --revision "$revision" -- "$url" vendor/acl2
       - uses: ./.github/actions/setup-miricl
-      - uses: actions/download-artifact@v8
-        with:
-          name: miricl-runtime
+      - *runtime-images
       - name: Identify pinned ACL2 sources
         id: source
         run: echo "revision=$(git -C vendor/acl2 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -578,43 +672,21 @@ jobs:
       - name: Initialize the logical world and verify proofs after restoring it
         if: steps.core.outputs.cache-hit != 'true'
         run: node tests/acl2-native.mjs miricl.wasm build/acl2/acl2-native.wasm build/acl2/native-tests.json build/acl2/acl2-image.wasm
-      - name: Package selected math sources and browser distributions
-        run: |
-          node scripts/build-acl2-books.mjs
-          node scripts/build-acl2.mjs miricl.wasm build/acl2/acl2-native.wasm build/acl2/site --initialized-image build/acl2/acl2-image.wasm build/acl2/native-tests.json
-          node scripts/build-acl2.mjs miricl.wasm build/acl2/acl2.wasm build/acl2/preview --frontend-only
-      - name: Check native core loading, host adaptations, math sources and frontend protocol
+      - name: Check native core loading and transformations
         run: |
           node tests/acl2-load.mjs miricl.wasm build/acl2/acl2-native.wasm
-          node tests/acl2-host.mjs miricl.wasm
-          node tests/acl2-invariant-risk.mjs miricl.wasm
-          node tests/acl2-fnnames.mjs miricl.wasm
-          node tests/acl2-duplicates.mjs miricl.wasm
           node tests/acl2-guard-holders.mjs miricl.wasm build/acl2/acl2-native.wasm
           node tests/acl2-level-numbers.mjs miricl.wasm build/acl2/acl2-native.wasm
           node tests/acl2-oneify.mjs miricl.wasm build/acl2/acl2-native.wasm
           node tests/acl2-source-scanner.mjs miricl.wasm build/acl2/acl2-native.wasm
-          node tests/acl2-books.mjs miricl.wasm build/acl2/books
-          node tests/acl2-session.mjs miricl.wasm
-          MIRICL_ACL2_TEST_PREFIX=/miricl/acl2 node tests/browser-acl2-app.mjs build/acl2/preview
-      - name: Verify the restored native prover in Chromium
-        run: MIRICL_ACL2_TEST_PREFIX=/miricl/acl2 node tests/browser-acl2-app.mjs build/acl2/site --initialized
-      - name: Compress the ACL2 image and on-demand math books
-        run: |
-          node scripts/wasm-size.mjs --write-compressed build/acl2/site/acl2-image.wasm.gz build/acl2/books/filesystem.bin.gz
-          cp build/acl2/books/filesystem.bin.br build/acl2/site/books/
       - uses: actions/upload-artifact@v7
         with:
-          name: application-acl2
-          path: build/acl2/site/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        with:
-          name: acl2-math-books
+          name: acl2-core
           path: |
-            build/acl2/books/manifest.json
-            build/acl2/books/filesystem.bin.gz
-            build/acl2/books/filesystem.bin.br
+            build/acl2/acl2-native.wasm
+            build/acl2/acl2-image.wasm
+            build/acl2/optimization.json
+            build/acl2/native-tests.json
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: always()
@@ -627,7 +699,6 @@ jobs:
             build/acl2/native-load.json
             build/acl2/native-tests.json
             build/acl2/retention.txt
-            build/acl2/books/dependency-scan.log
           if-no-files-found: ignore
 
       - name: Record reused native compilation
@@ -642,13 +713,106 @@ jobs:
           path: build/compiler-statistics/*.json
           if-no-files-found: warn
 
+  acl2-books:
+    name: ACL2 books and frontend preview
+    needs: common-lisp-editors
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CHROMIUM: google-chrome
+    steps:
+      - uses: actions/checkout@v7
+      - name: Checkout ACL2 and its books
+        run: git submodule update --init --depth 1 -- vendor/acl2
+      - uses: ./.github/actions/setup-miricl
+      - *runtime-images
+      - &worksheet-bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: worksheet-input
+          path: repl/build
+      - &common-lisp-tools
+        uses: actions/download-artifact@v8
+        with:
+          name: miricl-editors
+      - &use-miricl
+        name: Use the Common Lisp launcher for application packaging
+        run: |
+          chmod +x build/launchers/miricl
+          echo "$PWD/build/launchers" >> "$GITHUB_PATH"
+      - name: Check host adaptations and session transport
+        run: |
+          node tests/acl2-host.mjs miricl.wasm
+          node tests/acl2-invariant-risk.mjs miricl.wasm
+          node tests/acl2-fnnames.mjs miricl.wasm
+          node tests/acl2-duplicates.mjs miricl.wasm
+          node tests/acl2-session.mjs miricl.wasm
+      - name: Package and check the selected math sources and frontend protocol
+        run: |
+          node scripts/build-acl2-books.mjs
+          node scripts/build-acl2.mjs miricl.wasm build/acl2/acl2.wasm build/acl2/preview --frontend-only
+          node tests/acl2-books.mjs miricl.wasm build/acl2/books
+          MIRICL_ACL2_TEST_PREFIX=/miricl/acl2 node tests/browser-acl2-app.mjs build/acl2/preview
+      - name: Compress the on-demand math books
+        run: node scripts/wasm-size.mjs --write-compressed build/acl2/books/filesystem.bin.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: acl2-math-books
+          path: |
+            build/acl2/books/manifest.json
+            build/acl2/books/filesystem.bin.gz
+            build/acl2/books/filesystem.bin.br
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: acl2-books-results
+          path: build/acl2/books/dependency-scan.log
+          if-no-files-found: ignore
+
+  acl2-page:
+    name: ACL2 restored prover and browser distribution
+    needs: [acl2, acl2-books]
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CHROMIUM: google-chrome
+    steps:
+      - uses: actions/checkout@v7
+      - *acl2-sources
+      - uses: ./.github/actions/setup-miricl
+      - *runtime-images
+      - *worksheet-bundle
+      - *common-lisp-tools
+      - *use-miricl
+      - uses: actions/download-artifact@v8
+        with:
+          name: acl2-core
+          path: build/acl2
+      - uses: actions/download-artifact@v8
+        with:
+          name: acl2-math-books
+          path: build/acl2/books
+      - name: Package the initialized prover
+        run: node scripts/build-acl2.mjs miricl.wasm build/acl2/acl2-native.wasm build/acl2/site --initialized-image build/acl2/acl2-image.wasm build/acl2/native-tests.json
+      - name: Verify the restored native prover in Chromium
+        run: MIRICL_ACL2_TEST_PREFIX=/miricl/acl2 node tests/browser-acl2-app.mjs build/acl2/site --initialized
+      - name: Compress the ACL2 image and include the compressed math books
+        run: |
+          node scripts/wasm-size.mjs --write-compressed build/acl2/site/acl2-image.wasm.gz
+          cp build/acl2/books/filesystem.bin.br build/acl2/site/books/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: application-acl2
+          path: build/acl2/site/
+          if-no-files-found: error
+
   coalton:
     name: Application / coalton
     needs: runtime
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
-      CHROMIUM: google-chrome
       MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
       MIRICL_STATISTICS_JOB: application-coalton
     steps:
@@ -656,13 +820,12 @@ jobs:
       - name: Checkout Coalton
         run: git submodule update --init --depth 1 -- vendor/coalton
       - uses: ./.github/actions/setup-miricl
-      - uses: actions/download-artifact@v8
-        with:
-          name: miricl-runtime
+      - *runtime-images
       - name: Identify pinned Coalton sources
         id: source
         run: echo "revision=$(git -C vendor/coalton rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Cache pinned dependency checkouts
+      - &coalton-deps
+        name: Cache pinned dependency checkouts
         uses: actions/cache@v6
         with:
           path: build/coalton/deps
@@ -701,18 +864,15 @@ jobs:
       - name: Save and validate initialized Coalton snapshot
         if: steps.snapshot.outputs.cache-hit != 'true'
         run: node scripts/snapshot-coalton.mjs miricl.wasm build/coalton/coalton.wasm build/coalton/coalton-image.wasm
-      - name: Package and test the Lisp and Coalton REPL
-        run: |
-          node scripts/build-coalton.mjs miricl.wasm build/coalton/coalton.wasm build/coalton/site --initialized-image build/coalton/coalton-image.wasm build/coalton/coalton-image.wasm.json
-          node tests/coalton-session.mjs build/coalton/coalton-image.wasm --snapshot
-          node tests/coalton-repl-session.mjs build/coalton/coalton-image.wasm --snapshot
-          node tests/browser-coalton.mjs build/coalton/site
-      - name: Compress the initialized Coalton image
-        run: node scripts/wasm-size.mjs --write-compressed build/coalton/site/coalton-image.wasm.gz
       - uses: actions/upload-artifact@v7
         with:
-          name: application-coalton
-          path: build/coalton/site/
+          name: coalton-core
+          path: |
+            build/coalton/coalton.wasm
+            build/coalton/runtime.wasm
+            build/coalton/optimization.json
+            build/coalton/coalton-image.wasm
+            build/coalton/coalton-image.wasm.json
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: always()
@@ -727,10 +887,9 @@ jobs:
             build/coalton/optimization.json
             build/coalton/coalton-image.wasm.json
             build/coalton/retention.txt
-            build/coalton/site/browser-test.json
-            build/coalton/site/preview-*.png
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v7
+      - &coalton-reproduction
+        uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: coalton-reproduction
@@ -752,6 +911,51 @@ jobs:
           path: build/compiler-statistics/*.json
           if-no-files-found: warn
 
+  coalton-page:
+    name: Coalton sessions and browser distribution
+    needs: [coalton, common-lisp-editors]
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CHROMIUM: google-chrome
+    steps:
+      - uses: actions/checkout@v7
+      - name: Checkout Coalton
+        run: git submodule update --init --depth 1 -- vendor/coalton
+      - uses: ./.github/actions/setup-miricl
+      - *runtime-images
+      - *worksheet-bundle
+      - *common-lisp-tools
+      - *use-miricl
+      - uses: actions/download-artifact@v8
+        with:
+          name: coalton-core
+          path: build/coalton
+      - *coalton-deps
+      - run: node scripts/prepare-coalton.mjs
+      - name: Package and test the Lisp and Coalton REPL
+        run: |
+          node scripts/build-coalton.mjs miricl.wasm build/coalton/coalton.wasm build/coalton/site --initialized-image build/coalton/coalton-image.wasm build/coalton/coalton-image.wasm.json
+          node tests/coalton-session.mjs build/coalton/coalton-image.wasm --snapshot
+          node tests/coalton-repl-session.mjs build/coalton/coalton-image.wasm --snapshot
+          node tests/browser-coalton.mjs build/coalton/site
+      - name: Compress the initialized Coalton image
+        run: node scripts/wasm-size.mjs --write-compressed build/coalton/site/coalton-image.wasm.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: application-coalton
+          path: build/coalton/site/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coalton-page-results
+          path: |
+            build/coalton/site/browser-test.json
+            build/coalton/site/preview-*.png
+          if-no-files-found: ignore
+      - *coalton-reproduction
+
   ansi:
     name: ANSI / ${{ matrix.mode }}
     needs: runtime
@@ -768,9 +972,7 @@ jobs:
       - name: Checkout the upstream ANSI suite
         run: git submodule update --init --depth 1 -- tests/ansi-test
       - uses: ./.github/actions/setup-miricl
-      - uses: actions/download-artifact@v8
-        with:
-          name: miricl-runtime
+      - *runtime-images
       - name: Selected ANSI tests (blocking)
         if: matrix.mode == 'interpreter'
         run: node tests/ansi.mjs miricl-interpreter.wasm
@@ -813,9 +1015,7 @@ jobs:
       - uses: ./.github/actions/setup-miricl
         with:
           cli: 'true'
-      - uses: actions/download-artifact@v8
-        with:
-          name: miricl-runtime
+      - *runtime-images
       - name: Run the full ANSI suite in Wasmtime
         run: node tests/ansi-wasi.mjs miricl-repl.wasm
 
@@ -847,20 +1047,15 @@ jobs:
     needs: runtime
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    env:
-      CHROMIUM: google-chrome
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout the pinned servers and LSP checker
-        run: git submodule update --init --depth 1 -- vendor/slime vendor/sly tests/lspdev
+      - name: Checkout the pinned servers
+        run: git submodule update --init --depth 1 -- vendor/slime vendor/sly
       - uses: ./.github/actions/setup-miricl
         with:
           native-tools: 'true'
-          cli: 'true'
           just: 'true'
-      - uses: actions/download-artifact@v8
-        with:
-          name: miricl-runtime
+      - *runtime-images
       - name: Identify the pinned revisions
         id: clients
         run: |
@@ -883,23 +1078,18 @@ jobs:
       - name: Build standalone server libraries
         if: steps.editors.outputs.cache-hit != 'true'
         run: just build-swank build-slynk build-lsp
-      - name: Test libraries, packets and loopback transports
-        run: |
-          just test-editor-libraries
-          for runtime in node wasmtime; do
-            just test-editor-transport "$runtime"
-            for mode in local browser; do
-              just test-editor-rpc "$runtime" "$mode"
-            done
-          done
-      - name: Package and test the single-file miricl command
+      - name: Test libraries against their sources and the cached MetaSpec
+        run: just test-editor-libraries
+      - name: Package the single-file miricl command and worksheet
         run: |
           just split-miricl-editors
           just build-launcher
-          just test-launcher
-          just test-launcher pwsh
-      - name: Check miricl --lsp with upstream lspdev
-        run: just test-miricl-lsp
+          just build-html
+      - uses: actions/upload-artifact@v7
+        with:
+          name: worksheet-input
+          path: repl/build/app.mjs
+          if-no-files-found: error
       - name: Prepare editor downloads
         run: |
           cp editor/NOTICE editor-NOTICE.txt
@@ -913,31 +1103,83 @@ jobs:
             miricl-lsp.wasm*
             editor-images/miricl/
             editor-NOTICE.txt
+            miricl.html
             build/launchers/miricl
           if-no-files-found: error
 
-  clojure-editor:
-    name: Optional miriclj nREPL and LSP libraries
-    needs: [runtime, miriclj]
+  editor-protocols:
+    name: Common Lisp editor transports / ${{ matrix.runtime }}
+    needs: common-lisp-editors
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [node, wasmtime]
+    env:
+      CHROMIUM: google-chrome
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
+        with:
+          cli: 'true'
+          just: 'true'
+      - *runtime-images
+      - *common-lisp-tools
+      - name: Check packets, loopback transports and browser relays
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+        run: |
+          just test-editor-transport "$RUNTIME"
+          just test-editor-rpc "$RUNTIME" local
+          just test-editor-rpc "$RUNTIME" browser
+
+  worksheet-tests:
+    name: Standalone Common Lisp worksheet and TODO
+    needs: common-lisp-editors
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
       CHROMIUM: google-chrome
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout the pinned LSP checker
-        run: git submodule update --init --depth 1 -- tests/lspdev
       - uses: ./.github/actions/setup-miricl
         with:
-          cli: 'true'
           just: 'true'
-      - uses: actions/download-artifact@v8
+      - *runtime-images
+      - *common-lisp-tools
+      - *worksheet-bundle
+      - run: chmod +x build/launchers/miricl
+      - name: Check the worksheet and independent ASDF application builds
+        run: |
+          node tests/worksheet-applications.mjs
+          node tests/browser-worksheet.mjs miricl.html
+          node tests/browser-repl-modules.mjs miricl.html
+          node tests/browser-inspector.mjs miricl.html
+          node tests/browser-session-sharing.mjs miricl.html
+      - name: Package TODO with the public launcher and test offline browser storage
+        run: |
+          just build-todo
+          node tests/browser-todo.mjs todo.html
+          node tests/session-sharing.mjs
+      - uses: actions/upload-artifact@v7
         with:
-          name: miricl-runtime
-      - uses: actions/download-artifact@v8
+          name: runtime-pages
+          path: todo.html
+          if-no-files-found: error
+
+  clojure-editor:
+    name: Optional miriclj nREPL and LSP libraries
+    needs: miriclj
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
         with:
-          name: application-miriclj
-          path: build/miriclj/site
+          just: 'true'
+      - *runtime-images
+      - *clojure-images
       - uses: actions/cache@v6
         id: editors
         with:
@@ -948,16 +1190,10 @@ jobs:
       - name: Build standalone server libraries
         if: steps.editors.outputs.cache-hit != 'true'
         run: just build-nrepl build-miriclj-lsp
-      - name: Test bencode, library lifecycle, terminal and both browser relays
-        run: just test-nrepl
-      - name: Package and test the single-file miriclj command
+      - name: Package the single-file miriclj command
         run: |
           just split-miriclj-editors
           just build-miriclj-launcher
-          just test-miriclj-launcher
-          just test-miriclj-launcher pwsh
-      - name: Check miriclj --lsp with upstream lspdev
-        run: just test-miriclj-lsp
       - name: Prepare editor downloads
         run: node scripts/wasm-size.mjs --write-compressed miriclj-nrepl.wasm miriclj-lsp.wasm
       - uses: actions/upload-artifact@v7
@@ -969,6 +1205,73 @@ jobs:
             editor-images/miriclj/
             build/launchers/miriclj
           if-no-files-found: error
+
+  clojure-worksheet:
+    name: Clojure worksheet and nREPL relays
+    needs: [common-lisp-editors, clojure-editor, miriclj-distribution]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CHROMIUM: google-chrome
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
+        with:
+          cli: 'true'
+          just: 'true'
+      - *runtime-images
+      - *common-lisp-tools
+      - &clojure-tools
+        uses: actions/download-artifact@v8
+        with:
+          name: miriclj-editors
+      - uses: actions/download-artifact@v8
+        with:
+          name: miriclj-runtime
+          path: build/miriclj/site
+      - name: Build and test the standalone Clojure worksheet
+        run: |
+          chmod +x build/launchers/miricl
+          just build-miriclj-html
+          node tests/browser-worksheet.mjs repl/build/miriclj.html
+      - name: Test bencode, library lifecycle, terminal and both browser relays
+        run: just test-nrepl
+      - uses: actions/upload-artifact@v7
+        with:
+          name: application-miriclj
+          path: build/miriclj/site/
+          if-no-files-found: error
+
+  launcher-tests:
+    name: Single-file commands / ${{ matrix.check }}
+    needs: [common-lisp-editors, clojure-editor]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [sh, pwsh, lsp]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Checkout the pinned LSP checker
+        if: matrix.check == 'lsp'
+        run: git submodule update --init --depth 1 -- tests/lspdev
+      - uses: ./.github/actions/setup-miricl
+        with:
+          just: 'true'
+      - *common-lisp-tools
+      - *clojure-tools
+      - run: chmod +x build/launchers/miricl build/launchers/miriclj
+      - name: Test both launchers
+        if: matrix.check != 'lsp'
+        env:
+          TEST_SHELL: ${{ matrix.check }}
+        run: |
+          just test-launcher "$TEST_SHELL"
+          just test-miriclj-launcher "$TEST_SHELL"
+      - name: Check both language servers with upstream lspdev
+        if: matrix.check == 'lsp'
+        run: just test-miricl-lsp test-miriclj-lsp
 
   windows-miricl:
     name: PowerShell launcher / miricl
@@ -1003,11 +1306,6 @@ jobs:
       - name: Test miriclj with nREPL
         if: env.LAUNCHER == 'miriclj'
         run: node miriclj/tests/launcher.mjs build/launchers pwsh
-      - name: Exercise local npm and Rolldown on Windows
-        if: env.LAUNCHER == 'miricl'
-        run: |
-          npm ci --ignore-scripts
-          node tests/prepare-js.mjs
       - name: Prepare the counter with PowerShell
         id: counter
         run: node tests/js-counter.mjs pwsh --prepare-only --language $env:LAUNCHER
@@ -1024,6 +1322,25 @@ jobs:
       react: ${{ steps.counter.outputs.react }}
     steps: *windows-launcher
 
+  js-dependencies:
+    name: Project-local JavaScript installs / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          check-latest: true
+      - name: Check project-local installs and offline reuse
+        run: |
+          npm ci --ignore-scripts
+          node tests/prepare-js.mjs
+
   js-modules:
     name: JavaScript modules / ${{ matrix.os }}
     needs: [common-lisp-editors, clojure-editor]
@@ -1033,23 +1350,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-    env:
-      CHROMIUM: google-chrome
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-miricl
         with:
           just: 'true'
-      - uses: actions/download-artifact@v8
-        with:
-          name: miricl-editors
-      - uses: actions/download-artifact@v8
-        with:
-          name: miriclj-editors
-      - name: Check project-local installs and offline reuse
-        run: |
-          npm ci --ignore-scripts
-          node tests/prepare-js.mjs
+      - *common-lisp-tools
+      - *clojure-tools
       - name: Pack and install the npm commands offline
         run: |
           just pack-npm "0.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
@@ -1071,21 +1378,26 @@ jobs:
       - name: Prepare both counters on Apple Silicon
         if: runner.os == 'macOS'
         run: node tests/js-counter.mjs sh --prepare-only
-      - uses: actions/download-artifact@v8
-        if: runner.os == 'Linux'
+
+  go-studies:
+    name: React counters and Go studies
+    needs: [common-lisp-editors, clojure-editor]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CHROMIUM: google-chrome
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
         with:
-          name: miricl-runtime
-      - uses: actions/download-artifact@v8
-        if: runner.os == 'Linux'
-        with:
-          name: application-miriclj
-          path: build/miriclj/site
+          just: 'true'
+      - *common-lisp-tools
+      - *clojure-tools
+      - *runtime-images
+      - *clojure-images
       - name: Check both editors and restore the React counters offline
-        if: runner.os == 'Linux'
-        run: |
-          node tests/js-counter.mjs
+        run: node tests/js-counter.mjs
       - name: Build and exercise both Go studies
-        if: runner.os == 'Linux'
         run: |
           test ! -e gocl/package.json
           test ! -e gocl/package-lock.json
@@ -1093,7 +1405,6 @@ jobs:
           just test-gocl test-goclj
           node tests/go-dependencies.mjs
       - uses: actions/upload-artifact@v7
-        if: runner.os == 'Linux'
         with:
           name: go-studies
           path: |
@@ -1103,7 +1414,26 @@ jobs:
 
   browser-examples:
     name: Assemble browser examples and size report
-    needs: [host, runtime, core-checks, applications, miriclj, acl2, coalton, clysm, windows-miricl, windows-miriclj, js-modules]
+    needs:
+      - host
+      - core-checks
+      - implementation
+      - browser-modules
+      - miriclj-tests
+      - applications
+      - browser-ports
+      - acl2-page
+      - coalton-page
+      - clysm
+      - editor-protocols
+      - worksheet-tests
+      - clojure-worksheet
+      - launcher-tests
+      - windows-miricl
+      - windows-miriclj
+      - js-dependencies
+      - js-modules
+      - go-studies
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -1127,77 +1457,39 @@ jobs:
         with:
           name: go-studies
           path: build
-      - uses: actions/download-artifact@v8
+      - name: Download the tested application sites together
+        uses: actions/download-artifact@v8
         with:
-          name: application-game-of-life
-          path: game-of-life/build
-      - uses: actions/download-artifact@v8
-        with:
-          name: application-maxima
-          path: build/maxima/site
-      - uses: actions/download-artifact@v8
-        with:
-          name: application-fricas
-          path: build/fricas/site
-      - uses: actions/download-artifact@v8
-        with:
-          name: application-acl2
-          path: build/acl2/site
-      - uses: actions/download-artifact@v8
-        with:
-          name: application-coalton
-          path: build/coalton/site
-      - uses: actions/download-artifact@v8
-        with:
-          name: application-miriclj
-          path: build/miriclj/site
-      - uses: actions/download-artifact@v8
-        with:
-          name: application-clysm
-          path: build/clysm/site
-      - uses: actions/download-artifact@v8
-        with:
-          name: application-mcclim
-          path: build/mcclim/site
-      - uses: actions/download-artifact@v8
-        with:
-          name: application-lem
-          path: build/lem/site
-      - uses: actions/download-artifact@v8
-        with:
-          name: application-ironclad
-          path: build/ironclad/site
+          pattern: application-*
+          path: build/applications
       - uses: actions/download-artifact@v8
         with:
           name: acl2-math-books
           path: build/acl2/books
-      - uses: actions/download-artifact@v8
-        with:
-          name: miricl-editors
-      - uses: actions/download-artifact@v8
-        with:
-          name: miriclj-editors
+      - *common-lisp-tools
+      - *clojure-tools
+      - *worksheet-bundle
       - name: Assemble the static site and report published payload sizes
         run: |
-          mkdir -p public/bin
+          mkdir -p public/bin public/support
+          cp scripts/{version-assets.mjs,filesystem-archive.mjs} public/support/
+          node scripts/stage-worksheet.mjs build/worksheet-dist/support
+          tar -czf public/support/worksheet.tar.gz -C build/worksheet-dist support
           cp build/launchers/miricl build/launchers/miriclj public/bin/
           cp editor-NOTICE.txt miricl.js miricl-loader.mjs miricl*.wasm miricl*.wasm.gz miricl*.wasm.br public/
           cp miricl.html public/index.html
           cp todo.html public/todo.html
+          mv build/applications/application-game-of-life game-of-life/build
           cp -R game-of-life/build public/game-of-life
+          for app in maxima fricas acl2 coalton clysm miriclj mcclim lem ironclad; do
+            mkdir -p "build/$app"
+            mv "build/applications/application-$app" "build/$app/site"
+            cp -R "build/$app/site" "public/$app"
+          done
           for app in gocl goclj; do
             cp -R "build/$app/site" "public/$app"
             cp "build/$app/index.html" "public/$app/offline.html"
           done
-          cp -R build/maxima/site public/maxima
-          cp -R build/fricas/site public/fricas
-          cp -R build/acl2/site public/acl2
-          cp -R build/coalton/site public/coalton
-          cp -R build/clysm/site public/clysm
-          cp -R build/miriclj/site public/miriclj
-          cp -R build/mcclim/site public/mcclim
-          cp -R build/lem/site public/lem
-          cp -R build/ironclad/site public/ironclad
           node scripts/build-size-html.mjs --published-payloads --site-layout . public/image-sizes.html index.html
           node tests/editor-distribution.mjs public
       - uses: actions/upload-artifact@v7
@@ -1208,7 +1500,8 @@ jobs:
 
   compiler-report:
     name: Collect compiler and prover report
-    needs: [compiler-report-check, host, runtime, core-checks, applications, miriclj, acl2, coalton, clysm, ansi-reports, browser-examples]
+    # Wait for the statistics producers even when a failed check skips site assembly.
+    needs: [compiler-report-check, host, runtime, core-checks, applications, browser-ports, miriclj, acl2, coalton, clysm, ansi-reports, ansi-wasi, browser-examples]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 360

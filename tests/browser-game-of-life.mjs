@@ -23,7 +23,8 @@ const server = http.createServer(async (request, response) => {
   } catch { response.writeHead(404).end(); }
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const host = development ? await startHost('node', path.join(root, 'miricl-repl.wasm'), 'dev-server', root) : undefined;
+const host = development ? await startHost('launcher', process.env.MIRICL_TEST_LAUNCHER ?? 'build/launchers/miricl',
+  'dev-server', root) : undefined;
 const origin = `http://127.0.0.1:${host ? testPorts.http : server.address().port}`;
 const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'miricl-life-browser-'));
 const browser = spawn(process.env.CHROMIUM ?? 'chromium', [
@@ -197,7 +198,7 @@ try {
   }
   assert.deepEqual(exceptions, []);
   if (development) {
-    assert.ok(requests.some(url => new URL(url).pathname === '/images/miricl.wasm'));
+    assert.ok(requests.some(url => new URL(url).pathname === '/miricl.wasm'));
     assert.equal(await js('miriclInterpreter.dev.state'), 'connected');
     assert.equal(await js('!("compiler-services" in miriclInterpreter.vm)'), true);
     console.log('Game of Life development: precompiled browser image, forwarding relay, source/ASDF loading, immutable generations, UI interaction and mobile layout pass.');

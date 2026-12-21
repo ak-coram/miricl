@@ -1,0 +1,25 @@
+  <dialog id="debugger" hidden aria-label="Lisp debugger">
+    <div class="tag"><span class="filename" id="debug-title">Debugger</span>
+      <button id="debug-abort">Abort evaluation</button></div>
+    <div id="debug-threads" role="tablist" aria-label="Paused threads"></div>
+    <div class="debug-content" id="debug-panel" role="tabpanel">
+      <pre id="debug-condition"></pre>
+      <label for="debug-frame">Inspectable interpreter frames</label>
+      <select id="debug-frame" aria-label="Debug frame"></select>
+      <pre id="debug-form"></pre><pre id="debug-locals"></pre>
+      <p id="debug-unavailable" class="notice" hidden>For local variables and stepping, reevaluate the definition with (declare (optimize (debug 3))).</p>
+      <div class="debug-actions" id="debug-steps">
+        <button data-debug="into">Step into</button><button data-debug="over">Step over</button>
+        <button data-debug="out">Step out</button><button data-debug="resume">Resume</button>
+      </div>
+      <label for="debug-arguments">Restart arguments (an expression returning a list; optional)</label>
+      <input id="debug-arguments" value="" placeholder="(list replacement-value)" aria-describedby="debug-command-error">
+      <p id="debug-command-error" class="error" role="alert" hidden></p>
+      <div class="debug-actions" id="debug-restarts"></div>
+      <label for="debug-expression">Evaluate in the selected frame</label>
+      <textarea id="debug-expression" rows="2" spellcheck="false"></textarea>
+      <button id="debug-evaluate">Evaluate in frame</button>
+      <div id="debug-result" role="log" aria-label="Frame evaluation history"></div>
+      <details id="debug-stack-details"><summary>Stack trace and expansion details</summary><pre id="debug-stack"></pre></details>
+    </div>
+  </dialog>

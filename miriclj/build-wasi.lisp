@@ -1,16 +1,16 @@
 ;;;; sbcl --load ~/quicklisp/setup.lisp --script miriclj/build-wasi.lisp [miricl-repl.wasm]
 (require :asdf)
 (asdf:load-asd (merge-pathnames "../miricl.asd" *load-truename*))
-(if (find-package :ql) (uiop:symbol-call :ql :quickload :miricl) (asdf:load-system :miricl))
+(if (find-package :ql) (uiop:symbol-call :ql :quickload :miricl/wasmtime-native)
+    (asdf:load-system :miricl/wasmtime-native))
+(load (merge-pathnames "../scripts/repl-linked.lisp" *load-truename*))
 
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
-(defun miriclj-wasi-program (bundle source)
-  (let* ((bundle-path "/miriclj-portable.wasm")
-         (source-path "/wasi-repl.lisp")
-         (load-form (format nil "(progn (setq miricl-compiler:*compile-evaluations* nil) (load ~S) (load ~S) (values))"
-                            bundle-path source-path))
+(defun miriclj-wasi-program (bundle units)
+  (let* ((bundle-path "/miriclj.wasm")
+         (load-form (format nil "(progn (load ~S) (values))" bundle-path))
          (start-form "(miriclj::wasi-repl-start)")
          (line-prefix "(miriclj::wasi-repl-line \"")
          ;; This private CL driver has no user-facing CL history. Advance
@@ -24,14 +24,17 @@
                (1- (length segments)))
              (copy-data (bytes address)
                (wat-fragment #@(memory.init ,(segment bytes) ,address (i32.const 0) (i32.const ,(length bytes)))))
-             (mount-file (path bytes)
-               (let ((name (loop for ch across path append (list (char-code ch) 0 0 0))))
-                 (wat-fragment #@(block
+             (guest-string (text)
+               (let ((name (loop for ch across text append (list (char-code ch) 0 0 0))))
+                 (wat-fragment #@(block (result externref)
                    ,(copy-data name (wat-fragment #@(call $buffer (i32.const ,(length name)))))
-                   (local.set $path (extern.convert_any
-                     (call $make (i32.const 2) (i32.const 0) (i32.const ,(length path)) (f64.const 0))))
-                   ,(copy-data bytes (wat-fragment #@(call $buffer (i32.const ,(length bytes)))))
-                   (call $mount (local.get $path) (i32.const ,(length bytes)))))))
+                   (extern.convert_any
+                     (call $make (i32.const 2) (i32.const 0) (i32.const ,(length text)) (f64.const 0)))))))
+             (mount-file (path bytes)
+               (wat-fragment #@(block
+                 (local.set $path ,(guest-string path))
+                 ,(copy-data bytes (wat-fragment #@(call $buffer (i32.const ,(length bytes)))))
+                 (call $mount (local.get $path) (i32.const ,(length bytes))))))
              (call-guest (form)
                (wat-fragment #@(block
                  ,(copy-data (map 'vector #'char-code form) (wat-fragment #@(i32.const 0)))
@@ -41,6 +44,8 @@
                (import "runtime" "javascript-buffer" (func $buffer (param i32) (result i32)))
                (import "runtime" "javascript-make" (func $make (param i32 i32 i32 f64) (result eqref)))
                (import "runtime" "host-services" (table $services 1 funcref))
+               (import "runtime" "thread-services" (table $threads 1 funcref))
+               (import "runtime" "thread-active" (global $active (mut i32)))
                (import "runtime" "filesystem-mount" (func $mount (param externref i32)))
                (import "runtime" "evaluate-source" (func $evaluate (param i32) (result i32)))
                (import "runtime" "text-status" (global $status (mut i32)))
@@ -49,6 +54,11 @@
                (import "runtime" "terminal-bundle-failed" (global $failed (mut i32)))
                (import "terminal" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
                (import "terminal" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+               (type $start-type (func))
+               (import "runtime" "run-terminal" (func $terminal (param (ref $start-type))))
+               (import "runtime" "linked-entries" (table $linked 1 funcref))
+               (import "runtime" "finish-linked" (func $finish (param externref)))
+               ,@(repl-link-entries units)
                (func $print (param $size i32)
                  (local $i i32) (local $iov i32) (local $count i32)
                  (local.set $iov (call $buffer (i32.const 12)))
@@ -68,13 +78,22 @@
                  (i32.ge_u (global.get $status) (i32.const 2)))
                (func $run
                  (local $path externref) (local $clock funcref) (local $end i32) (local $ch i32) (local $eof i32)
+                 (local $stop i32)
                  ;; Embedded files have no host modification date. Mount before
                  ;; attaching the WASI clock, which uses the same scratch buffer.
                  (local.set $clock (table.get $services (i32.const 0)))
                  (table.set $services (i32.const 0) (ref.null func))
-                 ,(mount-file bundle-path bundle) ,(mount-file source-path source)
+                 ,(mount-file bundle-path bundle)
                  (table.set $services (i32.const 0) (local.get $clock))
-                 ,(call-guest load-form) ,(call-guest start-form)
+                 ;; The static resolver exists only during this load. It
+                 ;; never advertises a dynamic native compiler service.
+                 (table.set $linked (i32.const 0) (ref.func $lookup))
+                 ,(copy-data (map 'vector #'char-code load-form) (wat-fragment #@(i32.const 0)))
+                 (local.set $stop (call $submit (i32.const ,(length load-form))))
+                 (call $finish (local.get $path))
+                 (if (local.get $stop) (then return))
+                 (global.set $active (i32.eqz (ref.is_null (table.get $threads (i32.const 0)))))
+                 ,(call-guest start-form)
                  ;; The terminal facade reads one byte per call. Leave space below the
                  ;; source for its iovec, then hand the complete UTF-8 string to Lisp.
                  (loop $lines
@@ -109,8 +128,11 @@
                        ,(call-guest clear-form)))
                    (br_if $lines (i32.eqz (local.get $eof))))
                  ,(call-guest eof-form))
-               (func (export "start")
+               (elem declare func $application-start)
+               (func (export "start") (call $terminal (ref.func $application-start)))
+               (func $application-start
                  (block $error (try_table (catch_all $error) (call $run) (return)))
+                 (call $finish (ref.null extern))
                  (call $unwind)
                  (call $print (call $error))
                  (global.set $failed (i32.const 1)))
@@ -125,17 +147,21 @@
                        (miricl-compiler::wasm-append bytes)))))
         (wasm-with-section (wt:wat-to-wasm wat) 11 0 data)))))
 
+(defun miriclj-wasi-image (command overlay snapshot)
+  (multiple-value-bind (bundle units) (repl-link-bundle overlay)
+    (let* ((prompt "user=> ")
+           (wasi (repl-application-component (alexandria:read-file-into-byte-vector command)
+                   (miriclj-wasi-program bundle units) :modules (mapcar #'linked-unit-bytes units) :prompt prompt))
+           (image (alexandria:read-file-into-byte-vector snapshot)))
+      (wasm-with-custom-section
+        (wasm-with-custom-section wasi "miricl.node-compiler" image)
+        "miricl.repl-bridge" (repl-bridge-core-wasm :prompt prompt)))))
+
 (let* ((root (uiop:pathname-parent-directory-pathname (uiop:pathname-directory-pathname *load-truename*)))
        (command (or (first (uiop:command-line-arguments)) (merge-pathnames "miricl-repl.wasm" root)))
-       (bundle (alexandria:read-file-into-byte-vector (merge-pathnames "build/miriclj/miriclj-portable.wasm" root)))
-       (source (alexandria:read-file-into-byte-vector (merge-pathnames "miriclj/wasi-repl.lisp" root)))
-       (prompt "user=> ")
-       (wasi (repl-application-component (alexandria:read-file-into-byte-vector command)
-                                         (miriclj-wasi-program bundle source) :prompt prompt))
-       (image (alexandria:read-file-into-byte-vector (merge-pathnames "build/miriclj/miriclj-image.wasm" root)))
-       (bytes (wasm-with-custom-section
-                (wasm-with-custom-section wasi "miricl.node-compiler" image)
-                "miricl.repl-bridge" (repl-bridge-core-wasm :prompt prompt)))
+       (bytes (miriclj-wasi-image command
+                (merge-pathnames "build/miriclj/miriclj.wasm" root)
+                (merge-pathnames "build/miriclj/miriclj-image.wasm" root)))
        (output (merge-pathnames "build/miriclj/miriclj-repl.wasm" root))
        (download (merge-pathnames "build/miriclj/site/miriclj-repl.wasm" root)))
   (with-open-file (stream output :direction :output :if-exists :supersede :element-type '(unsigned-byte 8))

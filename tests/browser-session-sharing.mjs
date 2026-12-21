@@ -6,7 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import {spawn} from 'node:child_process';
-import {sessionFromURL, sharedSessionURL, newSession} from '../app-common/session-store.mjs';
+import {sessionFromURL, sharedSessionURL, newSession} from '../repl/session-store.mjs';
 const root = path.resolve(import.meta.dirname, '..');
 const replHTML = process.argv[2] ?? 'miricl.html';
 const apps = ['maxima', 'fricas', 'acl2', 'coalton', 'lisp'];
@@ -64,7 +64,7 @@ const server = http.createServer(async (request, response) => {
     }
     response.setHeader('Content-Type', name.endsWith('.html') ? 'text/html' : 'text/javascript');
     response.end(name === 'worker.mjs' ? fixtureWorker : await fs.readFile(path.join(root,
-      name === 'repl-debugger.mjs' ? 'scripts' : ['app.mjs', 'session-store.mjs'].includes(name) ? 'app-common' : app, name)));
+      name === 'app.mjs' ? 'repl/build' : ['repl-debugger.mjs', 'session-store.mjs'].includes(name) ? 'repl' : app, name)));
   } catch {response.writeHead(404).end();}
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -139,6 +139,7 @@ try {
     await command('Emulation.setDeviceMetricsOverride', {width:1200,height:900,deviceScaleFactor:1,mobile:false});
     await command('Page.navigate', {url:base});
     await waitFor('document.querySelector("#evaluate")?.disabled === false');
+    assert.ok(await js('!!document.querySelector("#source .cm-content")'), app + ' uses CodeMirror');
     const run = async (source, mode) => {
       const count = await js('document.querySelectorAll("#history li").length');
       await js(`document.querySelector('#source').value = ${JSON.stringify(source)};
@@ -210,8 +211,16 @@ try {
     assert.equal(await js('evaluations.length'), evaluationCount + 3, 'Only completed inputs are replayed.');
     await run('get');
     assert.match(await js('document.querySelector("#history li:last-child").textContent'), /42/u);
+    const previousPage = await js('performance.timeOrigin');
     await command('Page.reload');
-    await waitFor('document.querySelector("#resume")?.disabled === false');
+    await waitFor(`performance.timeOrigin !== ${previousPage} && document.querySelector("#resume")?.disabled === false`);
+    if (app === 'lisp') {
+      assert.equal(await js('document.querySelector("#source").value'), '');
+      assert.equal(await js('document.querySelector("#history").childElementCount'), 0);
+      assert.equal(await js('document.querySelector("#evaluate").disabled'), false);
+      await js('document.querySelector("#saved-button").click(); document.querySelector(".session-open").click()');
+      await waitFor('!document.querySelector("#resume-bar").hidden');
+    }
     assert.equal(await js(`JSON.parse(localStorage.getItem(${JSON.stringify(key)})).sessions.length`), 3, 'Reload must not re-import a consumed fragment.');
     assert.equal(await js('document.querySelector("#session-name").value'), name);
     assert.equal(await js('evaluations.length'), 0);
@@ -229,6 +238,7 @@ try {
     assert.equal((await sessionFromURL(fallback, key, modes)).name, name);
     assert.equal(await js('document.querySelector("#share-link").selectionEnd'), fallback.length);
     await command('Emulation.setDeviceMetricsOverride', {width:360,height:800,deviceScaleFactor:1,mobile:true});
+    if (app === 'lisp') await js('document.querySelector("#saved-button").click()');
     assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true, `${app} mobile layout`);
     assert.equal(await js(`Array.from(document.querySelectorAll('#share, .session-copy')).every(button => {
       const box=button.getBoundingClientRect(); return box.width>0 && box.left>=0 && box.right<=innerWidth;
@@ -262,7 +272,13 @@ try {
     await command('Page.reload');
     await waitFor('document.querySelector("#examples .example") && document.querySelector("#resume")?.disabled === true');
     assert.equal(await js('workerStarts'), 1);
-    await js('document.querySelector("#remove").click()');
+    if (app === 'lisp') {
+      const count = await js('document.querySelectorAll(".session-open").length');
+      await js('document.querySelector("#saved-button").click(); document.querySelector(".session-delete").click()');
+      assert.equal(await js('document.querySelectorAll(".session-open").length'), count - 1);
+      assert.equal(await js('document.querySelector("#history").childElementCount'), 0);
+      await js('document.querySelector("#saved").hidePopover()');
+    } else await js('document.querySelector("#remove").click()');
     await waitFor('!document.querySelector("#evaluate").disabled');
     assert.equal(await js('workerStarts'), 1, 'Deleting during startup must keep the initialization already in progress.');
     await js('document.querySelector("#restart").click()');

@@ -6,6 +6,9 @@
   text file mode options (stamp (list nil)) revision (base 0)
   (index 0) (line 1) (column 1) (depth 0) anonymous-p)
 
+(setf (documentation 'make-source-reader 'function)
+      "Create a reader for Clojure source TEXT. FILE identifies the source in diagnostics and form ranges.")
+
 (defvar *argument-origins* nil)
 (defvar *reader-opener* nil)
 (defvar *code-tag-hook* nil)
@@ -615,6 +618,8 @@
     (decf (source-reader-depth r))))
 
 (defun read-form (r &optional (*read-cond* :allow))
+  "Read the next Clojure form from R or return NIL at end of input.
+Use :ALLOW to select reader conditional branches or :PRESERVE to retain the conditional."
   (let ((*pending-reader-forms* :toplevel)
         (*suppress-data-readers* nil)
         (*reader-opener* nil) (*template-work-left* 65536)
@@ -783,4 +788,5 @@
                                "#<name>" (or name "#<object>")) s)))))
 
 (defun pr-value (value)
+  "Return the printed Clojure representation of VALUE as a string."
   (with-output-to-string (s) (write-clj-value value s)))

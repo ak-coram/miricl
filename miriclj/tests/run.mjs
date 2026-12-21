@@ -15,6 +15,7 @@ import {readForms} from './nrepl/wire.mjs';
 const site = process.env.MIRICLJ_TEST_SITE ? pathToFileURL(path.resolve(process.env.MIRICLJ_TEST_SITE) + path.sep)
   : new URL('../../build/miriclj/site/', import.meta.url);
 const fixture = file => fs.readFile(new URL(file, import.meta.url));
+const worksheet = new URL('../../repl/miriclj/', import.meta.url);
 const jsPrint = await readForms('../js-print.clj');
 const pprint = await readForms('../pprint.clj');
 const quit = await readForms('../quit.clj');
@@ -226,7 +227,7 @@ async function checkClojureDebugger(session, events) {
     return result;
   }
   try {
-    const example = await fs.readFile(new URL('examples/invoice.clj', site), 'utf8');
+    const example = await fs.readFile(new URL('examples/invoice.clj', worksheet), 'utf8');
     let running = session.evaluate(example, {file: 'examples/invoice.clj', requestId: 'inspect'});
     let stop = await nextStop(running);
     assert.match(stop.condition.message, /Missing unit price/u);
@@ -386,7 +387,7 @@ async function checkPackaged(mode) {
     assert.equal(await run('(miriclj.hir::check-probe)'), '((42 7) (42 7))');
     assert.equal(await run(`(miriclj::check-packaged-calls :${mode})`), ':PACKAGED-CALLS-PASSED');
     const ledger = 'examples/ledger.clj';
-    const example = await session.evaluate(await fs.readFile(new URL(ledger, site), 'utf8'), {mode, file: ledger});
+    const example = await session.evaluate(await fs.readFile(new URL(ledger, worksheet), 'utf8'), {mode, file: ledger});
     assert.equal(example.value, '[[100 72 27 37] [100 100 100 100]]');
     const box = await session.evaluate((await fixture('box.clj')).toString('utf8'), {mode, file: 'box.clj'});
     assert.equal(box.value, '[:box 42 :missing 42 42 42]');

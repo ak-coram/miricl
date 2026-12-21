@@ -1,0 +1,136 @@
+  .diagnostic mark, .diagnostic-warning mark, #debug-frame-site mark {background:#ffe5a0;color:#6b1a0e;text-decoration:underline;text-underline-offset:3px}
+  #history pre.diagnostic, #history pre.diagnostic-warning {white-space:pre-wrap;overflow-wrap:anywhere}
+  #history .diagnostic-link, #debugger .diagnostic-link {color:#005580;text-decoration:underline;text-underline-offset:3px;border:0;background:transparent;padding:0}
+  #history .diagnostic-link:hover, #debugger .diagnostic-link:hover {background:#eeee9e}
+  #debug-frame-site {color:#555;font-size:12px}
+  .example-group {margin:0;font:inherit;min-width:0}
+  .example-group summary {padding:6px 9px;background:#eeeecc;border:1px solid #aaa97b;color:var(--ink)}
+  .example-group summary:hover {background:#eeee9e}
+  .example-group summary span {float:right;color:#555}
+  .example-group .examples {padding:7px 0 3px 10px}
+  .example-group .example[aria-current] {background:var(--select);box-shadow:inset 4px 0 #555588}
+  .example {text-align:left;padding:9px 10px;background:#ffffea}.example span {display:block;font-size:10px;color:#666;margin-bottom:2px}
+  #example-note {margin:9px 0 0;font-size:11px;color:#555} #example-note a {display:inline-block;margin-top:4px}
+  #sessions {list-style:none;margin:0;padding:0;display:grid;gap:8px} #sessions button {width:100%;text-align:left;padding:8px;overflow-wrap:anywhere}
+  #sessions li {display:flex;gap:6px} #sessions .session-open {flex:1;min-width:0}
+  #resume-bar {padding:12px 20px;background:#eeeecc;border-top:1px solid #aaa97b} #resume-bar p {margin:0 0 8px;font-size:11px}
+  #prompt {margin:0 20px 16px;border:1px solid #222;background:#eaffff;padding:12px} #question {white-space:pre-wrap;margin:0 0 10px}
+  #answer-text {border:1px solid #777;background:#ffffea;padding:5px;max-width:100%;width:170px}.answer-row {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+:root {
+  --paper:#ffffea; --ink:#171721; --select:#eeee9e; --border:#8888cc;
+  --tag:#eaffff; --muted:#52525f;
+  color-scheme:light; font:14px/1.5 "Lucida Console","Courier New",monospace;
+  color:var(--ink); background:#9999cc;
+}
+* {box-sizing:border-box}
+[hidden] {display:none!important}
+body {margin:0; padding:0 20px 18px; height:100dvh; overflow:hidden}
+button,input,textarea,select,kbd {font:inherit; color:inherit}
+button,a,input,textarea,summary {touch-action:manipulation}
+button {border:1px solid #222; background:var(--paper); padding:3px 10px; cursor:pointer}
+button:hover:enabled,button:active:enabled,summary:hover {background:#eeee9e}
+button:disabled {opacity:.5; cursor:default}
+button:active:enabled {box-shadow:inset 1px 1px #555}
+:focus-visible {outline:2px solid #005580; outline-offset:2px}
+a {color:#004b60; text-underline-offset:3px}
+textarea {width:100%; resize:vertical; background:var(--paper); border:1px solid #777; padding:10px}
+.desktop {
+  max-width:1200px; height:100%; margin:auto; display:grid;
+  grid-template-rows:auto auto minmax(0, 4fr) minmax(0, 5fr); gap:12px;
+}
+header,header nav,.titlebar,.actions,.popup h2,.entry-head {display:flex; align-items:center; gap:10px}
+header {padding-top:12px; color:#111125}
+h1 {display:flex; align-items:baseline; gap:14px; font-size:23px; margin:0; font-weight:bold}
+h1 span {font-size:15px; font-weight:normal}
+.intro {margin:0 auto; font-size:13px}
+header>nav {margin-left:auto; font-size:13px; gap:18px}
+header>nav a {color:inherit}
+header>nav button {background:transparent}
+.window,.popup {min-width:0; min-height:0; background:var(--paper); border:1px solid black; box-shadow:3px 3px #555588}
+.titlebar,.popup h2 {padding:5px 9px; background:var(--tag); border-bottom:1px solid #222; font-size:13px}
+.handle {height:14px; width:14px; flex:none; border:1px solid black; background:var(--border)}
+.window:focus-within .handle {background:#005580}
+.session .titlebar {border:0; background:#ccffff}
+#session-name {flex:1; min-width:0; border:0; background:transparent; padding:2px 4px; font-size:14px}
+#session-name:focus {background:var(--paper)}
+.input-window, #form, .output-window {display:flex; flex-direction:column; min-height:0}
+#form {flex:1}
+.editor-label small {margin-left:auto; color:var(--muted); font-size:12px}
+#source-label {margin-right:auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+#namespace:not(:empty)::before {content:" / "}
+#namespace {color:#005580}
+#source {display:block; min-height:0; flex:1}
+#source .cm-editor {height:100%; background:var(--paper); outline:0}
+#source .cm-scroller {font:15px/1.55 "Lucida Console","Courier New",monospace; overflow:auto}
+#source .cm-content {padding:10px 0; caret-color:#000}
+#source .cm-line {padding:0 16px}
+#source .cm-tooltip {border:1px solid #222; background:var(--tag); box-shadow:2px 2px #555588; max-width:min(620px,90vw); color:var(--ink)}
+#source .cm-tooltip-autocomplete ul li[aria-selected] {color:black; background:#eeee9e}
+#source .cm-editor .cm-selectionBackground,::selection {background:#eeee9e}
+#source .cm-matchingBracket {background:#ccffff; outline:1px solid #008888}
+.tok-keyword,.tok-operator {color:#70358b}
+.tok-number,.tok-bool,.tok-atom,.tok-literal {color:#004ea1}
+.tok-string,.tok-string2,.tok-labelName {color:#9b391e}
+.tok-comment {color:#586651; font-style:italic}
+.tok-definition,.tok-typeName,.tok-special {color:#00595a}
+.actions {padding:6px 10px; border-top:1px solid #aaa97b; background:#eeeecc; font-size:13px}
+#evaluate {background:#ccffff; padding-inline:16px}
+#evaluate:hover:enabled {background:#9eeeee}
+#evaluate kbd {font-size:11px; color:#24565d; margin-left:8px}
+#status,#save-status,#entry-count {font-size:12px; color:var(--muted)}
+#status,#save-status {margin-left:auto; overflow:auto; max-height:3em; overflow-wrap:anywhere}
+#share-link {height:3em; width:30%; font-size:12px; padding:1px}
+#example-note {margin:0; padding:5px 12px; max-height:20%; overflow:auto; font-size:12px}
+#example-note a {margin:0}
+#startup-panel,#empty {padding:12px 16px; max-height:65%; overflow:auto; font-size:13px; color:var(--muted)}
+#empty strong {display:block; color:var(--ink); margin-bottom:5px; font-weight:normal}
+#startup-panel:not([hidden]) + #empty {display:none}
+#entry-count {margin-right:12px}
+#record[aria-pressed=true] {background:#eeee9e}
+#record[aria-pressed=true]::before {content:"● "; color:#a02020}
+#history {flex:1; overflow:auto; min-height:0; margin:0; padding:0 16px; list-style:none; outline-offset:-2px}
+#history li {padding:10px 0; border-bottom:1px solid #dddda8}
+.entry-head {font-size:11px; color:var(--muted)}
+.entry-head button {font-size:11px; padding:1px 6px}
+pre {white-space:pre-wrap; overflow-wrap:anywhere; margin:6px 0; font:inherit}
+#history pre:not(.input) {white-space:pre; overflow-x:auto; overflow-wrap:normal}
+#history .result {color:#004b50; border-left:3px solid #80aaaa; padding-left:9px}
+.error {color:#a02020}
+.notice,.entry-time {color:var(--muted)}
+.entry-time {font-size:11px}
+details {font-size:12px; margin-top:8px}
+summary {cursor:pointer; color:var(--muted)}
+#history,#source .cm-scroller,.popup {scrollbar-color:#9999cc #ffffea; overscroll-behavior:contain}
+.popup {padding:0; width:min(520px,94vw); max-height:78dvh; overflow:auto; color:var(--ink)}
+.popup h2 {position:sticky; top:0; justify-content:space-between; margin:0; font-weight:normal; font-size:14px}
+.popup::backdrop {background:#22224430}
+.popup nav {padding:12px; flex-wrap:wrap}
+#sessions,#examples {padding:12px}
+#sessions button:not(.session-open) {width:auto; flex:none; font-size:12px; padding:4px 8px}
+#sessions .session-delete {color:#932320}
+#sessions small {display:block; font-size:11px; color:var(--muted)}
+#sessions button[aria-current=true] {background:#eeeecc}
+.examples {display:grid; gap:7px}
+@media (max-width:860px) {
+  body {padding:0 8px 10px} .desktop {gap:8px} .intro {display:none}
+  header {padding-top:6px} h1 {font-size:20px; gap:8px} h1 span {font-size:13px}
+  .toolbar {flex-wrap:wrap} #save-status {text-overflow:ellipsis; white-space:nowrap; max-width:100%}
+}
+@media (max-width:650px) {
+  .titlebar,.actions {gap:5px; padding:5px; font-size:12px}
+  .titlebar button,.actions button,#evaluate {padding:4px 6px}
+  #evaluate kbd,.editor-label small,header>nav>a,#entry-count {display:none}
+  #save-status {width:100%; padding-left:2px}
+  #status {font-size:11px}
+  #history {padding:0 9px; font-size:13px}
+  #source .cm-scroller {font-size:16px} #source .cm-line {padding:0 9px}
+  .toolbar .handle {display:none}
+  #sessions {padding:6px} #sessions li {gap:4px}
+}
+@media (max-height:520px) {
+  header,.editor-label small,#example-note,#empty {display:none}
+  .desktop {grid-template-rows:auto minmax(0, 1fr) minmax(0, 1fr); gap:5px}
+  body {padding:4px 6px 7px}
+  .titlebar,.actions {padding:2px 5px}
+  #save-status:empty {display:none}
+}

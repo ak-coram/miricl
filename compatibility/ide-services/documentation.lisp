@@ -164,6 +164,7 @@
             (fdefinition name)))))
 
   (defun name-of (object)
+    "Return a function name for OBJECT when known. Accept a name directly, including a SETF name."
     (cond ((typep object 'generic-function)
            (miricl-mop:generic-function-name object))
           ((functionp object)
@@ -183,6 +184,7 @@
       (if known list :not-available)))
 
   (defun signature (object)
+    "Return the argument list to show for OBJECT, or :NOT-AVAILABLE if its arguments are unknown."
     (let ((builtin (entry object)))
       (cond ((and builtin (or (not (consp object)) (fboundp object)))
              (copy-list (cddr builtin)))
@@ -198,6 +200,7 @@
       (when entry (concatenate 'string (second entry) (first entry)))))
 
   (defun lookup (object kind)
+    "Return current documentation for OBJECT and KIND, falling back to the editor's reference text."
     ;; No caching of live documentation. A replaced definition must not
     ;; change the help displayed for an old function still under inspection.
     (or (documentation object kind)
@@ -215,6 +218,8 @@
                  (reference-text object)))))))
 
   (defun describe-symbol-for-editor (symbol type-name compiler-macros)
+    "Return a property list of definitions and documentation for SYMBOL.
+Include type and compiler macro entries when TYPE-NAME and COMPILER-MACROS request them."
     (let ((result nil))
       (flet ((add (key doc) (setq result (list* key doc result))))
         (when (or (boundp symbol) (documentation symbol 'variable))
@@ -247,6 +252,7 @@
             (when text (format stream "~&~%~A~%~A~%" kind text)))))))
 
   (defun describe-name (name &optional function-only)
+    "Return a printable description of NAME. With FUNCTION-ONLY, describe its callable definition."
     (let* ((object (if function-only (or (definition name) name) name))
            (callable (or (functionp name) (and (symbolp name) (fboundp name)))))
       (description object (and callable (lookup name 'function))
@@ -254,6 +260,7 @@
                    (and (symbolp name) (not function-only)))))
 
   (defun describe-kind (name kind)
+    "Print a description of the definition of NAME selected by KIND and return its documentation."
     (let* ((setter (list 'setf name))
            (object (case kind
                      ((:function :generic-function :macro :arglist) (definition name))

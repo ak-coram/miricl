@@ -1,0 +1,7 @@
+/build/
+/miricl-loader.mjs
+/*.wasm
+/*.wasm.gz
+/DEPENDENCY-LICENSES.txt
+/deps/
+/.cache/

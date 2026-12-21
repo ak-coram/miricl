@@ -5,9 +5,8 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {gzipSync} from 'node:zlib';
 import {portAcl2Source, acl2Adaptations} from '../acl2/host.mjs';
-import {applicationLoaderPath} from './application-loader.mjs';
+import {buildWorksheet} from './stage-worksheet.mjs';
 import {encodeFilesystem} from './filesystem-archive.mjs';
-import {versionAssets} from './version-assets.mjs';
 import {gzipImage} from './image-gzip.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -48,48 +47,17 @@ if (!checkpoint) {
   }
   files.push(['/acl2/miricl-host.lisp', await fs.readFile(path.join(root, 'acl2/miricl-host.lisp'))]);
 }
-await fs.mkdir(output, {recursive: true});
-// Remove the former separate adapter when repackaging an existing site.
-await Promise.all(['miricl.js', 'miricl.mjs'].map(name => fs.rm(path.join(output, name), {force: true})));
-const assets = ['index.html', 'examples.mjs', 'worker.mjs', 'app.mjs', 'session-store.mjs',
-  'miricl-loader.mjs', 'app-assets.mjs', 'acl2.mjs', 'filesystem-archive.mjs'];
-assets.push('acl2-books.mjs', 'dev-filesystem.mjs');
 const data = checkpoint ? {'acl2-image.wasm.gz': gzipImage(checkpoint)} : {
   'miricl.wasm.gz': gzipImage(image), 'filesystem.bin.gz': gzipSync(encodeFilesystem(files), {level: 9}),
   ...(core ? {'acl2.wasm.gz': gzipImage(core)} : {}),
 };
-assets.push(...Object.keys(data));
-await Promise.all([
-  ...['miricl.wasm', 'acl2.wasm', 'miricl.wasm.gz', 'filesystem.bin.gz', 'acl2.wasm.gz', 'acl2-image.wasm.gz'].map(name =>
-    data[name] ? fs.writeFile(path.join(output, name), data[name]) : fs.rm(path.join(output, name), {force: true})),
-  ...['index.html', 'examples.mjs', 'worker.mjs'].map(name => fs.copyFile(path.join(root, 'acl2', name), path.join(output, name))),
-  ...['app.mjs', 'session-store.mjs'].map(name => fs.copyFile(path.join(root, 'app-common', name), path.join(output, name))),
-  fs.copyFile(path.join(root, 'scripts/app-assets.mjs'), path.join(output, 'app-assets.mjs')),
-  fs.copyFile(applicationLoaderPath(imagePath), path.join(output, 'miricl-loader.mjs')),
-  ...['acl2.mjs', 'acl2-books.mjs', 'dev-filesystem.mjs', 'filesystem-archive.mjs'].map(name => fs.copyFile(path.join(root, 'scripts', name), path.join(output, name))),
-  fs.copyFile(path.join(upstream, 'LICENSE'), path.join(output, 'LICENSE')),
-  fs.copyFile(path.join(root, 'LICENSE'), path.join(output, 'MIRICL-LICENSE')),
-]);
-await fs.mkdir(path.join(output, 'books'), {recursive: true});
-for (const name of ['manifest.json', 'filesystem.bin.gz'])
-  await fs.copyFile(path.join(booksDirectory, name), path.join(output, 'books', name));
-const escape = text => String(text).replace(/[&<>"']/gu, char =>
-  ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
-const groups = books.selection.mathDirectories.map(prefix => {
-  const entries = books.books.filter(book => book.path.startsWith(prefix + '/'));
-  if (!entries.length) return '';
-  return `<details><summary>${escape(prefix)} (${entries.length})</summary><ul class="book-list">${entries.map(book =>
-    `<li><code>${escape(book.path)}</code> <small>${book.bytes.toLocaleString('en-US')} bytes</small></li>`).join('')}</ul></details>`;
-}).join('\n');
-const catalog = `<p>${books.books.length} selected math books · ${(books.archive.bytes / 1048576).toFixed(2)} MiB source download. <a href="books/manifest.json">Full file manifest</a> · <a href="books/filesystem.bin.gz" download>Download source artifact</a></p>${groups}`;
-const page = path.join(output, 'index.html');
-const startupNote = checkpoint ? '' : `<p class="preview-note">${preview
-  ? 'Frontend preview. This build does not include the ACL2 prover.'
-  : 'Development preview. The native prover initializes its logical world in the browser, which can take several minutes.'}</p>`;
-await fs.writeFile(page, (await fs.readFile(page, 'utf8')).replace('<!-- BOOK-CATALOG -->', catalog)
-  .replace('<!-- STARTUP-NOTE -->', startupNote));
-const assetVersion = await versionAssets(output, assets);
-await fs.writeFile(path.join(output, 'build.json'), JSON.stringify({revision, assetVersion,
+await buildWorksheet('acl2', output, imagePath, {
+  ...data,
+  'books/manifest.json': path.join(booksDirectory, 'manifest.json'),
+  'books/filesystem.bin.gz': path.join(booksDirectory, 'filesystem.bin.gz'),
+  'LICENSE': path.join(upstream, 'LICENSE'),
+}, {
+  revision,
   coreAvailable: Boolean(core), validation: checkpoint ? 'restored-native-prover' : preview ? 'frontend-only' : 'bootstrap-unverified',
   imageSha256: sha256(checkpoint ?? image), coreSha256: core ? sha256(core) : null,
   backend: optimization?.backend ?? null, initializedWorld: Boolean(checkpoint),
@@ -97,5 +65,4 @@ await fs.writeFile(path.join(output, 'build.json'), JSON.stringify({revision, as
   coreBytes: core?.length ?? null, adaptations: acl2Adaptations,
   books: {count: books.books.length, archiveBytes: books.archive.bytes,
     sha256: books.archive.sha256, maxFileBytes: books.selection.maxFileBytes, loading: 'on-demand'},
-}, null, 2) + '\n');
-console.log(`Built ACL2 ${preview ? 'frontend preview' : 'browser distribution'} in ${output}`);
+});

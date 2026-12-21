@@ -41,6 +41,10 @@ JavaScript interop, ASDF and Quicklisp. You can use an LSP client,
 SLIME or SLY with a local or browser REPL, bundle libraries and save
 self-contained application images.
 
+The [[file:repl/README.org][Common Lisp and Clojure worksheets]] use CodeMirror with Emacs-style
+key bindings and a local language server. Each builds as a single offline
+HTML file from a launcher and precompiled images.
+
 *** Is it slop?
 
 Absolutely! I didn't even read most of the source.
@@ -450,8 +454,8 @@ set the page's =dev.url= to match, for example
 Install Git, [[https://just.systems/][just]], Node.js 26, SBCL, Quicklisp and the [[https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.0][Wasmtime 52.0.0 C API]]
 shared library. Make the library discoverable by your system loader.
 Set =QUICKLISP_SETUP= if Quicklisp is outside =~/quicklisp/setup.lisp=.
-The source build uses npm to install the versions of Arborist, semver,
-Rolldown and chess.js recorded in =package-lock.json=. The distributed
+The source build uses npm to install the versions of Arborist, semver
+and Rolldown recorded in =package-lock.json=. The distributed
 launchers include the dependency installer and run with Node.js alone.
 
 #+begin_src sh
@@ -467,9 +471,14 @@ to write =build/launchers/miricl=. Packaging loads ASDF and Quicklisp once
 and saves the resulting image inside the launcher. Each terminal restores
 that image and uses its own working directory.
 
+Run =just build-html= with those artifacts to build =miricl.html=.
+The application recipes use =build/launchers/miricl= or =miricl= on
+=PATH= to prepare their browser editor. See the [[file:repl/README.org][worksheet build instructions]]
+for using the downloaded images outside this checkout.
+
 Run =just test-miricl-lsp= to check the packaged server against LSP 3.18.
 After [[file:miriclj/README.org::*Build miriclj from source][building the miriclj launcher]], =just test-lsp= checks both servers.
-The checks build [[https://github.com/phillarmonic/lspdev][lspdev]] from the pinned submodule with Go 1.27.
+The checks build [[https://github.com/phillarmonic/lspdev][lspdev]] from the submodule with Go 1.27.
 Set =LSPDEV= to use an existing executable.
 
 ** JavaScript interop
@@ -604,7 +613,7 @@ declaration in the same graph makes the entry public, it remains public.
   and a prepared =jsBundle=. Set =dev.jsBundle= to =true= to preload
   the unnamed =deps/@entries-modules.js.gz= in a browser development session.
   From the virtual filesystem, =js:load-module= loads a self-contained
-  ES module. See the [[file:app-common/repl-modules.mjs][worksheet loader]] and [[file:scripts/build-repl-modules.mjs][standalone Rolldown command]].
+  ES module. See the [[file:repl/repl-modules.mjs][worksheet loader]] and [[file:repl/package.mjs][application packager]].
   =js:bundle-modules= inspects a prepared bundle and =js:load-module-bundle=
   registers it. Use =evaluateAsync= for these file operations.
 - Load only trusted code. Saved images retain the loaded bundles.
@@ -679,9 +688,10 @@ the surrounding Lisp data. Explicit =js:pprint= calls still expand the
 graph. For a custom representation, use =set-pprint-dispatch= on a copy
 of the table.
 
-At the REPL, use =(pprint *)= to see the previous result. To pretty-print
-subsequent results, evaluate =(setq *print-pretty* t)=. This also affects
-other printing in the session. Use =(setq *print-pretty* nil)= to switch back.
+The browser worksheet enables pretty printing at startup. The terminal
+and runtime images default to compact printing. Set =*print-pretty*= to
+=t= or =nil= to change how the session prints. Use =(pprint *)= to
+pretty-print just the previous result.
 
 =js:pprint= uses the same formatter with additional options.
 It writes a trailing newline and returns zero values. Use
@@ -774,7 +784,7 @@ the index and the array, which the callback ignores.
 ;; => "2, 4, 6"
 #+end_src
 
-See the [[file:scripts/todo.html][TODO source]] for DOM events and browser storage.
+See the [[file:todo/todo.lisp][TODO source]] for DOM events and browser storage.
 
 With =:pass-this t=, =js:callback= passes the JavaScript receiver from
 each call as the first wrapped Lisp argument. Reusing the same function

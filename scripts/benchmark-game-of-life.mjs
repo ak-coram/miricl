@@ -1,13 +1,14 @@
 // Measure the built production files and independently load the application.
-// This is repository tooling; applications need only the shipped WASI REPL.
 import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {loadMiricl} from './miricl-loader.mjs';
+import {pathToFileURL} from 'node:url';
 import {measureFile} from './wasm-size.mjs';
 
 const directory = path.resolve(process.argv[2] ?? 'game-of-life');
 const file = name => path.join(directory, name);
+const {loadMiricl} = await import(pathToFileURL(file('build/miricl-loader.mjs')));
 const application = file('build/game-of-life.wasm');
 const reportPath = file('build/sizes.json');
 const interpreter = await fs.readFile(file('build/miricl.wasm'));
@@ -54,10 +55,11 @@ try {
   report.timings.tenAsciiGridsMs = Math.round(performance.now() - asciiStarted);
 } finally {production.close();}
 
-for (const [role, name] of [['application', 'build/game-of-life.wasm'],
-  ['interpreter', 'build/miricl.wasm'], ['loader', 'build/miricl-loader.mjs'],
-  ['html', 'build/index.html'],
-  ['developmentRepl', 'miricl-repl.wasm']]) {
+const files = [['application', 'build/game-of-life.wasm.gz'],
+  ['interpreter', 'build/miricl.wasm.gz'], ['loader', 'build/miricl-loader.mjs'],
+  ['html', 'build/index.html']];
+if (existsSync(file('miricl-repl.wasm'))) files.push(['developmentRepl', 'miricl-repl.wasm']);
+for (const [role, name] of files) {
   const measurement = {role, ...measureFile(file(name))};
   report.measurements.push(measurement);
   console.log(`${role}: ${measurement.rawBytes} raw; ${measurement.gzipBytes} gzip; ${measurement.brotliBytes} Brotli bytes`);

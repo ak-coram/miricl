@@ -2,6 +2,8 @@
 (in-package #:miricl-net)
 
 (define-condition socket-error (simple-error) ())
+(setf (documentation 'socket-error 'type)
+      "A loopback socket operation failed, was denied or is unavailable on this host.")
 
 ;; Capabilities are recognized by identity. A copied structure, printed
 ;; handle or old generation cannot resolve to a newly opened connection.
@@ -39,6 +41,7 @@
     socket))
 
 (defun listen-loopback (port &key (timeout 10))
+  "Open a listener on an authorized IPv4 loopback PORT. Use zero to request a free port."
   (check-type port (integer 0 65535))
   (%timeout timeout)
   (miricl-threads::%critical
@@ -52,10 +55,12 @@
         (unless installed (miricl::%%loopback 7 id nil 0 0 nil))))))
 
 (defun local-port (listener)
+  "Return the loopback port bound to LISTENER."
   (let ((port (%call 2 (%id listener :listener) 0)))
     (unless (zerop port) port)))
 
 (defun accept (listener &key timeout)
+  "Wait for a connection and return its socket, or NIL on timeout."
   (%timeout timeout)
   (miricl-threads::%critical
     (let ((id (%call 3 (%id listener :listener) timeout)))
@@ -78,15 +83,19 @@
             (t (%check result))))))
 
 (defun read-octets (socket data start end &key timeout)
+  "Read into DATA from START up to END. Return the byte count, zero at EOF or NIL on timeout."
   (%transfer 4 socket data start end timeout))
 
 (defun write-octets (socket data start end &key timeout)
+  "Write bytes of DATA from START up to END. Return the number accepted or NIL on timeout."
   (%transfer 5 socket data start end timeout))
 
 (defun ready-p (socket &key write)
+  "Test whether SOCKET is ready for reading or accepting, or for writing if WRITE is true."
   (plusp (%check (miricl::%%loopback 6 (%id socket nil) nil 0 (if write 2 5) nil))))
 
 (defun close-socket (socket &key abort)
+  "Close SOCKET. Wait for pending output on a stream unless ABORT is true."
   (check-type socket socket)
   (miricl-threads::%critical
     (let ((entry (gethash socket *open*)))

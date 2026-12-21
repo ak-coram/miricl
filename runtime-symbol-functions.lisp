@@ -419,7 +419,9 @@
       (then (call $type-fail (local.get $value) (call $symbol (i32.const ,(runtime-symbol-id 'string)))
         (i32.const ,(runtime-error-code :expected-designator)))))))
   #@(local.set $code (call $value-n (local.get $function)))
-  #@(if (i32.and (i32.ne (local.get $code) (i32.const 0))
+  ;; Ordinary builtins (symbol ID + 1) have the same free metadata slot
+  ;; as private primitives. Keep special function representations out.
+  #@(if (i32.and (i32.gt_u (local.get $code) (i32.const ,(length *runtime-symbols*)))
           (i32.and (i32.ge_u (i32.sub (local.get $code) (i32.const ,+clos-primitive-base+))
                              (i32.const ,(length *clos-primitives*)))
             (i32.and (i32.ne (local.get $code) (i32.const 2147483641))

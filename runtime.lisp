@@ -140,6 +140,7 @@
 
 (defun interpreter-wat (&key wasi (compiler t))
   (let* ((*include-compiler* compiler) (*source-bootstrap-p* t)
+         (*wasi-static-linking* wasi)
          (*native-compiler-image* (and compiler *native-compiler-image*))
          (imports (make-hash-table :test 'equal))
          (library (append (if compiler *clos-library* *interpreter-library*)

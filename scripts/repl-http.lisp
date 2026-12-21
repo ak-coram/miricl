@@ -93,7 +93,7 @@
         (local.set $entry (i32.add (global.get $http-directories) (i32.mul (local.get $i) (i32.const 12))))
         (local.set $name (i32.load offset=4 (local.get $entry)))
         (local.set $length (i32.load offset=8 (local.get $entry)))
-        (if (i32.and (local.get $length) (i32.eq (i32.load8_u (local.get $name)) (i32.const 47)))
+        (if (i32.and (i32.ne (local.get $length) (i32.const 0)) (i32.eq (i32.load8_u (local.get $name)) (i32.const 47)))
           (then (local.set $name (i32.add (local.get $name) (i32.const 1)))
             (local.set $length (i32.sub (local.get $length) (i32.const 1)))))
         (if (i32.or (i32.eqz (local.get $length))

@@ -34,7 +34,7 @@ for (const [name, image] of [['before', before], ['after', after]]) {
       copy(path.join(app, asset), path.join(directory, asset)); assets.push(asset);
     }
     for (const asset of ['app.mjs', 'session-store.mjs']) {
-      copy(path.join('app-common', asset), path.join(directory, asset)); assets.push(asset);
+      copy(path.join('repl', asset === 'app.mjs' ? 'build' : '', asset), path.join(directory, asset)); assets.push(asset);
     }
     for (const asset of ['miricl-loader.mjs', 'app-assets.mjs', `${app}.mjs`, ...(app === 'fricas'
       ? ['filesystem-archive.mjs', 'mounted-filesystem.mjs'] : [])]) {

@@ -8,6 +8,39 @@
 (defstruct ir-unit source records roots nodes bytes output-bytes record-count file payload-start payload-end)
 (defstruct ir-program units nodes definitions)
 
+(setf (documentation 'ir-node 'type)
+      "A definition or initializer tracked by whole-program reachability analysis."
+      (documentation 'ir-program 'type)
+      "The input units and definition graph for whole-program analysis."
+      (documentation 'ir-program-units 'function) "Return the input units of the program."
+      (documentation '(setf ir-program-units) 'function) "Set the input units of the program."
+      (documentation 'ir-program-nodes 'function)
+      "Return the definition and initializer nodes in the program."
+      (documentation '(setf ir-program-nodes) 'function)
+      "Set the definition and initializer nodes in the program."
+      (documentation 'ir-node-kind 'function)
+      "Return the kind of definition or initializer represented by the node."
+      (documentation '(setf ir-node-kind) 'function)
+      "Set the kind of definition or initializer represented by the node."
+      (documentation 'ir-node-name 'function)
+      "Return the name key of the definition, or NIL for an unnamed node."
+      (documentation '(setf ir-node-name) 'function) "Set the name key of the definition."
+      (documentation 'ir-node-source 'function)
+      "Return the source identifier associated with the node."
+      (documentation '(setf ir-node-source) 'function)
+      "Set the source identifier associated with the node."
+      (documentation 'ir-node-references 'function)
+      "Return the dependencies recorded for the node."
+      (documentation '(setf ir-node-references) 'function)
+      "Set the dependencies recorded for the node."
+      (documentation 'ir-node-reason 'function) "Return the reason the linker retained the node."
+      (documentation '(setf ir-node-reason) 'function)
+      "Set the reason the linker retained the node."
+      (documentation 'ir-node-retained-p 'function)
+      "Return the retention flag set by reachability analysis."
+      (documentation '(setf ir-node-retained-p) 'function)
+      "Set the retention flag set by reachability analysis.")
+
 (defun symbol-key (symbol)
   (declare (type symbol symbol))
   (list (symbol-name symbol)

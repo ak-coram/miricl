@@ -1,5 +1,5 @@
 // Text frontend for the same stop handles used by browser applications.
-import {diagnosticUI} from './repl-diagnostics.mjs';
+import {diagnosticUI} from '../repl/repl-diagnostics.mjs';
 
 const help = `Commands and restart names accept unique prefixes.
 Other input is evaluated in the selected frame.

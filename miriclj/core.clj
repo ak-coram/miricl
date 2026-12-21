@@ -73,7 +73,7 @@
 (def ^:dynamic *clojure-version*
   {:major 0 :minor 0 :incremental 0 :qualifier miriclj.internal/build-revision})
 
-(defmacro pp [] `(pprint *1))
+(defmacro pp "Pretty-print the last REPL result." [] `(pprint *1))
 
 (defmacro when [test & body]
   `(if ~test (do ~@body) nil))
@@ -989,7 +989,7 @@
 
 (ns clojure.pprint)
 
-(defmacro pp [] `(pprint *1))
+(defmacro pp "Pretty-print the last REPL result." [] `(pprint *1))
 
 (ns clojure.set)
 

@@ -138,7 +138,8 @@
     (raise-clj :type "Expected a callable value for a JavaScript callback"))
   (callback-adapter callable))
 
-(install-var "miriclj" "js-subclass"
+(install-extension "miriclj/js-subclass" '((constructor & methods))
+  "Create a JavaScript subclass from a constructor and pairs of method names and callbacks."
   (lambda (&rest args)
     (unless (and args (evenp (length (rest args))))
       (raise-clj :arity "js-subclass expects a constructor and pairs of method names and callbacks"))
@@ -249,23 +250,40 @@
     (when module
       (named-hir 'foreign-module-value (constant-hir module) (constant-hir key)))))
 
-(defmacro define-module-query (name parameters &body body)
-  `(install-var "miriclj" ,name
+(defmacro define-module-query (name parameters doc &body body)
+  `(install-extension ,(concatenate 'string "miriclj/" name) '(,parameters) ,doc
      (lambda (&rest args)
        (unless (= (length args) ,(length parameters))
          (raise-clj :arity "~A expects ~D string argument~:P" ,name ,(length parameters)))
        (unless (every #'stringp args) (raise-clj :argument "~A expects strings" ,name))
        (with-module-errors (apply (lambda ,parameters ,@body) args)))))
 
-(define-module-query "js-module" (module) (js:module module))
-(define-module-query "js-export" (module name) (from-foreign (js:module-export module name)))
-(define-module-query "js-modules" () (make-data :vector (js:modules)))
-(define-module-query "js-available-modules" () (make-data :vector (js:available-modules)))
-(define-module-query "js-bundle-modules" (path) (make-data :vector (js:bundle-modules path)))
-(define-module-query "load-js-bundle" (path) (make-data :vector (js:load-module-bundle path)))
-(define-module-query "load-js-module" (specifier path) (js:load-module specifier path))
-(define-module-query "js-exports" (module) (make-data :vector (js:exports module)))
+(define-module-query "js-module" (module)
+  "Return the JavaScript namespace of a registered module."
+  (js:module module))
+(define-module-query "js-export" (module name)
+  "Read a named export of a registered JavaScript module."
+  (from-foreign (js:module-export module name)))
+(define-module-query "js-modules" ()
+  "Return a vector of public JavaScript module names registered in this session."
+  (make-data :vector (js:modules)))
+(define-module-query "js-available-modules" ()
+  "List available modules without loading them. Node.js also lists built-ins and direct dependencies."
+  (make-data :vector (js:available-modules)))
+(define-module-query "js-bundle-modules" (path)
+  "List the module names in a prepared bundle without running its code."
+  (make-data :vector (js:bundle-modules path)))
+(define-module-query "load-js-bundle" (path)
+  "Load a trusted JavaScript bundle from the guest filesystem and return its module names."
+  (make-data :vector (js:load-module-bundle path)))
+(define-module-query "load-js-module" (specifier path)
+  "Register a self-contained ES module from the guest filesystem and return its namespace."
+  (js:load-module specifier path))
+(define-module-query "js-exports" (module)
+  "List the export names of a registered JavaScript module without reading their values."
+  (make-data :vector (js:exports module)))
 (define-module-query "js-describe-export" (module name)
+  "Return the supplied metadata for a JavaScript export, or nil if unavailable."
   (let ((info (js:describe-export module name)))
     (when info
       (make-data :map (loop for (key value) on info by #'cddr

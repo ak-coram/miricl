@@ -85,8 +85,8 @@
       <div id="empty"><strong>Start with an expression.</strong>Try <code>(+ 20 22)</code> or pick an example from the shelf.</div>
       <ol id="history" aria-live="polite" aria-label="REPL history"></ol>
       <div id="resume-bar" hidden><p>This is a saved transcript. Resume re-runs completed inputs and their recorded answers to restore your definitions.</p><button id="resume" type="button" disabled>Resume session</button><button id="remove" type="button">Delete saved session</button></div>
-      <form id="form"><div class="editor-label"><label for="source">Input</label><small>Ctrl / ⌘ + Enter to evaluate</small></div>
-        <textarea id="source" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off">(mapcar (lambda (x) (* x x)) '(1 2 3 4 5))</textarea>
+      <form id="form"><div class="editor-label"><span id="source-label">Input</span><small>Ctrl / ⌘ + Enter to evaluate</small></div>
+        <worksheet-input id="source">(mapcar (lambda (x) (* x x)) '(1 2 3 4 5))</worksheet-input>
         <div class="actions"><label for="mode">Input</label><select id="mode"><option value="lisp">Lisp forms</option><option value="expression">Coalton expression</option><option value="definitions">Coalton definitions</option></select><button id="evaluate" disabled>Evaluate</button><button id="restart" type="button">Restart</button><span id="status" role="status" aria-live="polite">Loading assets…</span></div>
         <details hidden><summary>Provide answers in advance</summary><textarea id="answers" rows="2" spellcheck="false" aria-label="Answers" placeholder="pos; integer;"></textarea></details>
         <p id="example-note" hidden></p>

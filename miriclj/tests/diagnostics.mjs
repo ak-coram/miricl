@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {diagnosticUI} from '../../scripts/repl-diagnostics.mjs';
+import {diagnosticUI} from '../../repl/repl-diagnostics.mjs';
 
 const read = file => readFile(new URL(file, import.meta.url), 'utf8');
 const selected = (text, site, base = 0) => [...text].slice(site.start - base, site.end - base).join('');
@@ -32,7 +32,7 @@ export async function checkDiagnostics(session, mode) {
   await run('(ns ' + namespace + ')');
   for (const extra of [{start: -1}, {column: 0}, {line: 1.5}, {revision: 'x'.repeat(129)}])
     await assert.rejects(run('(inc 0)', extra), TypeError);
-  const example = await read('../examples/diagnostics.clj');
+  const example = await read('../../repl/miriclj/examples/diagnostics.clj');
   const misspelled = '; 😀\r\n\t' + example.replaceAll('\n', '\r\n');
   const region = {file: 'examples/diagnostics.clj', start: 17, line: 8, column: 9, revision: 'v4', requestId: 'a'};
   const issue = await reject(misspelled, 'compile-syntax-check', 'resolution', region);
@@ -254,7 +254,7 @@ export async function checkDiagnostics(session, mode) {
   const limited = await located(many, '(throw original)', 'execution', 'ex-info', {mode: 'hir'});
   assert.ok(limited.truncated, 'Each top-level child shares the request excerpt budget');
 
-  const invoice = await read('../examples/invoice.clj');
+  const invoice = await read('../../repl/miriclj/examples/invoice.clj');
   for (const source of [invoice, invoice.replaceAll('^:miriclj/debug ', '')]) {
     const file = 'examples/invoice.clj';
     const error = await reject(source, 'execution', 'ex-info', {file});

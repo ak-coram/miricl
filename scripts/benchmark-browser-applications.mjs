@@ -13,14 +13,14 @@ import {examples as maximaExamples} from '../maxima/examples.mjs';
 import {examples as fricasExamples} from '../fricas/examples.mjs';
 import {examples as acl2Examples} from '../acl2/examples.mjs';
 import {examples as coaltonExamples} from '../coalton/examples.mjs';
-import {examples as lispExamples} from './repl-examples.mjs';
+import {examples as lispExamples} from '../repl/miricl/examples.mjs';
 import {checkOrangutan} from '../tests/helpers/chess-example.mjs';
 
 const [site, output, ...options] = process.argv.slice(2);
 if (!site || !output) throw new Error('Expected SITE OUTPUT.json [--app NAME] [--timeout MILLISECONDS].');
 const root = path.resolve(site), selected = [], all = ['repl', 'todo', 'game-of-life', 'maxima', 'fricas', 'acl2', 'coalton', 'mcclim'];
 for (const example of lispExamples) {
-  if (example.file) example.code = await fs.readFile(new URL(example.file, import.meta.url), 'utf8');
+  if (example.file) example.code = await fs.readFile(new URL('../repl/miricl/' + example.file, import.meta.url), 'utf8');
 }
 let timeout = 300000, samples = 3, sourceCommit, baseline = false;
 const selectedExamples = [];
@@ -257,7 +257,8 @@ async function checkOrderCorrection({js, wait}, example) {
     const input = document.querySelector('#source');
     report.querySelector('button').click();
     const selected = input.value.slice(input.selectionStart, input.selectionEnd);
-    input.setRangeText('(order-soda 7)'); input.dispatchEvent(new Event('input'));
+    input.value = input.value.slice(0, input.selectionStart) + '(order-soda 7)' + input.value.slice(input.selectionEnd);
+    input.dispatchEvent(new Event('input'));
     return {selected, linked:!!report.querySelector('button'), text:report.textContent,
       marked:report.querySelector('mark').textContent};
   })()`);
@@ -429,6 +430,7 @@ async function workerExamples(application, {js, wait}) {
     const timerExample = embeddedSourceMatches && application.id === 'repl' && example.id === 'timeout';
     await measureExample(application, example, async () => {
       const workload = await js(`(() => {performanceWorkerError=null;
+        document.querySelector('[popovertarget="shelf"]')?.click();
         const button = document.querySelector('[data-example="${example.id}"]');
         const section = button.closest('details');
         if (section && !section.open) section.querySelector('summary').click();
@@ -443,6 +445,11 @@ async function workerExamples(application, {js, wait}) {
         return input;})()`);
       if (!baseline) assert.equal(workload.source, example.code, `${example.id}: source differs from the current manifest.`);
       if (orderExample) await recoverOrder({js, wait}, true);
+      if (application.id === 'repl' && example.id === 'inspection') {
+        await wait('document.querySelector("#inspector[open]:not([aria-busy])")', 'Live inspector');
+        assert.match(await js('document.querySelector("#inspect-rows").textContent'), /departures/u);
+        await js('document.querySelector("#inspect-quit").click()');
+      }
       if (expectError) {
         await wait('lastDebuggerStop || performanceResults.length > performanceResultCount', example.id + ' diagnostic');
         await js('if (lastDebuggerStop) document.querySelector("#debug-abort").click()');

@@ -1,4 +1,22 @@
 ;;;; Interactive facilities share the portable stream and filesystem APIs.
+;; These functions are defined by the runtime before this library loads.
+(setf (documentation 'register-source-file 'function)
+      "Register or replace the text of a virtual source file and return its canonical path."
+      (documentation 'unicode-char-upcase 'function)
+      "Return the simple Unicode uppercase mapping of a character."
+      (documentation 'unicode-char-downcase 'function)
+      "Return the simple Unicode lowercase mapping of a character."
+      (documentation 'readtable-macro-characters 'function)
+      "List the macro characters of a readtable. With a dispatch character, list its subcharacters."
+      (documentation 'float-bits 'function)
+      "Return the unsigned 32-bit or 64-bit IEEE representation of a float."
+      (documentation 'bits-float 'function)
+      "Interpret an unsigned bit pattern as a float of the same format as the prototype."
+      (documentation 'exit 'function)
+      "End the session after unwinding. The optional exit status is an integer from 0 to 255, defaulting to zero."
+      (documentation 'quit 'function)
+      "End the session like EXIT, with an optional exit status from 0 to 255.")
+
 (defun %query-boolean (long control arguments)
   (when control (fresh-line *query-io*) (apply 'format *query-io* control arguments))
   (loop
@@ -43,7 +61,8 @@
             *standard-input* input *standard-output* output)))
   nil)
 
-(defvar *editor-function* nil)
+(defvar *editor-function* nil
+  "Function called by ED with the object to edit, or NIL if no editor is installed.")
 (defun ed (&optional object)
   (unless (or (null object) (symbolp object) (pathnamep object) (stringp object)
               (and (consp object) (eq (car object) 'setf) (= (length object) 2) (symbolp (cadr object))))
@@ -52,7 +71,8 @@
       (error "No resident editor is installed. Set MIRICL:*EDITOR-FUNCTION* to an editor callback.")))
 
 (defvar %initial-query-io *query-io*)
-(defvar *inspected* nil)
+(defvar *inspected* nil
+  "Dynamically bound to the object currently being examined by INSPECT.")
 
 ;; A row holds the key, display label, preview and retained child. Wrap a
 ;; Lisp child in a list so even NIL is selectable. JS children already have

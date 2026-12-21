@@ -6,10 +6,11 @@ explore variations on 9×9, 13×13 and 19×19 boards.
 * Set up
 
 Use Node.js 26 and [[https://ak-coram.github.io/miricl/bin/miricl][miricl]] on your =PATH=.
-Run the commands below in your copy of =gocl/=.
+Run the commands below in your copy of =gocl/=, in PowerShell or a Unix
+shell. The directory can live outside the miricl checkout.
 
 Download [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]] and [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]]
-into this directory.
+from the same distribution into this directory.
 
 #+begin_src sh
 miricl --prepare-deps gocl
@@ -35,14 +36,15 @@ game. Reload the page to start over.
 
 #+begin_src sh
 miricl --bundle gocl --output study.wasm
+node package.mjs
 #+end_src
 
-The build embeds the prepared JavaScript in =study.wasm=. Rebuild after
-editing the source. Open [[http://127.0.0.1:8000/index.html][index.html]] on the same server to try the compiled game.
-
-For static hosting, keep =index.html=, =go.css=, =miricl-loader.mjs=,
-=miricl.wasm= and =study.wasm= at their current relative paths.
-Include the license notices.
+The launcher bundles the prepared JavaScript with the Lisp code in
+=study.wasm=. [[file:package.mjs][The packager]] writes two versions of the game.
+Open =build/index.html= directly to play offline. For static hosting,
+publish =build/site/= including =LICENSES.txt=. Serve the gzip files as
+ordinary downloads. The loader decompresses them in the browser.
+Rebuild after editing the source.
 
 * Try a variation
 
@@ -115,7 +117,7 @@ handles cleanup. The grid, coordinates, star points and individual
 intersections use =react:pure-component= so ordinary moves can skip
 unchanged parts of the board.
 
-* Test and deploy from the checkout
+* Test in the miricl checkout
 
-Run =just test-gocl= or build with =just build-gocl=. Open
-=build/gocl/index.html= offline or serve =build/gocl/site/= over HTTP.
+From the repository root, =just test-gocl= runs the rules, browser and
+live editing checks. The checkout uses =build/gocl/= for its output.

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
-import {clysmFiles, stringList} from '../scripts/clysm-files.mjs';
+import {clysmFiles, stringList} from '../clysm/files.mjs';
 import {decodeFilesystem} from '../scripts/filesystem-archive.mjs';
 
 assert.deepEqual(stringList('; comment\n("src/package" "src/wasm")', 'sample'),
@@ -18,7 +18,7 @@ for (const input of ['()', '("same" "same")',
 }
 const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'miricl-clysm-manifest-'));
 try {
-  const upstream = path.join(fixture, 'clysm/upstream');
+  const upstream = path.join(fixture, 'upstream');
   await fs.mkdir(path.join(upstream, 'tools'), {recursive: true});
   await fs.writeFile(path.join(upstream, 'tools/runtime-files.lisp'), '("boot")');
   for (const source of ["(defparameter *files* '(\"../escape\"))",
@@ -36,6 +36,8 @@ const match = /<script\b(?=[^>]*\bid="build-data")(?=[^>]*\btype="application\/j
 assert.ok(match, 'The page must embed its bootstrap resources.');
 const payload = JSON.parse(match[1]);
 assert.equal(payload.metadata.bootstrap, 'browser-miricl-source');
+for (const project of ['miricl', 'Clysm'])
+  assert.ok(payload.notices[project + ' license']?.trim(), 'Include the ' + project + ' license.');
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const image = gunzipSync(Buffer.from(payload.image, 'base64'));
 assert.equal(sha256(image), payload.metadata.imageSha256);

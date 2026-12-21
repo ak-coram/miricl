@@ -1,26 +1,41 @@
-* Clysm in MIRICL
+* Clysm in miricl
 
-This application boots [[https://github.com/cxxxr/clysm][Clysm]] from Common Lisp sources inside MIRICL. Packaging
-embeds the matching MIRICL image and its adapter and the Clysm browser host in
+This application boots [[https://github.com/cxxxr/clysm][Clysm]] from Common Lisp sources inside miricl. Packaging
+embeds the matching miricl image and the Clysm browser host in
 the page. Sources live in a separate compressed filesystem image,
 =filesystem.bin.gz=, loaded when the page opens. Press *Start bootstrap* to
 build Clysm's Wasm image in the browser and start its own REPL. Packaging does
 not build or embed a Clysm Wasm image.
 
-With the Clysm submodule initialized and an existing matching =miricl.wasm=:
+** Build the page independently
+
+Use Node.js 26 and the [[https://ak-coram.github.io/miricl/bin/miricl][miricl launcher]] on =PATH=. This directory can live
+outside the miricl checkout. Include the Clysm source tree under =upstream/=
+when copying the directory. The [[https://github.com/cxxxr/clysm][Clysm sources]] provide the browser
+host, compiler and runtime that the page needs at startup.
+
+Place [[https://ak-coram.github.io/miricl/miricl.wasm.gz][miricl.wasm.gz]] and [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]] beside =build.lisp=.
+Save [[https://ak-coram.github.io/miricl/support/filesystem-archive.mjs][filesystem-archive.mjs]] as =support/filesystem-archive.mjs=.
+From this directory run the following command.
+
+#+begin_src sh
+miricl --script build.lisp
+#+end_src
+
+Serve =build/site/= as static files, or open its =index.html= directly and
+select the neighboring =filesystem.bin.gz= with the archive picker. The page
+shows elapsed bootstrap time and the current phase and source file before
+accepting input. Restart discards the worker and returns to the start button.
+It also interrupts a running computation.
+
+** Build and test from the miricl checkout
+
+With the Clysm submodule initialized and an existing matching =miricl.wasm=,
+run these commands at the repository root to package =build/clysm/site/=
+and test that build.
 
 #+begin_src sh
 just build-clysm
-#+end_src
-
-Serve =build/clysm/site/= as static files, or open =index.html= directly and
-select the neighboring =filesystem.bin.gz= with the archive picker. The page
-shows elapsed bootstrap time and the current phase and source file before
-accepting input. Restart discards the worker and returns to the start button;
-it also interrupts a running computation. Neither compiler needs changes to
-provide the timer and progress display.
-
-#+begin_src sh
 just test-clysm
 #+end_src
 
@@ -49,6 +64,7 @@ probe before making further changes. The coordinator retains the REPLs and
 hands off the workload token explicitly. Final validation opens the actual
 standalone file and runs the Clysm code it generates in the browser.
 
-Upstream source remains in =clysm/upstream= at the pinned submodule revision.
-The upstream repository does not currently declare a license for its own
-compiler, runtime, and browser host; MIRICL's license does not cover them.
+** Licenses
+
+The page carries both the [[file:LICENSE][miricl license]] and the
+[[file:upstream/LICENSE][Clysm license]] from the source distribution.

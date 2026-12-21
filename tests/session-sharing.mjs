@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {gzipSync, gunzipSync} from 'node:zlib';
-import {newSession, sessionStore, sharedSessionURL, sessionFromURL} from '../app-common/session-store.mjs';
+import {newSession, sessionStore, sharedSessionURL, sessionFromURL} from '../repl/session-store.mjs';
 
 const application = 'miricl.coalton.sessions.v1';
 const modes = ['lisp', 'expression', 'definitions'];

@@ -29,13 +29,17 @@
       (array.new_default $native-thread-conts (i32.const 16)))
     #@(elem declare func $native-thread-yield $native-thread-entry $terminal-start)
     ($native-thread-yield) ($native-thread-entry) ($native-thread-store)
-    ;; The function is emitted below to make selection's block explicit.
+    ;; Start both the built-in terminal and linked application drivers on
+    ;; the scheduler's main continuation. File and socket I/O can suspend it.
     (runtime-function-definition '$native-thread-start
       (wat-fragment #@(func $native-thread-start (export "_start")
+        (call $run-terminal (ref.func $terminal-start)))))
+    (runtime-function-definition '$run-terminal
+      (wat-fragment #@(func $run-terminal (export "run-terminal") (param $start (ref $native-thread-function))
         (local $continuation (ref $native-thread-cont)) (local $candidate (ref null $native-thread-cont))
         (local $id i32) (local $delay f64) (local $sockets i32)
         (table.set $thread-services (i32.const 0) (ref.func $native-thread-yield))
-        (local.set $continuation (cont.new $native-thread-cont (ref.func $terminal-start)))
+        (local.set $continuation (cont.new $native-thread-cont (local.get $start)))
         (loop $dispatch
           (block $next
             (block $yielded (result (ref $native-thread-cont))

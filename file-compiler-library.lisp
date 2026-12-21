@@ -20,7 +20,8 @@
 (defvar %file-object-barriers nil)
 (defvar %file-object-effects nil)
 (defvar %file-collect-object-references t)
-(defvar miricl-compiler:*block-compile-default* nil)
+(defvar miricl-compiler:*block-compile-default* nil
+  "Default value of the :BLOCK-COMPILE option to COMPILE-FILE.")
 (defvar %file-block-mode nil)
 (defvar %file-block-active nil)
 (defvar %file-block-entries nil)

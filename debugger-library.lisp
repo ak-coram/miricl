@@ -13,7 +13,8 @@
     (funcall hook condition hook)))
 (defun %active-stack () (miricl::%%debugger 23 t))
 
-(defvar *step-hook* nil)
+(defvar *step-hook* nil
+  "Function called with each stepped frame. The hook is disabled during the call.")
 (defvar %breakpoints nil)
 (defvar %session-counter 0)
 (defvar %stop-counter 0)
@@ -77,10 +78,9 @@
           (let ((fn (%function-object name)) (anchor (cons position source)))
             (when fn
               (if (eq fn (miricl::%%generic-info fn))
-                  (progn
-                    (miricl::%%debugger 29 fn (cons parameters anchor))
-                    (when doc (miricl::%%function-documentation fn doc t)))
-                  (setf (miricl::%get fn '%source) anchor)))))))))
+                  (miricl::%%debugger 29 fn (cons parameters anchor))
+                  (setf (miricl::%get fn '%source) anchor))
+              (when doc (setf (documentation fn t) doc)))))))))
 
 (defun %definition-debug-level (body)
   ;; A defining macro can be expanded during file preparation or directly
@@ -151,16 +151,32 @@
 (js:define-import %host-stop ("miriclDebugger" "stop") (:value :value) :void)
 (js:define-import %host-close ("miriclDebugger" "close") (:number) :void)
 
-(defun frames () (miricl::%%debugger 0))
+(defun frames ()
+  "Return the available debugger frames for the current stop."
+  (miricl::%%debugger 0))
 (defun %check-frame (frame)
   (unless (member frame (frames) :test #'eq) (error 'control-error)) frame)
-(defun frame-name (frame) (svref (%check-frame frame) 0))
-(defun frame-form (frame) (svref (%check-frame frame) 1))
-(defun frame-locals (frame) (miricl::%%debugger 2 (%check-frame frame)))
-(defun eval-in-frame (form frame) (miricl::%%debugger 1 (%check-frame frame) form))
-(defun set-breakpoint (name) (pushnew name %breakpoints :test #'equal) name)
-(defun remove-breakpoint (name) (setq %breakpoints (remove name %breakpoints :test #'equal)) name)
-(defun clear-breakpoints () (setq %breakpoints nil))
+(defun frame-name (frame)
+  "Return the name recorded for FRAME at the current debugger stop."
+  (svref (%check-frame frame) 0))
+(defun frame-form (frame)
+  "Return the source form associated with FRAME, when available."
+  (svref (%check-frame frame) 1))
+(defun frame-locals (frame)
+  "Return the local bindings available for inspection in the live FRAME."
+  (miricl::%%debugger 2 (%check-frame frame)))
+(defun eval-in-frame (form frame)
+  "Evaluate FORM in the lexical environment of a live debugger FRAME."
+  (miricl::%%debugger 1 (%check-frame frame) form))
+(defun set-breakpoint (name)
+  "Request a debugger stop on entry to the function named NAME."
+  (pushnew name %breakpoints :test #'equal) name)
+(defun remove-breakpoint (name)
+  "Remove the function entry breakpoint for NAME."
+  (setq %breakpoints (remove name %breakpoints :test #'equal)) name)
+(defun clear-breakpoints ()
+  "Remove all function entry breakpoints."
+  (setq %breakpoints nil))
 
 (define-condition step-condition (condition) ()
   (:report (lambda (condition stream) (declare (ignore condition))

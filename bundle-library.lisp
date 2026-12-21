@@ -12,6 +12,7 @@
     '("miricl-asdf.wasm" "runtime/miricl-asdf.wasm" "images/miricl-asdf.wasm")))
 
 (defun initialize ()
+  "Load ASDF if necessary and load the project’s systems.lisp when present."
   (unless (find-package "ASDF")
     (let ((source (asdf-artifact)))
       (unless source (error "MIRICL-ASDF.WASM not found; place the ASDF artifact beside the application or in runtime/."))
@@ -59,6 +60,7 @@
       (map 'string #'code-char bytes))))
 
 (defun load-js-file (name source)
+  "Initialize the prepared JavaScript graph in SOURCE and retain its bytes under NAME for bundling."
   (let ((bytes (resource-bytes source)))
     (initialize-graph (miricl::%source-path source))
     (pushnew (cons name bytes) (car *resident-graphs*) :key #'car :test #'equal))

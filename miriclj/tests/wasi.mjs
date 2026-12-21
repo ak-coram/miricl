@@ -6,7 +6,8 @@ import {fileURLToPath} from 'node:url';
 import {readForms} from './nrepl/wire.mjs';
 
 const image = process.argv[2] ?? fileURLToPath(new URL('../../build/miriclj/miriclj-repl.wasm', import.meta.url));
-const example = name => readFileSync(new URL('../examples/' + name, import.meta.url), 'utf8');
+const examples = new URL('../../repl/miriclj/examples/', import.meta.url);
+const example = name => readFileSync(new URL(name, examples), 'utf8');
 const modules = await readForms('../js-modules.clj');
 const pprint = await readForms('../pprint.clj');
 const quit = await readForms('../quit.clj');
@@ -34,11 +35,12 @@ const input = [
   pprint.previous, pprint.pp, pprint.wrap, pprint.lazy,
   '(try (throw (ex-info "missing" {})) (restart :supply [v] [:resumed v]) (handle ExceptionInfo e (invoke-restart :supply 42)))',
   '(post-transfer {:cash 20 :rail 1} [:cash :rail 3])',
+  '(miriclj/load-library "/tests/wasi-packaged.lisp")',
   '(inc',
 ].join('\n');
-async function runTerminal(stdin, text, expectedStatus = 0) {
+async function runTerminal(stdin, text, expectedStatus = 0, options = []) {
   const child = spawn(process.env.WASMTIME || 'wasmtime',
-    ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', image],
+    ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', ...options, image],
     {stdio: [stdin, 'pipe', 'inherit'], timeout: 180000});
   const closed = once(child, 'close');
   let output = '';
@@ -49,7 +51,7 @@ async function runTerminal(stdin, text, expectedStatus = 0) {
   return output;
 }
 
-const output = await runTerminal('pipe', input);
+const output = await runTerminal('pipe', input, 0, ['--dir', import.meta.dirname + '::/tests']);
 assert.match(output, /user=>/u);
 assert.match(output, /\[\[100 72 27 37\] \[100 100 100 100\]\]/u);
 assert.match(output, /\[8 \[8 12 15\]\]/u);
@@ -79,6 +81,7 @@ assert.match(output, /:alpha \[10\s+20\s+30\]/u);
 assert.match(output, /:lazy-passed/u);
 assert.match(output, /user=> \[:resumed 42\]/u);
 assert.match(output, /\{:cash 17 :rail 4\}/u);
+assert.match(output, /Precompiled Clojure and interpreted input passed\.\r?\ntrue/u);
 assert.equal(output.match(/error \[incomplete\]/giu)?.length, 1, output);
 assert.match(output, /error \[incomplete\].*closing \)/iu);
 assert.ok(output.includes('<stdin>:' + lines.length + ':1'));
@@ -90,7 +93,7 @@ assert.match(finished, /user=> :exit\s+user=> :quit\s+user=> :cleanup\s*$/u);
 const failed = await runTerminal('pipe', quit.status + '\n' + quit.keyword, 1);
 assert.match(failed, /user=> :cleanup\s*$/u);
 
-const file = openSync(new URL('../examples/ledger.clj', import.meta.url), 'r');
+const file = openSync(new URL('ledger.clj', examples), 'r');
 try {
   const redirected = await runTerminal(file);
   assert.match(redirected, /\[\[100 72 27 37\] \[100 100 100 100\]\]/u);

@@ -22,8 +22,7 @@ export async function prepareBuild(runtime, asdf, output, options = {}) {
   for (const [name, bytes] of [...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
     hash.update(name + '\0' + bytes.length + '\0').update(bytes);
   for (const name of ['lem/image.mjs', 'lem/files.mjs', 'lem/lisp-mode-sources.mjs', 'lem/unicode.mjs',
-    'lem/page.mjs', 'lem/app.mjs', 'lem/index.html', 'scripts/miricl-loader.mjs',
-    'scripts/compilation-statistics.mjs', 'scripts/version-assets.mjs'])
+    'scripts/miricl-loader.mjs', 'scripts/compilation-statistics.mjs'])
     hash.update(name).update(await fs.readFile(path.join(root, name)));
   const key = hash.digest('hex');
   await atomicWrite(output + '.inputs.json', JSON.stringify({key, inputs, sourceFiles: files.size}, null, 2) + '\n');

@@ -21,15 +21,18 @@
      (references :initform nil :accessor references)))
 
   (defun function-name-p (name)
+    "Test whether NAME is a symbol or a two-element list of SETF and a symbol."
     (or (symbolp name)
         (and (consp name) (eq (first name) 'setf)
              (consp (cdr name)) (symbolp (second name)) (null (cddr name)))))
 
   (defun methods (name)
+    "Return the methods of the generic function named NAME, or NIL if there is no such generic function."
     (when (and (fboundp name) (typep (fdefinition name) 'generic-function))
       (miricl-mop:generic-function-methods (fdefinition name))))
 
   (defun method-description (method)
+    "Return a DEFMETHOD heading with the generic function name, qualifiers and specializers of METHOD."
     (list* 'defmethod (miricl-mop:generic-function-name (miricl-mop:method-generic-function method))
            (append (method-qualifiers method)
                    (list (loop for specializer in (miricl-mop:method-specializers method)
@@ -86,6 +89,8 @@
         (setf *definitions* (nreverse oldest)))))
 
   (defun definition-index (kind name visible-p)
+    "Return live references to NAME of the given KIND that pass VISIBLE-P.
+For :CALLEES, return the functions called by NAME and their call sites."
     (let ((forward (eq kind :callees)) (key (list kind name))
           (seen (make-hash-table :test 'equal)))
       ;; Work on a snapshot. Definition lookup can invoke MOP methods.
@@ -106,6 +111,7 @@
                         and collect (list (if forward (second target) description) site))))))
 
   (defun call-with-references (thunk)
+    "Call THUNK and record source references from the definitions it processes for editor queries."
     (let ((definitions nil) (seen (make-hash-table :test 'equal))
           (budget 8192) (hook *macroexpand-hook*))
       (labels

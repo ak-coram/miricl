@@ -1,4 +1,5 @@
-;;;; Both transports use the host's flow-controlled octet streams.
+;;;; Stream peers use Content-Length framing. An in-page peer exchanges
+;;;; complete JSON messages with the same dispatcher without opening a port.
 (in-package #:miricl-lsp)
 
 (defun write-all (socket bytes)
@@ -7,6 +8,9 @@
                          (error 'miricl-net:socket-error :format-control "LSP write timed out.")))))
 
 (defun send-message (session message)
+  (when (session-send session)
+    (return-from send-message (js:call (session-send session)
+                                      (js:invoke (js:global "JSON") "stringify" message))))
   (let* ((body (miricl-utf8:encode (js:from-js (js:invoke (js:global "JSON") "stringify" message))))
          (header (format nil "Content-Length: ~D~C~C~C~C" (length body)
                          #\Return #\Linefeed #\Return #\Linefeed))
@@ -79,8 +83,9 @@
                 (when job (setf (job-cancelled job) t))))))
         (miricl-threads:without-interrupts
           (when (or (>= (length (inbox-jobs inbox)) 128)
-                    (> (incf (inbox-bytes inbox) size) 16777216))
+                    (> (+ (inbox-bytes inbox) size) 16777216))
             (error "LSP request queue full."))
+          (incf (inbox-bytes inbox) size)
           (setf (inbox-jobs inbox) (nconc (inbox-jobs inbox) (list job)))
           (miricl-threads:signal-semaphore (inbox-ready inbox))))
     (and notice (equal method "exit"))))
@@ -96,7 +101,34 @@
            (miricl-threads:without-interrupts
              (decf (inbox-bytes inbox) (job-size job))
              (setf (inbox-active inbox) nil))))
-    (miricl-net:close-socket (session-socket session))))
+    (when (session-socket session)
+      (miricl-net:close-socket (session-socket session)))))
+
+(defun connect (send)
+  "Open an in-process session. SEND receives JSON strings. Call the returned
+JavaScript function with one JSON string per message and send exit to close."
+  (unless (and (js:valuep send) (equal (js:typeof send) "function"))
+    (error "LSP requires a JavaScript send function."))
+  (let ((session (make-session :send send)) (inbox (make-inbox)) (closed nil)
+        (encoder (js:new (js:global "TextEncoder"))))
+    (miricl-threads:make-thread
+     (lambda ()
+       (unwind-protect (process-jobs session inbox) (setf closed t)))
+     :name "LSP dispatcher")
+    (js:callback
+     (lambda (text)
+       (when closed (error "The LSP connection is closed."))
+       (unless (and (equal (js:typeof text) "string")
+                    (<= (js:from-js (js:property text "length")) 8388608))
+         (error "Expected an LSP JSON string up to 8 MiB."))
+       (let ((size (js:from-js (js:property (js:invoke encoder "encode" text) "byteLength"))))
+         (when (> size 8388608) (error "LSP message exceeds 8 MiB."))
+         (let ((message (handler-case (js:from-js (js:invoke (js:global "JSON") "parse" text))
+                          (error () :parse-error))))
+           (when (enqueue inbox message (truncate size))
+             (setf closed t)
+             (miricl-threads:signal-semaphore (inbox-ready inbox)))))
+       js:+undefined+))))
 
 (defun serve (socket &optional stdio)
   (let* ((session (make-session :socket socket :stdio stdio))
@@ -125,6 +157,7 @@
 (js:define-import claim-stdio ("miriclLsp" "claim") () :i32)
 
 (defun serve-stdio ()
+  "Serve one LSP session over the host’s standard streams and return its exit status."
   (unless (js:available-p) (error "LSP requires a JavaScript host."))
   (let ((id (claim-stdio)))
     (unless (plusp id) (error "Standard I/O is unavailable."))

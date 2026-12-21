@@ -44,7 +44,7 @@
     (func $fs-path (param $p i32) (param $n i32) (param $op i32)
       (local $i i32) (local $entry i32) (local $name i32) (local $length i32)
       (local $best i32) (local $fd i32) (local $j i32) (local $match i32)
-      (if (i32.and (local.get $n) (i32.eq (i32.load8_u $memory (local.get $p)) (i32.const 47)))
+      (if (i32.and (i32.ne (local.get $n) (i32.const 0)) (i32.eq (i32.load8_u $memory (local.get $p)) (i32.const 47)))
         (then (local.set $p (i32.add (local.get $p) (i32.const 1))) (local.set $n (i32.sub (local.get $n) (i32.const 1)))))
       (if (i32.eq (local.get $op) (i32.const 2))
         (then
@@ -65,7 +65,7 @@
         (local.set $entry (i32.add (global.get $fs-directories) (i32.mul (local.get $i) (i32.const 12))))
         (local.set $name (i32.load offset=4 (local.get $entry)))
         (local.set $length (i32.load offset=8 (local.get $entry)))
-        (if (i32.and (local.get $length) (i32.eq (i32.load8_u (local.get $name)) (i32.const 47)))
+        (if (i32.and (i32.ne (local.get $length) (i32.const 0)) (i32.eq (i32.load8_u (local.get $name)) (i32.const 47)))
           (then (local.set $name (i32.add (local.get $name) (i32.const 1)))
             (local.set $length (i32.sub (local.get $length) (i32.const 1)))))
         (if (i32.and (i32.eq (local.get $length) (i32.const 1)) (i32.eq (i32.load8_u (local.get $name)) (i32.const 46)))

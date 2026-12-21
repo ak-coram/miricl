@@ -164,12 +164,28 @@
 (defcore "pprint" (1 nil) (value &rest options) (pprint-value value options :data))
 (defcore "js-pprint" (1 nil) (value &rest options) (pprint-value value options :js))
 
-(install-core-function "clojure.core/js-pprint"
-  (assoc-pair nil (keyword-value "doc")
-    "Print a JavaScript value to *out* or a writer and return nil. Pass keyword/value pairs or one map with :level, :length, :start, :string-length, :width, :hidden, :prototype or :full.")
-  (core-function "js-pprint"))
-(install-var "clojure.pprint" "pprint" (core-function "pprint"))
-(install-var "clojure.pprint" "write"
+(flet ((extension (name args doc)
+         (install-extension (qualified-name "clojure.core" name) args doc (core-function name))))
+  (extension "signal" '((condition)) "Offer a condition to active handlers. Return nil if none transfers control.")
+  (extension "error" '((condition)) "Signal a condition as an error if no handler transfers control.")
+  (extension "find-restart" '((name) (name condition))
+             "Return the innermost matching active restart, or nil. Optionally restrict it to a condition.")
+  (extension "compute-restarts" '(() (condition))
+             "Return a vector of active restarts, optionally restricted to a condition.")
+  (extension "restart-name" '((restart)) "Return the keyword naming a restart, or nil for an anonymous restart.")
+  (extension "invoke-restart" '((name & args)) "Invoke an active restart by keyword or restart object with args.")
+  (extension "js-available?" '(()) "Return true if this session has a JavaScript host.")
+  (extension "js-await" '((value)) "Await a JavaScript value. Return the resolved value or signal a rejection.")
+  (extension "undefined?" '((value)) "Return true only for JavaScript undefined.")
+  (extension "js-pprint" '((value & options))
+             "Pretty-print a JavaScript value. Pass keyword/value pairs or one map with :level, :length,
+:start, :string-length, :width, :hidden, :prototype or :full.")
+  (let ((doc "Pretty-print a value to *out* or a writer with a trailing newline.
+Use :width to set the margin, :length and :level to limit collections, or :stream nil to return text."))
+    (extension "pprint" '((value & options)) doc)
+    (install-extension "clojure.pprint/pprint" '((value & options)) doc (core-function "pprint"))))
+(install-extension "clojure.pprint/write" '((value & options))
+  "Pretty-print a value without a trailing newline. Pass :stream nil to return the text."
   (lambda (&rest args)
     (unless args (core-arity-error "write" args))
     (pprint-value (car args) (cdr args) :write)))
@@ -307,12 +323,14 @@
                   (unless (and (integerp code) (<= 0 code 255))
                     (raise-clj :argument "Expected an integer status from 0 to 255"))
                   (miricl:quit code)))))
-  (install-var "miriclj" "quit" finish)
-  (install-var "miriclj" "exit" finish))
+  (dolist (name '("miriclj/quit" "miriclj/exit"))
+    (install-extension name '(() (status))
+      "End this session with an optional integer exit status from 0 to 255. The default is zero." finish)))
 
 ;; LOAD uses the same guest filesystem, portable FASL validation and
 ;; initialization order as Common Lisp. Resolve new Vars on subsequent forms.
-(install-var "miriclj" "load-library"
+(install-extension "miriclj/load-library" '((path))
+  "Load a compiled library from the guest filesystem. Its Vars are available to subsequent forms."
   (lambda (&rest args)
     (unless (= (length args) 1) (raise-clj :arity "load-library takes one filename"))
     (let ((path (first args)))

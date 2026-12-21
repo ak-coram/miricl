@@ -1,6 +1,9 @@
 ;;;; Minimal compilation uses the shared HIR frontend and portable FASLs,
 ;;;; without requiring the optimizing compiler or Wasm generation.
 (defvar miricl-compiler:*compile-evaluations* nil)
+(unless (documentation 'miricl-compiler:*compile-evaluations* 'variable)
+  (setf (documentation 'miricl-compiler:*compile-evaluations* 'variable)
+        "Leave NIL for interpreted evaluation in a compiler-free image."))
 
 (defun miricl-compiler::compile-minimal-function (function name)
   (when (compiled-function-p function)

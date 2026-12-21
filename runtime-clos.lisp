@@ -161,10 +161,12 @@
   (let ((forms (remove-if-not #'standard-dispatch-definition-p library)))
     (assert (equal (mapcar #'second forms) *dispatch-protocol-binding-names*))
     (assert (<= (+ (length *clos-primitives*) (length forms)) (- 2147483640 +clos-primitive-base+)))
-    (loop for (nil name params . body) in forms
+    (loop for (nil name params . definition) in forms
+          ;; The public generic function receives the docstring from
+          ;; %INSTALL-EXTENSION-METADATA. Only pack the executable body here.
+          for body = (miricl-compiler::compiler-declaration-body definition)
           do (assert (and (every #'symbolp params)
                           (not (intersection params lambda-list-keywords))
-                          (not (stringp (first body)))
                           (not (and (consp (first body)) (eq (caar body) 'declare)))))
           collect (list params `(block ,name ,@body)))))
 
@@ -238,6 +240,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   (let* ((symbol (if (consp name) (second name) name))
          (package (symbol-package symbol)))
     (or (member symbol *mop-symbols*)
+        (member symbol *extension-symbols*)
         (and package
              (member (package-name package)
                      '("MIRICL-JS" "MIRICL-JS-FFI" "MIRICL-THREADS" "MIRICL-DEBUGGER" "MIRICL-CORE"

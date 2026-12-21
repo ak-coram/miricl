@@ -239,16 +239,22 @@
 (defun nstring-capitalize (string &key (start 0) end)
   (%%sequence-construction 5 string start end t 2))
 (defun unicode-string-upcase (string &key (start 0) end)
+  "Return a copy with the region from START up to END uppercased using Unicode case mappings."
   (%%sequence-construction 5 string start end nil 4))
 (defun unicode-nstring-upcase (string &key (start 0) end)
+  "Return STRING with the region from START up to END uppercased in place using Unicode case mappings."
   (%%sequence-construction 5 string start end t 4))
 (defun unicode-string-downcase (string &key (start 0) end)
+  "Return a copy with the region from START up to END lowercased using Unicode case mappings."
   (%%sequence-construction 5 string start end nil 5))
 (defun unicode-nstring-downcase (string &key (start 0) end)
+  "Return STRING with the region from START up to END lowercased in place using Unicode case mappings."
   (%%sequence-construction 5 string start end t 5))
 (defun unicode-string-capitalize (string &key (start 0) end)
+  "Return a copy with the region from START up to END capitalized using Unicode case mappings."
   (%%sequence-construction 5 string start end nil 6))
 (defun unicode-nstring-capitalize (string &key (start 0) end)
+  "Return STRING with the region from START up to END capitalized in place using Unicode case mappings."
   (%%sequence-construction 5 string start end t 6))
 (defun nreverse (sequence) (%%reverse-sequence sequence t))
 (defun nreconc (list tail) (%%reverse-onto list tail t))

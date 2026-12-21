@@ -1,0 +1,24 @@
+#+title: Maxima browser worksheet
+
+The [[https://ak-coram.github.io/miricl/maxima/][Maxima worksheet]] evaluates expressions locally in a worker. For
+example, enter =factor(x^2-1);= and press Ctrl+Enter.
+
+* Build from this directory
+
+Use Node.js 26 and the =miricl= launcher on =PATH=. Copy this directory
+anywhere and download [[https://ak-coram.github.io/miricl/support/worksheet.tar.gz][worksheet.tar.gz]] into it. The archive contains
+the editor, browser support modules and the ASDF build script.
+
+Run these commands in PowerShell or a Unix shell.
+
+#+begin_src sh
+tar -xzf worksheet.tar.gz
+miricl --script support/build.lisp maxima-repl --download
+miricl --dev-server --directory build
+#+end_src
+
+Open [[http://127.0.0.1:8000/index.html][the local worksheet]]. The first build saves the matching miricl image,
+optimized Maxima core and license under =runtime/=. Keep the images
+compressed. After editing [[file:index.html][the page]], [[file:examples.mjs][examples]] or [[file:worker.mjs][worker]], rebuild offline
+with =miricl --script support/build.lisp maxima-repl=. Publish =build/=
+as a static site.

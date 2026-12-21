@@ -10,7 +10,8 @@
            #:request-cancelled #:input-unavailable #:debugger-unavailable))
 (in-package #:miricl-ide-services)
 
-(defvar *call-with-references* #'funcall)
+(defvar *call-with-references* #'funcall
+  "Function that calls a request thunk, optionally recording editor cross-references.")
 
 (defconstant +source-limit+ 1048576)
 (defconstant +output-limit+ 65536)
@@ -27,6 +28,10 @@
   (:report (lambda (condition stream)
              (format stream "The local debugger UI is unavailable: ~A"
                      (debugger-description condition)))))
+
+(setf (documentation 'request-cancelled 'type) "Cancellation interrupted an editor request."
+      (documentation 'input-unavailable 'type) "An editor request tried to read input from a noninteractive session."
+      (documentation 'debugger-unavailable 'type) "The local session could not present an interactive debugger stop.")
 
 (defclass capture-stream (miricl-gray:fundamental-character-output-stream)
   ((text :initform (make-array 128 :element-type 'character :adjustable t :fill-pointer 0)
@@ -72,11 +77,31 @@
   query debugger stop command wakeup
   (state :queued) (values nil) (output "") (printed-values "") condition
   compilation diagnostics compiler-notes (cancel-p nil))
+
+(setf (documentation 'session-package 'function) "Return the default package for subsequent requests in SESSION."
+      (documentation 'session-readtable 'function) "Return the session's private readtable."
+      (documentation 'session-live-p 'function) "Return true if SESSION still accepts submissions."
+      (documentation 'request-id 'function) "Return the identifier assigned within the submitting session."
+      (documentation 'request-state 'function) "Return the current queue, execution or completion state."
+      (documentation 'request-values 'function) "Return the list of live values produced by the request."
+      (documentation 'request-output 'function) "Return the bounded output captured during the request."
+      (documentation 'request-printed-values 'function) "Return the evaluation results formatted for display."
+      (documentation 'request-condition 'function) "Return the condition that ended the request, or NIL."
+      (documentation 'request-diagnostics 'function) "Return the diagnostic reports retained for the request."
+      (documentation 'request-package 'function) "Return the request's package, updated on completion."
+      (documentation 'request-start-package 'function) "Return the package name at the start of execution."
+      (documentation 'request-compilation 'function) "Return compilation and loading details for a compile request."
+      (documentation 'request-operation 'function) "Return the operation keyword passed to SUBMIT."
+      (documentation 'request-stop 'function) "Return the current debugger stop, or NIL when none is waiting."
+      (documentation 'request-debugger 'function) "Return the debugger callback supplied for this request.")
+
 (defun make-session (&key (package "CL-USER") (readtable *readtable*))
+  "Create a local editor session in PACKAGE with a copy of READTABLE and its own evaluation history."
   (check-type readtable readtable)
   (%make-session :package (checked-package package) :readtable (copy-readtable readtable)
                  :compile-evaluations miricl-compiler:*compile-evaluations*))
 (defun session-worker-alive-p (session)
+  "Return true while the session's worker thread is alive."
   (check-type session session)
   (miricl-threads:without-interrupts
     (let ((worker (session-worker session)))
@@ -90,9 +115,11 @@
     (when worker (miricl-threads:join-thread worker)))
   (values))
 (defun result (session id)
+  "Return the completed request retained under ID, or NIL if no result is available."
   (check-type session session) (check-type id (integer 1 *))
   (cdr (assoc id (session-results session))))
 (defun forget-result (session id)
+  "Remove the retained request with this ID from SESSION."
   (check-type session session) (check-type id (integer 1 *))
   (setf (session-results session) (delete id (session-results session) :key #'car))
   (values))
@@ -611,6 +638,7 @@ The editor responds with DEBUG-COMMAND or cancels the request."
               (error condition))))
         request))))
 (defun cancel (session request)
+  "Request cancellation of a queued or running request belonging to SESSION."
   (check-type session session) (check-type request request)
   (unless (eq session (request-session request)) (error "The request belongs to another Lisp session."))
   (miricl-threads:without-interrupts
@@ -626,6 +654,7 @@ The editor responds with DEBUG-COMMAND or cancels the request."
              (error 'request-cancelled)))))))
   (values))
 (defun close-session (session)
+  "Stop accepting submissions, clear breakpoints and request cancellation of all pending work."
   (check-type session session)
   (setf (session-live-p session) nil (session-breakpoints session) nil)
   (when (session-current session) (cancel session (session-current session)))

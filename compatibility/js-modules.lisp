@@ -10,7 +10,13 @@
 
 (defclass system (asdf:system)
   ((npm-depends-on :initarg :npm-depends-on :initform nil :reader npm-depends-on)
-   (js-build-tools :initarg :js-build-tools :initform nil :reader js-build-tools)))
+   (js-build-tools :initarg :js-build-tools :initform nil :reader js-build-tools))
+  (:documentation "ASDF system with npm dependencies and build tools prepared by the launcher."))
+
+(setf (documentation 'npm-depends-on 'function)
+      "Return the npm module declarations for this system."
+      (documentation 'js-build-tools 'function)
+      "Return the npm packages used only while building this system.")
 
 (defun declarations (system kind)
   (let* ((name (asdf:component-name system))
@@ -59,7 +65,8 @@
                   unless relative do (error "Static file ~A is outside ~A." path base)
                   collect (list (uiop:unix-namestring relative) path)))))
 
-(defclass bundle-op (asdf:non-propagating-operation) ())
+(defclass bundle-op (asdf:non-propagating-operation) ()
+  (:documentation "Package compiled Lisp, prepared JavaScript and selected static resources together."))
 
 (defmethod asdf:component-depends-on ((op bundle-op) (root asdf:system))
   (append (when (typep root 'system) (list (list 'load-js-op root)))
@@ -105,7 +112,8 @@
 
 ;; Both ordinary compilation and source loading need the same action before
 ;; any child is processed. Explicit preparation is the only network operation.
-(defclass load-js-op (asdf:non-propagating-operation) ())
+(defclass load-js-op (asdf:non-propagating-operation) ()
+  (:documentation "Load the prepared JavaScript modules before compiling or loading a system."))
 
 (defmethod asdf:component-depends-on ((op asdf:prepare-op) (root system))
   (cons (list 'load-js-op root) (call-next-method)))
@@ -175,8 +183,10 @@
               append (append (declarations component :npm-depends-on)
                              (declarations component :js-build-tools))))))
 
-(defclass prepare-deps-op (asdf:non-propagating-operation) ())
-(defclass update-deps-op (prepare-deps-op) ())
+(defclass prepare-deps-op (asdf:non-propagating-operation) ()
+  (:documentation "Install missing project dependencies and prepare the JavaScript bundle."))
+(defclass update-deps-op (prepare-deps-op) ()
+  (:documentation "Refresh distributions and update project dependencies within their declared ranges."))
 (defmethod asdf:operation-done-p ((op prepare-deps-op) (root asdf:system)) nil)
 
 (js:define-import dependency-mode ("miriclCommand" "dependencyMode") () :string)

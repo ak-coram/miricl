@@ -1,8 +1,8 @@
+/miricl-loader.mjs
+/*.wasm
+/deps/
+/build/
+/.cache/
 /runtime
 /images
-/miricl-asdf.wasm
-/miricl.wasm
-/miricl-repl.wasm
 /quicklisp/
-/systems.lisp
-/build/

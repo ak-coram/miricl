@@ -1,11 +1,18 @@
 #+title: LEM browser application
 
-LEM is a separate MIRICL application. The browser frontend uses local
+LEM is a separate miricl application. The browser frontend uses local
 Lisp services and Canvas/DOM interop. The selected core supports headless buffer
 editing. The owned Canvas frontend runs the real editor command loop; full local
 Lisp IDE services remain under development.
 
-* Building the browser application
+* Build from a precompiled editor
+
+Copy [[file:web/README.org][web/]] anywhere and follow its instructions. With the published LEM
+image, the loader and the asset module in place, run =miricl --script build.lisp=
+in that directory to produce =build/site/=. This path needs no upstream
+checkouts, Unicode generator or host Lisp.
+
+* Prepare a new editor image from the miricl checkout
 
 The frontend is an independent primary ASDF system, =lem-browser-frontend=,
 depending on =lem-browser/core=. Its source map uses =/lem-browser-frontend/=;
@@ -30,7 +37,7 @@ instantiation, asynchronous scheduling and checkpoint/save/restore entry points.
 Sharing those entry points with the browser runtime avoids a second host adapter
 and keeps scheduler, image-format and validation integration in one maintained
 implementation. The driver uses Node built-in modules without additional packages;
-SBCL runs the pinned upstream Lisp Unicode data generator. ASDF and application
+SBCL runs the upstream Lisp Unicode data generator. ASDF and application
 compilation execute as Common Lisp inside Wasm. Page packaging copies, compresses
 and versions the resulting artifacts; this driver adds no compiler, bytecode
 linker or compiler-bootstrap algorithm.
@@ -99,7 +106,7 @@ Visible geometry, focus and pixels require the packaged browser check.
 
 * Sources
 
-LEM and its dependencies use ordinary Git submodules. Gitlinks pin revisions;
+LEM and its dependencies use ordinary Git submodules.
 =.gitmodules= records their repositories. Existing project Alexandria and
 ASDF's nested CL-PPCRE submodule are reused. Upstream sources remain clean.
 
@@ -156,7 +163,7 @@ browser implementation without invoking it or creating DOM resources or threads:
 
 The version and modeline overlays query the genuine =lem-browser= ASDF system
 for application version metadata. They preserve upstream =DEFVAR= caching and
-modeline formatting. The separate Git revision cache uses the pinned source
+modeline formatting. The separate Git revision cache uses the source
 revision without running Git in the guest; the desktop =lem= system is not
 needed for either cache.
 
@@ -362,7 +369,7 @@ limitations above apply to the local provider.
 
 * Build inputs, cache and CI
 
-SBCL is used only to run the pinned upstream CL-UNICODE data generator over
+SBCL is used only to run the upstream CL-UNICODE data generator over
 isolated pristine copies of CL-UNICODE, CL-PPCRE, FLEXI-STREAMS and
 TRIVIAL-GRAY-STREAMS. Only its three generated Lisp data sources enter the target
 map; the guest compiler compiles them with the application. Generation needs no
@@ -375,7 +382,8 @@ runtime/ASDF identities and generated-data hashes. =OUTPUT.wasm.json= records th
 completed image digest and guest build mode. Generated data lives in a sibling
 =unicode-data/= directory keyed by pristine source and generator/tool identity.
 The final image cache requires the exact selected mounted names and bytes,
-runtime/compiler and ASDF, adapter, graph/overlay, generator and build/page tools.
+runtime/compiler and ASDF, adapter, graph/overlay, generator and image build tools.
+Changes under =web/= only require repackaging the browser page.
 Both source authentication and a fresh image restore run on a cache hit.
 The image omits the ASDF installer, the Bordeaux Threads documentation site,
 upstream screenshots, large test fixtures and the host Unicode generator's
@@ -392,7 +400,7 @@ certify an application image.
 
 The applications CI matrix builds LEM, runs source, fresh-restore and browser
 checks, uploads the actual site and results, and assembles it as =public/lem/= in
-the existing browser-examples artifact. Its checkout initializes recursive pinned
+the existing browser-examples artifact. Its checkout initializes recursive
 submodules. CI uses the runner and runtime memory defaults; optional local
 =LEM_SBCL_DYNAMIC_SPACE_SIZE= and =LEM_BROWSER_HEAP_MIB= settings are separate
 from CI configuration. Existing Pages consumes that assembled artifact; no separate
