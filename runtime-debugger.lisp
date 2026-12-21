@@ -80,7 +80,8 @@
         (call $cons (local.get $name) (call $cons (ref.null eq)
           (call $cons (local.get $env) (call $cons (call $int (global.get $debug-depth))
             (call $cons (ref.null eq) (call $cons (call $int (global.get $backtrace-depth)) (ref.null eq))))))) (i32.const 6)))
-      (global.set $debug-frames (call $cons (local.get $frame) (global.get $debug-frames)))))
+      (global.set $debug-frames (struct.new $debug-link (i32.const 0) (local.get $frame)
+        (global.get $debug-frames) (global.get $backtrace-depth) (i32.const 0) (ref.null eq)))))
   (debug-protected-call #@(call $body (local.get $body) (local.get $env) (local.get $stop))
     #@(block (global.set $debug-frames (local.get $saved)) (global.set $debug-evaluating (local.get $enabled)))))
 
@@ -174,6 +175,55 @@
   #@(global.set $cursor (local.get $cursor))
   #@(local.get $text))
 
+;; A stopped backtrace uses the depth at entry. Neither that display index
+;; nor the public vector's mutable slots can authorize a nonlocal transfer.
+;; Only the running thread owns the link, and only HIR calls with an active
+;; site and a replayable argument packet install a landing.
+(define-runtime-function $debug-frame-command
+    (($args :nullable-object) ($op i32) ($frame :nullable-object) ($values :nullable-object)) (:nullable-object)
+  (:locals ($scan :nullable-object) ($link (ref $debug-link)) ($depth i32) ($site :nullable-object)
+           ($target (ref $obj)) ($tags :nullable-object))
+  #@(if (i32.eq (local.get $op) (i32.const 35))
+    (then ,(wat-arity 3)) (else ,(wat-arity 2)))
+  ;; CATCH records the installing activation's absolute depth in N. Look
+  ;; only in this thread's dynamic chain, including calls without a debug
+  ;; link. Expose the tags themselves on a fresh spine, never the targets.
+  #@(if (i32.eq (local.get $op) (i32.const 36))
+    (then
+      (local.set $depth (call $natural-count (local.get $frame)))
+      (local.set $scan (global.get $catches))
+      ,(wat-list-loop ($scan)
+         #@(local.set $target (ref.cast (ref $obj) (call $car (local.get $scan))))
+         #@(if (i32.eq (struct.get $obj $n (local.get $target)) (local.get $depth))
+           (then (local.set $tags (call $cons (struct.get $obj $a (local.get $target)) (local.get $tags))))))
+      (return (local.get $tags))))
+  #@(if (i32.eq (local.get $op) (i32.const 32))
+    (then (local.set $depth (call $natural-count (local.get $frame)))))
+  #@(local.set $scan (global.get $debug-frames))
+  #@(block $absent (loop $next
+    (br_if $absent (ref.is_null (local.get $scan)))
+    (local.set $link (ref.cast (ref $debug-link) (local.get $scan)))
+    (local.set $scan (struct.get $debug-link $cdr (local.get $link)))
+    (if (i32.eq (local.get $op) (i32.const 32))
+      (then
+        (br_if $next (i32.ne (struct.get $debug-link $depth (local.get $link)) (local.get $depth)))
+        (return (struct.get $debug-link $car (local.get $link)))))
+    (br_if $next (i32.eqz (ref.eq (local.get $frame) (struct.get $debug-link $car (local.get $link)))))
+    (br_if $absent (global.get $javascript-depth))
+    (br_if $absent (i32.eqz (struct.get $debug-link $replay (local.get $link))))
+    (br_if $absent (ref.is_null (local.tee $site (struct.get $debug-link $site (local.get $link)))))
+    (br_if $absent (i32.eqz (ref.eq (local.get $site)
+      (array.get $vector (call $vector-data (local.get $frame)) (i32.const 6)))))
+    (if (i32.eq (local.get $op) (i32.const 33)) (then (return (call $symbol (i32.const 1)))))
+    ;; Preserve the command and its owned result spine across cleanup calls
+    ;; in the ordinary transfer packet. A cleanup may supersede this exit.
+    (call $check-apply-list (local.get $values))
+    (call $transfer-to (struct.new $debug-exit (local.get $link)
+      (i32.eq (local.get $op) (i32.const 35)) (call $copy-checked-spine (local.get $values)))
+      (ref.null eq))))
+  #@(if (i32.ge_u (local.get $op) (i32.const 34)) (then ,(wat-fail :control-error :expired-frame)))
+  #@(ref.null eq))
+
 (define-runtime-function $debug-operation (($args :nullable-object)) (:nullable-object)
   (:locals ($op i32) ($a :nullable-object) ($b :nullable-object) ($env :nullable-object)
            ($frame-data (ref $vector)) ($live (ref $vector))
@@ -196,6 +246,8 @@
         (then (call $list-type-error (local.get $a) (i32.const ,(runtime-symbol-id 'function)))))
       (call $require-symbol (local.get $b))
       (return_call $maybe-name-function (local.get $b) (local.get $a))))
+  #@(if (i32.le_u (i32.sub (local.get $op) (i32.const 32)) (i32.const 4))
+    (then (return_call $debug-frame-command (local.get $args) (local.get $op) (local.get $a) (local.get $b))))
   #@(if (i32.ge_u (local.get $op) (i32.const 14))
     (then (return_call $diagnostic-operation (local.get $op) (local.get $a) (local.get $b))))
   #@(if (i32.eqz (local.get $op)) (then (return (call $copy-spine (global.get $debug-frames) (i32.const 0)))))
@@ -272,7 +324,12 @@
   #@(global $debug-internal (mut i32) (i32.const 0))
   #@(global $debug-depth (mut i32) (i32.const 0))
   #@(global $debug-step-depth (mut i32) (i32.const -1))
+  ;; FRAMES copies this private spine. Only the frame vectors are public.
+  #@(type $debug-link (sub final $cons (struct ,@(cons-layout-fields)
+    (field $depth i32) (field $replay i32) (field $site (mut (ref null eq))))))
+  #@(type $debug-exit (struct (field $link (ref $debug-link)) (field $return i32) (field $values (ref null eq))))
   #@(global $debug-frames (mut (ref null eq)) (ref.null eq))
   ($optimization-quality-level-cl) ($optimize-debug-level)
   (if *source-bootstrap-p* (source-debugger-runtime-wat) "")
-  ($apply) ($apply-mode) ($apply-ready) ($apply-ready-mode) ($debug-apply) ($debug-apply-mode) ($debug-stack-string) ($debug-operation))
+  ($apply) ($apply-mode) ($apply-ready) ($apply-ready-mode) ($debug-apply) ($debug-apply-mode) ($debug-stack-string)
+  ($debug-frame-command) ($debug-operation))

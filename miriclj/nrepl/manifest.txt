@@ -9,6 +9,7 @@ javascript.lisp
 lookup.lisp
 print.lisp
 queries.lisp
+xref.lisp
 trace.lisp
 state.lisp
 inspect.lisp

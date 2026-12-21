@@ -18,7 +18,7 @@ compatibility/ide-services/reference-index.lisp
 editor/xref.lisp
 editor/debugger.lisp
 vendor/sly/slynk/slynk-gray.lisp
-vendor/sly/slynk/slynk-rpc.lisp
+editor/rpc.lisp
 vendor/sly/slynk/slynk.lisp
 editor/callbacks.lisp
 editor/inspection.lisp

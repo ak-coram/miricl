@@ -11,15 +11,6 @@ Subject: [PATCH] Run listener and connection workers on the guest scheduler
    (socket           (missing-arg) :type t :read-only t)
    ;; Character I/O stream of socket connection.  Read-only to avoid
    ;; race conditions during initialization.
-@@ -319,7 +320,7 @@
- (defvar *event-history* (make-array 40 :initial-element nil)
-   "A ring buffer to record events for better error messages.")
- (defvar *event-history-index* 0)
--(defvar *enable-event-history* t)
-+(defvar *enable-event-history* nil)
- 
- (defun log-event (format-string &rest args)
-   "Write a message to *terminal-io* when *log-events* is non-nil.
 @@ -511,7 +512,10 @@
      (push conn *connections*)))
  
@@ -194,21 +185,3 @@ Subject: [PATCH] Run listener and connection workers on the guest scheduler
  
  (defslimefun list-threads ()
    "Return a list (LABELS (ID NAME STATUS ATTRS ...) ...).
-@@ -3666,7 +3598,7 @@
-    (4 \"control-thread\" \"Semaphore timed wait\" 0)
-    (1 \"listener\" \"Active\" 0)
-    (0 \"Initial\" \"Sleep\" 0))"
--  (setq *thread-list* (all-threads))
-+  (setf *thread-list* (all-threads))
-   (when (and *emacs-connection*
-              (use-threads-p)
-              (equalp (thread-name (current-thread)) "worker"))
-@@ -3685,7 +3617,7 @@
-                                    collect (getf attributes label)))))))
- 
- (defslimefun quit-thread-browser ()
--  (setq *thread-list* nil))
-+  (setf *thread-list* nil))
- 
- (defun nth-thread (index)
-   (nth index *thread-list*))

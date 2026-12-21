@@ -249,6 +249,26 @@ below. JVM middleware such as =refactor-nrepl= is unavailable.
   frame in the error buffer to visit the failing expression or the call
   in its caller. Navigation requires source coordinates and a path Emacs
   can resolve. Optimized calls can have missing frames.
+- CIDER infers the namespace of a new file from the local project layout.
+  The guest reports an empty classpath. Use =M-x cider-ns-add-missing=
+  on a name such as =bill/charge= to add a require with the alias =bill=.
+  On a bare name such as =charge= it adds a referral. Candidates come
+  from public Vars in loaded namespaces.
+- Use =M-x cider-who-calls= or =M-x cider-who-is-called= to explore a
+  function's callers or dependencies. Expand with =TAB= and visit a
+  definition with =RET=. For a flat list use =M-x cider-xref-fn-refs=.
+  The guest records Var references in functions compiled through nREPL,
+  including uses as values and references in nested functions. Preloaded
+  functions can appear as targets. Inlined operations and directly linked
+  calls leave no Var reference. A function with more than 1,024 distinct
+  references contributes no outgoing edges.
+- Use =M-x cider-who-implements= on a protocol to visit a record or type,
+  or on a multimethod to visit the method for a dispatch value.
+  Use =M-x cider-type-protocols=
+  to go the other way and =M-x cider-protocols-with-method= to find the
+  protocols declaring a method. Source jumps use locations recorded at
+  load time. Methods without a recorded location still appear in the tree.
+  If none have a location, CIDER can search the project sources.
 - Completion, Eldoc, symbol information, macroexpansion and namespace
   browsing use live Clojure definitions. Alias suggestions use known
   namespaces, aliases, referrals and editor preferences. With source
@@ -300,9 +320,15 @@ the same CIDER session. CIDER stops at =amount= and shows =40=.
   expression, =l= for locals or =s= for the call stack. Use =t= to
   print subsequent values or =q= to abort the evaluation.
 
-For a single stop, evaluate =(defn plus-fee [amount] (+ #break amount 2))=.
+For one breakpoint, evaluate =(defn plus-fee [amount] (+ #break amount 2))=.
 To stop conditionally, put =#break ^{:break/when (> amount 10)}=
-before a call. Use =#dbg= to instrument a form's expressions or
+before a call. To step through an expression only when a condition holds,
+put point on the opening parenthesis, type =C-u C-u C-M-x= and enter
+=(> amount 10)=. CIDER inserts =#dbg= with the condition. The condition
+runs once per visit, and the expression still runs when the condition is
+false. On a top-level =do=, one condition covers the whole group.
+Functions defined in the group can still stop when called later.
+Use =#dbg= by itself to step through a form's expressions or
 =#light= for value overlays without stopping. Use =#break!= on a
 call or =#dbg!= on a definition to stop on exceptions. Continuing
 lets the exception propagate. Injecting a new value resumes the caller.
@@ -444,8 +470,24 @@ also supply parameter information through their metaobjects.
 At =DEBUG 1= optimized frames can report locations. At =DEBUG 2= native
 code can retain an instruction listing. Use =C-u C-c C-c= to recompile an
 individual definition at =DEBUG 3= for stepping and lexical inspection.
+SLIME and SLY show the stopped expression automatically at a breakpoint
+and after each step when they can identify the compiled buffer revision.
+For a mapped file, use =v= on the frame to visit its source.
 Use =C-c C-c= to return to the ordinary compilation policy. In miriclj
 use the source annotations in the [[file:miriclj/README.org][debugging guide]].
+
+On a restartable =DEBUG 3= call, press =r= to retry the original closure
+with its supplied arguments. Redefining the function while stopped leaves
+that choice of closure unchanged. Press =R= to evaluate a form in the
+selected frame's lexical environment with the current dynamic bindings,
+then return all its values to the caller. Both commands run intervening
+cleanup forms. They require a live call with a current source expression.
+For optimized frames and foreign callbacks, choose an available restart.
+
+Press =t= to see a frame's locals and active =catch= tags. Each tag
+appears in the frame that established it. Press =e= to evaluate an
+expression in the frame or =d= to pretty-print the result. Both use the
+function's package when available, including for =(setf ...)= functions.
 
 Use the client's interrupt command. A non-yielding foreign call can delay
 delivery. Browser guests have no OS process signals, native OS debugger,
@@ -455,8 +497,7 @@ calls through the wrapped binding. Tracing supports global functions and
 SETF names. Individual methods and lexical functions are unavailable.
 Swank profiles count calls and inclusive elapsed time. The caller option
 identifies the nearest profiled caller. A frame needs a live lexical
-environment for local inspection and evaluation. Return from frame and
-restart frame are unavailable.
+environment for local inspection and evaluation.
 
 * What the Common Lisp patches do
 
@@ -465,6 +506,13 @@ applies [[file:patches/swank/][Swank]] and [[file:patches/slynk/][Slynk]] patche
 and vendor checkouts remain unchanged. The miriclj server implements
 nREPL directly in the guest.
 
+Both Common Lisp servers use [[file:editor/rpc.lisp][one packet implementation]]. It checks the
+length, UTF-8 and request envelope before the Lisp reader runs. It
+bounds traversal of replies and writes each header and body together.
+The [[file:editor/debugger.lisp][debugger backend]] supplies bounded previews for circular catch tags.
+A Swank event hook handles the extra display arguments that SLIME
+sends for =d=.
+
 - =0001= reports the bundled modules and wire version. This lets a client
   use its usual setup without a host Lisp installation or server source
   tree. The guest accepts an explicitly configured connection secret and
@@ -472,9 +520,6 @@ nREPL directly in the guest.
 - =0002= routes documentation requests and inspector help through the
   current definition. Missing standard function documentation falls back
   to a locally indexed subset of MetaSpec. It never replaces a docstring.
-- =0003= checks packet lengths, UTF-8 and the request envelope before the
-  Lisp reader runs. A single locked write keeps simultaneous replies from
-  interleaving their headers and bodies.
 - =0004= starts listeners and connection workers on the guest scheduler.
   It scopes shutdown to a connection, coordinates listener registration
   and lets SLY manage multiple REPL channels and their prompts.
@@ -483,12 +528,15 @@ nREPL directly in the guest.
   weak references. A JavaScript inspector requests a range directly so
   that paging does not retain every previously displayed child.
 - =0006= allows nested requests while a worker waits for Emacs input.
-  It matches callbacks to their request and bounds traversal of replies.
+  It matches callbacks to their request and keeps nested debugger
+  replies associated with the right thread. It reports WebAssembly as
+  the machine type when the guest has no more specific name.
 - =0007= uses the actual class and structure bindings for package edits,
   keeps SLIME macrostep in the right lexical scope and refreshes SLY
   indentation when a definition changes.
 - =0008= skips packages deleted by another connection during an indentation
-  scan. Each lookup checks that the package is still live.
+  scan. A full refresh also removes obsolete indentation hints, for
+  example when a macro changes from =&body= to =&rest=.
 - =0010= gives each connection its own traces and makes tracing reversible
   when the two clients wrap the same function. The Slynk patches =0011=
   and =0012= scope sticker recordings to the client and resolve method
@@ -545,7 +593,7 @@ They run with both servers in one guest unless a single server is selected.
 | [[file:tests/editor-contrib.el][Complete, indent and edit packages]] | Upstream completion, SLIME compound and fuzzy completion, indentation and package-fu with [[file:editor/contrib.lisp][live class and structure names]]. |
 | [[file:tests/editor-contrib.el][Expand macros and use SLIME macrostep]] | Guest macro and compiler-macro expansion in the lexical context. The syntax walk preserves load-time forms. |
 | [[file:tests/editor-inspector.el][Inspect, page, edit and reuse values]] | Both fancy inspectors, [[file:compatibility/ide-backends/mop.lisp][guest MOP]], [[file:editor/inspection.lisp][per-client history]], SLIME presentations and SLY named inspectors. Handles expire. |
-| [[file:tests/editor-debugger.el][Inspect stops, invoke restarts, set breakpoints and step]] | [[file:editor/debugger.lisp][Live frames]] supply SLIME calls and SLY argument values. Lexical operations require a live environment. |
+| [[file:tests/editor-debugger.el][Inspect stops, invoke restarts, set breakpoints and step]] | [[file:editor/debugger.lisp][Live frames]] supply SLIME calls and SLY argument values. Restartable calls support retry and return. |
 | [[file:tests/editor-instrumentation.el][Edit values, remove methods, list threads and disassemble]] | Upstream commands, guest definitions, MOP, scheduler and DISASSEMBLE. Native listings depend on compilation policy. |
 | [[file:tests/editor-instrumentation.el][Trace, profile and record SLY stickers]] | [[file:editor/instrumentation.lisp][Per-client wrappers]], both trace dialogs, Swank counters and SLY recordings. Disconnect removes that client's observations. |
 | [[file:tests/editor-reload.mjs][Reload with outstanding requests]] | The relay closes old sockets. [[file:tests/editor-reconnect.el][Opted-in clients]] perform a fresh handshake and create new REPLs. |

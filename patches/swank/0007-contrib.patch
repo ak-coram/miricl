@@ -27,17 +27,6 @@ Subject: [PATCH] Respect installed binding names and lexical macroexpansion cont
      (when *package*
        (let* ((name (from-string name))
               (symbols (cond #+(or sbcl ccl)
---- a/swank.lisp
-+++ b/swank.lisp
-@@ -2559,7 +2559,7 @@
- ;;;; Macroexpansion
- 
- (defvar *macroexpand-printer-bindings*
--  '((*print-circle* . nil)
-+  '((*print-circle* . t)
-     (*print-pretty* . t)
-     (*print-escape* . t)
-     (*print-lines* . nil)
 --- a/contrib/swank-macrostep.lisp
 +++ b/contrib/swank-macrostep.lisp
 @@ -58,7 +58,7 @@
@@ -49,15 +38,6 @@ Subject: [PATCH] Respect installed binding names and lexical macroexpansion cont
  	      (if expanded?
  		  (values expansion nil)
  		  (values nil "Not a macro or compiler-macro form")))))))
-@@ -69,7 +69,7 @@
-            (handler-case
-                (read-from-string string)
-              (error (condition)
--               (unless (debug-on-swank-error)
-+               (unless (swank::debug-on-swank-error)
-                  (return-from macro-form-p
-                    `(:error ,(format nil "Read error: ~A" condition))))))))
-       `(:ok ,(macro-form-type form compiler-macros? context)))))
 @@ -86,7 +86,7 @@
       :macro)
      ((and compiler-macros?

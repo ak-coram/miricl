@@ -32,12 +32,50 @@
     ("monitor-exit" "Release a monitor." "object")
     ("clojure.core/import*" "Import a class." "name")))
 
-(defun meta-field (meta key)
-  (miriclj::value-get meta (miriclj::keyword-value key)))
+(defun stored-meta-fields (meta)
+  ;; Looking up or associating a key in user metadata can invoke a
+  ;; comparator or a record's ILookup. Read the stored entries directly.
+  ;; Opaque metadata cannot establish that a declaration is public.
+  (let ((fields (dict)))
+    (cond ((miriclj::kindp meta :map)
+           (let ((iterator (miriclj::unordered-iterator meta)))
+             (loop while (funcall iterator :more?) do
+               (multiple-value-bind (key value) (funcall iterator :get)
+                 (when (and (miriclj::named-value-p key) (eq :keyword (miriclj::named-value-kind key)))
+                   (let ((text (miriclj::named-value-text key)))
+                     (when (eql (miriclj::named-value-separator key) (miriclj::namespace-separator text))
+                       (setf (gethash text fields) value))))))))
+          (meta (setf (gethash "private" fields) t)))
+    fields))
+
+(defun stored-var-meta (var)
+  (stored-meta-fields (miriclj::reference-state-meta (miriclj::clj-var-state var))))
+
+(defun var-display-fields (var)
+  ;; Mirror VAR-METADATA's synthetic fields in a fresh dictionary. The
+  ;; wire format uses text for both the symbol and its owning namespace.
+  (let* ((fields (stored-var-meta var))
+         (qualified (miriclj::clj-var-qualified-name var))
+         (slash (position #\/ qualified)))
+    (setf (gethash "name" fields) (subseq qualified (1+ slash))
+          (gethash "ns" fields) (subseq qualified 0 slash))
+    (when (miriclj::clj-var-macro-p var) (setf (gethash "macro" fields) t))
+    fields))
+
+;; Only offer names the reader accepts as one unqualified symbol. CIDER
+;; can insert these directly into a namespace declaration.
+(defun unqualified-name-p (name)
+  (and (stringp name) (miriclj::valid-name-p name) (not (find #\/ name))
+       (not (find (char name 0) "#'"))
+       (not (member name '("nil" "true" "false") :test #'equal))
+       (not (digit-char-p (char name 0)))
+       (not (and (> (length name) 1) (find (char name 0) "+-")
+                 (digit-char-p (char name 1))))
+       (notany (lambda (c) (or (< (char-code c) 32) (miriclj::delimiter-p c))) name)))
 
 (defun add-hints (info meta docs arglists)
-  (let ((doc (and docs (meta-field meta "doc")))
-        (args (and arglists (meta-field meta "arglists"))))
+  (let ((doc (and docs (gethash "doc" meta)))
+        (args (and arglists (gethash "arglists" meta))))
     (when (stringp doc) (setf (gethash "doc" info) doc))
     (when (and args (or (miriclj::kindp args :list) (miriclj::kindp args :vector)))
       (setf (gethash "arglists" info) (miriclj:pr-value args))))
@@ -59,19 +97,18 @@
     (when info (return-from lookup-info info)))
   (let ((var (miriclj::resolved-var ns nil (miriclj::%name :symbol name))))
     (when var
-      (let* ((meta (miriclj::var-metadata var))
-             (info (dict "name" (wire-name (meta-field meta "name"))
-                         "ns" (miriclj::namespace-binding-name (meta-field meta "ns")))))
+      (let* ((meta (var-display-fields var))
+             (info (dict "name" (gethash "name" meta) "ns" (gethash "ns" meta))))
         ;; Expose only nREPL's display metadata. No reader identities,
         ;; executable annotations, Var roots or compiler internals.
         (dolist (key '("file" "added" "resource"))
-          (let ((text (meta-field meta key)))
+          (let ((text (gethash key meta)))
             (when (stringp text) (setf (gethash key info) text))))
         (dolist (key '("line" "column"))
-          (let ((n (meta-field meta key)))
+          (let ((n (gethash key meta)))
             (when (typep n '(integer 1 2147483647)) (setf (gethash key info) n))))
         (dolist (key '("macro" "deprecated" "special-form" "protocol"))
-          (let ((v (meta-field meta key)))
+          (let ((v (gethash key meta)))
             (cond ((stringp v) (setf (gethash key info) v))
                   ((or (eq v t) (miriclj::clj-var-p v) (miriclj::named-value-p v))
                    (setf (gethash key info) (miriclj:pr-value v))))))
@@ -129,10 +166,10 @@
   (let* ((qualified (miriclj::clj-var-qualified-name var))
          (owner (subseq qualified 0 (position #\/ qualified))))
     (when (if scope (equal scope owner) (equal (miriclj::resolve-qualified name ns) qualified))
-      (let ((meta (miriclj::var-metadata var)))
-        (unless (or (miriclj::truthy-p (meta-field meta "completion/hidden"))
+      (let ((meta (stored-var-meta var)))
+        (unless (or (miriclj::truthy-p (gethash "completion/hidden" meta))
                     (and (not (or (equal ns owner) (find #\# literal)))
-                         (miriclj::truthy-p (meta-field meta "private"))))
+                         (miriclj::truthy-p (gethash "private" meta))))
           (values meta owner))))))
 
 (defun registry-vars (&optional ns)
@@ -146,7 +183,7 @@
 (defun var-kind (var meta)
   (let ((root (miriclj::clj-var-root var)))
     (cond ((miriclj::clj-var-macro-p var) "macro")
-          ((or (meta-field meta "arglists") (functionp root) (miriclj::clj-function-p root)) "function")
+          ((or (gethash "arglists" meta) (functionp root) (miriclj::clj-function-p root)) "function")
           (t "var"))))
 
 (defun module-candidates (ns scope head tail extras)

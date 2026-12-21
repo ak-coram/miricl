@@ -2,11 +2,17 @@
 
 ;; Run from the repository root against an expendable guest with nREPL.
 (require 'package)
-(package-initialize)
+;; Activate CIDER and its dependencies. Unrelated packages such as
+;; clj-refactor can install their own connection hooks at activation.
+(package-initialize t)
+(package-activate 'cider)
 (require 'cider)
 (require 'cider-apropos)
 (require 'cider-stacktrace)
 (require 'cider-inspector)
+(require 'cider-ns)
+(require 'cider-xref)
+(require 'cider-xref-tree)
 
 (defun miriclj-test-wait (predicate)
   (let ((deadline (+ (float-time) 12)))
@@ -14,14 +20,115 @@
       (accept-process-output nil 0.1))
     (cl-assert (funcall predicate))))
 
+(defun miriclj-test-section (file section)
+  (with-temp-buffer
+    (insert-file-contents (expand-file-name file (file-name-directory load-file-name)))
+    (search-forward (concat ";; " section "\n"))
+    (buffer-substring (point) (if (search-forward "\n;; " nil t) (match-beginning 0) (point-max)))))
+
+(defun miriclj-test-namespace (conn)
+  (let* ((project (make-temp-file (expand-file-name ".miriclj-cider-") t))
+         (file (expand-file-name "src/clj/acme/order_item.clj" project))
+         source classpath-reply
+         (nrepl-response-handler-functions
+          (cons (lambda (reply)
+                  (when (member "classpath" (nrepl-dict-keys reply))
+                    (setq classpath-reply reply)))
+                nrepl-response-handler-functions)))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory file) t)
+          (with-temp-file (expand-file-name "deps.edn" project) (insert "{}"))
+          (with-temp-file file (insert "(inc 41)\n"))
+          (setq source (find-file-noselect file))
+          (with-current-buffer source
+            (unless cider-mode (cider-mode 1))
+            (cl-assert (and (cider-connected-p) (eq conn (cider-current-repl))
+                            (cider-runtime-clojure-p)))
+            ;; Disconnected CIDER can infer the same name locally. Observe
+            ;; the response during inference to prove it queried this guest.
+            (setq classpath-reply nil)
+            (cl-assert (equal "acme.order-item" (funcall clojure-expected-ns-function)))
+            (cl-assert classpath-reply)
+            (cl-assert (equal "42" (nrepl-dict-get (cider-nrepl-sync-request:eval (buffer-string)) "value")))
+            (message "CIDER verified namespace inference from a connected file buffer.")
+            (let ((cider-ns-edit-actions nil))
+              (nrepl-sync-request
+               (list "op" "eval" "code" (miriclj-test-section "cider-queries.clj" "definitions")) conn)
+              (erase-buffer)
+              (insert (miriclj-test-section "cider-queries.clj" "missing-buffer"))
+              (cider-ns-add-missing "bill/unpack")
+              (cider-ns-add-missing "twice")
+              (cl-assert (string-match-p ":as bill" (buffer-string)))
+              (cl-assert (string-match-p ":refer \\[twice\\]" (buffer-string)))
+              (let ((result (nrepl-sync-request
+                             (list "op" "load-file" "file-path" file "file" (buffer-string)) conn)))
+                (cl-assert (equal "42" (nrepl-dict-get result "value")) nil
+                           "Unexpected result loading edited file %S" result))
+              (message "CIDER added an alias and a referral and evaluated the edited buffer."))))
+      (when source (kill-buffer source))
+      (delete-directory project t))))
+
 (defun miriclj-test-output (conn)
   (dolist (section '("deferred" "release"))
-    (let ((code (with-temp-buffer
-                  (insert-file-contents (expand-file-name "miriclj/tests/nrepl/cider-inspect.clj"))
-                  (search-forward (concat ";; " section "\n"))
-                  (buffer-substring (point) (progn (search-forward "\n;; ") (match-beginning 0))))))
+    (let ((code (miriclj-test-section "cider-inspect.clj" section)))
       (nrepl-sync-request (list "op" "eval" "code" code) conn)))
   (miriclj-test-wait (lambda () (string-match-p "background Ω" (buffer-string)))))
+
+(defun miriclj-test-xref (conn)
+  (let* ((file (expand-file-name "miriclj/tests/nrepl/cider-xref.clj"))
+         ;; Keep the section heading so the guest sees the file's line numbers.
+         (code (with-temp-buffer
+                 (insert-file-contents file)
+                 (search-forward ";; consumer")
+                 (buffer-substring (point-min) (line-beginning-position))))
+         (callee "cider.xref-shapes/bump")
+         (caller "cider.xref-shapes/local-bump")
+         (shape "cider.xref-shapes/Shape")
+         (square "cider.xref_shapes.Square"))
+    (nrepl-sync-request (list "op" "load-file" "file-path" file "file" code) conn)
+    (dolist (entry `((,shape ,square "(defrecord Square")
+                     ("cider.xref-shapes/draw" ":square" "(defmethod draw :square")))
+      (save-window-excursion
+        (cider-who-implements (car entry))
+        (with-current-buffer "*cider-who-implements*"
+          (goto-char (point-min))
+          (search-forward (nth 1 entry))
+          (cider-tree-view-visit))
+        (cl-assert (equal (buffer-file-name (window-buffer)) file))
+        (with-current-buffer (window-buffer)
+          (cl-assert (looking-at (regexp-quote (nth 2 entry)))))))
+    (save-window-excursion
+      (cider-type-protocols square)
+      (with-current-buffer "*cider-protocols*"
+        (cl-assert (string-match-p (regexp-quote shape) (buffer-string))))
+      (cider-protocols-with-method "s/surface")
+      (with-current-buffer "*cider-protocols*"
+        (cl-assert (string-match-p (regexp-quote shape) (buffer-string)))))
+    (message "CIDER verified protocol trees and jumped to a record and a multimethod implementation.")
+    (save-window-excursion
+      (cider-xref-fn-refs "cider.xref-shapes" "bump")
+      (with-current-buffer cider-xref-buffer
+        (goto-char (point-min))
+        (search-forward caller)))
+    (dolist (entry `((cider-who-calls "*cider-who-calls*" ,callee ,caller)
+                     (cider-who-is-called "*cider-who-is-called*" ,caller ,callee)))
+      (pcase-let ((`(,command ,buffer ,root ,child) entry))
+        (save-window-excursion
+          (funcall command root)
+          (with-current-buffer buffer
+            (goto-char (point-min))
+            (search-forward root)
+            (cider-tree-view-toggle)
+            (search-forward child)
+            (cider-tree-view-visit))
+          (cl-assert (equal (buffer-file-name (window-buffer)) file))
+          (with-current-buffer (window-buffer)
+            (beginning-of-line)
+            (cl-assert (looking-at (concat "(defn \\(?:\\^:private \\)?"
+                                           (regexp-quote (cadr (split-string child "/")))
+                                           " ")))))))
+    (message "CIDER expanded callers and callees and visited both definitions.")))
 
 (defun miriclj-test-debugger (conn)
   (let* ((file (expand-file-name "miriclj/tests/nrepl/cider-debug-demo.clj"))
@@ -41,8 +148,19 @@
           (cider-debug-defun-at-point)
           (let ((defs (nrepl-sync-request '("op" "cider/debug-instrumented-defs") conn)))
             (cl-assert (member "plus-fee" (assoc "cider.demo" (nrepl-dict-get defs "list")))))
-          (dolist (entry '(("(cider.demo/plus-fee 40)" "(+ amount" "40")
-                           ("(cider.demo/item 40)" "(inc amount)" "41")))
+          (dolist (entry `(("(cider.demo/plus-fee 40)" "(+ amount" "40" "43")
+                           ("(cider.demo/item 40)" "(inc amount)" "41" "42")
+                           (,(miriclj-test-section "cider-debug.clj" "inline-calls")
+                            "(+ amount" "40" "[41 43]" inline)))
+            (when (eq (nth 4 entry) 'inline)
+              ;; Stock C-u C-u C-M-x inserts the tag and condition. The
+              ;; first call must finish before the second call stops.
+              (pop-to-buffer source)
+              (goto-char (point-min))
+              (search-forward "(+ amount")
+              (goto-char (match-beginning 0))
+              (cider-eval-defun-at-point '(16))
+              (cl-assert (string-match-p ":break/when" (buffer-string))))
             (setq done nil result nil)
             (let ((expected (save-excursion (goto-char (point-min)) (search-forward (nth 1 entry)))))
               (nrepl-send-request
@@ -62,8 +180,9 @@
               (unless done
                 (with-current-buffer source (cider-debug-mode-send-reply ":continue")))
               (miriclj-test-wait (lambda () done))
-              (cl-assert (equal result (if (equal (nth 2 entry) "40") "43" "42")))))
-          (message "CIDER verified source stops, live locals and value injection."))
+              (cl-assert (equal result (nth 3 entry)))))
+          (message "CIDER verified source stops, inline conditions, live locals and value injection."))
+      (with-current-buffer source (set-buffer-modified-p nil))
       (kill-buffer source))))
 
 (let* ((port (string-to-number (or (getenv "MIRICLJ_NREPL_PORT") "7888")))
@@ -87,6 +206,9 @@
         (cl-assert (= (length subscriptions) 1))
         (cl-assert (cider-runtime-clojure-p))
         (message "Stock CIDER connection:\n%s" (buffer-string))
+        (miriclj-test-namespace conn)
+        (miriclj-test-xref conn)
+        (cl-assert (null init-errors))
         (cl-assert (cider-nrepl-op-supported-p "cider/init-debugger"))
         (miriclj-test-output conn)
         (miriclj-test-debugger conn)

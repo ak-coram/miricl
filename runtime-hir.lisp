@@ -492,7 +492,7 @@
                   (array.get $vector (local.get $descriptor) (i32.const 6))) (i32.const 3)))
                 (local.get $a)) effects))
       ((:debug-step :debug-resume)
-       (push `(call $hir-debug-site (local.get $frame)
+       (push `(call $hir-debug-site (local.get $link)
          (if (result (ref null eq)) (local.get $a)
            (then (array.get $vector (call $vector-data ,(hir-field '(array.get $vector (local.get $descriptor) (i32.const 6)) 2))
              (i32.sub (local.get $a) (i32.const 1)))) (else (ref.null eq)))
@@ -610,7 +610,7 @@
     `(block $invalid ,body)))
 
 (define-runtime-function $hir-execute
-    (($function :nullable-object) ($args :nullable-object) ($descriptor (ref $vector)) ($frame :nullable-object)) (:nullable-object)
+    (($function :nullable-object) ($args :nullable-object) ($descriptor (ref $vector)) ($link (ref null $debug-link))) (:nullable-object)
   (:locals ($payload :nullable-object) ($blocks (ref $vector))
            ($literals (ref $vector)) ($captures (ref $vector)) ($registers (ref $objects))
            ($decoded (ref $digits)) ($targets (ref $vector)) ($block-data (ref $vector))
@@ -818,13 +818,22 @@
   #@(call $bind (local.get $env) ,(clos-library-reference '%debug-level) (call $int (i32.const 3))))
 
 (define-runtime-function $hir-debug-site
-    (($frame :nullable-object) ($site :nullable-object) ($registers (ref $objects)) ($captures (ref $vector))
+    (($link (ref null $debug-link)) ($site :nullable-object) ($registers (ref $objects)) ($captures (ref $vector))
      ($step i32)) ()
-  (:locals ($data (ref $vector)) ($live (ref $vector)) ($entry :nullable-object) ($kind i32) ($form :nullable-object))
-  #@(if (ref.is_null (local.get $frame)) (then (return)))
+  (:locals ($frame :nullable-object) ($data (ref $vector)) ($live (ref $vector)) ($entry :nullable-object) ($form :nullable-object))
+  #@(if (ref.is_null (local.get $link)) (then (return)))
+  #@(local.set $frame (struct.get $debug-link $car (local.get $link)))
   #@(local.set $data (call $vector-data (local.get $frame)))
   #@(global.set $debug-depth (call $natural-count (array.get $vector (local.get $data) (i32.const 3))))
-  #@(if (ref.is_null (local.get $site)) (then (return)))
+  ;; A mixed-policy function can leave its DEBUG 3 region and keep running.
+  ;; Do not present the departed site's locals to a later debugger stop.
+  #@(struct.set $debug-link $site (local.get $link) (ref.null eq))
+  #@(if (ref.is_null (local.get $site))
+    (then
+      (array.set $vector (local.get $data) (i32.const 1) (ref.null eq))
+      (array.set $vector (local.get $data) (i32.const 2) (ref.null eq))
+      (array.set $vector (local.get $data) (i32.const 6) (ref.null eq))
+      (return)))
   #@(global.set $debug-depth (i32.add (i32.add (global.get $debug-depth) (i32.const 1))
     (call $natural-count ,(hir-field '(local.get $site) 5))))
   #@(local.set $form ,(hir-field '(local.get $site) 6))
@@ -836,6 +845,7 @@
     (call $hir-debug-environment (call $vector-data (array.get $vector (local.get $live) (i32.const 0)))
       (call $vector-data (array.get $vector (local.get $live) (i32.const 1)))
       (call $vector-data (array.get $vector (local.get $live) (i32.const 2)))))
+  #@(struct.set $debug-link $site (local.get $link) (local.get $live))
   #@(if (local.get $step)
     (then
       (local.set $entry (call $bool (ref.is_null (array.get $vector (local.get $data) (i32.const 4)))))
@@ -846,6 +856,8 @@
 
 (define-runtime-function $hir-apply (($function :nullable-object) ($args :nullable-object)) (:nullable-object)
   (:locals ($descriptor (ref $vector)) ($frame :nullable-object) ($saved :nullable-object)
+           ($link (ref null $debug-link)) ($exit (ref $debug-exit)) ($scope-snapshot (ref $objects))
+           ($arguments :nullable-object) ($original :nullable-object) ($invalid i32)
            ($depth i32) ($enabled i32) ($result :nullable-object) ($thrown i32))
   #@(local.set $descriptor (call $vector-data (array.get $vector
     (call $vector-data ,(hir-field '(struct.get $obj $a (ref.cast (ref $obj) (local.get $function))) 1))
@@ -853,23 +865,52 @@
   #@(local.set $saved (global.get $debug-frames))
   #@(local.set $depth (global.get $debug-depth))
   #@(local.set $enabled (global.get $debug-evaluating))
-  #@(global.set $debug-evaluating (i32.const 0))
   #@(if (i32.eq (call $natural-count (array.get $vector (local.get $descriptor) (i32.const 12))) (i32.const 3))
     (then
+      ;; Keep the supplied slots separate from both the debugger's display
+      ;; and a possibly shared APPLY tail. Private dotted packets can still
+      ;; execute normally, but cannot be replayed as argument lists.
+      (local.set $arguments (call $native-arguments-list (local.get $args)))
+      (call $clos-copy-spine (local.get $arguments))
+      (local.set $invalid)
+      (local.set $original)
       ;; Initializer closures can acquire their name at installation, after
       ;; their descriptor was emitted. Use the same name as the backtrace.
-      ;; Keep the original arguments even for an internal argument packet.
       (local.set $frame (array.new_fixed $vector 10
         (call $function-name-or-env (local.get $function)) (ref.null eq) (ref.null eq)
         (call $int (local.get $depth)) (ref.null eq) (call $int (global.get $backtrace-depth))
-        (ref.null eq) (call $native-arguments-list (local.get $args)) (local.get $function) (ref.null eq)))
-      (global.set $debug-frames (call $cons (local.get $frame) (global.get $debug-frames)))))
-  ;; Reuse the private descriptor already decoded for the callee's DEBUG policy.
-  ;; Frame construction cannot call Lisp or yield before execution begins.
-  (debug-protected-call #@(call $hir-execute
-    (local.get $function) (local.get $args) (local.get $descriptor) (local.get $frame))
-    #@(block (global.set $debug-frames (local.get $saved)) (global.set $debug-depth (local.get $depth))
-      (global.set $debug-evaluating (local.get $enabled)))))
+        (ref.null eq) (local.get $arguments) (local.get $function) (ref.null eq)))
+      (local.set $link (struct.new $debug-link (i32.const 0) (local.get $frame) (local.get $saved)
+        (global.get $backtrace-depth) (i32.eqz (local.get $invalid)) (ref.null eq)))
+      (global.set $debug-frames (local.get $link))))
+  #@(global.set $debug-evaluating (i32.const 0))
+  ;; Restore the caller's dynamic bindings before any retry. The ordinary
+  ;; apply frame still owns this backtrace row and the caller's cleanup.
+  (wat-dynamic-call #@(call $hir-execute
+    (local.get $function) (local.get $args) (local.get $descriptor) (local.get $link))
+    :cleanup #@(block $ordinary
+      (global.set $debug-frames (local.get $saved))
+      (global.set $debug-depth (local.get $depth))
+      (global.set $debug-evaluating (local.get $enabled))
+      (br_if $ordinary (i32.eqz (local.get $thrown)))
+      (br_if $ordinary (ref.is_null (local.get $link)))
+      (br_if $ordinary (i32.eqz (ref.test (ref $debug-exit) (global.get $transfer-target))))
+      (local.set $exit (ref.cast (ref $debug-exit) (global.get $transfer-target)))
+      (br_if $ordinary (i32.eqz (ref.eq (local.get $link) (struct.get $debug-exit $link (local.get $exit)))))
+      (global.set $transfer-target (ref.null eq))
+      (global.set $transfer-values (ref.null eq))
+      (global.set $transfer-function (ref.null eq))
+      (global.set $error (i32.const 0))
+      (global.set $debug-step-depth (i32.const -1))
+      (call $clear-values)
+      (if (struct.get $debug-exit $return (local.get $exit))
+        (then (return_call $return-values (struct.get $debug-exit $values (local.get $exit)))))
+      ;; Re-enter the actual closure, even if its name was rebound. Reuse
+      ;; the row, discard its old source marker and allow a fresh entry stop.
+      (call $replace-backtrace-frame ,(backtrace-slot-wat) (local.get $function))
+      (if (global.get $thread-active) (then (call $thread-checkpoint)))
+      (call $clear-values)
+      (return_call $hir-apply (local.get $function) (local.get $original)))))
 
 (define-runtime-section hir-runtime-wat ()
   #@(global $location-marker (ref $objects) (array.new_default $objects (i32.const 0)))

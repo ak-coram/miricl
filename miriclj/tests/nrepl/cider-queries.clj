@@ -107,3 +107,22 @@
 
 ;; version
 (clojure-version)
+
+;; providers
+(ns cider.payment)
+(defn charge [amount] amount)
+(def later 9)
+(def ^:completion/hidden internal-price 1)
+(def unpaid)
+(defrecord Receipt [total])
+(ns cider.register (:require [cider.invoice :as inv :refer [unpack]]
+                             [ledger.pending :refer [later]]))
+(def local-price 1)
+
+;; receipt
+(ns cider.customer (:require [cider.payment :refer [Receipt ->Receipt]]))
+(instance? Receipt (->Receipt 12))
+
+;; missing-buffer
+(ns acme.order-item)
+(bill/unpack [(twice 21) 0])

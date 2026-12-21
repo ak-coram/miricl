@@ -18,7 +18,9 @@ export async function ciderQueries(port) {
       return result;
     };
     const ns = 'cider.invoice';
-    const {versions} = await run('describe');
+    const {versions, ops} = await run('describe');
+    assert.ok(ops['cider/classpath']);
+    assert.deepEqual((await query('classpath')).classpath, []);
     const version = (await peer.request({op: 'eval', session, code: code.version})).find(r => r.value);
     assert.equal(versions.clojure['version-string'], JSON.parse(version.value));
     assert.ok(!versions.java);
@@ -27,12 +29,16 @@ export async function ciderQueries(port) {
     const special = await query('eldoc', {sym:'if'});
     assert.equal(special.type, 'special-form');
     assert.deepEqual(special.eldoc, [['if', 'test', 'then', 'else?']]);
-    await run('load-file', {file: code.definitions, 'file-path': 'invoice.clj'});
+    // A client-supplied source location is useful for navigation but cannot
+    // establish a classpath root, even if it matches the namespace exactly.
+    const source = '/external/src/cider/invoice.clj';
+    await run('load-file', {file: code.definitions, 'file-path': source});
+    assert.deepEqual((await query('classpath')).classpath, []);
     await run('eval', {code: code.aliases});
     const sym = 'inv/charge';
     const info = await query('info', {sym});
     assert.equal(info.ns, ns);
-    assert.equal(info.file, 'invoice.clj');
+    assert.equal(info.file, source);
     assert.equal(info['arglists-str'], '[amount]\n[amount fee]');
     const hints = await query('eldoc', {sym});
     assert.deepEqual(hints.eldoc, [['amount'], ['amount', 'fee']]);
@@ -90,7 +96,7 @@ export async function ciderQueries(port) {
     await query('info', {sym: 'js/Math.nonexistent'}, 'no-info');
     const names = (await query('ns-list', {'exclude-regexps':['^cider.checkout', '^nrepl']}))['ns-list'];
     assert.ok(names.includes(ns) && !names.includes('cider.checkout') && !names.includes('nrepl.server'));
-    assert.equal((await query('ns-path', {ns})).path, 'invoice.clj');
+    assert.equal((await query('ns-path', {ns})).path, source);
     assert.deepEqual((await query('ns-vars', {ns}))['ns-vars'], ['charge', 'twice', 'unpack']);
     await query('ns-vars-with-meta', {ns, 'var-query':42}, 'error');
     const privateQuery = {'private?':'t', 'include-meta-key':['private']};
@@ -118,6 +124,30 @@ export async function ciderQueries(port) {
       '(+ (+ 1 1) (+ 1 1))');
     assert.equal((await query('macroexpand', {code:code.expansion, expander:'macroexpand'})).expansion,
       '(clojure.core/+ (inv/twice 1) (inv/twice 1))');
+    assert.ok(ops['cider/resolve-missing']);
+    await run('eval', {code: code.providers});
+    const candidates = async (symbol, scope = 'cider.register') =>
+      (await query('resolve-missing', {symbol, ns: scope})).candidates;
+    const invoice = {name: ns, type: 'ns'}, payment = {name: 'cider.payment', type: 'ns'};
+    // Other clients in the same guest can have their own charge Vars.
+    const providers = async symbol => (await candidates(symbol)).filter(row =>
+      row.name === ns || row.name === payment.name);
+    assert.deepEqual(await providers('charge'), [invoice, payment]);
+    assert.deepEqual(await providers(' money/charge '), [invoice, payment]);
+    assert.deepEqual(await candidates(ns + '/charge'), [invoice]);
+    assert.deepEqual(await candidates('twice', 'new.buffer'), [invoice]);
+    for (const name of ['Receipt', '->Receipt']) assert.deepEqual(await candidates(name), [payment]);
+    for (const name of ['inv/charge', 'inv/Receipt', 'js/charge', 'cider.invoice/Receipt', 'secret',
+      'internal-price', 'unpaid', 'later', 'unpack', 'local-price', 'inc', 'if', 'nil', '/']) {
+      assert.deepEqual(await candidates(name), [], name);
+    }
+    for (const symbol of ['', ' ', 'a/b/c', 'a/', 'a b', 'x]/charge', '#x', 42]) {
+      const error = await query('resolve-missing', {symbol}, 'cider/resolve-missing-error');
+      assert.ok(error.ex && error.status.includes('error'));
+    }
+    await query('undef', {ns: payment.name, sym: 'charge'});
+    assert.deepEqual(await providers('charge'), [invoice]);
+    assert.ok((await peer.request({op: 'eval', session, code: code.receipt})).some(r => r.value === 'true'));
     await run('close');
   } finally {peer.close();}
 }

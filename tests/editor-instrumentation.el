@@ -152,9 +152,19 @@
     (miricl-tools-wait (lambda () (miricl-tools-eval `(cl:null (cl:find-package ,package))))
                        "package deletion"))
   (unless miricl-slime
-    (miricl-check-output (miricl-submit "(editor-instrumentation:choose 1)") ":INTEGER")
-    (sly-remove-method "editor-instrumentation:choose" nil '("integer"))
-    (miricl-check-output (miricl-submit "(editor-instrumentation:choose 1)") ":ORDINARY"))
+    ;; Pass back the exact specializers offered to the method picker.
+    ;; Losing the colon would change the identity of the EQL object.
+    (let* ((generic "editor-instrumentation:choose")
+           (methods (sly-eval `(slynk:generic-method-specs ,generic))))
+      (dolist (example '((":express" ":PRIORITY" ":express") ("1" ":INTEGER" "integer")))
+        (let* ((call (format "(%s %s)" generic (car example)))
+               (method (cl-find-if (lambda (spec)
+                                     (string-match-p (nth 2 example) (downcase (caadr spec))))
+                                   methods)))
+          (cl-assert method)
+          (miricl-check-output (miricl-submit call) (nth 1 example))
+          (apply #'sly-remove-method generic method)
+          (miricl-check-output (miricl-submit call) ":ORDINARY")))))
   (save-window-excursion
     (let ((buffer
            (miricl-tools-popup

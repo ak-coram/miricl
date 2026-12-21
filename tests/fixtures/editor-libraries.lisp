@@ -97,7 +97,6 @@
   (assert (and (null (getf info :pid)) (eq (getf info :style) :spawn)))
   (assert (member "utf-8-unix" (getf (getf info :encoding) :coding-systems) :test #'equal))
   (assert (member :slynk (getf info :features)))
-  (assert (not slynk-rpc:*translating-swank-to-slynk*))
   (assert (member "SLYNK/MREPL" modules :test #'equal))
   (assert (not (member "SWANK-REPL" modules :test #'equal)))
   (slynk:slynk-add-load-paths '("/nonexistent/client/contrib/"))

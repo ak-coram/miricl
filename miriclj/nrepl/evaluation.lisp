@@ -74,6 +74,7 @@
         (lambda ()
           (let* ((code (field request (if load-p "file" "code")))
                  (*debug-run* (unless custom (start-debug-run request code)))
+                 (miriclj::*xref-hook* #'record-xref)
                  (miriclj::*code-tag-hook* (when *debug-run* #'read-debug-tag)))
             (catch (or *debug-run* '#:no-debugger)
               (miriclj:eval-source code

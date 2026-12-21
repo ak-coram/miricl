@@ -64,6 +64,7 @@
 (defgeneric choose (object))
 (defmethod choose ((object t)) :ordinary)
 (defmethod choose ((object integer)) :integer)
+(defmethod choose ((object (eql :express))) :priority)
 
 (defpackage #:editor-profile
   (:use #:cl)

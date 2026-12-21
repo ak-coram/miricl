@@ -172,6 +172,12 @@ async function disconnectAtStop(client, server, submit) {
 }
 
 async function malformed(server, survivor) {
+  // A complete packet with invalid Lisp syntax is a recoverable reader
+  // error. The same socket must still deliver the next result.
+  const invalid = '(:emacs-rex (cl:list . 1 2) nil t 43)';
+  survivor.send(invalid);
+  const readerError = await survivor.read(/^\(:reader-error /u);
+  assert.ok(readerError.includes(invalid), readerError);
   // An RPC can return a Lisp object that the Emacs reader cannot read.
   // Aborting that request must leave the same editor connection usable.
   survivor.send('(:emacs-rex (cl:find-package :cl) nil t 42)');
@@ -228,6 +234,12 @@ async function exercise(guest) {
     await dialogue(client, name);
   }
   for (const [server, client] of sessions) {
+    if (sessions.size > 1) {
+      // Reading a packet must preserve the actual package of each name,
+      // including when Swank and Slynk share an application.
+      client.send("(:emacs-rex (cl:eq 'swank:ping 'slynk:ping) nil t 18)");
+      assert.equal(await client.read(/ 18\)$/u), '(:return (:ok nil) 18)');
+    }
     const stale = await callback(client, server);
     await handles(client, server);
     await disconnectAtStop(client, server, submit);

@@ -1,10 +1,16 @@
 (in-package #:slynk)
 
-(setf slynk-rpc:*translating-swank-to-slynk* nil)
+;; Slynk reinitializes this parameter whenever the module is loaded.
+(setq *slynk-pprint-bindings*
+      (substitute '(*print-circle* . t) '*print-circle* *slynk-pprint-bindings* :key #'car))
+
 (defvar *bundle-initialized* nil)
 (unless *bundle-initialized*
   (setq *global-debugger* nil
         *globally-redirect-io* nil
+        *enable-event-history* nil
+        *macroexpand-printer-bindings*
+        (substitute '(*print-circle* . t) '*print-circle* *macroexpand-printer-bindings* :key #'car)
         *use-dedicated-output-stream* nil
         *module-loading-method* :miricl
         *bundled-modules*

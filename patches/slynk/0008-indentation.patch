@@ -1,19 +1,43 @@
 From: miricl contributors
-Subject: [PATCH] Ignore packages deleted while refreshing indentation hints
+Subject: [PATCH] Refresh and retract macro indentation across package changes
 
 --- a/slynk/slynk.lisp
 +++ b/slynk/slynk.lisp
+@@ -3884,14 +3884,14 @@
+ (defun perform-indentation-update (connection force package)
+   "Update the indentation cache in CONNECTION and update Emacs.
+-If FORCE is true then start again without considering the old cache."
+-  (let ((cache (connection-indentation-cache connection)))
+-    (when force (clrhash cache))
+-    (let ((delta (update-indentation/delta-for-emacs cache force package)))
+-      (setf (connection-indentation-cache-packages connection)
+-            (list-all-packages))
+-      (unless (null delta)
+-        (setf (connection-indentation-cache connection) cache)
+-        (send-to-emacs (list :indentation-update delta))))))
++If FORCE is true, resend current hints and retract obsolete ones."
++  (multiple-value-bind (delta cache packages)
++      (slynk-backend::miricl-indentation-changes
++       (connection-indentation-cache connection) force package
++       #'update-indentation/delta-for-emacs)
++    (when force
++      (setf (connection-indentation-cache connection) cache
++            (connection-indentation-cache-packages connection) packages))
++    (when delta (send-to-emacs (list :indentation-update delta)))))
+
+ (defun update-indentation/delta-for-emacs (cache force package)
+   "Update the cache and return the changes in a (SYMBOL INDENT PACKAGES) list.
 @@ -3904,8 +3904,7 @@
                 (when (or indent (gethash symbol cache))
                   (unless (equal (gethash symbol cache) indent)
                     (setf (gethash symbol cache) indent)
 -                   (let ((pkgs (mapcar #'package-name
 -                                       (symbol-packages symbol)))
-+                   (let ((pkgs (symbol-package-names symbol))
++                   (let ((pkgs (slynk-backend::miricl-symbol-package-names symbol))
                           (name (string-downcase symbol)))
                       (push (list name indent pkgs) alist)))))))
        (cond (force
-@@ -3913,21 +3912,28 @@
+@@ -3913,21 +3912,17 @@
                 (consider symbol)))
              ((package-name package)     ; don't try to iterate over a
                                          ; deleted package.
@@ -35,18 +59,9 @@ Subject: [PATCH] Ignore packages deleted while refreshing indentation hints
 -(defun symbol-packages (symbol)
 -  "Return the  packages where SYMBOL can be found."
 -  (let ((string (string symbol)))
-+(defun symbol-package-names (symbol)
-+  "Collect the names of packages where SYMBOL is still accessible."
-+  (let ((string (symbol-name symbol)))
-     (loop for p in (list-all-packages)
+-    (loop for p in (list-all-packages)
 -          when (eq symbol (find-symbol string p))
 -          collect p)))
-+          ;; Other connections can delete a package between iterations.
-+          for name = (miricl-threads:without-interrupts
-+                       (let ((name (package-name p)))
-+                         (when (and name (eq symbol (find-symbol string p)))
-+                           name)))
-+          when name collect name)))
- 
+-
  (defun cl-symbol-p (symbol)
    "Is SYMBOL a symbol in the COMMON-LISP package?"

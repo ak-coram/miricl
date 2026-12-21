@@ -103,6 +103,75 @@
 (defn invoice [n] #break ^{:break/when (= n 41)} (inc n))
 [(invoice 40) (invoice 41)]
 
+;; guarded
+(def guard-log (atom []))
+(defn record-charge [value] (swap! guard-log conj :body) value)
+(defn watched-charge [amount]
+  (let [amount (inc amount)]
+    (+ #dbg ^{:break/when (do (swap! guard-log conj amount) (= amount 41))}
+       (record-charge #dbg ^{:break/when (do (swap! guard-log conj :inner) true)}
+                      (inc amount))
+       #break 1)))
+
+;; guarded-visits
+[(watched-charge 39) (watched-charge 40) @guard-log]
+
+;; guarded-repeat
+(reset! guard-log [])
+[(watched-charge 40) (watched-charge 40) @guard-log]
+
+;; guarded-recur
+(let [visits (atom [])]
+  [(loop [n 2]
+     (if (zero? n) n
+         #dbg ^{:break/when (do (swap! visits conj n) (= n 1))}
+         (recur (dec n))))
+   @visits])
+
+;; guarded-branch
+(loop [n nil]
+  #dbg ^{:break/when n}
+  (if n
+    (+ #dbg ^{:break/when nil} (+ #break n #light (inc n)) 1)
+    (recur 20)))
+
+;; guarded-helpers
+(defn watched-arg [x] #break x)
+(defn watched-factory [amount]
+  #dbg ^{:break/when (zero? amount)}
+  (try (watched-arg (inc amount))
+       #break! (throw (ex-info "declined" {}))
+       (catch Exception e (fn [fee] (+ amount fee)))
+       (finally (swap! guard-log conj :finally))))
+(def watched-total (watched-factory 39))
+(last @guard-log)
+
+;; guarded-later
+(watched-total 3)
+
+;; guarded-restart
+(let [amount 41]
+  #dbg ^{:break/when (zero? amount)}
+  (try (throw (ex-info "offer" {}))
+       (restart :answer [x] (inc x))
+       (handle Exception e (invoke-restart (find-restart :answer e) amount))))
+
+;; guarded-top
+(def group-log (atom []))
+#dbg ^{:break/when (do (swap! group-log conj :test) false)}
+(do (inc 0)
+    #dbg ^{:break/when (do (swap! group-log conj :nested) true)}
+    (do (defn group-fee [n] (inc n))
+        (swap! group-log conj :body)
+        #break (inc 1)))
+[(group-fee 41) @group-log]
+
+;; guarded-top-live
+#dbg ^{:break/when (do (swap! group-log conj :active) true)}
+(do (defmacro ^{:miriclj/debug false} group-add [n] (list 'inc n))
+    #break (group-add 41))
+@group-log
+
 ;; exception
 (defn failure [] (throw (ex-info "declined" {:item "cable"})))
 (let [price 41]
@@ -154,3 +223,9 @@
 
 ;; sentinel
 :prior
+
+;; inline-condition
+(= amount 40)
+
+;; inline-calls
+[(cider.demo/plus-fee 39) (cider.demo/plus-fee 40)]

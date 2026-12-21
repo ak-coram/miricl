@@ -59,12 +59,17 @@ With CIDER installed in Emacs, start a fresh test application with
 the listener enabled. From the repository root run
 
 #+begin_src sh
-MIRICLJ_NREPL_PORT=7888 emacs -Q --batch -l miriclj/tests/nrepl/check-cider.el
+echo '(= amount 40)' | MIRICLJ_NREPL_PORT=7888 emacs -Q --batch -l miriclj/tests/nrepl/check-cider.el
 #+end_src
 
-The [[file:check-cider.el][client check]] uses =cider-connect-clj= with stock startup code
-and checks background output. It instruments a [[file:cider-debug-demo.clj][function]], verifies
-source positions and injects a value using a live local. It loads a
+The [[file:check-cider.el][client check]] activates CIDER and its dependencies, connects using
+=cider-connect-clj= with stock startup code and checks background output.
+It infers the namespace of a new source file, adds a missing alias and
+referral, evaluates the edited buffer and follows protocol and multimethod
+implementations to source. It lists references and visits definitions in both directions
+of a call tree. It instruments a [[file:cider-debug-demo.clj][function]], reads a breakpoint condition
+from standard input, verifies source positions and injects a value
+using a live local. It loads a
 [[file:cider-stacktrace.clj][file that throws]], checks the namespace cache, symbol information,
 Eldoc, Apropos and the exception inspector, then activates the caller
 button in CIDER's stack trace and verifies the line visited. It leaves

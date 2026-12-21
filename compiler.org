@@ -2227,6 +2227,13 @@ Var marked =^:redef= keeps its live call.
 Function-value expressions and explicit Var calls read the current
 binding. The caller evaluates operands in source order under each policy.
 
+During nREPL evaluation the frontend reports Var operands and function
+definitions to the editor. Each function's private name carries its source
+location and a bounded set of references. A linked operand identifies the
+original Var, while a late lookup follows the current namespace mapping.
+Queries inspect installed functions and method tables without replaying
+source or invoking dispatch.
+
 Direct callers keep their selected definitions across root changes.
 Portable initializers establish links in the destination runtime. A
 live call captures its Var value before evaluating arguments. A guard
@@ -2477,9 +2484,18 @@ and ordinary nonlocal cleanup. Adjacent sites in one function can share
 a checked scope description when bindings, targets, types and macro
 entries agree. Register and capture indices still select live values.
 Export and load each make a private copy. Named environment entries carry
-debugger names.
-Native Wasm provides listings and backtraces. Interactive stepping uses
-HIR and shared [[*Binding cells][binding cells]].
+debugger names. Native Wasm provides listings and backtraces. Interactive
+stepping uses HIR and shared [[*Binding cells][binding cells]].
+
+The debugger matches backtrace rows to live calls and active catch tags
+by their depth on the stopped thread. Optimized frames can own catches
+even when they have no lexical snapshot.
+A DEBUG 3 HIR call with a current site retains its original closure and
+a private copy of the supplied argument slots for retry. Retry and forced
+return target that particular activation through ordinary nonlocal exit
+and cleanup. After restoring the caller's dynamic environment, the call
+either restarts with a fresh frame or delivers the selected return values.
+Leaving a debug region drops its lexical snapshot.
 
 Optional diagnostics have different scopes. Body byte counts exclude
 costs that affect the [[*Module layout and relocation][complete module]].

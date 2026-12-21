@@ -7,9 +7,10 @@ import {createInterface} from 'node:readline';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {promisify} from 'node:util';
 import {startHost, testPorts, waitFor} from '../../../tests/repl-bridge-fixture.mjs';
-import {connect} from './wire.mjs';
+import {connect, readForms} from './wire.mjs';
 import {basic, concurrent, language, malformed, options} from './checks.mjs';
 import {ciderQueries} from './cider-queries.mjs';
+import {ciderXref} from './cider-xref.mjs';
 import {ciderInspect} from './cider-inspect.mjs';
 import {ciderState} from './cider-state.mjs';
 import {ciderStacktrace} from './cider-stacktrace.mjs';
@@ -66,14 +67,19 @@ async function stock() {
 export async function stockCider(reload) {
   const emacs = process.env.MIRICLJ_CIDER_EMACS;
   if (!emacs) return;
+  const condition = !reload && (await readForms('cider-debug.clj'))['inline-condition'];
   const script = fileURLToPath(new URL(reload ? 'check-reconnect.el' : 'check-cider.el', import.meta.url));
   const check = promisify(execFile)(emacs, ['-Q', '--batch', '-l', script], {
     env: {...process.env, MIRICLJ_NREPL_PORT: String(editorPort)}, timeout: 100000
   });
   const {child} = check;
+  // In batch mode Emacs reads the inline breakpoint condition from stdin.
+  if (condition) child.stdin.end(condition + '\n');
   const messages = async () => {
     for await (const line of createInterface({input: child.stderr})) {
       console.log(line);
+      // CIDER can demote a connection hook error to a message and still exit successfully.
+      assert.doesNotMatch(line, /Error in nREPL response dispatch|Error in one of the .nrepl-response-handler-functions./iu);
       if (reload && line.startsWith('Reload the miriclj page now')) await reload();
     }
   };
@@ -118,6 +124,7 @@ export async function exercise({runtime, host, plain, submit, reload}) {
     await concurrent(editorPort);
     await malformed(editorPort);
     await ciderQueries(editorPort);
+    await ciderXref(editorPort);
     await ciderInspect(editorPort);
     await ciderState(editorPort);
     await ciderStacktrace(editorPort);

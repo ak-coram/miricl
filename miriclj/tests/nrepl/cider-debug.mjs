@@ -201,6 +201,93 @@ export async function ciderDebug(port) {
     assert.equal(prompt['debug-value'], '42');
     await answer(prompt, ':next');
     assert.equal(await finish(conditional), '[41 42]');
+
+    // A false #dbg skips the entire subtree, including a nested predicate,
+    // but leaves the sibling stop and program effects intact. On the true
+    // visit inject into the operand and follow the result up to the call.
+    const guarded = evaluate('guarded');
+    await finish(guarded);
+    assert.ok(await installed('user', 'watched-charge'));
+    const visits = evaluate('guarded-visits');
+    prompt = await stop(visits);
+    assert.deepEqual(prompt.coor, [3, 2, 2]);
+    assert.equal(prompt['debug-value'], '1');
+    prompt = await step(visits, prompt, ':next');
+    assert.equal(prompt['original-id'], guarded);
+    assert.deepEqual(prompt.coor, [3, 2, 1, 1, 1]);
+    assert.equal(prompt['debug-value'], '41');
+    prompt = await step(visits, prompt, code.replace);
+    assert.deepEqual(prompt.coor, [3, 2, 1, 1]);
+    assert.equal(prompt['debug-value'], '43');
+    prompt = await step(visits, prompt, ':next');
+    assert.deepEqual(prompt.coor, [3, 2, 1]);
+    assert.equal(prompt['debug-value'], '43');
+    prompt = await step(visits, prompt, ':next');
+    assert.deepEqual(prompt.coor, [3, 2, 2]);
+    await answer(prompt, ':next');
+    assert.equal(await finish(visits), '[42 44 [40 :body 41 :inner :body]]');
+
+    // Shared code checks the calling session. An unsubscribed call runs
+    // no predicate, and :continue-all suppresses it on the next visit.
+    const repeat = {op: 'eval', session: second, code: code['guarded-repeat']};
+    assert.equal(value(await peer.request(repeat)), '[43 43 [:body :body]]');
+    const subscription = peer.send({op: 'cider/init-debugger', session: second});
+    const repeated = peer.send(repeat);
+    const local = await peer.expect(subscription, m => m.status?.includes('need-debug-input'));
+    assert.equal(local.session, second);
+    assert.equal(local['original-id'], guarded);
+    assert.equal(local['debug-value'], '41');
+    assert.ok(!has(await peer.request({...input(local.key, ':continue-all'), session: second}), 'error'));
+    assert.equal(await finish(repeated), '[43 43 [41 :inner :body :body]]');
+
+    const recur = evaluate('guarded-recur');
+    prompt = await stop(recur);
+    assert.equal(prompt['debug-value'], '1');
+    prompt = await step(recur, prompt, ':next');
+    assert.equal(prompt['debug-value'], '0');
+    await answer(prompt, ':next');
+    assert.equal(await finish(recur), '[0 [2 1]]');
+
+    // Revisit a guarded tail IF with a truthy number. A nested nil
+    // suppresses both its stop and its overlay, then the parent stops.
+    const begin = peer.messages.length, branch = evaluate('guarded-branch');
+    prompt = await stop(branch);
+    assert.equal(prompt['debug-value'], '20');
+    prompt = await step(branch, prompt, ':next');
+    assert.equal(prompt['debug-value'], '42');
+    await answer(prompt, ':continue');
+    assert.equal(await finish(branch), '42');
+    assert.ok(!has(peer.messages.slice(begin), 'enlighten'));
+
+    // The guard covers try/catch/finally helpers and nested exception
+    // probes. Independently called and returned functions still stop.
+    const helpers = evaluate('guarded-helpers');
+    prompt = await stop(helpers);
+    assert.match(prompt.code, /defn watched-arg/u);
+    assert.equal(prompt['debug-value'], '40');
+    await answer(prompt, ':next');
+    assert.equal(await finish(helpers), ':finally');
+    const later = evaluate('guarded-later');
+    prompt = await stop(later);
+    assert.equal(prompt['original-id'], helpers);
+    assert.equal(prompt['debug-value'], '39');
+    await answer(prompt, ':continue');
+    assert.equal(await finish(later), '42');
+    assert.equal(await finish(evaluate('guarded-restart')), '42');
+
+    // A top-level do expands its children separately. Guard the whole
+    // visit, leaving functions defined inside it ready for later calls.
+    const group = evaluate('guarded-top');
+    prompt = await stop(group);
+    assert.equal(prompt['debug-value'], '41');
+    await answer(prompt, ':continue');
+    assert.equal(await finish(group), '[42 [:test :body]]');
+    const liveGroup = evaluate('guarded-top-live');
+    prompt = await stop(liveGroup);
+    assert.equal(prompt['debug-value'], '42');
+    await answer(prompt, ':next');
+    assert.equal(await finish(liveGroup), '[:test :body :active]');
+
     assert.equal(await finish(evaluate('normal')), '42');
     for (const [command, result] of [[':next', ':caught'], [code.recover, '42']]) {
       const exception = evaluate('exception');

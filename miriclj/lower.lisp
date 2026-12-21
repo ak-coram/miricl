@@ -17,6 +17,7 @@
 (defvar *module-specifiers* (make-hash-table :test 'equal))
 (defvar *current-namespace* "user")
 (defvar *expand-hook* nil)
+(defvar *xref-hook* nil)
 (defvar *pending-names* nil)
 (defvar *predeclared-vars* nil)
 (defvar *pending-protocols* nil)
@@ -450,13 +451,17 @@
 (defun named-hir (name &rest args) (miriclj.hir::call-named name args))
 
 (defun lower-var-reference (key var &optional quoted)
-  (if (and var (eq *vars* *primary-vars*)
-           (not (member (symbol-name key) *pending-names* :test #'equal)))
-      (let ((location (constant-hir var)))
-        (cond (quoted (named-hir 'linked-var location))
-              ((clj-var-dynamic-p var) (named-hir 'var-value (named-hir 'linked-var location)))
-              (t (named-hir 'linked-root location))))
-      (named-hir (if quoted 'var-at-key 'read-var-key) (constant-hir key))))
+  ;; Observe the actual operand. A pending name follows future mappings,
+  ;; whereas a linked Var keeps its identity even after ns-unmap.
+  (let* ((linked (and var (eq *vars* *primary-vars*)
+                      (not (member (symbol-name key) *pending-names* :test #'equal))))
+         (operand (if linked var key))
+         (location (constant-hir operand)))
+    (when *xref-hook* (funcall *xref-hook* :var operand))
+    (cond ((not linked) (named-hir (if quoted 'var-at-key 'read-var-key) location))
+          (quoted (named-hir 'linked-var location))
+          ((clj-var-dynamic-p var) (named-hir 'var-value (named-hir 'linked-var location)))
+          (t (named-hir 'linked-root location)))))
 
 (defun lower-var-object (form &optional quoted)
   (multiple-value-bind (key var) (known-var-key form quoted)
@@ -872,6 +877,8 @@
                         (syntax-error-at :arity form "Fixed arity exceeds variadic required arity"))
                       (if single (car entries)
                           (apply #'named-hir 'dispatch-function debug-name (nreverse entries))))))))
+    ;; Even a constant function with no Var references can be a method.
+    (when *xref-hook* (funcall *xref-hook* :function entry-name))
     (when self (miricl-compiler::hir-write-variable self function environment))
     function))
 
@@ -1158,15 +1165,19 @@
       (values body (assoc-pair meta (keyword-value "arglists")
                                (make-data :list (mapcar #'quoted-value params)))))))
 
-(defun definition-source-metadata (meta)
-  ;; A DEFN has one written anchor even when each of several arities has
-  ;; its own worker. Keep the coordinates on the Var, independently of
-  ;; optimizer decisions about which operations survive in each worker.
+(defun definition-source-form ()
+  ;; A definition has one written anchor even when each of several
+  ;; arities has its own worker. Only the active reader can supply it.
   (let* ((form (written-form)) (reader *diagnostic-reader*))
     (when (and reader form (plusp (source-debug-level))
                (eq (source-reader-stamp reader) (form-stamp form))
                (form-start form) (form-end form)
                (<= (length (source-reader-file reader)) 1024))
+      form)))
+
+(defun definition-source-metadata (meta)
+  (let ((form (definition-source-form)) (reader *diagnostic-reader*))
+    (when form
       (setf meta (value-assoc meta
                    (keyword-value "file") (source-reader-file reader)
                    (keyword-value "line") (form-line form)
@@ -1787,11 +1798,11 @@
                   (lower-expression form environment t expanded))))
             *predeclared-vars* *debug-requested*)))
 
-(defun process-top-level (source action)
+(defun process-top-level (source action &optional sequence-hook)
   ;; At file or REPL top level, complete each child of DO before expanding its
   ;; successor. Macros, namespace changes and compiler switches are then live.
   (let ((*macro-expansions-left* 4096) (remaining 65536))
-    (labels ((visit (form depth)
+    (labels ((visit (form depth hook)
                (when (or (> depth 128) (minusp (decf remaining)))
                  (compile-error-at form "Top-level form expansion limit exceeded"))
                (let* ((*diagnostic-form* form) (*diagnostic-phase* :compile-syntax-check)
@@ -1800,10 +1811,16 @@
                  (if (equal (operator-name expanded) "do")
                      (let ((*debug-region* (expression-option form expanded "miriclj/debug" *debug-region*))
                            (*native-disassembly* (expression-option form expanded "miriclj/native-disassembly" *native-disassembly*)))
-                       (loop with result = nil for child in (cdr (form-value expanded))
-                             do (setf result (visit child (1+ depth))) finally (return result)))
+                       ;; A top-level DO has no HIR instruction of its own.
+                       ;; Let a debugger scope its children without expanding
+                       ;; them in advance or resetting the traversal limits.
+                       (flet ((children (next-hook)
+                                (loop with result = nil for child in (cdr (form-value expanded))
+                                      do (setf result (visit child (1+ depth) next-hook))
+                                      finally (return result))))
+                         (if hook (funcall hook form expanded #'children) (children nil))))
                      (funcall action form expanded)))))
-      (visit source 0))))
+      (visit source 0 sequence-hook))))
 
 (defun eval-expanded-form (form expanded)
   (multiple-value-bind (function declarations)
@@ -1824,8 +1841,8 @@
       (funcall function))))
 
 (defun eval-form (form *evaluation-mode* &optional (*debug-region* (if (eq *evaluation-mode* :hir) :step :namespace))
-                                                  (*native-disassembly* :namespace))
-  (process-top-level form #'eval-expanded-form))
+                                                  (*native-disassembly* :namespace) sequence-hook)
+  (process-top-level form #'eval-expanded-form sequence-hook))
 
 (defun default-evaluation-mode ()
   ;; The runtime advertises its native module loader through compiler service 21.

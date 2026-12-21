@@ -184,15 +184,6 @@ Subject: [PATCH] Scope trace and profiling wrappers and bound trace history
            *visitor-key* key))
    (let* ((recently-finished
             (loop with i = 0
-@@ -202,7 +199,7 @@
-                    collect trace
-                    and do
-                      (incf i)
--                     (setq *unfinished-traces*
-+                     (setf *unfinished-traces*
-                            (remove trace *unfinished-traces*))))
-          (new (loop for i
-                       from (length recently-finished)
 @@ -239,12 +236,13 @@
    (length *traces*))
  

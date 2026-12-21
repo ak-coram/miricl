@@ -1,6 +1,7 @@
 ;;; check-reconnect.el --- Optional CIDER reload check -*- lexical-binding: t; -*-
 (require 'package)
-(package-initialize)
+(package-initialize t)
+(package-activate 'cider)
 (load-file (expand-file-name "miriclj/miriclj-cider.el"))
 
 (let* ((port (string-to-number (or (getenv "MIRICLJ_NREPL_PORT") "7888")))

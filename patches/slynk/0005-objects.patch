@@ -55,24 +55,6 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
  
  (defun y-or-n-p-in-emacs (format-string &rest arguments)
    "Like y-or-n-p, but ask in the Emacs minibuffer."
-@@ -1613,7 +1609,7 @@
- PACKAGE: a list (&key NAME PROMPT)
- VERSION: the protocol version"
-   (let ((c *emacs-connection*))
--    (setq *sly-features* *features*)
-+    (setf *sly-features* *features*)
-     `(:pid ,(getpid) :style ,(connection-communication-style c)
-       :encoding (:coding-systems
-                  ,(loop for cs in '("utf-8-unix" "iso-latin-1-unix")
-@@ -2065,7 +2061,7 @@
-     (*print-level*            . nil)
-     (*print-length*           . nil)
-     (*string-elision-length*  . 200)
--    (*print-circle*           . nil)
-+    (*print-circle*           . t)
-     (*print-gensym*           . t)
-     (*print-readably*         . nil))
-   "A list of variables bindings during pretty printing.
 @@ -3359,6 +3355,8 @@
  
  (defmethod initialize-instance :after ((i inspector) &key name)
@@ -237,17 +219,14 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
              ((not tail)
               (frob "A proper list:" list))
              (t
-@@ -3828,9 +3826,8 @@
+@@ -3828,7 +3826,6 @@
  
  (defun sync-features-to-emacs ()
    "Update Emacs if any relevant Lisp state has changed."
 -  ;; FIXME: *sly-features* should be connection-local
    (unless (eq *sly-features* *features*)
--    (setq *sly-features* *features*)
-+    (setf *sly-features* *features*)
+     (setq *sly-features* *features*)
      (send-to-emacs (list :new-features (features-for-emacs)))))
- 
- (defun features-for-emacs ()
 --- a/contrib/slynk-mrepl.lisp
 +++ b/contrib/slynk-mrepl.lisp
 @@ -37,8 +37,7 @@
@@ -326,7 +305,7 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
            + nil ++ nil +++ nil
            / nil // nil /// nil)
      (send-to-remote-channel (mrepl-remote-id r) `(:clear-repl-history))
-@@ -390,14 +379,14 @@
+@@ -390,7 +379,7 @@
            ((not target)
             (format *standard-output* "~&; Global redirection not setup~%"))))
        (flush-listener-streams mrepl)
@@ -335,14 +314,6 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
        (list (channel-id mrepl) (channel-thread-id mrepl)))))
  
  (defslyfun globally-save-object (slave-slyfun &rest args)
-   "Apply SLYFUN to ARGS and save the value.
-  The saved value should be visible to all threads and retrieved via
-  the COPY-TO-REPL slyfun."
--  (setq *saved-objects* (multiple-value-list (apply slave-slyfun args)))
-+  (setf *saved-objects* (multiple-value-list (apply slave-slyfun args)))
-   t)
- 
- (defun copy-to-repl-in-emacs (values &key
 @@ -490,7 +479,7 @@
                   *saved-objects*))))
      (setq /// //  // /  / objects

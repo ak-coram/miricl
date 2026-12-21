@@ -169,8 +169,13 @@
           (format "(defmacro %s (test quantity &body forms) (list* 'when test quantity forms))" macro))
          (upcase macro))
         (miricl-contrib-indent macro 2)
+        ;; A full refresh can also happen automatically when another
+        ;; client creates a package. It must retract a stale &body hint.
         (miricl-check-output
-         (miricl-submit (format "(defmacro %s (&rest forms) (cons 'progn forms))" macro))
+         (miricl-submit
+          (format "(prog1 (defmacro %s (&rest forms) (cons 'progn forms))
+                    (%s:update-indentation-information))"
+                  macro (if miricl-slime "swank" "slynk")))
          (upcase macro))
         (miricl-contrib-indent macro nil)))
     (miricl-contrib-exports prefix)

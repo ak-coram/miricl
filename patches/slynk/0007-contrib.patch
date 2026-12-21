@@ -29,15 +29,6 @@ Subject: [PATCH] Respect installed binding names and lexical macroexpansion cont
               (symbols (cond #+(or sbcl ccl)
 --- a/slynk/slynk.lisp
 +++ b/slynk/slynk.lisp
-@@ -2938,7 +2938,7 @@
- ;;;; Macroexpansion
- 
- (defvar *macroexpand-printer-bindings*
--  '((*print-circle* . nil)
-+  '((*print-circle* . t)
-     (*print-pretty* . t)
-     (*print-escape* . t)
-     (*print-lines* . nil)
 @@ -3915,7 +3915,7 @@
    (let ((alist '()))
      (flet ((consider (symbol)

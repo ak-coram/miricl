@@ -12,6 +12,11 @@ for (const file of [image, path.join(path.dirname(image), 'miricl-interpreter.wa
   try {
     const {output} = await guest.evaluateAsync(entry, {eof: true});
     assert.match(output, /:ENTRY-OK\n$/u);
+    if (file === image) {
+      const frames = await fs.readFile(new URL('./debugger-frames.lisp', import.meta.url), 'utf8');
+      assert.equal((await guest.evaluateAsync(frames, {eof: true})).output, ':FRAMES-OK\n');
+      console.log('HIR debugger: live frame transfer, retry, cleanup and invalid handles.');
+    }
   } finally {guest.close();}
 }
 const stops = [];

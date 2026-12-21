@@ -90,3 +90,30 @@
                (include-bindings (miricl-mop:slot-definition-writers slot))))
             (t (error "No class or structure named ~S." name))))
     (nreverse names)))
+
+(defun miricl-symbol-package-names (symbol)
+  (let ((string (symbol-name symbol)))
+    (loop for package in (list-all-packages)
+          ;; Another connection can delete a package between iterations.
+          for name = (miricl-threads:without-interrupts
+                       (let ((name (package-name package)))
+                         (when (and name (eq symbol (find-symbol string package)))
+                           name)))
+          when name collect name)))
+
+(defun miricl-indentation-changes (previous force package scan)
+  ;; A full scan resends all current hints, including the packages in
+  ;; which a macro is accessible. Keep the old table until we have also
+  ;; retracted hints for macros that lost their &BODY argument.
+  (if force
+      (let* ((packages (list-all-packages))
+             (cache (make-hash-table :test 'eq))
+             (delta (funcall scan cache t nil)))
+        (maphash (lambda (symbol old)
+                   (when (and old (not (gethash symbol cache)))
+                     (let ((names (miricl-symbol-package-names symbol)))
+                       (when names (push (list (string-downcase symbol) nil names) delta)))))
+                 previous)
+        ;; A package created during this scan will trigger another refresh.
+        (values delta cache packages))
+      (values (funcall scan previous nil package) previous nil)))

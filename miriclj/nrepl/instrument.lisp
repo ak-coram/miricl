@@ -79,24 +79,40 @@
     (when (and entry (eql (first entry) (miriclj::form-end form))
                (or (eq (third entry) :break)
                    (not (member (miriclj::operator-name expanded)
-                                '("fn*" "quote" "var" "recur" "miriclj.internal/ns"
+                                '("fn*" "quote" "var" "miriclj.internal/ns"
                                   "miriclj.internal/defrecord" "miriclj.internal/deftype"
                                   "miriclj.internal/reify" "miriclj.internal/defprotocol")
                                 :test #'equal))))
       entry)))
 
-(defun break-condition (node environment)
+(defun child-break-scope (scope owner op)
+  ;; TRY and exception probes use anonymous helper thunks. A direct
+  ;; restart clause also runs within this visit, but uses LOWER-FN for
+  ;; its arguments. Other named entries, even anonymous Clojure fns,
+  ;; can run later in a different subscription. Stop at their boundary.
+  (loop for fn = miriclj.hir::*hir-function* then (miricl-compiler::hir-function-parent fn)
+        while fn
+        when (eq fn owner) return scope
+        when (and (miricl-compiler::hir-function-name fn)
+                  (not (member op '("try" "miriclj.internal/restart-case") :test #'equal)))
+          return nil))
+
+(defun break-test (node)
   (let ((meta (miriclj::form-meta node)))
-    (when meta
-      (multiple-value-bind (test present) (miriclj::value-lookup meta (miriclj::keyword-value "break/when"))
-        (when present
-          ;; Read the live lexical bindings once, before evaluating the
-          ;; form. No condition code runs outside a subscribed evaluation.
-          (miriclj.hir::conditional (miriclj::named-hir 'current-debug-run)
-            (lambda ()
-              (let ((miriclj::*debug-expression-hook* nil))
-                (miriclj::lower-if-test (miriclj::value-form test node) environment)))
-            (lambda () (miriclj::constant-hir nil))))))))
+    (when meta (miriclj::value-lookup meta (miriclj::keyword-value "break/when")))))
+
+(defun break-condition (node environment outer)
+  (multiple-value-bind (test present) (break-test node)
+    (when present
+      ;; Read the live lexical bindings once, before the form. Never
+      ;; run condition code in a suppressed or unsubscribed evaluation.
+      (flet ((check ()
+               (miriclj.hir::conditional (miriclj::named-hir 'current-debug-run)
+                 (lambda ()
+                   (let ((miriclj::*debug-expression-hook* nil))
+                     (miriclj::lower-if-test (miriclj::value-form test node) environment)))
+                 (lambda () (miriclj::constant-hir nil)))))
+        (if outer (miriclj.hir::conditional outer #'check (lambda () outer)) (check))))))
 
 (defun instrument-form (job form sites)
   (let ((source (debug-source job miriclj::*diagnostic-reader* form))
@@ -109,14 +125,48 @@
                  (setf source (list* (first source) miriclj::*current-namespace* (cddr source))))
                (miriclj::constant-hir
                  (list source (second entry) (third entry) (miriclj::form-preview node))))
-             (emit (node expanded environment emitter restarts)
+             (visit-sequence (node expanded children)
+               ;; Top-level children run in separate submissions. Evaluate
+               ;; the condition once in the current namespace, then skip
+               ;; nested conditions during a suppressed visit. As in HIR,
+               ;; a new function boundary ends the enclosing guard.
+               (multiple-value-bind (test present)
+                   (when (and (eq miriclj::*debug-region* t)
+                              (eq :dbg (third (eligible-debug-site node expanded sites stamp))))
+                     (break-test node))
+                 (if (or (not present)
+                         (and (current-debug-run)
+                              (let ((miriclj::*debug-expression-hook* nil))
+                                (miriclj::truthy-p (miriclj::eval-code-value test nil nil)))))
+                     (funcall children #'visit-sequence)
+                     (let ((miriclj::*debug-expression-hook*
+                             (lambda (form expanded env body restarts)
+                               (emit form expanded env body restarts :skip))))
+                       (funcall children nil)))))
+             (emit (node expanded environment emitter restarts &optional scope)
                (let* ((op (miriclj::operator-name expanded))
                       (definition (member op
                                            '("def" "miriclj.internal/defn") :test #'equal))
                       (before count)
-                      (entry (unless definition (eligible-debug-site node expanded sites stamp)))
+                      (entry (unless (or definition (eq scope :skip))
+                               (eligible-debug-site node expanded sites stamp)))
                       (mode (third entry))
-                      (guard (when (eq mode :break) (break-condition node environment)))
+                      (outer (and mode scope (miriclj.hir::hir-read-variable (caar scope) scope)))
+                      (test (when (member mode '(:dbg :break)) (break-condition node environment outer)))
+                      (guard (or test outer))
+                      ;; #dbg covers the subtree. Only observations branch
+                      ;; on the test. Emit the body once in its original
+                      ;; tail position and keep the private binding out of
+                      ;; source locals and macro environments.
+                      (children (if (and test (eq mode :dbg))
+                                    (miriclj.hir::bind-value (gensym) test nil) scope))
+                      (miriclj::*debug-expression-hook*
+                        (if children
+                            (let ((owner miriclj.hir::*hir-function*))
+                              (lambda (form expanded env emit-body restarts)
+                                (emit form expanded env emit-body restarts
+                                      (child-break-scope children owner op))))
+                            #'emit))
                       (result
                         (if (member mode '(:exception :dbg-exception))
                             ;; Do not introduce a closure across a RECUR
@@ -129,9 +179,14 @@
                                                       "miriclj.internal/mapped-sequence-or")
                                                  :test #'equal)))
                                 (funcall emitter)
-                                (let ((miriclj::*recurrence* nil))
-                                  (miriclj::named-hir 'debug-protected (site node entry)
-                                    (miriclj.hir::closure nil nil emitter))))
+                                (let* ((miriclj::*recurrence* nil)
+                                       (thunk (miriclj.hir::closure nil nil emitter)))
+                                  (flet ((protect ()
+                                           (miriclj::named-hir 'debug-protected (site node entry) thunk)))
+                                    (if guard
+                                        (miriclj.hir::conditional guard #'protect
+                                          (lambda () (miriclj.hir::invoke thunk nil)))
+                                        (protect)))))
                             (funcall emitter))))
                  (cond
                    ;; RECUR jumps to the enclosing loop. There is no value
@@ -146,7 +201,7 @@
       (let ((miriclj::*debug-expression-hook* #'emit))
         ;; Live debug sites select HIR themselves. Let a definition that
         ;; opts out, and any nested EVAL, retain the guest's normal mode.
-        (miriclj::eval-form form (miriclj::default-evaluation-mode) t)))))
+        (miriclj::eval-form form (miriclj::default-evaluation-mode) t :namespace #'visit-sequence)))))
 
 (defun eval-debug-form (form evaluate)
   (let* ((run *debug-run*) (job (when run (debug-run-job run)))

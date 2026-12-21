@@ -34,10 +34,10 @@
     snapshot))
 
 (defun state-metadata (entry)
-  (let* ((meta (cdr entry)) (args (meta-field meta "arglists")) (result (dict)))
+  (let* ((meta (stored-meta-fields (cdr entry))) (args (gethash "arglists" meta)) (result (dict)))
     (when (car entry) (setf (gethash "macro" result) "true"))
     (dolist (key '("private" "dynamic" "deprecated" "test" "protocol" "const"))
-      (when (miriclj::truthy-p (meta-field meta key)) (setf (gethash key result) "true")))
+      (when (miriclj::truthy-p (gethash key meta)) (setf (gethash key result) "true")))
     (when (or (miriclj::kindp args :list) (miriclj::kindp args :vector))
       (let ((wire (ignore-errors (wire-value args))))
         (when wire (setf (gethash "arglists" result) wire))))

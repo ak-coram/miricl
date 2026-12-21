@@ -20,7 +20,7 @@ editor/xref.lisp
 editor/debugger.lisp
 vendor/slime/swank/gray.lisp
 vendor/slime/swank/match.lisp
-vendor/slime/swank/rpc.lisp
+editor/rpc.lisp
 vendor/slime/swank.lisp
 editor/callbacks.lisp
 editor/inspection.lisp

@@ -3091,8 +3091,8 @@
   #@(local.set $restarts (global.get $restarts)) #@(local.set $associations (global.get $restart-associations))
   #@(if (i32.eqz (local.get $mode))
     (then
-      (local.set $target (call $node (i32.const 21) (i32.const 0) ,(native-object '(local.get $data))
-        (ref.null eq) (ref.null eq)))
+      (local.set $target (call $node (i32.const 21) (global.get $backtrace-depth)
+        (call $native-checked-value (local.get $data)) (ref.null eq) (ref.null eq)))
       (global.set $catches (call $cons (local.get $target) (local.get $catches))))
     (else (if (i32.le_u (local.get $mode) (i32.const 2))
       (then

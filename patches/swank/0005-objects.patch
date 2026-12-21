@@ -60,15 +60,6 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
  
  (defun y-or-n-p-in-emacs (format-string &rest arguments)
    "Like y-or-n-p, but ask in the Emacs minibuffer."
-@@ -1373,7 +1374,7 @@
- PACKAGE: a list (&key NAME PROMPT)
- VERSION: the protocol version"
-   (let ((c *emacs-connection*))
--    (setq *slime-features* (augment-features))
-+    (setf *slime-features* (augment-features))
-     `(:pid ,(getpid) :style ,(connection.communication-style c)
-       :encoding (:coding-systems
-                  ,(loop for cs in '("utf-8-unix" "iso-latin-1-unix")
 @@ -3141,18 +3142,17 @@
  (defstruct (istate (:conc-name istate.) (:include inspector-state))
    object
@@ -93,12 +84,9 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
  
  (defun find-definition (string)
    (let ((sexp (read-from-string string)))
-@@ -3199,10 +3199,9 @@
-          (istate (make-istate :object o :previous prev
-                               :verbose (cond (prev (istate.verbose prev))
+@@ -3201,8 +3201,7 @@
                                               (t *inspector-verbose*)))))
--    (setq *istate* istate)
-+    (setf *istate* istate)
+     (setq *istate* istate)
      (setf (istate.content istate) (emacs-inspect/istate istate))
 -    (unless (find o *inspector-history*)
 -      (vector-push-extend o *inspector-history*))
@@ -195,24 +183,6 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
      (apply fun args)
      (if refreshp
          (inspector-reinspect)
-@@ -3309,7 +3309,7 @@
- Return nil if there's no previous object."
-   (with-buffer-syntax ()
-     (cond ((istate.previous *istate*)
--           (setq *istate* (istate.previous *istate*))
-+           (setf *istate* (istate.previous *istate*))
-            (istate>elisp *istate*))
-           (t nil))))
- 
-@@ -3317,7 +3317,7 @@
-   "Inspect the next element in the history of inspected objects.."
-   (with-buffer-syntax ()
-     (cond ((istate.next *istate*)
--           (setq *istate* (istate.next *istate*))
-+           (setf *istate* (istate.next *istate*))
-            (istate>elisp *istate*))
-           (t nil))))
- 
 @@ -3373,7 +3373,7 @@
  (defslimefun pprint-inspector-part (index)
    "Pretty-print the currently inspected object."
@@ -231,18 +201,14 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
                                   (cons (car cycle)
                                         (ldiff (cdr cycle) cycle)))))))
              ((not tail)
-@@ -3674,10 +3674,9 @@
+@@ -3674,7 +3674,6 @@
  
  (defun sync-features-to-emacs ()
    "Update Emacs if any relevant Lisp state has changed."
 -  ;; FIXME: *slime-features* should be connection-local
    (let ((features (augment-features)))
      (unless (equal *slime-features* features)
--      (setq *slime-features* features)
-+      (setf *slime-features* features)
-       (send-to-emacs (list :new-features (features-for-emacs))))))
- 
- (defun features-for-emacs ()
+       (setq *slime-features* features)
 --- a/contrib/swank-trace-dialog.lisp
 +++ b/contrib/swank-trace-dialog.lisp
 @@ -247,13 +247,6 @@
@@ -261,7 +227,7 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
        (find-trace-part trace-id part-id type)
 --- a/contrib/swank-repl.lisp
 +++ b/contrib/swank-repl.lisp
-@@ -238,13 +238,13 @@
+@@ -238,7 +238,7 @@
  
  (defvar *listener-eval-function* 'repl-eval)
  
@@ -270,13 +236,6 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
  
  (defslimefun listener-save-value (slimefun &rest args)
    "Apply SLIMEFUN to ARGS and save the value.
- The saved value should be visible to all threads and retrieved via
- LISTENER-GET-VALUE."
--  (setq *listener-saved-value* (apply slimefun args))
-+  (setf *listener-saved-value* (apply slimefun args))
-   t)
- 
- (defslimefun listener-get-value ()
 --- a/contrib/swank-presentations.lisp
 +++ b/contrib/swank-presentations.lisp
 @@ -19,58 +19,26 @@
@@ -355,7 +314,7 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
                 (if (> (length string) 10000)
                     (loop for i below (length string) by 10000
                           do (send-to-emacs `(:write-string ,(subseq string i (min (length string)
-@@ -140,14 +109,12 @@
+@@ -140,8 +109,6 @@
  ;; pick up the Menu actions of superclasses.
  ;;
  
@@ -364,13 +323,6 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
  (defun menu-choices-for-presentation-id (id)
    (multiple-value-bind (ob presentp) (lookup-presented-object id)
      (cond ((not presentp) 'not-present)
- 	  (t
- 	   (let ((menu-and-actions (menu-choices-for-presentation ob)))
--	     (setq *presentation-active-menu* (cons id menu-and-actions))
-+	     (setf *presentation-active-menu* (cons id menu-and-actions))
- 	     (mapcar 'car menu-and-actions))))))
- 
- (defun swank-ioify (thing)
 @@ -159,7 +126,7 @@
  	(t thing)))
  

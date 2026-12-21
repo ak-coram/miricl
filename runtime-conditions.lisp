@@ -978,6 +978,7 @@
       #@(local.set $body (call $cdr (local.get $args)))
       #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'catch)))
         (then (struct.set $obj $a (ref.cast (ref $obj) (local.get $target)) (call $eval (local.get $name) (local.get $env)))
+          (struct.set $obj $n (ref.cast (ref $obj) (local.get $target)) (global.get $backtrace-depth))
           (global.set $catches (call $cons (local.get $target) (global.get $catches))))
         (else (call $require-symbol (local.get $name))
           (local.set $env (call $cons (call $environment-binding (i32.const 9) (i32.sub (i32.const -1) (call $id (local.get $name)))

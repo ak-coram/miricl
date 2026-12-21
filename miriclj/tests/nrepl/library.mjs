@@ -13,6 +13,8 @@ const payload = await readFile(library);
 const fixture = await readFile(new URL('library.lisp', import.meta.url));
 const inspector = await readForms('cider-inspect.clj');
 const debug = await readForms('cider-debug.clj');
+const xref = await readForms('cider-xref.clj');
+const snapshotFile = '/external/src/user.clj';
 const file = '/miriclj-nrepl.wasm';
 const call = '(miriclj/load-library "/miriclj-nrepl.wasm")';
 const query = '(nrepl.version/version :version-string)';
@@ -45,6 +47,8 @@ async function exerciseSave(guest, run) {
     const read = peer.send({op: 'eval', session, code: '(def shared-answer 42) (read-line)'});
     await peer.expect(read, reply => reply.status?.includes('need-input'));
     const stopped = (await peer.request({op: 'clone'}))[0]['new-session'];
+    const definitions = await peer.request({op: 'eval', session: stopped, code: xref.snapshot, file: snapshotFile});
+    assert.ok(definitions.some(r => r.value === "#'user/previous"), JSON.stringify(definitions));
     const channel = peer.send({op: 'cider/init-debugger', session: stopped});
     // Keep an instrumented definition alive across the save. It must not
     // retain the stopped request, the old peer or its debugger channel.
@@ -75,6 +79,24 @@ async function exerciseRestore(guest, session) {
     assert.ok(fresh.some(reply => reply.value === '42'));
     const call = await peer.request({op: 'eval', code: debug.plain});
     assert.ok(call.some(reply => reply.value === '43'));
+    const methods = await peer.request({op: 'cider/who-implements', ns: 'user', sym: 'answer'});
+    const method = methods.at(-1)['who-implements'].impls.find(row => row['dispatch-value'] === ':shared');
+    assert.equal(method['file-url'], snapshotFile);
+    assert.equal(method.line, 1 + xref.snapshot.split('\n').findIndex(line => line.startsWith('(defmethod answer')));
+    // Both native and debug functions retain their references across a
+    // save. Re-interning changes the lookup by key, but leaves the debug
+    // caller attached to its original Var.
+    const callers = async () => {
+      const results = await peer.request({op: 'cider/fn-refs', ns: 'user', sym: 'via-key'});
+      return results.at(-1)['fn-refs'].map(row => row.name);
+    };
+    const before = await callers();
+    for (const name of ['user/via-key', 'user/previous', 'user/via-var']) assert.ok(before.includes(name));
+    await peer.request({op: 'cider/undef', ns: 'user', sym: 'via-key'});
+    const changed = await peer.request({op: 'eval', code: xref.restored});
+    assert.ok(changed.some(r => r.value === '[42 7]'), JSON.stringify(changed));
+    const after = await callers();
+    assert.ok(after.includes('user/previous') && !after.includes('user/via-var') && !after.includes('user/via-key'));
     await run(stop);
   } finally {peer?.close(); sockets.close();}
 }

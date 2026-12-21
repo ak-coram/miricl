@@ -64,3 +64,14 @@
         until (gethash node seen)
         do (setf (gethash node seen) t)
         collect (car node)))
+
+(in-package #+miricl-swank-build #:swank/backend
+            #+miricl-slynk-build #:slynk-backend)
+
+(defmethod print-object ((display catch-display) stream)
+  (when *print-readably* (error 'print-not-readable :object display))
+  (write-string (#+miricl-swank-build swank::inspector-part-text
+                 #+miricl-slynk-build slynk::inspector-part-text
+                 (catch-display-tag display))
+                stream)
+  display)
