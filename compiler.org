@@ -411,6 +411,10 @@ Hash and package drivers create one iterator and call its private step
 operation for the initial bindings and each parallel update. They bind
 the leading values needed by the clause in fresh temporaries. The step
 still returns its full value group on success and one NIL at exhaustion.
+For a present symbol the runtime can advance the checked package cursor
+and return all four values without an application frame. It commits
+only when no pending checkpoint needs service. Inherited symbols,
+filtering and exhaustion use the ordinary iterator.
 
 Compatible accumulation clauses share a tail cursor per destination
 and expose the current head through INTO. COLLECT adds a fresh cons
@@ -598,8 +602,9 @@ requires two conses, the SETF operator, a symbol and a NIL terminator.
 NIL has symbol ID zero in both namespaces. Undefined-function errors
 retain the original name. Rebinding leaves held function objects intact.
 Fixed operations can consult an installed table after checking exact
-standard identity. Extension points and callbacks keep live dispatch.
-NOTINLINE retains an out-of-line call.
+standard identity. Symbol queries read the current name, home or binding
+after any pending service. Extension points and callbacks keep live
+dispatch. NOTINLINE retains an out-of-line call.
 
 Fixed workers take the actual closure and four operand slots for arities
 zero through four or sixteen for five through sixteen. Attachment checks
@@ -1366,6 +1371,11 @@ position with the current state.
 
 *** Stream transfers
 
+READ-CHAR, READ-CHAR-NO-HANG and a non-skipping PEEK-CHAR share a
+bounded read on explicit flat string streams. The runtime validates
+the operands and character before committing the position. Active
+readers, EOF, composite streams and Gray methods use ordinary dispatch.
+
 READ-LINE retains a string stream's construction-time end. It can scan
 through the first newline directly or accumulate into a private buffer.
 Buffered input commits consumed characters and the last readable position
@@ -1597,28 +1607,31 @@ Readers check receiver class or ancestry, finalizing if necessary, then
 verify the slot name at the hinted offset or resolve by name. Unbound
 slots invoke SLOT-UNBOUND. =:INCLUDE= overrides retain the inherited
 location and most specific type and default. Parent writers check the
-child's effective type and resolve storage again after predicates that
-can change layout. Typed accessors operate on the original sequence.
+child's effective type. After a predicate calls Lisp they resolve the
+declaration again, check any changed type and locate the current storage.
+Typed accessors operate on the original sequence.
 Named sequence predicates read the live marker. On vectors, a slot uses
 physical bounds and a marker must lie within the active length. Ordinary
 predicates check ancestry unless a disjoint built-in type rules out a
 match.
 
-Fixed calls can omit the application frame for predicates on exact or
-disjoint types, bound dense reads with a matching slot hint and bounded
-sequence reads and predicates. The runtime checks the result and requires
-enough work budget for all pending checkpoints, traversal and numeric
-conversion without service. When service is due, ordinary dispatch keeps
-the selected function and observes the receiver again after service.
-Name searches, ancestry checks and unbound-slot handlers keep their
-ordinary call path.
+Fixed reads and predicates can omit the application frame for bounded
+sequence access, exact class matches and a complete walk of a short,
+finalized class precedence list. Predicates can also reject disjoint
+types. Dense reads check the hinted slot or search a short descriptor
+by name. The runtime validates the result and requires enough work
+budget to finish without service. Finalization and unbound slots keep
+their ordinary call path. When service is due, dispatch keeps the
+selected function and checks the receiver again after service.
 
 Positional BOA constructors share a worker for required and trailing
-optional lexical parameters. It snapshots the checked arguments before
-running inherited slot defaults in parameter order. An explicit NIL
-suppresses the inherited default. When slot order matches parameter
-order, the snapshot also holds the prepared slots. Other layouts keep
-the original arguments for reordered or repeated bindings. Supplied-p
+optional lexical parameters. Fixed calls with up to four arguments pass
+them directly. The worker snapshots arguments from fixed calls, packets
+or lists in a private array before running inherited slot defaults in
+parameter order. An explicit NIL suppresses the inherited default.
+When parameter, slot and storage order coincide, the array becomes the
+instance storage. On a mismatch the worker copies the completed prefix
+and keeps the original values for later bindings. Supplied-p
 variables, computed parameter defaults and special bindings use the
 general binder. All positional defaults precede type checks. Retained
 names recover current descriptors after finalization.

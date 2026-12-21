@@ -21,7 +21,7 @@ inputs:
     default: 'true'
   wasmtime-version:
     description: Wasmtime release shared by the C API and CLI
-    default: '51.0.2'
+    default: '52.0.0'
 runs:
   using: composite
   steps:

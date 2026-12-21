@@ -42,6 +42,20 @@
   (assert (handler-case
               (progn (setf (soundness-write-parent-checked object) :invalid) nil)
             (type-error () t)))
+  ;; The predicate replaces the declaration without changing the layout
+  ;; or the old type cell. A parent writer must see the new first type.
+  (let* ((slot (car (miricl-mop:class-slots (class-of object))))
+         (raw (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%RAW-SLOTS")))
+         (put (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%SET-RAW-SLOTS")))
+         (old (funcall raw slot)) (fresh (copy-list old))
+         (*structure-write-hook*
+           (lambda () (incf calls) (funcall put slot fresh))))
+    (setf (getf fresh :type) 'string)
+    (assert (unwind-protect
+                (handler-case
+                    (progn (setf (soundness-write-parent-checked object) 18) nil)
+                  (type-error () (and (= calls 2) (eq fresh (funcall raw slot)))))
+              (funcall put slot old))))
   (assert (eql (soundness-write-child-checked object) 17)))
 
 ;; When DEFSTRUCT provides a writer function, APPLY supplies both arguments

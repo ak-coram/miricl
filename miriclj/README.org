@@ -762,7 +762,7 @@ JavaScript =Error= instances.
 
 * Run with Wasmtime
 
-Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-repl.wasm][miriclj-repl.wasm]] and start the Clojure REPL with Wasmtime 51.
+Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-repl.wasm][miriclj-repl.wasm]] and start the Clojure REPL with [[https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.0][Wasmtime 52.0.0]].
 
 #+begin_src sh
 wasmtime run -W stack-switching=y -S p3=y -S http=y miriclj-repl.wasm

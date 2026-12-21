@@ -138,38 +138,35 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$copy-package-local-names-cl
       'miricl-runtime:copy-package-local-names))))
 
-;; Package descriptors and entries have ordinary object headers. Retain the
-;; checked header for selectors that also need the numeric field. Unknown
-;; layouts still pass through TAG for the malformed-value diagnostic.
-(define-runtime-function $package-node-header (($node :nullable-object) ($kind i32)) ((ref $obj))
-  (:locals ($header (ref $obj)))
-  #@(if (ref.test (ref $obj) (local.get $node))
-    (then (local.set $header (ref.cast (ref $obj) (local.get $node)))
-      (if (i32.eq ,(wat-header-kind '(local.get $header)) (local.get $kind))
-        (then (return (local.get $header))))))
+;; Descriptors carry a registry index and entries an accessibility flag.
+;; A speculative cursor defers errors to the framed operation, where TAG
+;; retains the malformed-value diagnostic for invalid physical layouts.
+(define-runtime-function $package-node-header
+    (($node :nullable-object) ($kind i32) ($probe i32)) ((ref null $obj))
+  (:locals ($header (ref $obj)) ($n i32))
+  #@(block $bad
+    (br_if $bad (i32.eqz (ref.test (ref $obj) (local.get $node))))
+    (local.set $header (ref.cast (ref $obj) (local.get $node)))
+    (br_if $bad (i32.ne ,(wat-header-kind '(local.get $header)) (local.get $kind)))
+    (local.set $n (struct.get $obj $n (local.get $header)))
+    (if (i32.eq (local.get $kind) (i32.const 12))
+      (then (br_if $bad (i32.ge_u (local.get $n) (array.len (global.get $package-indexes)))))
+      (else (br_if $bad (i32.gt_u (i32.sub (local.get $n) (i32.const 1)) (i32.const 1)))))
+    (return (local.get $header)))
+  #@(if (local.get $probe) (then (return (ref.null $obj))))
   #@(drop (call $tag (local.get $node)))
   (wat-fail :invalid-package)
   #@(unreachable))
 
-(define-runtime-function $package-index-id (($node :nullable-object)) (i32)
-  (:locals ($id i32))
-  #@(local.set $id (struct.get $obj $n (call $package-node-header (local.get $node) (i32.const 12))))
-  (wat-fail-when #@(i32.ge_u (local.get $id) (array.len (global.get $package-indexes))) :invalid-package)
-  #@(local.get $id))
-
-(define-runtime-function $package-index-table (($node :nullable-object)) ((ref $objects))
-  (:locals ($table (ref null $objects)))
-  #@(local.set $table (array.get $package-indexes (global.get $package-indexes)
-    (call $package-index-id (local.get $node))))
-  (wat-fail-when #@(ref.is_null (local.get $table)) :invalid-package)
-  #@(ref.as_non_null (local.get $table)))
-
-(define-runtime-function $package-entry-header (($node :nullable-object)) ((ref $obj))
-  (:locals ($entry (ref $obj)))
-  #@(local.set $entry (call $package-node-header (local.get $node) (i32.const 13)))
-  (wat-fail-when #@(i32.gt_u (i32.sub (struct.get $obj $n (local.get $entry)) (i32.const 1))
-    (i32.const 1)) :invalid-package)
-  #@(local.get $entry))
+(define-runtime-function $package-index-table
+    (($node :nullable-object) ($probe i32)) ((ref null $objects))
+  #@(block $bad
+    (return (br_on_null $bad (array.get $package-indexes (global.get $package-indexes)
+      (struct.get $obj $n (br_on_null $bad
+        (call $package-node-header (local.get $node) (i32.const 12) (local.get $probe))))))))
+  #@(if (local.get $probe) (then (return (ref.null $objects))))
+  (wat-fail :invalid-package)
+  #@(unreachable))
 
 (define-runtime-function $package-entry-symbol (($entry (ref $obj))) (:nullable-object)
   (:locals ($symbol :nullable-object))
@@ -207,11 +204,11 @@
   #@(if (i32.eq (local.get $selector) (i32.const 9))
     (then (return_call $require-package (local.get $node))))
   #@(if (i32.eq (local.get $selector) (i32.const 7))
-    (then (drop (call $package-index-id (local.get $node)))
-      (return (struct.get $obj $b (ref.cast (ref $obj) (local.get $node))))))
+    (then (return (struct.get $obj $b
+      (call $package-node-header (local.get $node) (i32.const 12) (i32.const 0))))))
   #@(if (i32.le_u (local.get $selector) (i32.const 3))
     (then
-      (local.set $table (call $package-index-table (local.get $node)))
+      (local.set $table (ref.as_non_null (call $package-index-table (local.get $node) (i32.const 0))))
       (if (i32.eqz (local.get $selector))
         (then (return (call $int (array.len (local.get $table))))))
       (if (i32.eq (local.get $selector) (i32.const 1))
@@ -225,7 +222,8 @@
       (return (if (result (ref null eq)) (i32.eq (local.get $selector) (i32.const 2))
         (then (struct.get $obj $a (ref.cast (ref $obj) (local.get $meta))))
         (else (struct.get $obj $b (ref.cast (ref $obj) (local.get $meta))))))))
-  #@(local.set $entry (call $package-entry-header (local.get $node)))
+  #@(local.set $entry (ref.as_non_null
+    (call $package-node-header (local.get $node) (i32.const 13) (i32.const 0))))
   #@(if (i32.eq (local.get $selector) (i32.const 6))
     (then (return (call $int (struct.get $obj $n (local.get $entry))))))
   #@(if (i32.eq (local.get $selector) (i32.const 5))
@@ -959,12 +957,20 @@
   #@(local.get $result))
 
 (define-runtime-function $package-cursor-count (($x :nullable-object)) (i32)
-  ;; Private counters have the immediate representation. Unsigned bounds
-  ;; at each use reject negative values as well.
-  (wat-fail-when #@(i32.eqz (ref.test (ref i31) (local.get $x))) :malformed-form)
+  ;; The unsigned bounds below reject both negative counts and this
+  ;; sentinel. Never signal while probing outside an application frame.
+  #@(if (i32.eqz (ref.test (ref i31) (local.get $x))) (then (return (i32.const -1))))
   #@(i31.get_u (ref.cast (ref i31) (local.get $x))))
 
 (define-runtime-function $package-iterator-next (($state :nullable-object)) (:nullable-object)
+  #@(return_call $package-iterator-step (local.get $state) (i32.const 0)))
+
+;; Zero units means the ordinary, framed iterator. Positive units include
+;; the step checkpoint and any outstanding CALL and APPLY observations.
+;; Only a present hit can commit while probing. NIL leaves the cursor,
+;; budget and values unchanged for ordinary dispatch on a miss.
+(define-runtime-function $package-iterator-step
+    (($state :nullable-object) ($units i32)) (:nullable-object)
   (:locals ($data (ref $vector)) ($sources (ref $vector))
            ($source :nullable-object) ($owner :nullable-object) ($used :nullable-object)
            ($package :nullable-object) ($pending :nullable-object) ($cell :nullable-object)
@@ -976,8 +982,9 @@
   ;; Validate each successive cell and publish progress before polling.
   ;; ADD-ENTRY grows the index to cover every present entry, so its physical
   ;; capacity bounds even a subsequently forged count or circular suffix.
-  #@(block $invalid (loop $next
-    (if (global.get $thread-active) (then (call $thread-checkpoint)))
+  #@(block $miss (block $invalid (loop $next
+    (if (i32.and (i32.eqz (local.get $units)) (global.get $thread-active))
+      (then (call $thread-checkpoint)))
     ,(cursor-vector-wat '$data '(local.get $state) 5)
     (br_if $invalid (i32.ne (call $vector-length (local.get $data)) (i32.const 5)))
     (local.set $mask (call $package-cursor-count (array.get $vector (local.get $data) (i32.const 0))))
@@ -989,7 +996,8 @@
     (br_if $invalid (i32.ne (ref.is_null (local.get $pending)) (i32.eqz (local.get $remaining))))
     (br_if $invalid (i32.gt_u (local.get $group) (call $vector-length (local.get $sources))))
     (if (i32.eq (local.get $group) (call $vector-length (local.get $sources)))
-      (then (br_if $invalid (local.get $remaining)) (call $clear-values) (return (ref.null eq))))
+      (then (br_if $miss (local.get $units))
+            (br_if $invalid (local.get $remaining)) (call $clear-values) (return (ref.null eq))))
     (local.set $source (array.get $vector (local.get $sources) (local.get $group)))
     (br_if $invalid (i32.eqz (ref.test (ref $cons) (local.get $source))))
     (local.set $owner (struct.get $cons $car (ref.cast (ref $cons) (local.get $source))))
@@ -997,15 +1005,18 @@
     (if (ref.is_null (local.get $used))
       (then (br_if $invalid (i32.eqz (i32.and (local.get $mask) (i32.const 3))))
             (local.set $package (local.get $owner)))
-      (else (br_if $invalid (i32.eqz (i32.and (local.get $mask) (i32.const 4))))
+      (else (br_if $miss (local.get $units))
+            (br_if $invalid (i32.eqz (i32.and (local.get $mask) (i32.const 4))))
             (br_if $invalid (i32.ne (call $tag (local.get $owner)) (i32.const 12)))
             (local.set $package (local.get $used))))
     (local.set $cell (local.get $pending))
     (local.set $left (local.get $remaining))
     (if (ref.is_null (local.get $cell))
-      (then (local.set $cell (call $package-node-ref (local.get $package) (i32.const 7) (ref.null eq)))
+      (then (br_if $miss (local.get $units))
+            (local.set $cell (call $package-node-ref (local.get $package) (i32.const 7) (ref.null eq)))
             (local.set $left (call $package-cursor-count (call $list-length-native (local.get $cell))))))
-    (local.set $capacity (array.len (call $package-index-table (local.get $package))))
+    (local.set $capacity (array.len (br_on_null $miss
+      (call $package-index-table (local.get $package) (local.get $units)))))
     (br_if $invalid (i32.or (i32.gt_u (local.get $capacity) (i32.const 1073741823))
                             (i32.gt_u (local.get $left) (local.get $capacity))))
     (local.set $hit (i32.const 0))
@@ -1020,8 +1031,15 @@
         (br_if $invalid (i32.eqz (ref.test (ref $cons) (local.get $tail))))
         (br_if $invalid (ref.eq (local.get $cell) (local.get $tail)))))
       ;; Reuse selector 4's checked entry for the symbol and access flag.
-      (local.set $entry (call $package-entry-header (local.get $record)))
-      (local.set $symbol (call $package-entry-symbol (local.get $entry)))
+      (local.set $entry (br_on_null $miss
+        (call $package-node-header (local.get $record) (i32.const 13) (local.get $units))))
+      (if (local.get $units)
+        (then
+          (local.set $symbol (struct.get $obj $a (local.get $entry)))
+          (if (i32.eqz (ref.is_null (local.get $symbol))) (then
+            (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $symbol))))
+            (br_if $miss (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $symbol))) (i32.const 6))))))
+        (else (local.set $symbol (call $package-entry-symbol (local.get $entry)))))
       (local.set $flag (struct.get $obj $n (local.get $entry)))
       (if (ref.is_null (local.get $used))
         (then (local.set $hit (i32.and (local.get $mask) (local.get $flag))))
@@ -1043,6 +1061,9 @@
             (call $package-node-ref (local.get $record) (i32.const 4) (ref.null eq)))))
           (br_if $next (i32.ne (local.get $flag) (call $value-n (local.get $record))))
           (local.set $hit (ref.is_null (local.get $hidden)))))))))
+    (if (local.get $units) (then
+      (br_if $miss (i32.eqz (local.get $hit)))
+      ,(native-bounded-work-debit-wat '(local.get $units))))
     (if (i32.eqz (local.get $left))
       (then (array.set $vector (local.get $data) (i32.const 2)
               (ref.i31 (i32.add (local.get $group) (i32.const 1))))))
@@ -1060,8 +1081,8 @@
         (ref.null eq) (ref.null eq) (ref.null eq) (ref.null eq))
       (i32.const 4))
     (return (call $symbol (i32.const 1)))))
-  (wat-fail :malformed-form)
-  #@(unreachable))
+    (if (i32.eqz (local.get $units)) (then ,(wat-fail :malformed-form))))
+  #@(ref.null eq))
 
 (defun $collect-all-package-symbols-cl ()
   (runtime-function-definition '$collect-all-package-symbols-cl
@@ -1396,7 +1417,7 @@
   ($require-package)
   ($package-name-bucket)
   ($initialize-package-index) ($rehash-package-index)
-  ($package-node-header) ($package-index-id) ($package-index-table) ($package-entry-header) ($package-entry-symbol)
+  ($package-node-header) ($package-index-table) ($package-entry-symbol)
   ($copy-package-local-names-cl) ($package-node-ref) ($package-node-ref-value) ($package-entry-primitive) ($package-entry-function)
   ($present-entry-cl) ($package-name-hash-cl) ($inherited-entry-cl) ($accessible-entry-cl)
   ($symbol-shadowed-cl) ($entry-conflict-cl)
@@ -1425,7 +1446,8 @@
   ($initialize)
   ($resolve-symbol)
   ($collect-package-symbols-cl) ($package-symbols) ($package-symbol-list)
-  ($make-package-iteration-state-cl) ($package-iterator-state) ($package-cursor-count) ($package-iterator-next)
+  ($make-package-iteration-state-cl) ($package-iterator-state) ($package-cursor-count)
+  ($package-iterator-next) ($package-iterator-step)
   ($collect-all-package-symbols-cl) ($all-symbols) ($package-fold-name-cl) ($package-fold-function) ($package-name-contains-folded-cl) ($name-contains-folded)
   ($filter-apropos-symbols-cl) ($apropos-list)
   ($check-defpackage-cl) ($check-defpackage)

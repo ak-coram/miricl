@@ -1,4 +1,4 @@
-;;;; Wasmtime 51 C API. Keep store-owned handles within their originating store.
+;;;; Wasmtime 52 C API. Keep store-owned handles within their originating store.
 (in-package #:wasmtime)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -150,7 +150,7 @@
                 ,@body)
            (wasm-byte-vec-delete ,vector))))))
 
-;;; These layouts match the Wasmtime 51 headers (including GC root metadata).
+;;; These layouts match the Wasmtime 52 headers (including GC root metadata).
 (defcstruct wasmtime-func (store-id :uint64) (private :pointer))
 (defctype p-wasmtime-func (:pointer (:struct wasmtime-func)))
 (defcstruct wasmtime-index (store-id :uint64) (private1 :uint32))

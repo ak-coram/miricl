@@ -101,8 +101,7 @@
       #@(block $ordinary
         (br_if $ordinary (local.get $debug))
         (if (global.get $thread-active) (then (call $thread-checkpoint)))
-        ,@(when (member count '(1 2))
-            (list (fixed-structure-call-wat '(local.get $name) (list 'i32.const count) 0)))
+        ,(fixed-structure-call-wat '(local.get $name) (list 'i32.const count) 0)
         (block $try-scalar
           (local.set $function (br_on_null $try-scalar
             (call $callback-entry (local.get $name) (i32.const ,count))))
@@ -907,6 +906,16 @@
       (return_call $hir-apply (local.get $name) (local.get $args))))
   #@(if (ref.test (ref $objects) (local.get $args))
     (then
+      ;; BOA has no observable rest list. Check the current packet before
+      ;; reading a plan or invoking an initializer, as list conversion does.
+      (block $ordinary-arguments
+        (br_if $ordinary-arguments (local.get $code))
+        (br_if $ordinary-arguments (i32.eqz (ref.test (ref $direct-function) (local.get $name))))
+        (br_if $ordinary-arguments (i32.ne (struct.get $direct-function $mode
+          (ref.cast (ref $direct-function) (local.get $name))) (i32.const 20)))
+        (call $native-validate-packet (ref.cast (ref $objects) (local.get $args)))
+        (return_call $boa-constructor-call (ref.cast (ref $direct-function) (local.get $name))
+          (local.get $args) (i32.const 0) (ref.null eq) (ref.null eq) (ref.null eq) (ref.null eq)))
       ,(wat-integer-branch '(local.get $code)
         (mapcar (lambda (name) (1+ (runtime-symbol-id name))) (numeric-packet-functions))
         (wat-fragment #@(block $miss

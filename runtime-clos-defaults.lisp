@@ -464,6 +464,11 @@
 
 (define-runtime-function $initialization-value-proven-p (($value :nullable-object) ($type :nullable-object)) (i32)
   (:locals ($id i32) ($predicate i32))
+  ;; FIXNUM includes checked boxed scalars as well as immediate integers.
+  ;; A failed decode leaves errors and every other case to ordinary TYPEP.
+  #@(if (ref.eq (local.get $type) ,(clos-library-reference 'fixnum))
+    (then (call $decode-scalar-integer (local.get $value))
+      (local.set $predicate) (drop) (return (i32.eqz (local.get $predicate)))))
   #@(call $initialization-predicate (local.get $type))
   #@(local.set $predicate) #@(local.set $id)
   #@(if (i32.eqz (local.get $id)) (then (return (i32.const 0))))
@@ -1006,23 +1011,43 @@
   #@(i32.or (ref.is_null (local.get $value)) (call $header-symbol-p (local.get $value))))
 
 (define-runtime-function $constructor-class-match (($class :nullable-object) ($specializer :nullable-object)) (i32)
-  (:locals ($cpl :nullable-object) ($remaining i32) ($found i32))
-  ;; -1 means unknown, including EQL specializers, an unfinished class, or
-  ;; a precedence list outside the traversal bound. Only a complete bounded
-  ;; walk can exclude a method from the initialization protocol.
+  ;; A method can have an EQL specializer. Only a known class permits
+  ;; excluding a method from the initialization protocol by ancestry.
+  #@(if (ref.is_null (call $constructor-property (local.get $specializer) ,(clos-library-reference :class-metaobject)))
+    (then (return (i32.const -1))))
+  #@(return_call $bounded-class-match (local.get $class) (local.get $specializer)))
+
+;; Read both properties from the live class in one nonservicing walk.
+;; Keep first occurrences, including NIL. Require a complete paired root
+;; and CPL before either answer. -1 leaves finalization and errors to the
+;; ordinary protocol and never grants a dispatch permission.
+(define-runtime-function $bounded-class-match (($class :nullable-object) ($specializer :nullable-object)) (i32)
+  (:locals ($scan :nullable-object) ($cell (ref $cons)) ($header (ref $obj))
+           ($remaining i32) ($found i32))
   #@(block $unknown
-    (br_if $unknown (ref.is_null (call $constructor-property (local.get $specializer) ,(clos-library-reference :class-metaobject))))
-    (br_if $unknown (ref.is_null (call $constructor-property (local.get $class) ,(clos-library-reference :finalized))))
-    (local.set $cpl (call $constructor-property (local.get $class) ,(clos-library-reference :cpl)))
-    (br_if $unknown (ref.is_null (local.get $cpl)))
-    (local.set $remaining (i32.const 64))
-    (loop $ancestor
-      (if (ref.is_null (local.get $cpl)) (then (return (local.get $found))))
-      (br_if $unknown (i32.eqz (local.get $remaining)))
-      (br_if $unknown (i32.eqz (ref.test (ref $cons) (local.get $cpl))))
-      (if (ref.eq (local.get $specializer) (call $car (local.get $cpl))) (then (local.set $found (i32.const 1))))
-      (local.set $cpl (call $cdr (local.get $cpl)))
-      (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1))) (br $ancestor)))
+    (br_if $unknown (ref.is_null (call $instance-header (local.get $specializer))))
+    (local.set $header (br_on_null $unknown (call $instance-header (local.get $class))))
+    (call $checked-structure-properties (struct.get $obj $b (local.get $header))
+      ,(clos-library-reference :finalized) ,(clos-library-reference :cpl) (i32.const 1))
+    (local.set $scan)
+    (br_if $unknown (ref.is_null))
+    (block $invalid (result (ref null eq))
+      (local.set $cell (br_on_cast_fail $invalid (ref null eq) (ref $cons) (local.get $scan)))
+      (br_if $unknown (i32.eqz (ref.eq (local.get $class) (struct.get $cons $car (local.get $cell)))))
+      (local.set $remaining (i32.const 64))
+      (loop $ancestor
+        (local.set $found (i32.or (local.get $found) (ref.eq (local.get $specializer) (local.get $header))))
+        (local.set $scan (struct.get $cons $cdr (local.get $cell)))
+        (if (ref.is_null (local.get $scan))
+          (then
+            (br_if $unknown (i32.eqz (ref.eq (local.get $header)
+              (call $symbol-index-get (global.get $class-bindings) (i32.const ,(runtime-symbol-id t))))))
+            (return (local.get $found))))
+        (local.set $cell (br_on_cast_fail $invalid (ref null eq) (ref $cons) (local.get $scan)))
+        (local.set $header (br_on_null $unknown (call $instance-header (struct.get $cons $car (local.get $cell)))))
+        (br_if $ancestor (local.tee $remaining (i32.sub (local.get $remaining) (i32.const 1)))))
+      (br $unknown))
+    (drop))
   #@(i32.const -1))
 
 (define-runtime-function $constructor-default-binding
@@ -2686,7 +2711,7 @@
   ($ordinary-dense-class-p) ($instance-slot-location) ($checked-slot-cell)
   ($checked-location-values) ($slot-location-value) ($store-slot-location)
   ($initialization-scoped-headers) ($initialization-protocol-p) ($exact-clos-instance-p) ($initialization-slot-cell)
-  ($constructor-property) ($constructor-symbol-p) ($constructor-class-match) ($constructor-default-binding) ($constructor-binding-current)
+  ($constructor-property) ($constructor-symbol-p) ($constructor-class-match) ($bounded-class-match) ($constructor-default-binding) ($constructor-binding-current)
   ($constructor-arguments-match-p) ($constructor-constant-function-p) ($constructor-fill-values) ($constructor-plan-base) ($constructor-find-plan) ($constructor-plan-build) ($constructor-plan-call)
   ($clos-default-call1)
   #@(global $clos-method-metadata-function (mut (ref null eq)) (ref.null eq))
