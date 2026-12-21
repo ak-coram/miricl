@@ -28,6 +28,7 @@
 (defvar *recurrence-site* nil)
 (defvar *bind-loop-call* nil)
 (defvar *bind-captured-call* nil)
+(defvar *bind-recursive-call* nil)
 (defvar *javascript-this* nil)
 (defvar *async-function* nil)
 (defvar *definition-name* nil)
@@ -760,11 +761,35 @@
 (defun async-hint-p (form)
   (and form (form-meta form) (truthy-p (value-get (form-meta form) (keyword-value "async")))))
 
-(defun lower-arity (name params body environment &optional single-name callback)
-  (when (async-hint-p params)
-    (compile-error-at params "Place ^:async on fn or the function name, not a parameter vector"))
-  (multiple-value-bind (patterns parameters count rest) (parse-parameters params)
-    (when (> count 20) (syntax-error-at :arity params "A function accepts at most 20 required parameters"))
+(defun function-signatures (form args)
+  ;; A forward call to a later signature can select a fixed worker even
+  ;; when an earlier variadic worker accepts the same number of operands.
+  (let ((entries nil) (counts nil) (variadic nil))
+    (flet ((add (signature parts)
+             (let ((params (car parts)))
+               (when (async-hint-p params)
+                 (compile-error-at params "Place ^:async on fn or the function name, not a parameter vector"))
+               (multiple-value-bind (patterns parameters count rest) (parse-parameters params)
+                 (when (> count 20)
+                   (syntax-error-at :arity params "A function accepts at most 20 required parameters"))
+                 (when (or (and rest variadic) (and (not rest) (member count counts)))
+                   (syntax-error-at :arity signature "Duplicate function arity"))
+                 (if rest (setq variadic count) (push count counts))
+                 (push (list count rest params (cdr parts) patterns parameters) entries)))))
+      (cond ((null args) (compile-error-at form "Missing function signature"))
+            ((eq (form-kind (first args)) :vector) (add form args))
+            (t (dolist (signature args)
+                 (when (async-hint-p signature)
+                   (compile-error-at signature "Place ^:async on fn or the function name for all arities"))
+                 (unless (and (eq (form-kind signature) :list) (form-value signature))
+                   (compile-error-at signature "Invalid function signature"))
+                 (add signature (form-value signature))))))
+    (when (and variadic (some (lambda (n) (> n variadic)) counts))
+      (syntax-error-at :arity form "Fixed arity exceeds variadic required arity"))
+    (nreverse entries)))
+
+(defun lower-arity (name signature environment &optional single-name callback)
+  (destructuring-bind (count rest params body patterns parameters) signature
     (let* ((*diagnostic-arity* (format nil "~D~A" count (if rest "+" "")))
            ;; In particular, lazy sequence thunks generally run only once.
            (*bind-captured-call* (when parameters *bind-captured-call*))
@@ -802,7 +827,7 @@
                                    single-name (constant-hir count) worker flag)))
                   (apply #'named-hir 'list (constant-hir count) (constant-hir (if rest t nil)) worker
                          (when receiver (list (constant-hir t)))))
-              count rest))))
+              worker))))
 
 (defun name-clj-worker (name worker)
   #-miricl (declare (ignore name))
@@ -844,7 +869,65 @@
     (setf (miricl-compiler::hir-binding-assigned-p (cdar scope)) t)
     scope))
 
-(defun lower-fn (form args environment &optional callback definition)
+(defun invoke-recursive-worker (worker rest arguments)
+  ;; Arguments are already evaluated. Build the suffix only on the hit,
+  ;; with the same empty rest convention as POSITIONAL-REST-CALL.
+  (miriclj.hir::invoke worker
+    (if rest
+        (let ((tail (nthcdr rest arguments)))
+          (append (subseq arguments 0 rest)
+                  (list (if tail (named-hir 'list-wrapper (apply #'named-hir 'list tail))
+                            (constant-hir nil)))))
+        arguments)))
+
+(defun recursive-call-binder (name self environment signatures)
+  (let* ((outer miriclj.hir::*hir-function*) (block miriclj.hir::*hir-block*)
+         (dynamic miriclj.hir::*hir-dynamic*) (location miricl-compiler::*hir-location*)
+         (short (symbol-name name)) (qualified (qualified-name *current-namespace* short))
+         (local (and self (assoc name environment)))
+         (policy miricl-compiler::*hir-size-policy*)
+         (speed (> (logand policy 3) (logand (ash policy -2) 3)))
+         (room (if speed 6 3)) (sites (if speed 24 8))
+         (owner nil) (entries nil))
+    (flet ((cell ()
+             (let ((miriclj.hir::*hir-function* outer) (miriclj.hir::*hir-block* block)
+                   (miriclj.hir::*hir-dynamic* dynamic) (miriclj.hir::*hir-origin* nil)
+                   (miricl-compiler::*hir-location* location))
+               (bind-function-cell (gensym) nil)))
+           (fetch (scope) (miriclj.hir::hir-read-variable (caar scope) scope))
+           (initialize (scope value) (miricl-compiler::hir-write-variable (caar scope) value scope)))
+      (lambda (operator scope arity)
+        (cond
+          ;; Publish the exact wrapped entries and owner of this creation.
+          ((null operator)
+           (when owner (initialize owner scope))
+           (dolist (pair entries)
+             (initialize (cdr pair) (cdr (assoc (car pair) arity)))))
+          ((and (plusp sites)
+                (eq outer (miricl-compiler::hir-function-parent miriclj.hir::*hir-function*))
+                (or (equal operator short) (and (not self) (equal operator qualified)))
+                (eq local (lexical-binding operator scope))
+                (not (and local (miricl-compiler::hir-binding-special-p (cdr local)))))
+           (let* ((rest (find-if #'second signatures))
+                  (signature (or (find-if (lambda (s) (and (not (second s)) (= arity (first s)))) signatures)
+                                 (and rest (>= arity (first rest)) rest)))
+                  (worker (cdr (assoc signature entries))))
+             (when (and signature (null worker) (plusp room))
+               (when (and (not local) (not owner)) (setf owner (cell)))
+               (setf worker (cell))
+               (push (cons signature worker) entries)
+               (decf room))
+             (when worker
+               (decf sites)
+               (lambda (callable arguments ordinary)
+                 ;; Defer the worker read until a hit. Misses only read
+                 ;; the owner and retain the original positional dispatch.
+                 (flet ((invoke () (invoke-recursive-worker (fetch worker) (second signature) arguments)))
+                   (if local (invoke)
+                       (miriclj.hir::conditional (named-hir 'eq callable (fetch owner))
+                         #'invoke ordinary))))))))))))
+
+(defun lower-fn (form args environment &optional callback definition initializer)
   (when (async-hint-p form)
     (compile-error-at form "Place ^:async on fn or the function name, not the whole form"))
   (when (and definition (async-hint-p (car (form-value form))))
@@ -868,31 +951,29 @@
          (*definition-name* nil)
          (environment (if self (bind-function-cell self environment) environment))
          (*bind-captured-call* (captured-call-binder environment))
-         (function
-           (cond ((null args) (compile-error-at form "Missing function signature"))
-                 ((eq (form-kind (first args)) :vector)
-                  (lower-arity entry-name (car args) (cdr args) environment debug-name callback))
-                 (t (let ((single (null (cdr args))) (entries nil) (counts nil) (variadic nil))
-                      (dolist (signature args)
-                        (when (async-hint-p signature)
-                          (compile-error-at signature "Place ^:async on fn or the function name for all arities"))
-                        (unless (and (eq (form-kind signature) :list) (form-value signature))
-                          (compile-error-at signature "Invalid function signature"))
-                        (let ((parts (form-value signature)))
-                          (multiple-value-bind (entry count rest)
-                              (lower-arity entry-name (car parts) (cdr parts) environment (and single debug-name))
-                            (when (or (and rest variadic) (and (not rest) (member count counts)))
-                              (syntax-error-at :arity signature "Duplicate function arity"))
-                            (if rest (setq variadic count) (push count counts))
-                            (push entry entries))))
-                      (when (and variadic (some (lambda (n) (> n variadic)) counts))
-                        (syntax-error-at :arity form "Fixed arity exceeds variadic required arity"))
-                      (if single (car entries)
-                          (apply #'named-hir 'dispatch-function debug-name (nreverse entries))))))))
+         (signatures (function-signatures form args))
+         (single (null (cdr signatures)))
+         (*bind-recursive-call*
+           (when (and (or definition self initializer) (not callback) (not *debug-region*))
+             (recursive-call-binder name (or self (eq initializer :lexical)) environment signatures)))
+         (workers nil)
+         (entries (loop for signature in signatures collect
+                    (multiple-value-bind (entry worker)
+                        (lower-arity entry-name signature environment (and single debug-name) callback)
+                      (when *bind-recursive-call* (push (cons signature worker) workers))
+                      entry)))
+         (function (if single (car entries)
+                       (apply #'named-hir 'dispatch-function debug-name entries))))
     ;; Even a constant function with no Var references can be a method.
     (when *xref-hook* (funcall *xref-hook* :function entry-name))
+    (when *bind-recursive-call* (funcall *bind-recursive-call* nil function workers))
     (when self (miricl-compiler::hir-write-variable self function environment))
     function))
+
+(defun lower-initializer (form environment kind)
+  ;; A display name alone does not establish that the immediately returned
+  ;; value is this closure. Pass the marker only to the outermost expansion.
+  (lower-expression form environment nil nil nil nil nil nil kind))
 
 (defun lower-letfn (form args environment tail)
   (check-arity form args 1 nil)
@@ -907,7 +988,7 @@
       (setf environment (bind-function-cell symbol environment name)))
     (loop for (name init) on (form-value bindings) by #'cddr do
       (let ((*definition-name* (binding-name name)))
-        (miricl-compiler::hir-write-variable *definition-name* (lower-expression init environment nil)
+        (miricl-compiler::hir-write-variable *definition-name* (lower-initializer init environment :lexical)
                                             environment)))
     (lower-body (rest args) environment tail)))
 
@@ -1242,7 +1323,7 @@
                   (meta (lower-definition-metadata form attributes environment functionp)))
               (if body
                   (let ((value (if functionp (lower-fn form body environment nil name)
-                                   (lower-expression (first body) environment nil))))
+                                   (lower-initializer (first body) environment :var))))
                     (cond ((and functionp *building-core-library* (equal *current-namespace* "clojure.core"))
                            (named-hir 'install-core-function var meta value))
                           ((and *library-direct-links* (= *expansion-depth* 1))
@@ -1454,7 +1535,15 @@
   (multiple-value-bind (slot index direct worker core inline)
       (named-call-target op environment (length (cdr items)) (car items))
     ;; Capture the function before evaluating operands, each exactly once.
-    (let* ((callable (lower-named-operator (car items) environment slot index worker))
+    (let* ((recursive
+             (and *bind-recursive-call* op (not awaited) (not *debug-region*)
+                  (not slot) (not worker) (not *bind-loop-call*) (not (form-meta (car items)))
+                  (< *expansion-depth* 128) (not (mutable-field-place (car items) environment))
+                  (funcall *bind-recursive-call* op environment (length (cdr items)))))
+           ;; A lexical self binding cannot be reassigned. The ordinary
+           ;; owner is still available when a function escapes as a value.
+           (callable (unless (and recursive (lexical-binding op environment))
+                       (lower-named-operator (car items) environment slot index worker)))
            (arguments
              (if (and (equal op "miriclj.internal/lazy-sequence") (not worker) (not index)
                       (cdr items) (null (cddr items)) (not (form-meta (car items)))
@@ -1492,6 +1581,7 @@
                    (named-hir 'lookup-two (first arguments) callable)))
               ((and (not awaited) invoker *bind-loop-call* (not *debug-region*))
                (lower-loop-call callable arguments #'ordinary))
+              (recursive (funcall recursive callable arguments #'ordinary))
               (t (ordinary)))))))
 
 (defun lower-storage-call (form args environment tail mapping)
@@ -1729,7 +1819,7 @@
           emitter)
       *native-disassembly*)))
 
-(defun lower-expression (form environment tail &optional expanded restarts as-test callback awaited)
+(defun lower-expression (form environment tail &optional expanded restarts as-test callback awaited initializer)
   (when (>= *expansion-depth* 128) (compile-error-at form "Expression nesting limit exceeded"))
   (let* ((*expansion-depth* (1+ *expansion-depth*))
          (*diagnostic-steps* *diagnostic-steps*)
@@ -1772,14 +1862,16 @@
                                 (compile-error-at expanded "Cannot take the value of macro ~A" (symbol-name key)))
                               (lower-var-reference key var)))))))
           (:list
-           (if (and callback (not *debug-region*) (not *native-disassembly*)
-                    (not (form-meta form)) (not (form-meta expanded))
-                    (equal (operator-name expanded) "fn*")
-                    (second value) (eq (form-kind (second value)) :vector)
-                    (not (form-meta (second value)))
-                    (null (form-value (second value))))
-               (lower-fn expanded (cdr value) environment callback)
-               (lower-call expanded environment tail restarts (unless *debug-region* as-test) awaited)))
+           (cond ((and initializer (equal (operator-name expanded) "fn*"))
+                  (lower-fn expanded (cdr value) environment nil nil initializer))
+                 ((and callback (not *debug-region*) (not *native-disassembly*)
+                       (not (form-meta form)) (not (form-meta expanded))
+                       (equal (operator-name expanded) "fn*")
+                       (second value) (eq (form-kind (second value)) :vector)
+                       (not (form-meta (second value)))
+                       (null (form-value (second value))))
+                  (lower-fn expanded (cdr value) environment callback))
+                 (t (lower-call expanded environment tail restarts (unless *debug-region* as-test) awaited))))
           ((:js-array :js-object) (lower-js-literal expanded environment nil))
           ((:vector :map :set)
            (let ((collection (emit-data kind (exprs value environment))))

@@ -104,6 +104,41 @@
       members (persistent! (conj! (transient (hash-set original)) equal-key))]
   (assert (identical? original (reduce (fn [_ x] x) nil members))))
 
+;; Growth must preserve both the member seen by reduction and the value
+;; returned by lookup after a transient replacement.
+(let [original (with-meta 'item {:original true})
+      replacement (with-meta original {:updated true})
+      source (hash-set original)
+      edit (conj! (transient source) replacement)
+      members (persistent! (reduce conj! edit (range 40)))]
+  (assert (identical? original (get source replacement)))
+  (assert (identical? replacement (get members original)))
+  (assert (identical? original
+            (reduce (fn [acc x] (if (= x replacement) (reduced x) acc)) nil members))))
+
+;; Hashing a key during removal can grow or freeze the same transient.
+(doseq [members? [false true]]
+  (let [build (fn [ks]
+                (if members? (apply hash-set ks)
+                    (apply hash-map (reduce (fn [xs k] (conj xs k k)) [] ks))))
+        put! (if members? conj! (fn [m k] (assoc! m k k)))
+        remove! (if members? disj! dissoc!)
+        closed? (fn [edit] (try (count edit) false (catch IllegalAccessError _ true)))]
+    (let [ks (vec (range 16)) source (build ks) edit (transient source)
+          missing (lazy-seq (put! edit :new) (list :missing))
+          result (persistent! (remove! edit missing))]
+      (assert (and (realized? missing) (closed? edit)))
+      (assert (= (build ks) source))
+      (assert (= (build (conj ks :new)) result)))
+    (let [source (build [:initial])
+          edit (-> (transient source) (put! [1]) (put! [2]))
+          saved (atom nil)
+          present (lazy-seq (reset! saved (persistent! edit)) (list 1))]
+      (try (remove! edit present) (catch IllegalAccessError _ nil))
+      (assert (and (realized? present) (closed? edit)))
+      (assert (= (build [:initial]) source))
+      (assert (= (build [:initial [1] [2]]) @saved)))))
+
 (let [x ##NaN]
   (assert (reduce (fn [_ v] (NaN? v)) nil (hash-set x)))
   (assert (reduce (fn [_ entry] (and (NaN? (key entry)) (NaN? (val entry))))

@@ -36,9 +36,11 @@ try {
   check('(soundness-constructor-callback::check-writer)');
   check('(soundness-constructor-callback::check-initfunction)');
   check('(soundness-constructor-callback::check-compiled-initfunction-writer)');
+  check('(soundness-constructor-callback::check-shared-resume)');
   check('(soundness-constructor-callback::check-compiled-initfunction-redefinition)');
   check('(soundness-constructor-callback::check-default-redefinition)');
   check('(soundness-constructor-callback::check-shared-arguments)');
+  check('(soundness-constructor-callback::check-nested-shared-initialize)');
   check('(soundness-constructor-callback::check-compiled-sites)');
   check('(soundness-constructor-callback::check-compiled-site-arities)');
   const coreFields = (object, runtime = vm) => {
@@ -2130,6 +2132,13 @@ try {
     rank1Equal(rank1ReadRaw(target, BigInt(lane)), rank1Value(sentinel));
     rejectPacketOperation(() => vm.vm['native-call2'](bulkMismatch, target, source));
     if (kind === 'character') {
+      // Matching bits cannot certify a malformed character. The active
+      // prefixes still compare equal when they end before that character.
+      vm.vm['native-call2'](bulkFill, target, ordinaryElement);
+      vm.vm[`core-set:${type}`](packedBlocks(target), word, payload);
+      rejectPacketOperation(() => vm.vm['native-call2'](bulkMismatch, target, source));
+      const targetPrefix = vm.vm['native-call2'](activePrefix, target, boxedLane);
+      assert.equal(vm.vm['native-call2'](bulkMismatch, targetPrefix, validView), null);
       const output = rank1Value('(make-string-output-stream)');
       const write = packetFunction("#'write-sequence");
       const extract = packetFunction("#'get-output-stream-string");
@@ -2464,10 +2473,7 @@ try {
   }
   console.log('Soundness: scalar and fixed tail calls reject malformed functions and ignored operands with recovery.');
   check('(check-wide-native-calls)');
-  const wideWorker = packetFunction(`(compile-native
-    '(lambda (a b c d e f g h i j k l m n o p)
-       (declare (ignore a b c d e f g h i j k l m n o) (optimize (debug 1)))
-       p))`);
+  const wideWorker = packetFunction('(make-soundness-last-argument 16)');
   const wideCall = (args, flags) => vm.vm['native-wide-call'](wideWorker, ...args, flags);
   const wideArgs = [...Array(15).fill(null), elements[0]];
   for (const flags of [16 | 32, 16 | 64]) {
@@ -2563,6 +2569,21 @@ try {
     }
     check("(equal *soundness-fixed-dispatch-events* '(:after :before))");
   }
+  // A warmed primary call must still check a non-dispatch argument before
+  // any qualifier runs, even when the callback ignores that argument.
+  {
+    const operand = publicVectors.make(1, null);
+    const invoke = () => call2(knownGeneric, noValues, operand);
+    evaluate('(setq *soundness-fixed-dispatch-events* nil) (values)');
+    assert.equal(invoke(), null);
+    try {
+      publicVectors.set(operand, privateArray);
+      rejectPacketOperation(invoke);
+    } finally {publicVectors.set(operand, null);}
+    check("(equal *soundness-fixed-dispatch-events* '(:after :before))");
+    assert.equal(invoke(), null);
+    check("(equal *soundness-fixed-dispatch-events* '(:after :before :after :before))");
+  }
   // Serialized metadata remains boundary data even when its function carries
   // a generic dispatch code. Restore the same object after each rejection.
   const genericFields = coreFields(knownGeneric);
@@ -2612,6 +2633,36 @@ try {
       entryHook = undefined;
     }
   };
+  {
+    // Private slots still refer to shared objects. Invalidate an ignored
+    // vector before dispatch or at the computed call's second checkpoint.
+    const worker = packetFunction('(make-soundness-last-argument 17)');
+    const vector = publicVectors.make(1, null);
+    const slots = [...Array(15).fill(null), vector, elements[0], ...Array(15).fill(null)];
+    const prepare = (count = 17) => vm.vm['native-prepare32'](count, ...slots);
+    const invoke = (key = prepare()) => vm.vm['native-prepared-call'](worker, key, 5);
+    assert.equal(invoke(), elements[0]);
+    rejectPacketOperation(() => invoke(prepare(18)));
+    assert.equal(invoke(), elements[0]);
+    let changed;
+    const invalidate = () => {
+      publicVectors.set(vector, packets.empty());
+      changed = true;
+    };
+    const delayed = () => {
+      const key = prepare();
+      invalidate();
+      return invoke(key);
+    };
+    for (const attempt of [delayed, () => acrossEntryInterrupt(() => {}, invoke, invalidate)]) {
+      changed = false;
+      try {
+        rejectPacketOperation(attempt);
+        assert.ok(changed);
+      } finally {publicVectors.set(vector, null);}
+      assert.equal(invoke(), elements[0]);
+    }
+  }
   {
     const reader = packetFunction("#'soundness-cell-data");
     const writer = packetFunction("(fdefinition '(setf soundness-cell-data))");

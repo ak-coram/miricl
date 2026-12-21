@@ -61,8 +61,7 @@
             (i32.const ,(runtime-symbol-id name))))))
     (return))
   #@(global.set $constructor-plans (ref.null $objects))
-  #@(global.set $constructor-site-rows (ref.null $objects))
-  #@(global.set $constructor-site-misses (ref.null $constructor-misses)))
+  #@(global.set $constructor-site-rows (ref.null $objects)))
 
 (define-runtime-function $live-dispatch-protocol-p (($owner :nullable-object)) (i32)
   #@(if (ref.is_null (local.get $owner)) (then (return (i32.const 0))))
@@ -1454,25 +1453,15 @@
 (define-method-worker $method-fixed :external :fixed t)
 (define-method-worker $method-captured :capture :fixed t)
 
-;; The generic selector or a lexical continuation supplies the committed
-;; method program. Validate operands, descriptor and the live :FUNCTION
-;; cell in one callback-free interval. Every body owes one application
-;; checkpoint. Continuations also owe METHOD-SEQUENCE-STEP's checkpoint.
-(define-runtime-function $method-select
-    (($selected :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
-     ($c :nullable-object) ($d :nullable-object) ($packet (ref null $objects)))
-    ((ref null $method-context) (ref null $native-wide-entry) (ref null $native-function))
-  (:locals ($step (ref $direct-function))
-           ($data :nullable-object) ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)
-           ($cell (ref $cons)) ($adapter (ref $direct-function)) ($body :nullable-object)
-           ($direct (ref null $native-function)) ($entry (ref null $native-wide-entry))
-           ($scalar (ref null $native-scalar-function)))
-  #@(block $miss
-    (br_if $miss (global.get $debug-evaluating))
-    (block $not-object (result (ref null eq))
-      (local.set $step (br_on_cast_fail $not-object (ref null eq) (ref $direct-function) (local.get $selected)))
-      (br_if $miss (i32.ne ,(wat-header-kind '(local.get $step)) (i32.const 8)))
-      (br_if $miss (struct.get $obj $n (local.get $step)))
+;; Both the public program and a continuation must supply the live method
+;; and current attachment. Only a public row observed without service can
+;; reuse the check of the executable header.
+(defun method-target-wat (published)
+  (wat-fragment
+    #@(block
+      ,@(unless published
+          `((br_if $miss (i32.ne ,(wat-header-kind '(local.get $step)) (i32.const 8)))
+            (br_if $miss (struct.get $obj $n (local.get $step)))))
       (br_if $miss (i32.gt_u (i32.sub (struct.get $direct-function $mode (local.get $step)) (i32.const 8)) (i32.const 1)))
       (local.set $data (struct.get $direct-function $slot (local.get $step)))
       (if (i32.eq (struct.get $direct-function $mode (local.get $step)) (i32.const 9))
@@ -1505,7 +1494,32 @@
           (br_if $miss (i32.eqz ,(native-scalar-resident-p-wat)))
           (local.set $direct (local.get $scalar)))
         (else (if (i32.ge_u (local.get $count) (i32.const 4))
-          (then (local.set $entry ,(method-wide-entry-wat))))))
+          (then (local.set $entry ,(method-wide-entry-wat)))))))))
+
+(defun method-activation-wat ()
+  (wat-fragment
+    #@(struct.new $method-context (call $allocate-object-tag (i32.const 53))
+        (i32.const 0) (f64.const 0) (ref.null $digits) (struct.get $direct-function $owner (local.get $step))
+        (local.get $method) (local.get $rest) (local.get $packet) (local.get $next))))
+
+;; The generic selector or a lexical continuation supplies the committed
+;; method program. Validate operands, descriptor and the live :FUNCTION
+;; cell in one callback-free interval. Every body owes one application
+;; checkpoint. Continuations also owe METHOD-SEQUENCE-STEP's checkpoint.
+(define-runtime-function $method-select
+    (($selected :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($d :nullable-object) ($packet (ref null $objects)))
+    ((ref null $method-context) (ref null $native-wide-entry) (ref null $native-function))
+  (:locals ($step (ref $direct-function))
+           ($data :nullable-object) ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)
+           ($cell (ref $cons)) ($adapter (ref $direct-function)) ($body :nullable-object)
+           ($direct (ref null $native-function)) ($entry (ref null $native-wide-entry))
+           ($scalar (ref null $native-scalar-function)))
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (block $not-object (result (ref null eq))
+      (local.set $step (br_on_cast_fail $not-object (ref null eq) (ref $direct-function) (local.get $selected)))
+      ,(method-target-wat nil)
       ;; The fixed caller owns slots and the continuation owns a packet.
       ;; Delay allocating the former's packet until the direct call commits.
       (if (ref.is_null (local.get $packet))
@@ -1525,10 +1539,7 @@
         (else
           (br_if $miss (i32.eqz (call $native-valid-packet-p (ref.as_non_null (local.get $packet)))))
           ,(native-bounded-work-debit-wat '(i32.const 2))))
-      (return (struct.new $method-context (call $allocate-object-tag (i32.const 53))
-        (i32.const 0) (f64.const 0) (ref.null $digits) (struct.get $direct-function $owner (local.get $step))
-        (local.get $method) (local.get $rest) (local.get $packet) (local.get $next))
-        (local.get $entry) (local.get $direct)))
+      (return ,(method-activation-wat) (local.get $entry) (local.get $direct)))
     (drop))
   #@(ref.null $method-context) #@(ref.null $native-wide-entry) #@(ref.null $native-function))
 
@@ -1584,6 +1595,65 @@
                                       (i32.gt_u (local.get $count) (i32.const ,index)))))
             ,@(unless captured '((local.get $flags)))))
         (br $completed (call $generic-recent-invoke-ready (local.get $name) ,@args (local.get $result)))))))
+
+;; The named and held primary entries have already checked the generic
+;; header and every actual and generated NIL padding. No entry service
+;; intervened. Status 2 extends that observation through a short lookup.
+;; Do not carry it through metadata validation or a full table search.
+(define-runtime-function $generic-checked-primary
+    (($name (ref $obj)) ($count i32) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($d :nullable-object)) (externref)
+  (:locals ($selected :nullable-object) ($status i32) ($result :nullable-object)
+           ($step (ref $direct-function)) ($data :nullable-object) ($method :nullable-object)
+           ($rest :nullable-object) ($next :nullable-object) ($cell (ref $cons))
+           ($adapter (ref $direct-function)) ($body :nullable-object)
+           ($direct (ref null $native-function)) ($entry (ref null $native-wide-entry))
+           ($scalar (ref null $native-scalar-function)) ($packet (ref $objects))
+           ($context (ref $method-context)))
+  #@(call $generic-recent-plan-ready (local.get $name) (local.get $count)
+    (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 2) (i32.const 0) (i32.const 0))
+  #@(local.set $status)
+  #@(local.set $selected)
+  #@(local.set $result (block $done (result (ref null eq))
+    (block $public
+      (if (i32.ne (local.get $status) (i32.const 2))
+        (then
+          ;; Completed accessors include NIL. An uncommitted miss must see
+          ;; live dispatch, including any new custom discriminator.
+          (if (local.get $status) (then (br $done (local.get $selected))))
+          (if (ref.is_null (local.get $selected))
+            (then (br $done (call $native-fixed-apply-ready (local.get $name) (local.get $a)
+              (local.get $b) (local.get $c) (local.get $d) (local.get $count) (i32.const 1)))))
+          ;; Keep post-service vector checks on general selections.
+          (call $method-select (local.get $selected) (local.get $count) (local.get $a)
+            (local.get $b) (local.get $c) (local.get $d) (ref.null $objects))
+          (br_on_null $public)
+          (return_call $method-fixed (local.get $count)
+            (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
+            (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d)) (i32.const 1))))
+      (block $miss
+        (block $not-object (result (ref null eq))
+          (local.set $step (ref.cast (ref $direct-function) (local.get $selected)))
+          ,(method-target-wat t)
+          ,(native-bounded-work-debit-wat '(i32.const 1))
+          (local.set $packet (call $generic-recent-small-packet (local.get $count)
+            (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
+          (local.set $context ,(method-activation-wat))
+          ;; Enter the ordinary framed worker with context and all three
+          ;; positions. It checks the narrow attachment inside the frame.
+          (if (i32.and (ref.is_null (local.get $scalar)) (ref.is_null (local.get $entry)))
+            (then (return_call $native-ordinary-primary (ref.as_non_null (local.get $direct))
+              (local.get $context) (local.get $a) (local.get $b) (local.get $c))))
+          (return_call $method-fixed (local.get $context) (local.get $entry)
+            (ref.as_non_null (local.get $direct)) (local.get $count)
+            (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
+            (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d)) (i32.const 1)))
+        (drop)))
+    ;; Preserve the committed public program on every body miss.
+    (call $generic-recent-invoke-ready (local.get $name) (local.get $count)
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $selected))))
+  #@(call $clear-values)
+  #@(extern.convert_any (local.get $result)))
 
 ;; INVOKE-METHOD just read the live method function. Its lexical context
 ;; retains the original packet for any escaped next-method continuation.
@@ -3871,6 +3941,9 @@
 
 ;; The standard table nominates a row before the final nonpolling checks.
 ;; Packet callers retain the complete owned packet for the effective call.
+;; VALIDATE 1 and 2 allow one metadata refresh. Only the checked primary
+;; caller requests status 2 for a public program reached without service.
+;; Other results remain status 0 for selection/miss and 1 for completion.
 (define-runtime-function $generic-recent-plan-ready
     (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($validate i32) ($packet i32) ($tail i32))
@@ -3892,7 +3965,7 @@
           (br $prepared
             (br_on_null $unchecked
               (call $generic-checked-metadata-cache (call $funcallable-state (local.get $gf))))))
-        (br_if $miss (i32.ne (local.get $validate) (i32.const 1)))
+        (br_if $miss (i32.gt_u (i32.sub (local.get $validate) (i32.const 1)) (i32.const 1)))
         (drop (call $generic-dispatch-metadata-value (call $int (i32.const 2))
           (local.get $gf) (ref.null eq)))
         (br_if $miss (global.get $debug-evaluating))
@@ -4023,7 +4096,8 @@
       (br_if $general (i32.eqz (i32.or (local.get $layout) (local.get $tuple-layout))))
       (return (br_on_null $general (call $generic-row-program (local.get $recent)
         (ref.as_non_null (local.get $row)) (i32.or (local.get $layout) (local.get $tuple-layout))
-        (local.get $count))) (i32.const 0)))
+        (local.get $count))) (select (i32.const 2) (i32.const 0)
+          (i32.and (i32.eq (local.get $validate) (i32.const 2)) (i32.eqz (local.get $full-lookup))))))
     (block $row-miss
         (local.set $plan-object (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-plan-index*)))
         (if (i32.eqz (ref.test (ref $generic-fixed-plan) (local.get $plan-object)))
@@ -5016,7 +5090,7 @@
   ($generic-key-profile) ($generic-variable-plan) ($generic-variable-plan-ready-p) ($generic-variable-context) ($generic-variable-invoke)
   ($generic-variable-remember) ($generic-hinted-variable-plan) ($generic-variable-effective) ($generic-recent-small-packet) ($generic-recent-invoke-ready)
   ($method-sequence-step) ($method-sequence) ($method-worker-call) ($prepare-method-worker) ($method-wide-worker)
-  ($method-select) ($method-select-next) ($method-selected-body) ($method-short-body)
+  ($method-select) ($method-select-next) ($method-selected-body) ($method-short-body) ($generic-checked-primary)
   ($method-next-worker) ($method-next-fixed) ($method-next-captured)
   ($method-fixed) ($method-captured)
   ($standard-method-function-cell) ($checked-method-triple)

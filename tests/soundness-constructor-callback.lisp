@@ -73,6 +73,38 @@
                                   (and (null right) (eq left :written)))))
         (when method (remove-method #'(setf miricl-mop:slot-value-using-class) method))))))
 
+;; A direct SHARED-INITIALIZE can encounter a new writer after an earlier
+;; store. Unbind any completed slot so a replay would run its initform again.
+(defun check-shared-resume ()
+  (let ((object (allocate-instance (find-class 'paired-record)))
+        (calls 0) (method nil) (writes nil) (removed nil))
+    (unwind-protect
+         (let ((*compute*
+                 (lambda ()
+                   (ecase (incf calls)
+                     (1 :first)
+                     (2
+                      (setq removed (find-if (lambda (name) (slot-boundp object name))
+                                             '(left right)))
+                      (when removed (slot-makunbound object removed))
+                      (setq method
+                            (defmethod (setf miricl-mop:slot-value-using-class) :after
+                                ((value (eql nil)) class (x paired-record) slot)
+                              (declare (ignore value class))
+                              (assert (eq x object))
+                              (push (miricl-mop:slot-definition-name slot) writes)))
+                      (values nil :discarded))))))
+           (and (eq object (shared-initialize object '(left right)))
+                (= calls 2) (= (length writes) 1)
+                (null (slot-value object (first writes)))
+                ;; Either slot may run first. Its value must survive unless
+                ;; the second initform observed and removed it.
+                (let ((other (ecase (first writes) (left 'right) (right 'left))))
+                  (if removed
+                      (and (eq removed other) (not (slot-boundp object other)))
+                      (eq (slot-value object other) :first)))))
+      (when method (remove-method #'(setf miricl-mop:slot-value-using-class) method)))))
+
 (defclass changing-record (computed-record) ())
 
 (defun check-compiled-initfunction-redefinition ()
@@ -177,6 +209,32 @@
 (defclass site-child (site-record) ((serial :initarg :serial))
   (:default-initargs :serial 4))
 (defvar *site-calls* 0)
+
+(defun check-nested-shared-initialize ()
+  ;; A warmed constructor must observe a new SHARED-INITIALIZE method
+  ;; installed by INITIALIZE-INSTANCE on the very same call.
+  (let* ((worker (miricl-compiler:compile-native
+                  '(lambda (x) (values (make-instance 'site-child :p x :p 9)))))
+         (hook nil)
+         (before
+           (defmethod initialize-instance :before ((object site-child) &rest args &key p)
+             (setf (slot-value object 'q) nil)
+             (when (eql p 7)
+               (assert (equal args '(:p 7 :p 9 :serial 4)))
+               (setq hook
+                     (eval '(defmethod shared-initialize :after
+                                ((object site-child) (slots (eql t)) &key)
+                              (incf (slot-value object 'serial)))))))))
+    (unwind-protect
+         (progn
+           (dotimes (i 3) (assert (null (slot-value (funcall worker i) 'q))))
+           (let ((object (funcall worker 7)))
+             (assert (and hook (= (slot-value object 'serial) 5)
+                          (= (slot-value object 'payload) 7)
+                          (null (slot-value object 'q))))))
+      (when hook (remove-method #'shared-initialize hook))
+      (remove-method #'initialize-instance before))
+    (= (slot-value (funcall worker 8) 'serial) 4)))
 
 (defclass wide-record (site-child)
   ((a :initarg :a) (b :initarg :b) (c :initarg :c) (d :initarg :d) (e :initarg :e)))

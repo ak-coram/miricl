@@ -3213,7 +3213,7 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       }
     }
     const projections = new Map();
-    const scalarPackets = new Map(), checkedPackets = [];
+    const scalarPackets = new Map(), checkedPackets = new Map();
     function firstIngress(reader) {
       // Only a call to this instance's real ingress before *any* other
       // instruction can receive a runtime-owned packet. No forwarding
@@ -3224,13 +3224,53 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       }
       if (reader.byte() !== 32 || reader.word() !== 1 || reader.byte() !== 16) return false;
       const call = functions[reader.word()];
-      return call?.module === 'm' && call.name === 'ingress-arguments' && arities[call.type] === 1 &&
-        (reader.byte() === 33 && reader.word() === 1);
+      if (call?.module !== 'm' || call.name !== 'ingress-arguments' || arities[call.type] !== 1) return 0;
+      const store = reader.byte();
+      if ((store !== 33 && store !== 34) || reader.word() !== 1) return 0;
+      // A TEE here copies only the replacement, after the checked
+      // ingress. A TEE before the CALL would preserve foreign storage.
+      return firstArityCheck(reader, store === 34) ? 2 : 1;
+    }
+    // Permission 2 extends the handoff only to this packet's initial
+    // count check. No local can alias it before then. Empty BLOCKs and
+    // the initial environment read are inert. The source marker revokes
+    // the handoff before its general decoder can signal or service work.
+    function firstArityCheck(reader, tee) {
+      function imported(name) {
+        const row = functions[reader.word()];
+        return row?.module === 'm' && row.name === name;
+      }
+      function immediate() {
+        if (reader.byte() !== 65) return false;
+        reader.word();
+        return true;
+      }
+      function checked() {
+        return immediate() && immediate() && reader.byte() === 16 && imported('check-arguments');
+      }
+      if (tee) return checked();
+      if (reader.bytes[reader.position] === 16) {
+        reader.byte();
+        if (!imported('environment') || reader.byte() !== 33 || reader.word() < 2) return false;
+      }
+      while (reader.bytes[reader.position] === 2) {
+        spend();
+        reader.byte();
+        if (reader.byte() !== 64) return false;
+      }
+      if (reader.byte() !== 32) return false;
+      let local = reader.word();
+      if (local === 0) {
+        if (!immediate() || reader.byte() !== 16 || !imported('site') || reader.byte() !== 32) return false;
+        local = reader.word();
+      }
+      return local === 1 && checked();
     }
     for (let worker = 0; worker < bodies.length && budget > 0; worker++) {
       const signature = arities[types[worker]];
       if (signature === 2) {
-        if (firstIngress(new CoreReader(bodies[worker]))) checkedPackets.push(functions.length + worker);
+        const permission = firstIngress(new CoreReader(bodies[worker]));
+        if (permission) checkedPackets.set(functions.length + worker, permission);
         // The packet entry must forward its actual owner and packet to this
         // particular worker, with the sentinel count and all padding intact.
         const body = new CoreReader(bodies[worker]), prefix = [0,32,0,65,127,32,1,208,111,208,111,208,111,208,111,18];
@@ -3477,7 +3517,7 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed) {
   const scalars = packets && imports.m['scalar-ingress'] === vm['native-scalar-ingress'] && proofs?.scalarPackets;
   const checked = packets && imports.m['ingress-arguments'] === vm['native-ingress-arguments'] && proofs?.checkedPackets;
   const targets = new Set(requested);
-  if (checked) for (const index of checked) targets.add(index);
+  if (checked) for (const index of checked.keys()) targets.add(index);
   if (candidates) for (const index of candidates.keys()) targets.add(index);
   if (scalars) for (const [packet, {target}] of scalars) { targets.add(packet); targets.add(target); }
   const names = new Map(), missing = new Set();
@@ -3505,7 +3545,12 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed) {
     packets.set(entry(packet), {worker:entry(target), mask});
   // A null worker selects the distinct immediate-ingress query. These
   // entries cannot also begin with the scalar packet forwarding sequence.
-  if (checked) for (const index of checked) packets.set(entry(index), {worker:null, mask:1});
+  if (checked) {
+    const exact = ['environment', 'site', 'check-arguments'].every(name =>
+      typeof imports.m[name] === 'function' && imports.m[name] === vm['native-' + name]);
+    for (const [index, mask] of checked)
+      packets.set(entry(index), {worker:null, mask:exact ? mask : 1});
+  }
   const entries = bindCompactNativeEntries(compact, instance, vm, requested ? null : proofs);
   const bindings = requested && new Map([...requested].map(index => [index, entry(index)]));
   return {instance, entries, proofs, bindings, bounds};

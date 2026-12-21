@@ -56,6 +56,13 @@
        (declare (ignore c d) (optimize (debug 1)))
        (if (eq a b) e b))))
 
+(defun make-soundness-last-argument (arity)
+  (let ((ignored (loop repeat (1- arity) collect (gensym))))
+    (compile-native
+      `(lambda (,@ignored result)
+         (declare (ignore ,@ignored) (optimize (debug 1)))
+         result))))
+
 (defun soundness-forwarded-second (owner bound &rest others)
   (declare (ignore owner others))
   bound)

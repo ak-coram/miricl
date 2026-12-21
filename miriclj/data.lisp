@@ -187,7 +187,7 @@
                       (:constructor %subvector (storage start end &optional meta)))
   start end)
 (defstruct (clj-transient (:constructor %transient (kind backing &optional used)))
-  kind backing used)
+  kind backing used pending-table-update)
 (defclass clj-meta-object ()
   ((metadata :initform nil :accessor object-meta)))
 (defclass clj-record (clj-meta-object)
@@ -268,6 +268,35 @@
                       :val-compare-fn-name 'fset:eql-compare))
 
 (defun empty-set-storage () (fset2:empty-ch-set :compare-fn-name 'value-compare))
+
+;; One block of key/value pairs bounds scans and persistent copies.
+;; (USED SPILL . PAIRS) distinguishes these hash collections from array
+;; maps. A transient can open a spill for an opaque lookup or removal.
+;; Its table holds exactly the keys outside that block. New scalar keys
+;; drain a scalar-only block into a scalar-only table one pair at a time.
+;; Stop moving pairs once the table can contain keys with observable
+;; hashing. The block holds actual entries and needs no cached hashes.
+(defconstant +flat-hash-slots+ 32)
+
+(defun empty-hash-storage () (list* 0 nil #()))
+
+(defun flat-hash-pairs (storage edit)
+  (let* ((used (car storage))
+         (spill (and (consp (cdr storage)) (cadr storage)))
+         (pairs (and (consp (cdr storage)) (cddr storage))))
+    (unless (and (simple-vector-p pairs) (integerp used)
+                 (<= 0 used +flat-hash-slots+) (evenp used)
+                 (= (length pairs) (if edit +flat-hash-slots+ used))
+                 (or (null spill)
+                     (and (plusp used) (consp spill) (member (car spill) '(:scalar :mixed))
+                          (if edit (typep (cdr spill) 'fset:transient-ch-map)
+                              (typep (cdr spill) 'fset:ch-map)))))
+      (raise-clj :bounds "Invalid hash collection storage"))
+    pairs))
+
+(defun flat-hash-size (storage edit)
+  (flat-hash-pairs storage edit)
+  (+ (ash (car storage) -1) (if (cadr storage) (fset2:size (cdadr storage)) 0)))
 
 (defun sorted-collection-p (value)
   (and (collection-p value)
@@ -583,14 +612,23 @@
         (array-map-seq pairs (+ index 2))
         index 2))))
 
+(defun hash-map-item (storage index)
+  (when (consp storage)
+    (let ((slot (* 2 index)) (pairs (cddr storage)))
+      (when (< slot (car storage))
+        (return-from hash-map-item (values (svref pairs slot) (svref pairs (1+ slot)))))
+      (decf index (ash (car storage) -1))
+      (setf storage (cdadr storage))))
+  (multiple-value-bind (key val) (fset2:at-index storage index)
+    (values (language-object key) (language-object val))))
+
 (defun hash-map-seq (storage map-p index size)
   ;; A persistent CH map can retain spare slots after transient edits. FSet's
   ;; functional iterator assumes tightly packed nodes. AT-INDEX visits the
   ;; occupied entries, and each sequence position can be read independently.
   (when (< index size)
-    (multiple-value-bind (key val) (fset2:at-index storage index)
-      (let ((item (if map-p (entry-value (language-object key) (language-object val))
-                      (language-object key))))
+    (multiple-value-bind (key val) (hash-map-item storage index)
+      (let ((item (if map-p (entry-value key val) key)))
         (sequence-node (lambda () item)
                        (lambda () (hash-map-seq storage map-p (1+ index) size)))))))
 
@@ -626,9 +664,10 @@
         ((kindp value :vector) (vector-sequence value nil))
         ((collection-p value)
          (let ((storage (collection-storage value)) (map-p (kindp value :map)))
-           (if (typep storage 'fset:ch-map)
-               (hash-map-seq storage map-p 0 (fset2:size storage))
-               (nonempty-cursor (fset2:fun-iterator storage) map-p))))
+           (cond ((consp storage)
+                  (hash-map-seq storage map-p 0 (flat-hash-size storage nil)))
+                 ((typep storage 'fset:ch-map) (hash-map-seq storage map-p 0 (fset2:size storage)))
+                 (t (nonempty-cursor (fset2:fun-iterator storage) map-p)))))
         ((stringp value) (text-character-seq value))
         ((vectorp value) (array-language-seq value 0))
         ((record-value-p value) (record-seq value))
@@ -692,6 +731,7 @@
          (let ((storage (collection-storage value)))
            (cond ((kindp value :vector)
                   (if (simple-vector-p storage) (length storage) (vector-tree-size storage)))
+                 ((consp storage) (flat-hash-size storage nil))
                  ((not (simple-vector-p storage)) (fset2:size storage))
                  ((kindp value :map) (ash (length storage) -1))
                  (t (length storage)))))
@@ -890,6 +930,9 @@
           ((named-value-p key)
            (loop for i from 0 below end by 2 for old = (svref pairs i)
                  when (named-map-key-matches-p key old) return i))
+          ((stringp key)
+           (loop for i from 0 below end by 2 for old = (svref pairs i)
+                 when (or (eq key old) (and (stringp old) (string= key old))) return i))
           ((kindp key :vector)
            ;; Reuse the query's checked storage across probes. Its entries
            ;; can change while comparing an earlier candidate.
@@ -905,6 +948,49 @@
   (multiple-value-bind (val found original) (fset2:lookup storage (storage-object key))
     (values (language-object val) found (language-object original))))
 
+(defun flat-hash-key-p (key)
+  ;; Only immutable scalar keys whose hash and equivalence neither
+  ;; walk nested values nor call user code.
+  (or (stringp key) (integerp key) (named-value-p key) (symbolp key)
+      (characterp key) (clj-bigint-p key) (clj-uuid-p key) (clj-instant-p key)))
+
+(defun flat-hash-prefix-p (pairs used key)
+  (and (< used +flat-hash-slots+) (flat-hash-key-p key)
+       (loop for i from 0 below used by 2 always (flat-hash-key-p (svref pairs i)))))
+
+(defun add-stored-pair (table pairs i edit)
+  (let ((k (storage-object (svref pairs i))) (v (storage-object (svref pairs (1+ i)))))
+    (if edit (fset2:include! table k v) (fset2:with table k v))))
+
+(defun hash-map-from-slots (pairs used edit)
+  ;; For an arbitrary array map or an ambiguous restored numeric key.
+  (let ((table (empty-map-storage)))
+    (when edit (setf table (fset2:make-transient table)))
+    (loop for i from 0 below used by 2 do
+      (setf table (add-stored-pair table pairs i edit)))
+    table))
+
+(defun flat-hash-index (pairs used key)
+  (cond ((flat-hash-key-p key) (array-map-index pairs key used))
+        ;; A restored ratio might equal a stored integer. Let the usual
+        ;; hash lookup decide whether its representative matches.
+        ((typep key 'ratio)
+         (multiple-value-bind (value found original)
+             (stored-map-lookup (hash-map-from-slots pairs used nil) key)
+           (declare (ignore value))
+           (and found (array-map-index pairs original used))))))
+
+(defun hash-miss (key)
+  ;; Even a key outside the flat domain can force input or signal.
+  (unless (flat-hash-key-p key) (value-hash key))
+  (values nil nil nil))
+
+(defun flat-hash-lookup (storage key)
+  (let* ((pairs (flat-hash-pairs storage nil)) (i (flat-hash-index pairs (car storage) key)))
+    (cond (i (values (svref pairs (1+ i)) t (svref pairs i)))
+          ((cadr storage) (stored-map-lookup (cdadr storage) key))
+          (t (hash-miss key)))))
+
 ;; FSet accepts an interned comparison name. Bind its Clojure function for the
 ;; duration of the tree operation, including nested lookups in user callbacks.
 (defvar *tree-comparator* nil)
@@ -917,7 +1003,8 @@
 (defun map-lookup (value key)
   (let ((storage (collection-storage value)))
     (cond ((not (simple-vector-p storage))
-           (with-tree-order value (stored-map-lookup storage key)))
+           (if (consp storage) (flat-hash-lookup storage key)
+               (with-tree-order value (stored-map-lookup storage key))))
           ;; Only an identical name at the front proves a hit without a
           ;; search. Later matches cannot bypass earlier key comparisons.
           ((and (>= (length storage) 2) (eq key (svref storage 0)) (named-value-p key))
@@ -932,9 +1019,11 @@
         ((kindp value :map) (map-lookup value key))
         ((kindp value :set)
          (let ((storage (collection-storage value)))
-           (if (typep storage 'fset:ch-map) (stored-map-lookup storage key)
-               (multiple-value-bind (present found) (with-tree-order value (fset2:lookup storage (storage-object key)))
-                 (values (language-object found) present)))))
+           (cond ((consp storage) (flat-hash-lookup storage key))
+                 ((typep storage 'fset:ch-map) (stored-map-lookup storage key))
+                 (t (multiple-value-bind (present found)
+                        (with-tree-order value (fset2:lookup storage (storage-object key)))
+                      (values (language-object found) present))))))
         ((and (stringp value) (clj-number-p key))
          (text-lookup value (number-int-value key)))
         ((and (vectorp value) (clj-number-p key))
@@ -1004,6 +1093,15 @@
 
 (defun unordered-iterator (value)
   (let ((storage (collection-storage value)))
+    (when (consp storage)
+      (let ((n (flat-hash-size storage nil)) (i 0))
+        (when (cadr storage)
+          (return-from unordered-iterator
+            (lambda (request)
+              (ecase request
+                (:more? (< i n))
+                (:get (hash-map-item storage (prog1 i (incf i))))))))
+        (setf storage (cddr storage))))
     (if (simple-vector-p storage)
         (let ((i 0))
           (lambda (request)
@@ -1196,15 +1294,63 @@
 
 (defconstant +array-map-slots+ 16)
 
+(defun append-hash-pair (pairs key value)
+  (list* (+ 2 (length pairs)) nil (concatenate 'vector pairs (vector key value))))
+
+(defun keep-hash-value-p (old new)
+  ;; The backing map compares values with EQL, boxing NaNs separately.
+  (and (eql old new) (not (eq :nan (float-special new)))))
+
+(defun hash-storage (pairs spill)
+  (if (and spill (zerop (length pairs))) (cdr spill)
+      (list* (length pairs) spill pairs)))
+
+(defun hash-assoc (storage key value mode)
+  ;; CONJ retains both set representatives. HASH-SET and map ASSOC
+  ;; replace the value, retaining the original key. Set literals reject
+  ;; duplicates before any later key is examined.
+  (let* ((pairs (and (consp storage) (flat-hash-pairs storage nil)))
+         (spill (and pairs (cadr storage))))
+    (when pairs
+      (let* ((used (length pairs)) (i (flat-hash-index pairs used key)))
+        (cond (i (when (eq mode :literal)
+                   (raise-clj :argument "Duplicate set element ~A" (pr-value key)))
+                 (return-from hash-assoc
+                   (if (or (eq mode :keep) (keep-hash-value-p (svref pairs (1+ i)) value))
+                       storage
+                       (let ((copy (copy-seq pairs)))
+                         (setf (svref copy (1+ i)) value)
+                         (hash-storage copy spill)))))
+              ((and (not spill) (< used +flat-hash-slots+) (flat-hash-key-p key))
+               (return-from hash-assoc (append-hash-pair pairs key value))))))
+    (let ((candidate (storage-object key))
+          (table (cond (spill (cdr spill)) (pairs (empty-map-storage)) (t storage))))
+      (multiple-value-bind (old found original) (fset2:lookup table candidate)
+        (declare (ignore old))
+        (when found
+          (when (eq mode :literal)
+            (raise-clj :argument "Duplicate set element ~A" (pr-value key)))
+          (when (eq mode :keep) (return-from hash-assoc storage)))
+        (let ((result (fset2:with table (if found original candidate)
+                                  (if (eq mode :replace) (storage-object value) candidate))))
+          (when (eq result table) (return-from hash-assoc storage))
+          (when (or (null pairs) (zerop (length pairs))) (return-from hash-assoc result))
+          (let ((scalar (and (not (eq :mixed (car spill))) (flat-hash-key-p key))))
+            ;; Work starts only on genuine growth beyond the block.
+            (when (and scalar (not found))
+              (let ((last (- (length pairs) 2)))
+                (setf result (add-stored-pair result pairs last nil)
+                      pairs (subseq pairs 0 last))))
+            (hash-storage pairs (cons (if scalar :scalar :mixed) result))))))))
+
 (defun array-map-assoc (pairs key val)
   (let ((i (array-map-index pairs key nil)))
     (cond (i (if (eq val (aref pairs (1+ i))) pairs
                  (let ((copy (copy-seq pairs))) (setf (aref copy (1+ i)) val) copy)))
           ((< (length pairs) +array-map-slots+) (concatenate 'vector pairs (vector key val)))
-          (t (loop with table = (empty-map-storage)
-                   for j from 0 below (length pairs) by 2
-                   do (setf table (fset2:with table (storage-object (aref pairs j)) (storage-object (aref pairs (1+ j)))))
-                   finally (return (fset2:with table (storage-object key) (storage-object val))))))))
+          ((flat-hash-prefix-p pairs (length pairs) key) (append-hash-pair pairs key val))
+          (t (fset2:with (hash-map-from-slots pairs (length pairs) nil)
+                         (storage-object key) (storage-object val))))))
 
 (defun array-map-from-even-pairs (items size reject-duplicates)
   ;; The caller checked SIZE against the private spine before any key
@@ -1248,7 +1394,7 @@
   (let ((candidate (storage-object key)))
     (multiple-value-bind (val found existing) (fset2:lookup storage candidate)
       (declare (ignore val))
-      (if found existing candidate))))
+      (values (if found existing candidate) found))))
 
 (defun vector-assoc-position (value key)
   (unless (clj-integer-p key) (raise-clj :type "Vector index must be an integer"))
@@ -1262,6 +1408,7 @@
                 (new (cond ((simple-vector-p old) (array-map-assoc old key element))
                            ((typep old 'fset:ch-map)
                             (fset2:with old (hash-map-key-for-update old key) (storage-object element)))
+                           ((consp old) (hash-assoc old key element :replace))
                            (t (unless (ordered-collection-p value) (check-sorted-key key))
                               (with-tree-order value (fset2:with old (storage-object key) (storage-object element)))))))
            (if (eq old new) value (map-or-set-with-storage value :map new (value-meta value)))))
@@ -1288,7 +1435,7 @@
      (let ((size (length items)))
        (when (oddp size) (raise-clj :reader "Map literal requires an even number of forms"))
        (when (<= size +array-map-slots+) (return-from make-data (array-map-from-even-pairs items size t))))
-     (loop with map = (map-wrapper (empty-map-storage))
+     (loop with map = (map-wrapper (empty-hash-storage))
            for (k v) on items by #'cddr do
              (when (nth-value 1 (value-lookup map k)) (raise-clj :argument "Duplicate map key ~A" (pr-value k)))
              (setf map (assoc-pair map k v))
@@ -1296,11 +1443,8 @@
     (:set
      ;; Hash sets iterate the original member and look up its current value.
      ;; Transient edits may replace the value with an equal, distinct object.
-     (let ((set (empty-map-storage)))
-       (dolist (item items)
-         (let ((key (storage-object item)))
-           (when (nth-value 1 (fset2:lookup set key)) (raise-clj :argument "Duplicate set element ~A" (pr-value item)))
-           (setf set (fset2:with set key key))))
+     (let ((set (empty-hash-storage)))
+       (dolist (item items) (setf set (hash-assoc set item item :literal)))
        (%collection :set set)))))
 
 (defun conj-one (value item)
@@ -1310,10 +1454,10 @@
         ((kindp value :seq) (sequence-cons item value))
         ((kindp value :set)
          (when (and (sorted-collection-p value) (not (ordered-collection-p value))) (check-sorted-key item))
-         (let* ((old (collection-storage value)) (key (storage-object item))
-                (new (if (typep old 'fset:ch-map)
-                         (if (nth-value 1 (fset2:lookup old key)) old (fset2:with old key key))
-                         (with-tree-order value (fset2:with old key)))))
+         (let* ((old (collection-storage value))
+                (new (if (or (consp old) (typep old 'fset:ch-map))
+                         (hash-assoc old item item :keep)
+                         (with-tree-order value (fset2:with old (storage-object item))))))
            (if (eq old new) value (map-or-set-with-storage value :set new (value-meta value)))))
         ((kindp value :vector)
          (if (subvector-p value) (assoc-pair value (value-count value) item)
@@ -2038,9 +2182,12 @@
   (when (and (collection-p v) (not (map-entry-p v)))
     (let ((data (collection-storage v)) (meta (value-meta v)))
       (ecase (collection-kind v)
-        (:map (map-or-set-with-storage v :map (if (simple-vector-p data) #() (fset2:empty-map-like data)) meta))
-        (:set (map-or-set-with-storage v :set (if (typep data 'fset:ch-map) (empty-map-storage)
-                                                  (fset2:empty-set-like data)) meta))
+        ((:map :set)
+         (map-or-set-with-storage v (collection-kind v)
+           (cond ((simple-vector-p data) #())
+                 ((or (consp data) (typep data 'fset:ch-map)) (empty-hash-storage))
+                 ((kindp v :map) (fset2:empty-map-like data))
+                 (t (fset2:empty-set-like data))) meta))
         (:vector (%collection :vector #() meta))
         (:list (with-value-meta *empty-list* meta))
         (:seq *empty-list*)))))
@@ -2049,9 +2196,19 @@
   (when v
     (unless (kindp v kind) (raise-clj :type "Expected a ~A" kind))
     (let* ((data (collection-storage v))
-           (new (if (simple-vector-p data)
-                    (let ((i (array-map-index data k nil)))
-                      (if i (concatenate 'vector (subseq data 0 i) (subseq data (+ i 2))) data))
+           (new (if (or (simple-vector-p data) (consp data))
+                    (let* ((hash-p (consp data)) (pairs (if hash-p (flat-hash-pairs data nil) data))
+                           (spill (and hash-p (cadr data)))
+                           (i (if hash-p (flat-hash-index pairs (length pairs) k)
+                                  (array-map-index pairs k nil))))
+                      (cond (i (let ((copy (concatenate 'vector (subseq pairs 0 i) (subseq pairs (+ i 2)))))
+                                 (if hash-p (hash-storage copy spill) copy)))
+                            (spill
+                             (let ((table (fset2:less (cdr spill) (storage-object k))))
+                               (if (eq table (cdr spill)) data
+                                   (hash-storage pairs (unless (zerop (fset2:size table))
+                                                         (cons (car spill) table))))))
+                            (t (when hash-p (hash-miss k)) data)))
                     (with-tree-order v (fset2:less data (storage-object k))))))
       (if (eq data new) v (map-or-set-with-storage v kind new (value-meta v))))))
 
@@ -2095,10 +2252,12 @@
       index 2 (ash (- (1+ (length pairs)) index) -1))))
 
 (defun project-map (value part)
-  (if (and (kindp value :map) (simple-vector-p (collection-storage value)))
-      (array-map-projection (collection-storage value) part)
-      ;; KEYS and VALS also accept a lazy sequence of map entries.
-      (map-projection (seq-value value) part (not (map-value-p value)))))
+  (let ((storage (and (kindp value :map) (collection-storage value))))
+    (cond ((simple-vector-p storage) (array-map-projection storage part))
+          ((and (consp storage) (flat-hash-pairs storage nil) (null (cadr storage)))
+           (array-map-projection (cddr storage) part))
+          ;; KEYS and VALS also accept a lazy sequence of map entries.
+          (t (map-projection (seq-value value) part (not (map-value-p value)))))))
 
 (defcore "keys" (1 1) (v) (project-map v 0))
 (defcore "vals" (1 1) (v) (project-map v 1))
@@ -2121,12 +2280,11 @@
         for (k v) on args by #'cddr
         do (setf result (assoc-pair result k v)) finally (return result)))
 (defcore "hash-map" (0 nil) (&rest args)
-  (if args (map-from-pairs (empty-map-storage) args) (map-wrapper #())))
+  (if args (map-from-pairs (empty-hash-storage) args) (map-wrapper #())))
 (defcore "array-map" (0 nil) (&rest args) (array-map-from-pairs args))
 (defcore "hash-set" (0 nil) (&rest args)
-  (let ((members (empty-map-storage)))
-    (dolist (item args)
-      (setf members (fset2:with members (hash-map-key-for-update members item) (storage-object item))))
+  (let ((members (empty-hash-storage)))
+    (dolist (item args) (setf members (hash-assoc members item item :replace)))
     (%collection :set members)))
 (defcore "sorted-map" (0 nil) (&rest args)
   (map-from-pairs (fset2:empty-wb-map :default nil :key-compare-fn-name 'sorted-key-order

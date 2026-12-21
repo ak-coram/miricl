@@ -233,6 +233,26 @@
             (current-op (do (def current-op dec) 4))" "5")
     (check "(def current-op inc)
             (#'current-op (do (def current-op dec) 4))" "3")
+    ;; Two closures from the same definition. The first recursive call
+    ;; keeps its operator across the change. The second sees the new one.
+    (check "(defn publish-step [tag]
+              (defn ^{:dynamic true :miriclj/debug false} *step* [change]
+                (if change [(*step* (do (change) nil)) (*step* nil)] tag))
+              *step*)
+            (let [a (publish-step :a) b (publish-step :b) calls (atom 0)
+                  switch (fn [f] (fn [] (swap! calls inc) (var-set #'*step* f)))]
+              [(binding [*step* a] (a (switch b)))
+               (binding [*step* b] (a (switch a))) @calls])"
+           "[[:a :b] [:b :a] 2]")
+    ;; The variadic arity calls the fixed arity with the same prefix.
+    (check "^{:miriclj/debug false}
+            (let [make (fn [tag]
+                         (fn step
+                           ([n & xs] (if xs [(step n) (vec xs)] :rest))
+                           ([n] (if (zero? n) step (step (dec n) false tag)))))
+                  a (make :a) b (make :b) [sa xa] (a 1) [sb xb] (b 1)]
+              [(identical? a sa) xa (identical? b sb) xb])"
+           "[true [false :a] true [false :b]]")
     (check "^{:miriclj/debug false}
             (let [f (fn ([x] x) ([x y] [x y]) ([x y z] [x y z]))
                   call (fn ([x] (f x)) ([x y] (f x y)) ([x y z] (f x y z)))]

@@ -1119,6 +1119,31 @@
     (br $next)))
   #@(local.get $result))
 
+;; A complete block starting between physical boundaries uses two adjacent
+;; blocks. Merge their contributing bits, then rotate the result right.
+;; Prepare the constant phase once per region for both copying and scanning.
+(defun wat-packed-rotation-setup (phase)
+  (runtime-wat-sequence
+    #@(local.set $residual (i32.shl ,phase (local.get $scale)))
+    #@(local.set $phase-mask (call $packed-block-mask (i32.const 0) (local.get $residual)))
+    #@(local.set $indices (v128.and (i8x16.splat (i32.const 15))
+      (i8x16.add (v128.const i8x16 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+        (i8x16.splat (i32.shr_u (local.get $residual) (i32.const 3))))))
+    #@(local.set $residual (i32.and (local.get $residual) (i32.const 7)))))
+
+(defun wat-packed-rotated-block (source result)
+  (runtime-wat-sequence
+    #@(local.set ,result (i8x16.swizzle
+      (v128.bitselect (array.get $array-blocks (local.get ,source) (i32.add (local.get $src) (i32.const 1)))
+        (array.get $array-blocks (local.get ,source) (local.get $src)) (local.get $phase-mask))
+      (local.get $indices)))
+    #@(if (local.get $residual)
+      (then
+        (local.set ,result (v128.or (i64x2.shr_u (local.get ,result) (local.get $residual))
+          (i64x2.shl (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7
+            (local.get ,result) (local.get ,result))
+            (i32.sub (i32.const 64) (local.get $residual)))))))))
+
 ;; Both regions have passed structural checks. A nonnegative result is an
 ;; offset into A or a count, -1 means no hit, and -2 replays the checked path.
 ;; A single NaN or invalid character in an observed block may follow a decisive
@@ -1133,7 +1158,9 @@
            ($reverse i32) ($invert i32) ($count i32) ($last i32) ($result i32)
            ($validate i32) ($normalize i32) ($absent i32) ($numeric i32) ($fold i32)
            ($left v128) ($right v128) ($fringe v128) ($mask v128) ($logical v128)
-           ($low i64) ($high i64) ($bits i32))
+           ($low i64) ($high i64) ($bits i32)
+           ($whole-lane i32) ($step i32) ($src i32) ($phase i32)
+           ($phase-mask v128) ($indices v128) ($residual i32) ($raw i32))
   #@(if (i32.and (i32.eq (local.get $kind) (i32.const 1)) (i32.and (ref.is_null (local.get $b))
     (i32.eqz (i32.and (local.get $flags) (i32.const ,(logior +packed-scan-no-needle+ +packed-scan-fold+ +packed-scan-numeric+))))))
     (then (return_call $packed-character-item-scan (local.get $a) (local.get $first)
@@ -1170,26 +1197,66 @@
   #@(local.set $cursor (select
     (i32.sub (i32.add (local.get $first) (local.get $remaining)) (i32.const 1))
     (local.get $first) (local.get $reverse)))
+  #@(local.set $whole-lane (i32.const -1))
+  #@(if (i32.and (i32.eqz (ref.is_null (local.get $b))) (i32.ge_u (local.get $remaining) (local.get $lanes)))
+    (then
+      (local.set $whole-lane (select (local.get $lane-mask) (i32.const 0) (local.get $reverse)))
+      (local.set $step (select (i32.sub (i32.const 0) (local.get $lanes)) (local.get $lanes) (local.get $reverse)))
+      (local.set $phase (i32.and (local.get $offset) (local.get $lane-mask)))
+      (if (local.get $phase)
+        (then ,(wat-packed-rotation-setup '(local.get $phase))))
+      ;; Bit identity proves a match even with padding or character folding.
+      ;; Numeric float equality must still compare NaNs and signed zeros.
+      (local.set $raw (i32.and (i32.eqz (local.get $numeric))
+        (i32.ne (i32.or (local.get $invert) (local.get $count)) (i32.const 0))))))
   #@(block $done (loop $next
     (br_if $done (i32.eqz (local.get $remaining)))
     (local.set $lane (i32.and (local.get $cursor) (local.get $lane-mask)))
-    (local.set $chunk ,(wat-packed-lanes-left '$lane '$lanes '$reverse))
-    (local.set $right (local.get $needle))
-    (if (i32.eqz (ref.is_null (local.get $b)))
-      (then
-        (local.set $other-cursor (i32.add (local.get $cursor) (local.get $offset)))
-        (local.set $right (array.get $array-blocks (local.get $b)
-          (i32.shr_u (local.get $other-cursor) (local.get $shift))))
-        (local.set $other-lane (i32.and (local.get $other-cursor) (local.get $lane-mask)))
-        (if (i32.ne (local.get $lane) (local.get $other-lane))
-          (then
-            (local.set $other-chunk ,(wat-packed-lanes-left '$other-lane '$lanes '$reverse))
-            (local.set $chunk ,(wat-unsigned-min '(local.get $chunk) '(local.get $other-chunk)))
-            (local.set $right (call $packed-align-block (local.get $right)
-              (i32.shl (i32.sub (local.get $lane) (local.get $other-lane)) (local.get $scale))))))))
-    (local.set $chunk ,(wat-unsigned-min '(local.get $chunk) '(local.get $remaining)))
-    (local.set $left (array.get $array-blocks (local.get $a)
-      (i32.shr_u (local.get $cursor) (local.get $shift))))
+    (block $loaded
+      (if (i32.and (i32.eq (local.get $lane) (local.get $whole-lane))
+            (i32.ge_u (local.get $remaining) (local.get $lanes)))
+        (then
+          ;; A full A block covers a full logical B block. With nonzero
+          ;; phase both physical B blocks must intersect that interval.
+          (local.set $chunk (local.get $lanes))
+          (loop $whole
+            (local.set $left (array.get $array-blocks (local.get $a)
+              (i32.shr_u (local.get $cursor) (local.get $shift))))
+            (local.set $src (i32.shr_u (i32.add (local.get $offset)
+              (i32.sub (local.get $cursor) (local.get $whole-lane))) (local.get $shift)))
+            (if (local.get $phase)
+              (then ,(wat-packed-rotated-block '$b '$right))
+              (else (local.set $right (array.get $array-blocks (local.get $b) (local.get $src)))))
+            (br_if $loaded (i32.eqz (local.get $raw)))
+            (br_if $loaded (v128.any_true (v128.xor (local.get $left) (local.get $right))))
+            ;; Equality permits validating just one copy. An identical
+            ;; invalid character or single-float NaN still requires replay.
+            (if (local.get $validate)
+              (then (if (v128.any_true (call $packed-scan-fallback-lanes (local.get $kind) (local.get $left)))
+                (then (return (i32.const -2))))))
+            (if (i32.eqz (local.get $invert))
+              (then (local.set $result (i32.add (local.get $result) (local.get $lanes)))))
+            (local.set $cursor (i32.add (local.get $cursor) (local.get $step)))
+            (local.set $remaining (i32.sub (local.get $remaining) (local.get $lanes)))
+            (br_if $whole (i32.ge_u (local.get $remaining) (local.get $lanes)))
+            (br $next))))
+      (local.set $chunk ,(wat-packed-lanes-left '$lane '$lanes '$reverse))
+      (local.set $right (local.get $needle))
+      (if (i32.eqz (ref.is_null (local.get $b)))
+        (then
+          (local.set $other-cursor (i32.add (local.get $cursor) (local.get $offset)))
+          (local.set $right (array.get $array-blocks (local.get $b)
+            (i32.shr_u (local.get $other-cursor) (local.get $shift))))
+          (local.set $other-lane (i32.and (local.get $other-cursor) (local.get $lane-mask)))
+          (if (i32.ne (local.get $lane) (local.get $other-lane))
+            (then
+              (local.set $other-chunk ,(wat-packed-lanes-left '$other-lane '$lanes '$reverse))
+              (local.set $chunk ,(wat-unsigned-min '(local.get $chunk) '(local.get $other-chunk)))
+              (local.set $right (call $packed-align-block (local.get $right)
+                (i32.shl (i32.sub (local.get $lane) (local.get $other-lane)) (local.get $scale))))))))
+      (local.set $chunk ,(wat-unsigned-min '(local.get $chunk) '(local.get $remaining)))
+      (local.set $left (array.get $array-blocks (local.get $a)
+        (i32.shr_u (local.get $cursor) (local.get $shift)))))
     (local.set $i (i32.and (local.get $cursor) (i32.xor (local.get $lane-mask) (i32.const -1))))
     (local.set $fringe (if (result v128) (i32.eq (local.get $chunk) (local.get $lanes))
       (then (i64x2.splat (i64.const -1)))
@@ -1197,26 +1264,33 @@
         (select (i32.sub (i32.add (local.get $lane) (i32.const 1)) (local.get $chunk))
           (local.get $lane) (local.get $reverse))
         (local.get $chunk) (local.get $shift)))))
-    (if (local.get $validate)
-      (then
-        (local.set $mask (call $packed-scan-fallback-lanes (local.get $kind) (local.get $left)))
-        (if (i32.eqz (ref.is_null (local.get $b)))
-          (then (local.set $mask (v128.or (local.get $mask)
-            (call $packed-scan-fallback-lanes (local.get $kind) (local.get $right))))))
-        (if (v128.any_true (v128.and (local.get $mask) (local.get $fringe)))
-          (then (return (i32.const -2))))))
-    (if (local.get $normalize)
-      (then
-        (local.set $left (v128.and (local.get $left) (local.get $logical)))
-        (local.set $right (v128.and (local.get $right) (local.get $logical)))))
-    (if (local.get $fold)
-      (then
-        (if (v128.any_true (v128.and (local.get $fringe) (v128.andnot
-          (i32x4.gt_u (v128.or (local.get $left) (local.get $right)) (i32x4.splat (i32.const 127)))
-          (i32x4.eq (local.get $left) (local.get $right)))))
-          (then (return (i32.const -2))))
-        (local.set $left (call $packed-ascii-uppercase (local.get $left)))
-        (local.set $right (call $packed-ascii-uppercase (local.get $right)))))
+    (block $ready
+      (block $replay
+        (if (local.get $validate)
+          (then
+            (local.set $mask (call $packed-scan-fallback-lanes (local.get $kind) (local.get $left)))
+            (if (i32.eqz (ref.is_null (local.get $b)))
+              (then (local.set $mask (v128.or (local.get $mask)
+                (call $packed-scan-fallback-lanes (local.get $kind) (local.get $right))))))
+            (br_if $replay (v128.any_true (v128.and (local.get $mask) (local.get $fringe))))))
+        (if (local.get $normalize)
+          (then
+            (local.set $left (v128.and (local.get $left) (local.get $logical)))
+            (local.set $right (v128.and (local.get $right) (local.get $logical)))))
+        (if (local.get $fold)
+          (then
+            (br_if $replay (v128.any_true (v128.and (local.get $fringe) (v128.andnot
+              (i32x4.gt_u (v128.or (local.get $left) (local.get $right)) (i32x4.splat (i32.const 127)))
+              (i32x4.eq (local.get $left) (local.get $right))))))
+            (local.set $left (call $packed-ascii-uppercase (local.get $left)))
+            (local.set $right (call $packed-ascii-uppercase (local.get $right)))))
+        (br $ready))
+      ;; A hit in the first physical fragment may precede a later reason
+      ;; for replay. Retry split at that boundary before entering Lisp.
+      (if (i32.and (i32.ne (local.get $phase) (i32.const 0))
+            (i32.eq (local.get $chunk) (local.get $lanes)))
+        (then (local.set $whole-lane (i32.const -1)) (br $next)))
+      (return (i32.const -2)))
     (local.set $mask (if (result v128) (local.get $absent)
       (then (i32x4.splat (i32.sub (i32.const 0) (local.get $invert))))
       (else (if (result v128) (local.get $numeric)
@@ -1609,7 +1683,7 @@
            ($cursor i32) ($other-cursor i32) ($lane i32) ($other-lane i32)
            ($chunk i32) ($other-chunk i32) ($block v128)
            ($head i32) ($tail i32) ($end i32) ($edge i32) ($middle i32)
-           ($src i32) ($dst i32) ($step i32) ($bits i32) ($mask v128) ($indices v128))
+           ($src i32) ($dst i32) ($step i32) ($residual i32) ($phase-mask v128) ($indices v128))
   #@(local.set $scale (i32.sub (i32.const 7) (local.get $shift)))
   #@(local.set $lanes (i32.shl (i32.const 1) (local.get $shift)))
   #@(local.set $lane-mask (i32.sub (local.get $lanes) (i32.const 1)))
@@ -1625,31 +1699,15 @@
         (select (local.get $tail) (local.get $head) (local.get $reverse)) (local.get $shift) (local.get $reverse))
       (local.set $dst (i32.shr_u (i32.add (local.get $first) (local.get $head)) (local.get $shift)))
       (local.set $src (i32.add (local.get $from) (local.get $head)))
-      (local.set $bits (i32.shl (i32.and (local.get $src) (local.get $lane-mask)) (local.get $scale)))
+      ,(wat-packed-rotation-setup '(i32.and (local.get $src) (local.get $lane-mask)))
       (local.set $src (i32.shr_u (local.get $src) (local.get $shift)))
-      (local.set $mask (call $packed-block-mask (i32.const 0) (local.get $bits)))
-      (local.set $indices (v128.and (i8x16.splat (i32.const 15))
-        (i8x16.add (v128.const i8x16 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
-          (i8x16.splat (i32.shr_u (local.get $bits) (i32.const 3))))))
-      (local.set $bits (i32.and (local.get $bits) (i32.const 7)))
       (local.set $step (select (i32.const -1) (i32.const 1) (local.get $reverse)))
       (if (local.get $reverse)
         (then
           (local.set $dst (i32.add (local.get $dst) (i32.sub (local.get $middle) (i32.const 1))))
           (local.set $src (i32.add (local.get $src) (i32.sub (local.get $middle) (i32.const 1))))))
       (loop $whole
-        ;; Merge the right block's low phase bits with the left block's high
-        ;; bits. Rotate the merged ring right by the constant-for-this-region phase.
-        (local.set $block (i8x16.swizzle
-          (v128.bitselect (array.get $array-blocks (local.get $source) (i32.add (local.get $src) (i32.const 1)))
-            (array.get $array-blocks (local.get $source) (local.get $src)) (local.get $mask))
-          (local.get $indices)))
-        (if (local.get $bits)
-          (then
-            (local.set $block (v128.or (i64x2.shr_u (local.get $block) (local.get $bits))
-              (i64x2.shl (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7
-                (local.get $block) (local.get $block))
-                (i32.sub (i32.const 64) (local.get $bits)))))))
+        ,(wat-packed-rotated-block '$source '$block)
         (array.set $array-blocks (local.get $target) (local.get $dst) (local.get $block))
         (local.set $dst (i32.add (local.get $dst) (local.get $step)))
         (local.set $src (i32.add (local.get $src) (local.get $step)))

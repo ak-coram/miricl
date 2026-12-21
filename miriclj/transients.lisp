@@ -58,6 +58,38 @@
         (multiple-value-bind (shift root tail) (checked-vector-shift storage)
           (%vector-tree n shift root (subseq tail 0 (1+ (logand (1- n) 31))))))))
 
+(defun hash-buffer (pairs used)
+  (replace (make-array +flat-hash-slots+ :initial-element nil) pairs :end2 used))
+
+(defun open-hash-spill (edit backing)
+  ;; Publish the spill before a new key can run user code, even on a
+  ;; lookup or removal. Every alias must still name this same table.
+  (let ((table (fset2:make-transient (empty-map-storage))))
+    (unless (and (eq (editable-backing edit) backing) (not (cadr backing)))
+      (raise-clj :transient-access "Transient changed during promotion"))
+    (if (zerop (car backing)) (setf (clj-transient-backing edit) table)
+        (setf (cadr backing) (cons :scalar table)))
+    table))
+
+(defun transient-map-storage (edit backing key)
+  ;; Return pairs with their occupied length and matching index, or the
+  ;; editable table. Array maps continue to support arbitrary keys.
+  (cond ((consp backing)
+         (let* ((pairs (flat-hash-pairs backing t)) (used (car backing))
+                (i (flat-hash-index pairs used key)))
+           (cond (i (values pairs used i))
+                 ((cadr backing)
+                  ;; A previous opaque lookup can have opened an empty
+                  ;; spill. Keep filling this block until it is full.
+                  (if (and (< used +flat-hash-slots+) (flat-hash-key-p key)
+                           (zerop (fset2:size (cdadr backing))))
+                      (values pairs used nil)
+                      (values (cdadr backing) nil nil)))
+                 ((flat-hash-key-p key) (values pairs used nil))
+                 (t (values (open-hash-spill edit backing) nil nil)))))
+        (t (let ((used (clj-transient-used edit)))
+             (values backing used (and used (array-map-index backing key used)))))))
+
 (defun make-transient-value (value)
   (unless (and (collection-p value) (member (collection-kind value) '(:vector :set :map))
                (not (or (map-entry-p value) (subvector-p value) (sorted-collection-p value))))
@@ -70,22 +102,32 @@
           ((eq kind :vector)
            ;; Detach live object arrays now, even for an unedited handle.
            (%transient kind (vector-buffer (vector-storage-for-update value))))
+          ;; Each handle gets a private block and an independent edit of
+          ;; the persistent spill. No transient mutates a snapshot.
+          ((consp storage)
+           (let* ((pairs (flat-hash-pairs storage nil)) (used (car storage))
+                  (spill (cadr storage)))
+             (%transient kind
+               (list* used (and spill (cons (car spill) (fset2:make-transient (cdr spill))))
+                      (hash-buffer pairs used)))))
           (t (%transient kind (fset2:make-transient storage))))))
 
 (defun transient-count (edit)
   (let ((backing (editable-backing edit)) (used (clj-transient-used edit)))
     (cond (used (ash used -1)) ((eq :vector (clj-transient-kind edit)) (car backing))
+          ((consp backing) (flat-hash-size backing t))
           (t (fset2:size backing)))))
 
 (defun transient-lookup (edit key)
-  (let ((backing (editable-backing edit)) (used (clj-transient-used edit)))
-    (cond (used (let ((i (array-map-index backing key used)))
-                  (if i (values (aref backing (1+ i)) t) (values nil nil))))
-          ((eq :vector (clj-transient-kind edit))
-           (let ((i (and (clj-integer-p key) (number-int-value key))))
-             (if (and i (<= 0 i) (< i (car backing)))
-                 (values (vector-item (cdr backing) i) t) (values nil nil))))
-          (t (stored-map-lookup backing key)))))
+  (let ((backing (editable-backing edit)))
+    (if (eq :vector (clj-transient-kind edit))
+        (let ((i (and (clj-integer-p key) (number-int-value key))))
+          (if (and i (<= 0 i) (< i (car backing)))
+              (values (vector-item (cdr backing) i) t) (values nil nil)))
+        (multiple-value-bind (data used i) (transient-map-storage edit backing key)
+          (if used
+              (if i (values (svref data (1+ i)) t) (values nil nil))
+              (stored-map-lookup data key))))))
 
 (defun transient-invoke (edit args)
   (let ((vector-p (eq :vector (clj-transient-kind edit))))
@@ -95,43 +137,107 @@
       (cond (found val) (vector-p (raise-clj :bounds "Invalid vector index"))
             (t (second args))))))
 
-(defun transient-assoc (edit key val)
-  (let* ((backing (editable-backing edit)) (used (clj-transient-used edit)))
-    (when (eq :set (clj-transient-kind edit)) (raise-clj :type "assoc! requires a map or vector"))
-    (cond (used
-           (let ((i (array-map-index backing key used)))
-             (cond (i (setf (aref backing (1+ i)) val))
-                   ((< used (length backing))
-                    (setf (aref backing used) key (aref backing (1+ used)) val
-                          (clj-transient-used edit) (+ used 2)))
-                   (t
-                    ;; Promotion returns a new handle. The old array-map
-                    ;; handle and any aliases retain their own live contents.
-                    (let ((map (fset2:make-transient (empty-map-storage))))
-                      (loop for j from 0 below used by 2 do
-                        (fset2:include! map (storage-object (aref backing j)) (storage-object (aref backing (1+ j)))))
-                      (fset2:include! map (storage-object key) (storage-object val))
-                      (return-from transient-assoc (%transient :map map)))))))
-          ((eq :vector (clj-transient-kind edit))
-           (multiple-value-bind (i n) (vector-assoc-position edit key)
-             (cond ((= i n) (transient-vector-push edit backing val))
-                   ((>= i (logand (1- n) -32))
-                    (setf (svref (vector-buffer-tail (cdr backing)) (logand i 31)) val))
-                   (t (setf (cdr backing) (vector-storage-with (cdr backing) i val))))))
-          (t (fset2:include! backing (hash-map-key-for-update backing key) (storage-object val))))
+(defun transient-block-delete (edit backing pairs i used)
+  (let ((last (- used 2)))
+    (setf (svref pairs i) (svref pairs last)
+          (svref pairs (1+ i)) (svref pairs (1+ last))
+          (svref pairs last) nil (svref pairs (1+ last)) nil)
+    (cond ((not (consp backing)) (setf (clj-transient-used edit) last))
+          ((and (zerop last) (cadr backing)) (setf (clj-transient-backing edit) (cdadr backing)))
+          (t (setf (car backing) last)))))
+
+(defun update-transient-table (edit key &optional (val nil put))
+  ;; A hash or comparison can edit or freeze this same handle, even
+  ;; after a successful lookup. Work on a snapshot and publish only
+  ;; while the table is still live and no nested edit has written it.
+  (loop for attempt below 2
+        for backing = (editable-backing edit)
+        for spill = (and (consp backing) (cadr backing))
+        for table = (if spill (cdr spill) backing)
+        for moved = (and (plusp attempt) spill
+                         (flat-hash-index (cddr backing) (car backing) key)) do
+    ;; A nested edit can empty the spill and insert this key in the block.
+    (when moved
+      (if put (setf (svref (cddr backing) (1+ moved)) val)
+          (transient-block-delete edit backing (cddr backing) moved (car backing)))
+      (return))
+    (unwind-protect
+         (progn
+           (setf (clj-transient-pending-table-update edit) t)
+           (let* ((old (fset2:make-persistent table))
+                  (new (cond (put (fset2:with old (hash-map-key-for-update old key)
+                                              (storage-object val)))
+                             ((zerop (fset2:size old)) (hash-miss key) old)
+                             (t (fset2:less old (storage-object key)))))
+                  (next (unless (eq old new) (fset2:make-transient new))))
+             (when (and (eq backing (editable-backing edit))
+                        (clj-transient-pending-table-update edit)
+                        (or (not spill) (eq table (cdr spill))))
+               (when next
+                 (if spill (setf (cdr spill) next)
+                     (setf (clj-transient-backing edit) next)))
+               (return))))
+      (setf (clj-transient-pending-table-update edit) nil))
+    finally (raise-clj :transient-access "Transient changed repeatedly during update")))
+
+(defun transient-table-put (edit backing table key val)
+  (let ((spill (and (consp backing) (cadr backing))))
+    (when (or (eq (car spill) :mixed) (not (flat-hash-key-p key)))
+      (when spill (setf (car spill) :mixed))
+      (return-from transient-table-put (update-transient-table edit key val)))
+    (multiple-value-bind (candidate found) (hash-map-key-for-update table key)
+      (setf (clj-transient-pending-table-update edit) nil)
+      (fset2:include! table candidate (storage-object val))
+      (when (and (eq (car spill) :scalar) (not found))
+        (let ((used (car backing)) (pairs (cddr backing)))
+          (add-stored-pair table pairs (- used 2) t)
+          (transient-block-delete edit backing pairs (- used 2) used))))))
+
+(defun transient-put (edit backing key val)
+  (multiple-value-bind (data used i) (transient-map-storage edit backing key)
+    (cond (i (unless (and (consp backing) (keep-hash-value-p (svref data (1+ i)) val))
+               (setf (svref data (1+ i)) val)))
+          ((not used) (transient-table-put edit backing data key val))
+          ((and (consp backing) (= used +flat-hash-slots+))
+           (transient-table-put edit backing (open-hash-spill edit backing) key val))
+          (t
+           (when (= used (length data))
+             ;; An array map promotes into a new handle. Keep aliases of
+             ;; the old one independent, including if this hash signals.
+             (unless (flat-hash-prefix-p data used key)
+               (let ((map (hash-map-from-slots data used t)))
+                 (fset2:include! map (storage-object key) (storage-object val))
+                 (return-from transient-put (%transient :map map))))
+             (setf data (hash-buffer data used) backing (list* used nil data)
+                   edit (%transient :map backing)))
+           (setf (svref data used) key (svref data (1+ used)) val)
+           (if (consp backing) (setf (car backing) (+ used 2))
+               (setf (clj-transient-used edit) (+ used 2)))))
     edit))
 
+(defun transient-assoc (edit key val)
+  (let ((backing (editable-backing edit)))
+    (case (clj-transient-kind edit)
+      (:set (raise-clj :type "assoc! requires a map or vector"))
+      (:vector
+       (multiple-value-bind (i n) (vector-assoc-position edit key)
+         (cond ((= i n) (transient-vector-push edit backing val))
+               ((>= i (logand (1- n) -32))
+                (setf (svref (vector-buffer-tail (cdr backing)) (logand i 31)) val))
+               (t (setf (cdr backing) (vector-storage-with (cdr backing) i val)))))
+       edit)
+      (t (transient-put edit backing key val)))))
+
 (defun transient-without (edit key kind)
-  (let ((backing (editable-backing edit)) (used (clj-transient-used edit)))
+  (let ((backing (editable-backing edit)))
     (unless (eq kind (clj-transient-kind edit)) (raise-clj :type "Expected a transient ~A" kind))
-    (if used
-        (let ((i (array-map-index backing key used)) (last (- used 2)))
-          (when i
-            (setf (aref backing i) (aref backing last)
-                  (aref backing (1+ i)) (aref backing (1+ last))
-                  (aref backing last) nil (aref backing (1+ last)) nil
-                  (clj-transient-used edit) last)))
-        (fset2:exclude! backing (storage-object key)))
+    (multiple-value-bind (data used i) (transient-map-storage edit backing key)
+      (cond (i (transient-block-delete edit backing data i used))
+            ((not used)
+             (if (flat-hash-key-p key)
+                 (progn (setf (clj-transient-pending-table-update edit) nil)
+                        (fset2:exclude! data (storage-object key)))
+                 (update-transient-table edit key)))))
     edit))
 
 (defun transient-conj (edit item)
@@ -145,7 +251,7 @@
                      for entry = (seq-first s)
                      do (setf edit (transient-assoc edit (entry-part entry 0) (entry-part entry 1)))
                      finally (return edit))))
-          (t (fset2:include! backing (hash-map-key-for-update backing item) (storage-object item)) edit))))
+          (t (transient-put edit backing item item)))))
 
 (defcore-forward "transient" (1 1) make-transient-value)
 (defcore "persistent!" (1 1) (edit)
@@ -153,6 +259,13 @@
          (kind (clj-transient-kind edit))
          (result (cond (used (%collection :map (subseq backing 0 used)))
                        ((eq kind :vector) (%collection :vector (vector-buffer-storage backing)))
+                       ((consp backing)
+                        (let* ((pairs (flat-hash-pairs backing t)) (n (car backing))
+                               (spill (cadr backing)))
+                          (%collection kind
+                            (hash-storage (subseq pairs 0 n)
+                              (and spill (plusp (fset2:size (cdr spill)))
+                                   (cons (car spill) (fset2:make-persistent (cdr spill))))))))
                        (t (%collection kind (fset2:make-persistent backing))))))
     (setf (clj-transient-backing edit) nil)
     result))
@@ -226,9 +339,8 @@
         (case (collection-kind coll)
           ((:seq :list) :cursor)
           (:vector :vector)
-          (:map (if (simple-vector-p storage) :cursor
-                    (and (typep storage '(or fset:wb-map fset:ch-map)) storage)))
-          (:set (and (typep storage '(or fset:wb-set fset:ch-map)) storage))))
+          (:map (and (typep storage '(or simple-vector cons fset:wb-map fset:ch-map)) storage))
+          (:set (and (typep storage '(or cons fset:wb-set fset:ch-map)) storage))))
       (when (vectorp (array-elements coll)) :cursor)))
 
 (defun reduce-interval (block first stop init)
@@ -357,6 +469,41 @@
              #'transient-vector-conj step)
          init coll storage cursor))))
 
+(defun reduce-table (step result storage kind)
+  ;; Only the callbacks under FSet's traversal need a nonlocal exit.
+  (flet ((advance (acc item)
+           (advance-reduction acc (funcall step acc item) reduce-table)
+           acc))
+    (if (typep storage 'fset:map)
+        (fset:reduce (case kind
+                       (:map (lambda (acc key val)
+                               (advance acc (entry-value (language-object key) (language-object val)))))
+                       (:set (lambda (acc key val)
+                               (declare (ignore val))
+                               (advance acc (language-object key))))
+                       (t (lambda (acc key val)
+                            (advance-reduction acc (funcall step acc (language-object key)
+                                                            (language-object val)) reduce-table)
+                            acc)))
+                     storage :initial-value result)
+        (fset:reduce (lambda (acc item) (advance acc (language-object item)))
+                     storage :initial-value result))))
+
+(defun reduce-pairs (step result storage kind)
+  ;; Sets expose the original key, maps a fresh entry. Keyed reduction
+  ;; can pass the two slots directly. Consume no further pair on REDUCED.
+  (let* ((pairs (if (consp storage) (flat-hash-pairs storage nil) storage))
+         (spill (and (consp storage) (cadr storage))))
+    (unless (evenp (length pairs)) (raise-clj :bounds "Incomplete map entry"))
+    (loop for i from 0 below (length pairs) by 2
+          for key = (svref pairs i) do
+            (advance-reduction result
+              (case kind
+                (:set (funcall step result key))
+                (:map (funcall step result (entry-value key (svref pairs (1+ i)))))
+                (t (funcall step result key (svref pairs (1+ i))))))
+          finally (return (if spill (reduce-table step result (cdr spill) kind) result)))))
+
 (defun reduce-storage-steps (step init coll storage cursor)
   (cond ((eq storage :cursor)
          (loop while (truthy-p cursor) do
@@ -383,21 +530,9 @@
                     (setf cursor (clj-next cursor)))))
                finally (return init)))
         ((eq storage :vector) (reduce-vector-storage step init coll nil))
-        ;; FSet owns its traversal loop. Only these callbacks need a nonlocal exit.
-        (t (block done
-             (flet ((advance (acc item)
-                      (advance-reduction acc (funcall step acc item) done)
-                      acc))
-               (if (typep storage 'fset:map)
-                   (fset:reduce (if (kindp coll :map)
-                                    (lambda (acc key val)
-                                      (advance acc (entry-value (language-object key) (language-object val))))
-                                    (lambda (acc key val)
-                                      (declare (ignore val))
-                                      (advance acc (language-object key))))
-                                storage :initial-value init)
-                   (fset:reduce (lambda (acc item) (advance acc (language-object item)))
-                                storage :initial-value init)))))))
+        ((or (simple-vector-p storage) (consp storage))
+         (reduce-pairs step init storage (collection-kind coll)))
+        (t (reduce-table step init storage (collection-kind coll)))))
 
 (defcore "reduce-kv" (3 3) (f result coll)
   (if (implements-owner-p coll "clojure.lang.IKVReduce")
@@ -406,6 +541,12 @@
 
 (defun reduce-keyed-items (f result coll)
   (let ((step (ternary-callable f)))
+    (when (kindp coll :map)
+      (let ((storage (reducible-storage coll)))
+        (cond ((or (simple-vector-p storage) (consp storage))
+               (return-from reduce-keyed-items (reduce-pairs step result storage :keyed)))
+              ((typep storage 'fset:ch-map)
+               (return-from reduce-keyed-items (reduce-table step result storage :keyed))))))
     (if (and (kindp coll :vector) (not (map-entry-p coll)))
         (reduce-vector-storage step result coll t)
         (loop for s = (seq-value coll) then (seq-next s) while s do

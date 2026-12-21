@@ -453,6 +453,9 @@
 (define-runtime-function $native-site-slow
     (($function (ref $native-located-function)) ($index i32) ($slot i32) ($frame :nullable-object)) ()
   (:locals ($map (ref null $vector)) ($count i32) ($code (ref null $obj)) ($table (ref null $vector)))
+  ;; The general count decoder can service work before the packet's
+  ;; first arity check. Fall back to an ordinary slot scan there.
+  #@(global.set $native-arity-transfer (ref.null $objects))
   ;; Only a nonzero marker with a checked map can reach the allocation.
   (write-frame-location-wat
     '(block (result (ref null $vector))
@@ -2469,7 +2472,11 @@
 
 (define-runtime-function $native-check-arguments (($args externref) ($count i32) ($maximum i32)) ()
   (:export-raw "native-check-arguments")
-  (:locals ($value :nullable-object) ($data (ref null $objects)) ($size i32))
+  (:locals ($value :nullable-object) ($data (ref null $objects)) ($size i32) ($admitted (ref null $objects)))
+  ;; Consume the exact private packet before a failure could run Lisp.
+  ;; Only a loader-audited prefix can reach this point with a grant.
+  #@(local.set $admitted (global.get $native-arity-transfer))
+  #@(global.set $native-arity-transfer (ref.null $objects))
   #@(local.set $value (call $native-checked-object (local.get $args)))
   (wat-fail-when #@(i32.or (i32.lt_s (local.get $count) (i32.const 0))
     (i32.and (i32.ge_s (local.get $maximum) (i32.const 0))
@@ -2477,7 +2484,8 @@
   #@(if (ref.test (ref $objects) (local.get $value))
     (then
       (local.set $data (ref.cast (ref $objects) (local.get $value)))
-      (call $native-validate-packet (ref.as_non_null (local.get $data)))
+      (if (i32.eqz (ref.eq (local.get $data) (local.get $admitted)))
+        (then (call $native-validate-packet (ref.as_non_null (local.get $data)))))
       (local.set $size (array.len (local.get $data))))
     (else
       (call $native-positional-list (local.get $value) (i32.const -1))
@@ -3478,8 +3486,8 @@
   ;; Keep the fresh, fully checked snapshot when the callee is about to
   ;; take exactly the same one. Its first operation must consume the transfer.
   ;; APPLY0-READY-MODE only enters the ordinary frame and clears values
-  ;; before invoking this exact entry. Arity, source and slot checks stay
-  ;; inside the frame. Never transfer through service or a direct adapter.
+  ;; before invoking this exact entry. Source, bounds and individual reads
+  ;; stay in the frame. Never transfer through service or a direct adapter.
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (br_if $miss (i32.eqz (ref.test (ref $objects) (local.get $args))))
@@ -3492,12 +3500,17 @@
     ;; Keeping an owner alive could retain a closure's entire object graph.
     ;; Recheck mutable dispatch state before committing the transfer.
     (br_if $miss (ref.is_null (table.get $native-scalar-services (i32.const 1))))
-    (br_if $miss (i32.eqz (call_indirect $native-scalar-services (type $native-scalar-proof-service)
-      (struct.get $native-function $entry (local.get $body)) (ref.null func) (i32.const 1))))
+    (local.set $proof (call_indirect $native-scalar-services (type $native-scalar-proof-service)
+      (struct.get $native-function $entry (local.get $body)) (ref.null func) (i32.const 1)))
+    (br_if $miss (i32.eqz (local.get $proof)))
     (br_if $miss (global.get $debug-evaluating))
     (br_if $miss (i32.eqz (ref.is_null (struct.get $native-function $direct (local.get $body)))))
     ,(native-bounded-work-debit-wat '(i32.add (i32.const 1) (local.get $ieee)))
     (global.set $native-ingress-transfer (ref.cast (ref $objects) (local.get $args)))
+    ;; Proof 2 authenticates this packet's immediately following count
+    ;; check as well. A slow source marker cancels it before any service.
+    (if (i32.eq (local.get $proof) (i32.const 2))
+      (then (global.set $native-arity-transfer (global.get $native-ingress-transfer))))
     (return_call $apply0-ready-mode (local.get $name) (local.get $args) (local.get $ieee)))
   #@(if (local.get $ieee) (then
     ,(native-ieee-checked-packet-wat nil)
@@ -7289,8 +7302,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
              ,@(loop for name in names for arg in '($last-a $last-b $last-c $last-d)
                      collect `(local.set ,arg (call $native-checked-value (local.get ,name))))
              ,@(unless early (list (native-bounded-work-debit-wat '(i32.const 1))))
-             (return_call $native-fixed-value-ready (local.get $last-owner)
-               ,@args (i32.const ,(logior 8 count))))))
+             ;; These are already checked values and private NIL padding.
+             ;; The retained selector owns the next service boundary.
+             (return_call $generic-checked-primary (local.get $last-owner)
+               (i32.const ,count) ,@args))))
     (if early
         ;; Only a non-native header reaches HINT. A miss joins the native
         ;; path for one checkpoint. Carry only the physical native reference
@@ -10810,6 +10825,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-required-arity) ($native-wide-call) ($native-make-arity-code) ($native-arity-code-for) ($core-intern-restored-arity) ($native-code-usage) ($native-narrow-entry) ($native-attach-code) ($native-attach-direct) ($native-attach-direct-root) ($core-attach-direct-root-usage) ($native-attach-certified-root) ($native-shared-argument) ($native-set-argument-usage) ($native-attach-direct-usage) ($native-direct-apply) ($native-ordinary-list) ($native-direct-apply-ready) ($native-shared-entry)
   #@(global $native-argument-empty (mut (ref null eq)) (ref.null eq))
   #@(global $native-ingress-transfer (mut (ref null $objects)) (ref.null $objects))
+  #@(global $native-arity-transfer (mut (ref null $objects)) (ref.null $objects))
   #@(type $native-prepare-key (struct))
   #@(global $native-prepared-recheck (mut i32) (i32.const 0))
   #@(global $native-prepared-key (mut (ref null $native-prepare-key)) (ref.null $native-prepare-key))

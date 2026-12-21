@@ -683,9 +683,12 @@ Binders snapshot mutable packets before defaults or callbacks. A native
 entry can take ownership of an unexposed checked packet once if no entry
 checkpoint can service work and debugging is inactive. The loader verifies
 that the installed entry immediately replaces its packet through this
-runtime's checked ingress. It records that permission weakly by executable
-identity and verifies it again on restoration. Shared lists and Lisp
-vectors keep their identity.
+runtime's checked ingress. If the loader also verifies that the same
+packet reaches the initial arity check without exposure, that check
+can reuse slot validation until service becomes possible. It still
+checks the argument count. The loader records permissions weakly by
+executable identity and verifies them again on restoration. Shared
+lists and Lisp vectors keep their identity.
 
 APPLY rejects dotted or cyclic input with the original list in the error.
 Packet-based APPLY checks every element and snapshots the arguments before
@@ -1836,14 +1839,19 @@ Borrowing, mutation or replacement can revoke ownership. Slot definitions
 supply defaults only for missing keys, retaining explicit NIL types.
 Redefinition preserves previous properties including subclass links.
 
+The standard ALLOCATE-INSTANCE primary can reuse a storage descriptor
+after verifying the finalized class, ancestry, slot layout and live
+protocols. Each instance gets fresh, unbound local slots. Class slots
+retain their shared storage.
+
 Standard MAKE-INSTANCE caches allocation by finalized class and ordered
-initarg keys. Each slot takes the leftmost supplied alias. Defaults merge
-once and a miss continues with the same effective arguments. Each instance
-gets private storage. Method-specific keywords or larger arguments use
-ordinary construction. Inherited methods and class slots can still use
-planned allocation with live initialization. Changes to INITIALIZE-INSTANCE
-or SHARED-INITIALIZE discard both constructor plans and miss hints so
-each class can regain direct filling when a hook no longer applies.
+initarg keys. Method-specific keywords or larger arguments use ordinary
+construction. Defaults merge once. When the runtime cannot prove that
+both initialization generics use only their standard primary, it can
+still allocate from a plan and call the live INITIALIZE-INSTANCE with
+all effective arguments in order. MAKE-INSTANCE returns the allocated
+object. Changes to INITIALIZE-INSTANCE or SHARED-INITIALIZE invalidate
+the transient plans.
 
 The runtime retains the standard Lisp bodies for computing applicable
 methods, effective methods and discriminating functions outside the saved
@@ -1853,33 +1861,36 @@ of these generics to have only its standard primary and all participating
 generics to use the implicit discriminator. Failure selects ordinary
 dispatch. This local check leaves general cache restrictions in force.
 
-Direct filling requires standard INITIALIZE-INSTANCE and SHARED-INITIALIZE
-primaries and verified live protocols, method bodies and layout.
-Complete class precedence can exclude an extra method for a particular
-receiver. An unknown writer value cannot exclude an EQL specialization.
-Literal defaults use the actual value captured by CONSTANTLY. Other
-initforms retain lexical thunks. A bulk fill gathers and validates values
-before writing. Direct filling in the standard shared initializer needs
-selector T and still-unbound instance slots. General cases retain ordered
-initialization.
+The standard INITIALIZE-INSTANCE primary checks SHARED-INITIALIZE
+independently after user callbacks. It can reuse a dispatch proof for
+the receiver's class and T even when CALL-NEXT-METHOD replaces the
+initargs. The replacement arguments then supply the slot values.
+The complete class precedence list can exclude an extra method for a
+particular receiver. An unknown writer value cannot exclude an EQL
+specialization.
 
 A primary-value direct call can pass a captured callee, designator and
 up to seven evaluated key/value pairs positionally. Full demand and
-NOTINLINE retain ordinary dispatch. Plans and miss hints are transient.
-The runtime matches the supplied keys in order and rechecks class
-bindings and protocols before copying an eligible template. Each call
-checks supplied values against every destination slot's type before
-exposing the instance. A failed check discards the private copy and
-invokes the captured function with the evaluated operands.
+NOTINLINE retain ordinary dispatch. The runtime matches the supplied
+keys in order and rechecks class bindings and protocols before copying
+an eligible template. Each call checks supplied values against every
+destination slot's type before exposing the instance. A failed check
+discards the private copy and invokes the captured function with the
+evaluated operands.
 
-Without a template, positional initialization can use the current call's
-ordered slot snapshot for up to 64 effective slots and 16 names per slot.
-It reads live metadata and runs an unsupplied slot's initfunction only
-while unbound. After service or callbacks it checks layout, storage and
-slot protocol again, including the current slot before storing a returned
-primary. On failure it materializes the effective arguments and resumes
-general initialization at the current slot with any pending value. Earlier
-writes remain and each selected initform runs once.
+The standard SHARED-INITIALIZE primary and positional construction
+without a template share an ordered walk for up to 64 local slots and
+16 initarg names per slot. The runtime snapshots the slot list and
+arguments, then reads each slot's live metadata. The leftmost matching
+initarg overwrites even a bound or unselected slot. Only selected unbound
+slots without an initarg use initforms. Literal defaults use the value
+captured by CONSTANTLY.
+
+After service or callbacks the runtime rechecks layout, storage and
+slot protocols, including the current slot before storing a returned
+primary. If a check fails during the walk, general initialization
+resumes at the current slot with any pending value, including NIL.
+Earlier writes remain and each selected initform runs once.
 
 *** Hash tables
 
@@ -2283,10 +2294,15 @@ with ordinary arity checks. A fixed worker distinguishes a supplied
 =nil= default in three-argument =get= from two-argument lookup.
 
 When a closure calls an immutable lexical binding with one to three
-arguments, it can select the callback at closure creation. Its arities
-can share that selection. Recursive cells, mutable fields and calls
-under source debugging keep ordinary dispatch. Selection never invokes
-the callback. A held Var still reads its binding after argument evaluation.
+arguments, its arities can share a callback selected at closure creation.
+Selection never invokes the callback or reads an uninitialized recursive
+binding. A held Var still reads its binding after argument evaluation.
+Mutable fields and calls under source debugging keep ordinary dispatch.
+
+A named function can retain its own workers for recursion. A call through
+a live Var can use one only when the operator captured for that call is
+the same closure. Otherwise it invokes the captured value even if an
+operand restores the original binding.
 
 For a single signature the frontend constructs a fixed or variadic
 function directly. Multiple signatures share a dispatch table.
@@ -2345,6 +2361,15 @@ The cursor can bound a reduction privately while remaining uncounted.
 Keyword, symbol and map calls share lookup with =get=. Built-in
 collections and =nil= handle it directly. Records and user types dispatch through
 the current =ILookup= method for the requested arity.
+
+Hash maps and sets can keep up to 16 scalar keys and their values in
+a flat block. Other entries use an FSet hash map. Each new scalar key
+added to the table moves one pair from the block until it empties.
+Transfers stop if the table can contain keys whose hashing runs user
+code. Set traversal retains the original member even when =conj!=
+replaces the value returned by lookup. A transient copies the block
+and publishes its editable table before hashing can run a callback.
+Freezing copies the live pairs and invalidates the handle and its aliases.
 
 Miriclj uses miricl strings and characters. String positions count
 Unicode scalar values. Length and lookup use =length= and =char=.
