@@ -14,15 +14,19 @@ const runtime = [
 ];
 const launchers = [
   {file: 'build/launchers/miricl', kind: 'launcher',
-    description: 'Common Lisp launcher for Node.js with ASDF, Quicklisp, Swank and Slynk'},
+    description: 'Common Lisp launcher for Node.js with ASDF, Quicklisp, Swank, Slynk and LSP'},
   {file: 'build/launchers/miriclj', kind: 'launcher',
-    description: 'Clojure launcher for Node.js with nREPL'},
+    description: 'Clojure launcher for Node.js with nREPL and LSP'},
 ];
 const clEditorLibraries = [
   {file: 'miricl-swank.wasm', description: 'Optional Swank server for SLIME', kind: 'wasm'},
   {file: 'miricl-slynk.wasm', description: 'Optional Slynk server for SLY', kind: 'wasm'},
+  {file: 'miricl-lsp.wasm', description: 'Optional Common Lisp language server for LSP clients', kind: 'wasm'},
 ];
-const miricljNrepl = {file: 'miriclj-nrepl.wasm', description: 'Optional nREPL server for miriclj', kind: 'wasm'};
+const cljEditorLibraries = [
+  {file: 'miriclj-nrepl.wasm', description: 'Optional nREPL server for miriclj', kind: 'wasm'},
+  {file: 'miriclj-lsp.wasm', description: 'Optional Clojure language server for LSP clients', kind: 'wasm'},
+];
 const applications = [
   {file: 'miricl.html', description: 'Complete browser REPL page', kind: 'html'},
   {file: 'todo.html', description: 'Complete Common Lisp + CLOS TODO page', kind: 'html'},
@@ -104,7 +108,7 @@ const clysmArtifacts = [
   {file: 'build/clysm/site/filesystem.bin.gz', description: 'Clysm — compressed compiler and runtime sources (included in total above)', kind: 'data'},
 ];
 const artifactDefinitions = [...runtime, ...clEditorLibraries, ...applications, ...acl2Preview, ...acl2Image, booksArtifact,
-  ...coaltonArtifacts, ...coaltonImage, miricljImage, miricljWasi, miricljNrepl, ...goStudies.flat(),
+  ...coaltonArtifacts, ...coaltonImage, miricljImage, miricljWasi, ...cljEditorLibraries, ...goStudies.flat(),
   ...mcclimArtifacts, ...lemArtifacts, ...clysmArtifacts];
 const escape = value => String(value ?? '').replace(/[&<>"']/g,
   char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
@@ -174,7 +178,7 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
   if (selection !== 'lem' && fs.existsSync(miricljManifest)) {
     const {assets} = JSON.parse(fs.readFileSync(miricljManifest, 'utf8'));
     if (!Array.isArray(assets) || !assets.includes('index.html') || !assets.includes(path.basename(miricljImage.file)) ||
-        [miricljWasi, miricljNrepl, ...clEditorLibraries].some(({file}) => assets.includes(path.basename(file))) ||
+        [miricljWasi, ...cljEditorLibraries, ...clEditorLibraries].some(({file}) => assets.includes(path.basename(file))) ||
         !assets.every(name => typeof name === 'string' &&
           /^(?:[a-z0-9][a-z0-9._-]*|examples\/[a-z0-9][a-z0-9_-]*\.(?:clj|mjs))$/i.test(name)) ||
         new Set(assets).size !== assets.length || assets.includes('build.json'))
@@ -190,7 +194,7 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       ...goStudies.filter(([, image]) => fs.existsSync(path.join(directory, image.file))).flat(),
       ...acl2Artifacts,
       ...(fs.existsSync(path.join(acl2BooksDirectory, 'manifest.json')) ? [booksArtifact] : []),
-      ...selectedCoalton, ...miricljArtifacts, ...(includeDownload(miricljNrepl) ? [miricljNrepl] : []),
+      ...selectedCoalton, ...miricljArtifacts, ...cljEditorLibraries.filter(includeDownload),
       ...(fs.existsSync(path.join(clysmDirectory, 'index.html')) ? clysmArtifacts : []),
       ...(fs.existsSync(path.join(mcclimDirectory, 'miricl-mcclim.wasm.gz')) ? mcclimArtifacts : []),
       ...(fs.existsSync(path.join(lemDirectory, 'miricl-lem.wasm.gz')) ? lemArtifacts : [])];
@@ -264,7 +268,8 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
   </tr>`;
   };
   const initializedAcl2 = report.artifacts.some(artifact => artifact.file.endsWith('/' + acl2ImageFile));
-  const isMiriclj = ({file}) => file === 'miriclj/' || file.startsWith('build/miriclj/') || file === miricljNrepl.file;
+  const isMiriclj = ({file}) => file === 'miriclj/' || file.startsWith('build/miriclj/') ||
+    cljEditorLibraries.some(library => file === library.file);
   const rows = [
     ['Runtime files', artifact => artifact.kind === 'launcher' ||
       (artifact.kind === 'wasm' && !artifact.file.includes('/') && !isMiriclj(artifact))],

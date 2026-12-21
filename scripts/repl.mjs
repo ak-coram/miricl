@@ -17,8 +17,11 @@ export async function runMiricl(asset) {
   const language = asset?.('language').toString();
   const clojure = language === 'miriclj';
   const servers = new Map();
+  const loaded = new Set();
   const serverFlags = new Map(!asset ? [] : clojure ? [['--nrepl-port', 'nrepl']] :
     [['--swank-port', 'swank'], ['--slynk-port', 'slynk']]);
+  if (asset) serverFlags.set('--lsp-port', 'lsp');
+  let lsp = false, stdio = false, clientPid, lspArgs = 0;
   const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: [], editorPorts: []};
   let automatic = 0;
   function addServer(kind, port) {
@@ -63,6 +66,19 @@ export async function runMiricl(asset) {
     if (arg === '--version') { version = true; continue; }
     if (arg === '--help' || arg === '-h') { help = true; continue; }
     const name = arg.split('=', 1)[0];
+    if (asset && (arg === '--lsp' || arg === '--stdio' || name === '--clientProcessId')) {
+      lspArgs++;
+      if (arg === '--lsp' && !lsp) lsp = true;
+      else if (arg === '--stdio' && !stdio) stdio = true;
+      else if (name === '--clientProcessId' && !clientPid) {
+        const pid = arg === name ? args[++i] : arg.slice(name.length + 1);
+        if (arg === name) lspArgs++;
+        if (!/^[1-9]\d{0,9}$/.test(pid) || Number(pid) > 2147483647)
+          throw Error('Expected a positive --clientProcessId.');
+        clientPid = Number(pid);
+      } else throw Error('Duplicate ' + name + '.');
+      continue;
+    }
     if (asset && name === '--node-arg')
       throw new Error('Place all --node-arg flags before the image and launcher options.');
     if (asset && (name === '--prepare-deps' || name === '--update-deps')) {
@@ -155,6 +171,8 @@ export async function runMiricl(asset) {
   }
   // Explicit images use the ordinary Node loader and their own matching libraries.
   const embedded = image === undefined ? asset : null;
+  if (lspArgs && (!lsp || args.length !== lspArgs))
+    throw Error('Use --lsp [--stdio] [--clientProcessId PID] without other launcher options.');
   const hasCommand = actions.length > 0 || main || quitAfterInit || disableDebugger;
   const batch = clojure ? hasCommand && main !== 'repl' : quitAfterInit || main === 'script' || main === 'stdin';
   const editor = options.editorPorts.length || automatic;
@@ -254,7 +272,9 @@ export async function runMiricl(asset) {
   --swank-port PORT          Load Swank and start its local server for SLIME
   --slynk-port PORT          Load Slynk and start its local server for SLY`}
 
-  --full-trace               Print full local traces and expansion details
+  ${asset ? `--lsp [--stdio]            Serve LSP on stdin/stdout, optionally with --clientProcessId PID
+  --lsp-port PORT            Serve LSP on loopback alongside the REPL
+  ` : ''}--full-trace               Print full local traces and expansion details
   ,details                   Show the last local reports until the next input
 
   ${!asset ? '' : `--prepare-deps${clojure ? '             Read module entries from Clojure ns forms' : ' [SYSTEM]    Read ASDF entries or use --js-entry alone'}
@@ -287,6 +307,8 @@ export async function runMiricl(asset) {
       const {output} = vm.evaluate('(format nil "~A ~A" (lisp-implementation-type) (or (lisp-implementation-version) "unknown"))');
       console.log((embedded && clojure ? 'miriclj on ' : '') + JSON.parse(output));
     } finally { vm.close(); }
+  } else if (lsp) {
+    await languageServer();
   } else if (prepareDeps && !clojure && !dependencySystem) {
     // Explicit entries need only the project files, no guest or ASDF.
     await prepareModules();
@@ -299,6 +321,54 @@ export async function runMiricl(asset) {
     // Named systems select their graph through ASDF.
     const preload = embedded && !prepareDeps && (sources || !(options.bundle || options.optimize));
     await terminal(preload ? await readPreparedJs(options.directory) : undefined);
+  }
+
+  async function loadEditor(interpreter, kind) {
+    const files = JSON.parse(embedded('editors'))[kind];
+    // The guest loader deletes its temporary file. Only use it before
+    // installing the terminal's mutation service in filesystem slot 2.
+    const loader = kind === 'lsp' && !interpreter.vm['filesystem-services'].get(2)
+      ? embedded('libraryLoader').toString() : null;
+    for (const key of files) {
+      if (loaded.has(key)) continue;
+      const file = loader ? '/launcher-library.wasm' : '/' + language + '-' + key + '.wasm';
+      interpreter.mountFile(file, embedded(key));
+      await interpreter.evaluateAsync(loader ?? `(load ${lispString(file)})`, {eof: true});
+      loaded.add(key);
+    }
+  }
+
+  // No terminal, project mount, prepared modules or startup files here.
+  async function languageServer() {
+    let sockets, monitor;
+    function watch(pid) {
+      if (!pid || monitor) return;
+      monitor = setInterval(() => {
+        try { process.kill(pid, 0); }
+        catch (error) { if (error.code === 'ESRCH') sockets.close(); }
+      }, 2000);
+      monitor.unref();
+    }
+    const vm = await loadMiricl(embedded('image'), {
+      imports: {miriclLsp: {claim: () => sockets.claimStdio(), watch}},
+      onOutput: text => process.stderr.write(text),
+      onThreadError: error => console.error(error.message),
+    });
+    try {
+      sockets = new HostLoopback(vm, []);
+      await loadEditor(vm, 'lsp');
+      watch(clientPid);
+      const result = await vm.evaluateAsync('(miricl:exit (miricl-lsp:serve-stdio))', {eof: true});
+      process.exitCode = result.quit ? result.exitCode : 1;
+    } finally {
+      clearInterval(monitor);
+      sockets?.close();
+      vm.close();
+      // Guest shutdown drains stdout. An aborted write can keep Node
+      // alive indefinitely if the client stopped reading its pipe.
+      if (process.stdout.writableLength) process.exit(1);
+      if (process.stdout.errored) process.exitCode = 1;
+    }
   }
 
   async function terminal(jsBundle) {
@@ -391,6 +461,12 @@ export async function runMiricl(asset) {
         debuggerUI.handle(event);
       }) : undefined
     });
+    // LSP needs no project paths. Swank keeps its bundle pathname for
+    // module lookup, so load it and Slynk after normal project startup.
+    if (servers.has('lsp')) {
+      try { await loadEditor(interpreter, 'lsp'); }
+      catch (error) { interpreter.close(); throw error; }
+    }
     const {HostFilesystem} = await import('./host-filesystem.mjs');
     const terminalFiles = !options.bundle && !options.optimize;
     const nativePaths = terminalFiles && options.directory === undefined;
@@ -405,17 +481,14 @@ export async function runMiricl(asset) {
     const sockets = editor ? new HostLoopback(interpreter, options.editorPorts, automatic) : undefined;
     if (embedded) {
       try {
-        if (!clojure) {
-          await interpreter.evaluateAsync(embedded('startup').toString(), {eof: true});
-          for (const kind of servers.keys()) {
-            const file = '/miricl-' + kind + '.wasm';
-            interpreter.mountFile(file, embedded(kind));
-            await interpreter.evaluateAsync(`(load ${lispString(file)})`, {eof: true});
-          }
-        }
+        if (!clojure) await interpreter.evaluateAsync(embedded('startup').toString(), {eof: true});
+        for (const kind of servers.keys())
+          if (kind === 'swank' || kind === 'slynk') await loadEditor(interpreter, kind);
         for (const [kind, port] of servers) {
           let bound = port;
-          if (clojure) {
+          if (kind === 'lsp') {
+            await interpreter.evaluateAsync(`(miricl-lsp:start-server :port ${port})`, {eof: true});
+          } else if (clojure) {
             const result = await interpreter.evaluateClojure(embedded('startup').toString().replace('@PORT@', port));
             if (result.aborted) throw new Error(result.diagnostic?.message ?? 'Could not start nREPL.');
             bound = Number(result.value);

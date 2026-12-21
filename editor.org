@@ -13,18 +13,74 @@ miriclj --nrepl-port 7888
 
 For separate files, download the library and language image from the same build. Each library
 runs inside the application and sees the definitions used by its terminal
-and web page. The two Common Lisp servers can run side by side.
+and web page. Servers on distinct ports can run side by side.
 
 | Download | Editor | Browser relay | Standalone terminal |
 |----------+--------+---------------+---------------------|
 | [[https://ak-coram.github.io/miricl/miricl-swank.wasm][miricl-swank.wasm]] | SLIME | Node or Wasmtime | Node or Wasmtime |
 | [[https://ak-coram.github.io/miricl/miricl-slynk.wasm][miricl-slynk.wasm]] | SLY | Node or Wasmtime | Node or Wasmtime |
 | [[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm][miriclj-nrepl.wasm]] | Clojure nREPL clients | Node or Wasmtime | Node |
+| [[https://ak-coram.github.io/miricl/miricl-lsp.wasm][miricl-lsp.wasm]] | LSP for Common Lisp | Node or Wasmtime | Node |
+| [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]] | LSP for Clojure | Node or Wasmtime | Node |
 
 Treat every enabled port as local code execution. The servers bind to
 IPv4 loopback. A repeatable =--editor-port= authorizes a port. The
 guest opens it when you start the server. A plain terminal or page
 starts without editor listeners.
+
+** Language Server Protocol
+
+For a fresh process, configure the editor to run =miricl --lsp= for
+Common Lisp or =miriclj --lsp= for Clojure. Both use standard input
+and output for LSP. You can pass =--stdio= and =--clientProcessId PID=.
+The dedicated process skips the terminal, project filesystem mount and
+prepared JavaScript modules. In Emacs, for example, add these entries
+and run =M-x eglot= in a source buffer.
+
+#+begin_src emacs-lisp
+(with-eval-after-load 'eglot
+  (add-to-list 'eglot-server-programs '(lisp-mode . ("miricl" "--lsp")))
+  (add-to-list 'eglot-server-programs '(clojure-mode . ("miriclj" "--lsp"))))
+#+end_src
+
+To see live definitions from a terminal session, start a listener and
+configure your client to connect to =127.0.0.1= on its port.
+
+#+begin_src sh
+miricl --lsp-port 4012 --slynk-port 4011
+miriclj --lsp-port 4013 --nrepl-port 7888
+#+end_src
+
+Each connection has its own unsaved buffers. Completion, hover and
+signature help consult lexical bindings, open documents and installed
+definitions. Go to definition returns locations in open documents.
+Document symbols and structural diagnostics work on incomplete source.
+The scanner recognizes common binding forms without invoking project
+readers or macros. It does not evaluate, compile or load edited files.
+Custom syntax and generated definitions can therefore be missing.
+The client can request diagnostics or receive them on edits.
+
+For a browser guest, authorize the port on the relay with =--editor-port=
+and make the matching library available in the guest filesystem. Enter
+the forms separately. These examples start and then stop a listener.
+
+#+begin_src lisp
+(load "/miricl-lsp.wasm")
+(miricl-lsp:start-server :port 4012)
+(miricl-lsp:stop-server 4012)
+#+end_src
+
+#+begin_src clojure
+(miriclj/load-library "/miriclj-lsp.wasm")
+(lsp.server/start-server :port 4013)
+(lsp.server/stop-server 4013)
+#+end_src
+
+The guest uses the Node or browser host's JSON implementation. Wasmtime
+can run the browser relay. A standalone WASI guest lacks the JavaScript
+host needed by LSP. Disconnecting an LSP client leaves the listener,
+application and other editor connections running. Stop all listeners
+before saving an image.
 
 ** Common Lisp
 
@@ -544,23 +600,33 @@ sends for =d=.
 
 See the [[file:editor/NOTICE][distribution notices]] for revisions, licenses and the MetaSpec
 digest. The full 1.0.17 source is 4,867,848 bytes, 927,869 with gzip at
-level 9 or 654,528 with Brotli at quality 11. Only the two Common Lisp
-editor downloads carry the rendered help.
+level 9 or 654,528 with Brotli at quality 11. The Swank, Slynk and
+Common Lisp LSP downloads carry the rendered help.
 
 * Build and verify
 
-Start with matching runtime and ASDF images. The nREPL build also uses
+Start with matching runtime and ASDF images. Both Clojure builds also use
 the miriclj image from =just build-miriclj=. Each recipe creates one
-portable library. The Common Lisp builds require the pinned client
-sources and verify the cached MetaSpec data before use. To build offline,
+portable library. Swank and Slynk require the pinned client sources.
+All Common Lisp editor builds verify the cached MetaSpec data. To build offline,
 set =MIRICL_METASPEC= to the verified =.sdoc= file.
 
 #+begin_src sh
 just build-swank
 just build-slynk
+just build-lsp
 just build-nrepl
+just build-miriclj-lsp
 just image-sizes
 #+end_src
+
+After building both launchers, run =just test-lsp= with the
+[[https://github.com/phillarmonic/lspdev][lspdev]] submodule at =tests/lspdev= checked out. Go builds the checker
+using the toolchain specified in its =go.mod=. Set =LSPDEV= to an existing
+binary to skip that build. CI runs its upstream checks with the 3.18
+model and all bundled client profiles. These probes cover a subset of
+the protocol. See the [[file:editor/lsp/protocol.org][method and capability assessment]] for the current
+and draft Microsoft metaModels.
 
 The [[https://ak-coram.github.io/miricl/image-sizes.html][image size report]] records editor downloads with the base images.
 Release validation uses the full interpreted then native compiler bootstrap.
@@ -630,3 +696,66 @@ with the =pop-to-buffer= line replaced by one of these calls.
 (pop-to-buffer (make-comint "miriclj" "wasmtime" nil "run" "-W" "stack-switching=y"
                             "-S" "p3=y" "miriclj-repl.wasm"))
 #+end_src
+
+* Replace a shared editor dependency
+
+The standalone server downloads each contain their dependencies. The
+launchers share one copy of each dependency within a language. To change
+one, first build the editor libraries for the matching runtime and split
+them into portable Wasm images.
+
+#+begin_src sh
+just build-editors
+just split-editors
+#+end_src
+
+For a single language use =just split-miricl-editors= or
+=just split-miriclj-editors= after building that language's libraries.
+The images go under =editor-images/miricl/= and =editor-images/miriclj/=
+in the runtime build directory. The =miricl-editors= and =miriclj-editors=
+CI artifacts include those directories.
+
+| Image | Used by |
+|-------+-----------|
+| =utf8.wasm= | All servers in each language |
+| =documentation.wasm= | Swank, Slynk and the Common Lisp language server |
+| =definition_info.wasm= | nREPL and the Clojure language server |
+| =nicknames.wasm= and =gray.wasm= | Swank and Slynk in miricl, nREPL in miriclj |
+| =ide_mop.wasm=, =envelope.wasm= and =objects.wasm= | Swank and Slynk |
+| =transport.wasm= and =instrumentation.wasm= | Swank and Slynk |
+| =compilation.wasm= and =reference_index.wasm= | Swank and Slynk |
+
+Each =editors.json= lists the dependencies in load order, followed by
+one image containing the server's own code (=swank.wasm=, =slynk.wasm=,
+=nrepl.wasm= or =lsp.wasm=). For Swank and Slynk, =envelope.wasm=
+creates the =miricl-editor= package before =objects.wasm= uses it.
+Compiling shared files first keeps generated symbol names consistent
+across server builds for the same language. The
+[[file:scripts/editor-images.mjs][packager]] checks that their bytes match before sharing them.
+
+The miricl launcher loads each shared image once on demand.
+The miriclj launcher preloads nREPL into its terminal image, so starting
+LSP there only loads =lsp.wasm=. Use a replacement built for the same
+language image and preserve the package and function interfaces.
+
+For example, to replace the Common Lisp documentation in the default
+build directory, run the following in a Unix shell.
+
+#+begin_src sh
+cp custom/documentation.wasm editor-images/miricl/documentation.wasm
+just build-launcher
+#+end_src
+
+In PowerShell use the same paths.
+
+#+begin_src powershell
+Copy-Item custom/documentation.wasm editor-images/miricl/documentation.wasm
+just build-launcher
+#+end_src
+
+For Clojure, replace a file under =editor-images/miriclj/= and run
+=just build-miriclj-launcher=. The launcher build uses the entire split
+directory when present. Keep the filenames and load order intact. After
+rebuilding the complete libraries, rerun the split recipe to refresh the
+files and then reapply any local replacements. Without a split directory,
+the launcher build performs the same split in memory.

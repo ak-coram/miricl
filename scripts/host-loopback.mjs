@@ -45,44 +45,63 @@ export class HostLoopback {
   accept(listener, socket) {
     const handle = this.service.accept(listener);
     if (handle < 0) {socket.destroy(); return;}
-    const resource = {socket, room: 16384};
-    this.resources.set(handle, resource);
-    socket.on('error', () => this.service.error(handle));
-    socket.on('end', () => this.service.eof(handle));
-    socket.on('readable', () => this.credit(handle, 0));
+    this.attach(handle, socket, socket);
     socket.on('close', () => {
       if (!socket.readableEnded) this.service.error(handle);
     });
   }
+  // Only the dedicated stdio launcher supplies this single-use import.
+  claimStdio() {
+    if (this.claimed) throw Error('Standard I/O is already in use.');
+    this.claimed = true;
+    const handle = this.service.add({bytes: new Uint8Array(16384), start: 0, end: 0});
+    if (handle > 0) this.attach(handle, process.stdin, process.stdout);
+    return handle;
+  }
+  attach(handle, input, output) {
+    const error = () => this.service.error(handle);
+    const eof = () => this.service.eof(handle);
+    const readable = () => this.credit(handle, 0);
+    this.resources.set(handle, {input, output, room: 16384, error, eof, readable});
+    input.on('error', error).on('end', eof).on('readable', readable);
+    if (input !== output) output.on('error', error);
+  }
   credit(handle, count) {
     const resource = this.resources.get(handle);
     if (!resource) return;
-    const {socket} = resource;
+    const {input} = resource;
     resource.room += count;
     if (!resource.room) return;
     // read(0) requests 'end' after the last buffered octet.
-    const bytes = socket.read(Math.min(resource.room, socket.readableLength));
+    const bytes = input.read(Math.min(resource.room, input.readableLength));
     if (bytes) {
       resource.room -= bytes.length;
-      if (!this.service.data(handle, bytes)) socket.destroy();
+      if (!this.service.data(handle, bytes)) this.service.error(handle);
     }
   }
   write(handle, bytes) {
-    const {socket} = this.resources.get(handle);
-    if (socket.destroyed) return -5;
-    socket.write(bytes, error => {
+    const {output} = this.resources.get(handle);
+    if (output.destroyed) return -5;
+    output.write(bytes, error => {
       if (error) this.service.error(handle);
       else this.service.drain(handle);
     });
   }
   close(handle) {
     if (handle === undefined) {this.service.close(); return;}
-    const {socket, server} = this.resources.get(handle);
+    const {input, output, server, readable, eof, error} = this.resources.get(handle);
     this.resources.delete(handle);
     if (server) server.close();
-    // Normal guest close has already waited for the pending write. Abort
-    // and timeout paths release it immediately, even for a stalled peer.
-    else socket.destroy();
+    // Normal guest close has already waited for the pending write.
+    else if (input === output) input.destroy();
+    else {
+      input.off('readable', readable).off('end', eof).off('error', error);
+      // On abort, stdout can emit EPIPE after the write callback. Keep
+      // the listener for that event until the dedicated launcher exits.
+      if (!output.writableLength && !output.errored) output.off('error', error);
+      input.pause();
+      input.unref?.();
+    }
   }
   async wait() {
     // EOF can follow a script that starts a server. Keep driving it until

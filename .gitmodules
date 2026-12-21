@@ -166,3 +166,6 @@
 [submodule "vendor/quicklisp-client"]
 	path = vendor/quicklisp-client
 	url = https://github.com/quicklisp/quicklisp-client
+[submodule "tests/lspdev"]
+	path = tests/lspdev
+	url = https://github.com/phillarmonic/lspdev.git

@@ -1,4 +1,4 @@
-// node scripts/build-editor.mjs swank|slynk|nrepl [image] [output] [asdf]
+// node scripts/build-editor.mjs swank|slynk|nrepl|lsp|clj-lsp [image] [output] [asdf]
 // Mount a verified build copy. The guest driver compiles and combines the units.
 import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
@@ -14,17 +14,44 @@ const pins = {
   slynk: {client: 'sly', revision: '70350623eecd1f41837c9e57cbb6d5c06678a60d', version: '1.0.43'},
 };
 
-function manifest(kind) {
+const documentation = 'compatibility/ide-services/documentation.lisp';
+
+// Keep the build order identical until the frontend starts introducing
+// backend-specific packages, macro expansions and generated symbols.
+export function editorDependencies(kind) {
+  const clojure = kind === 'nrepl' || kind === 'clj-lsp';
+  return {
+    utf8: 'compatibility/utf8.lisp',
+    ...clojure ? {definition_info: 'miriclj/definition-info.lisp'} : {documentation},
+    ...kind === 'nrepl' || Object.hasOwn(pins, kind) ? {
+      nicknames: 'compatibility/package-local-nicknames.lisp',
+      gray: 'compatibility/gray-streams/miricl-gray.lisp',
+    } : {},
+    ...Object.hasOwn(pins, kind) ? {
+      ide_mop: 'compatibility/ide-backends/mop.lisp',
+      envelope: 'editor/envelope.lisp',
+      objects: 'compatibility/ide-services/objects.lisp',
+      transport: 'editor/transport.lisp',
+      instrumentation: 'compatibility/ide-services/instrumentation.lisp',
+      compilation: 'compatibility/ide-services/compilation.lisp',
+      reference_index: 'compatibility/ide-services/reference-index.lisp',
+    } : {},
+  };
+}
+
+export function manifest(kind) {
+  const units = Object.values(editorDependencies(kind));
+  if (kind === 'lsp' || kind === 'clj-lsp') {
+    const cl = kind === 'lsp';
+    return [...units,
+      ...['documents', 'syntax', cl ? 'common-lisp' : 'clojure', 'queries', 'protocol', 'transport']
+        .map(name => 'editor/lsp/' + name + '.lisp')];
+  }
   const clojure = kind === 'nrepl';
   if (!clojure && !Object.hasOwn(pins, kind))
-    throw new Error('Specify an editor library (swank, slynk or nrepl).');
+    throw new Error('Specify an editor library (swank, slynk, nrepl, lsp or clj-lsp).');
   const file = clojure ? 'miriclj/nrepl/manifest.txt' : `editor/${kind}.txt`;
   const files = fs.readFileSync(path.join(root, file), 'utf8').trim().split(/\r?\n/u);
-  const units = [
-    'compatibility/package-local-nicknames.lisp',
-    'compatibility/gray-streams/miricl-gray.lisp',
-    'editor/utf8.lisp',
-  ];
   for (const name of files) {
     if (!/^(?:[\w-]+\/)*[\w-]+\.lisp$/u.test(name))
       throw new Error(`Invalid editor source in ${file}: ${name}`);
@@ -65,7 +92,7 @@ export function editorSources(kind) {
   const work = fs.mkdtempSync(path.join(tmpdir(), 'miricl-editor-'));
   try {
     const sources = new Map();
-    if (kind !== 'nrepl')
+    if (Object.hasOwn(pins, kind))
       sources.set('/editor/version.txt', Buffer.from(copyClient(kind, files, work)));
     const names = [`miricl-${kind}-build`];
     for (const file of files) {
@@ -83,9 +110,10 @@ export function editorSources(kind) {
 
 export async function buildEditor(kind, image, output, asdf = path.join(root, 'miricl-asdf.wasm')) {
   const sources = editorSources(kind);
-  const clojure = kind === 'nrepl';
+  const clojure = kind === 'nrepl' || kind === 'clj-lsp';
   image ??= path.join(root, clojure ? 'build/miriclj/miriclj-image.wasm' : 'miricl.wasm');
-  output = path.resolve(output ?? path.join(root, (clojure ? 'miriclj-' : 'miricl-') + kind + '.wasm'));
+  output = path.resolve(output ?? path.join(root, (clojure ? 'miriclj-' : 'miricl-') +
+    kind.replace(/^clj-/, '') + '.wasm'));
   const directory = path.dirname(output);
   const vendor = path.join(root, 'vendor');
   let parent = directory;
@@ -93,7 +121,7 @@ export async function buildEditor(kind, image, output, asdf = path.join(root, 'm
   const real = fs.realpathSync(parent);
   if (real === vendor || real.startsWith(vendor + path.sep))
     throw new Error('The library output must be outside vendor/.');
-  if (sources.has('/editor/documentation.lisp')) {
+  if (sources.has('/' + documentation)) {
     sources.set('/editor/documentation.data', await renderMetaSpec());
     const check = '/editor/check-documentation.lisp';
     sources.set(check, fs.readFileSync(path.join(root, check)));

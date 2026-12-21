@@ -17,6 +17,10 @@ interpreter_only := build_dir / 'miricl-interpreter.wasm'
 asdf_image := build_dir / 'miricl-asdf.wasm'
 clojure_dir := 'build/miriclj'
 nrepl := build_dir / 'miriclj-nrepl.wasm'
+lspdev_binary := if os() == 'windows' { 'build/lspdev.exe' } else { 'build/lspdev' }
+lspdev := env('LSPDEV', lspdev_binary)
+lsp_check := 'NODE=' + quote(node) + ' ' + quote(lspdev) + ' check --spec 3.18 --client all --timeout 5m'
+lsp_launcher := if os() == 'windows' { 'sh ./build/launchers/' } else { './build/launchers/' }
 editor_node := 'MIRICL_TEST_LAUNCHER=' + quote(build_dir / 'miricl.js') + ' ' + quote(node)
 
 # List available commands.
@@ -70,7 +74,8 @@ size: build image-sizes
 
 image-sizes:
     files=({{ quote(cold) }} {{ quote(interpreter_only) }} {{ quote(precompiled) }} {{ quote(wasi_repl) }}); \
-    for file in {{ quote(build_dir) }}/{miricl-asdf,miricl-swank,miricl-slynk,miriclj-nrepl}.wasm; do \
+    for file in {{ quote(build_dir) }}/{miricl-asdf,miricl-swank,miricl-slynk,miricl-lsp,miriclj-nrepl,miriclj-lsp}.wasm \
+                {{ quote(build_dir) }}/editor-images/{miricl,miriclj}/*.wasm; do \
       if [[ -f "$file" ]]; then files+=("$file"); fi; \
     done; \
     {{ quote(node) }} scripts/wasm-size.mjs "${files[@]}"
@@ -82,10 +87,25 @@ build-swank:
 build-slynk:
     {{ quote(node) }} scripts/build-editor.mjs slynk {{ quote(precompiled) }} {{ quote(build_dir / 'miricl-slynk.wasm') }} {{ quote(asdf_image) }}
 
+build-lsp:
+    {{ quote(node) }} scripts/build-editor.mjs lsp {{ quote(precompiled) }} {{ quote(build_dir / 'miricl-lsp.wasm') }} {{ quote(asdf_image) }}
+
 build-nrepl:
     {{ quote(node) }} scripts/build-editor.mjs nrepl {{ quote(clojure_dir / 'site/miriclj-image.wasm.gz') }} {{ quote(nrepl) }} {{ quote(asdf_image) }}
 
-build-editors: build-swank build-slynk build-nrepl
+build-miriclj-lsp:
+    {{ quote(node) }} scripts/build-editor.mjs clj-lsp {{ quote(clojure_dir / 'site/miriclj-image.wasm.gz') }} {{ quote(build_dir / 'miriclj-lsp.wasm') }} {{ quote(asdf_image) }}
+
+build-editors: build-swank build-slynk build-lsp build-nrepl build-miriclj-lsp
+
+# Split the existing libraries into replaceable images for packaging.
+split-editors: split-miricl-editors split-miriclj-editors
+
+split-miricl-editors:
+    {{ quote(node) }} scripts/editor-images.mjs miricl {{ quote(build_dir) }}
+
+split-miriclj-editors:
+    {{ quote(node) }} scripts/editor-images.mjs miriclj {{ quote(build_dir) }}
 
 # Package single-file Node commands from existing matching runtime and editor images.
 build-launcher: _js-tools
@@ -104,6 +124,21 @@ test-launcher shell='sh':
 
 test-miriclj-launcher shell='sh':
     {{ quote(node) }} miriclj/tests/launcher.mjs build/launchers {{ quote(shell) }}
+
+# Build the pinned upstream checker once, or select a binary with LSPDEV.
+_lspdev:
+    @if [[ {{ quote(lspdev) }} == {{ quote(lspdev_binary) }} ]]; then \
+      go -C tests/lspdev build -mod=readonly -o ../../{{ quote(lspdev_binary) }} ./cmd/lspdev; \
+    fi
+
+# Probe the packaged servers with the same Go study in each language.
+test-lsp: test-miricl-lsp test-miriclj-lsp
+
+test-miricl-lsp: _lspdev
+    {{ lsp_check }} --workspace gocl --include '*.lisp' -- {{ lsp_launcher }}miricl --lsp
+
+test-miriclj-lsp: _lspdev
+    {{ lsp_check }} --workspace goclj --include '*.clj' -- {{ lsp_launcher }}miriclj --lsp
 
 # Test actual distribution commands. The browser cases require Chromium.
 test-editor-transport runtime='node':
@@ -171,12 +206,12 @@ setup-game-of-life: build asdf-init build-asdf
 
 # Prepare each Go study with its own local npm project and matching launcher.
 setup-gocl:
-    @if [[ ! -s build/launchers/miricl ]]; then {{quote(just_executable())}} build-asdf build-swank build-slynk build-launcher; fi
+    @if [[ ! -s build/launchers/miricl ]]; then {{quote(just_executable())}} build-asdf build-swank build-slynk build-lsp build-launcher; fi
     cd gocl && NODE={{ quote(node) }} ../build/launchers/miricl --prepare-deps gocl
     cp {{ quote(precompiled) }} {{ quote(asdf_image) }} {{ quote(build_dir) }}/miricl-loader.mjs gocl/
 
 setup-goclj:
-    @if [[ ! -s build/launchers/miriclj ]]; then {{quote(just_executable())}} build-miriclj build-nrepl build-miriclj-launcher; fi
+    @if [[ ! -s build/launchers/miriclj ]]; then {{quote(just_executable())}} build-miriclj build-nrepl build-miriclj-lsp build-miriclj-launcher; fi
     cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --prepare-deps
     cp build/miriclj/site/{miriclj-image.wasm.gz,miricl-loader.mjs} goclj/
 

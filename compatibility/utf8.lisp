@@ -1,4 +1,4 @@
-;;;; Strict UTF-8 shared by all three optional editor libraries.
+;;;; Strict UTF-8 for applications and editor libraries.
 (defpackage #:miricl-utf8
   (:use #:cl)
   (:export #:width #:encode #:decode))

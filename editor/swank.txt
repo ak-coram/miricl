@@ -1,5 +1,3 @@
-compatibility/ide-backends/mop.lisp
-editor/documentation.lisp
 editor/swank-loader.lisp
 vendor/slime/packages.lisp
 vendor/slime/swank/backend.lisp
@@ -7,15 +5,11 @@ compatibility/ide-backends/swank.lisp
 editor/backend.lisp
 editor/help-backend.lisp
 editor/contrib.lisp
-editor/envelope.lisp
-editor/objects.lisp
-editor/transport.lisp
 editor/transport-backend.lisp
 editor/threads.lisp
 editor/instrumentation.lisp
 editor/transport-server.lisp
 editor/compilation.lisp
-compatibility/ide-services/reference-index.lisp
 editor/xref.lisp
 editor/debugger.lisp
 vendor/slime/swank/gray.lisp

@@ -217,7 +217,8 @@ try {
   fs.mkdirSync(path.join(directory, 'build/launchers'));
   for (const file of launchers)
     fs.writeFileSync(path.join(directory, file), '#!/bin/sh\n# ' + file + '\n');
-  const editorLibraries = ['miricl-swank.wasm', 'miricl-slynk.wasm', 'miriclj-nrepl.wasm'];
+  const editorLibraries = ['miricl-swank.wasm', 'miricl-slynk.wasm', 'miricl-lsp.wasm',
+    'miriclj-nrepl.wasm', 'miriclj-lsp.wasm'];
   for (const file of editorLibraries)
     fs.writeFileSync(path.join(directory, file), Buffer.concat([header, Buffer.from([0, file.length + 1, file.length]), Buffer.from(file)]));
   const hostile = '</dd><script>globalThis.injected=true</script><img src=x onerror="globalThis.injected=true"> & λ🙂';

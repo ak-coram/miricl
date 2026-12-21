@@ -37,9 +37,9 @@ of these applications.
 
 Miricl passes the [[https://gitlab.common-lisp.net/ansi-test/ansi-test][ANSI Common Lisp test suite]].
 It supports CLOS, conditions and restarts, cooperative green threads,
-JavaScript interop, ASDF and Quicklisp. You can use SLIME or SLY with
-a local or browser REPL, bundle libraries and save self-contained
-application images.
+JavaScript interop, ASDF and Quicklisp. You can use an LSP client,
+SLIME or SLY with a local or browser REPL, bundle libraries and save
+self-contained application images.
 
 *** Is it slop?
 
@@ -115,6 +115,26 @@ the same optional status.
 
 Run =miricl --help= for all options. Set =NODE= to choose a Node.js
 executable. See [[file:editor.org::*Start miricl from Emacs][editor setup]] to start miricl from SLIME or SLY.
+
+*** Connect a language server
+
+Set your editor's Common Lisp server command to =miricl --lsp=.
+It starts a fresh image over standard input and output. Clients can
+also pass =--stdio= and =--clientProcessId PID=. The server offers
+completion, hover, signature help, go to definition, document symbols
+and diagnostics for open buffers without evaluating your code.
+
+To share live definitions with a terminal REPL and SLY, run
+
+#+begin_src sh
+miricl --lsp-port 4012 --slynk-port 4011
+#+end_src
+
+Connect the LSP client to =127.0.0.1:4012=. You can omit SLY or add
+=--swank-port 4010= for SLIME. The Node.js launcher includes the server.
+For a browser guest, load [[https://ak-coram.github.io/miricl/miricl-lsp.wasm][miricl-lsp.wasm]] and authorize the port with
+=--editor-port 4012= on the [[file:editor.org][editor relay]]. LSP uses the JavaScript host
+for JSON, so it requires Node.js or a browser.
 
 *** Pass options to Node.js
 
@@ -442,10 +462,15 @@ just build-asdf
 just test
 #+end_src
 
-After =just build-asdf=, run =just build-swank build-slynk build-launcher=
+After =just build-asdf=, run =just build-swank build-slynk build-lsp build-launcher=
 to write =build/launchers/miricl=. Packaging loads ASDF and Quicklisp once
 and saves the resulting image inside the launcher. Each terminal restores
 that image and uses its own working directory.
+
+Run =just test-miricl-lsp= to check the packaged server against LSP 3.18.
+After [[file:miriclj/README.org::*Build miriclj from source][building the miriclj launcher]], =just test-lsp= checks both servers.
+The checks build [[https://github.com/phillarmonic/lspdev][lspdev]] from the pinned submodule with Go 1.27.
+Set =LSPDEV= to use an existing executable.
 
 ** JavaScript interop
 

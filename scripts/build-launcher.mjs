@@ -3,13 +3,16 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {gzipImage} from './image-gzip.mjs';
+import {editorAssets} from './editor-images.mjs';
 import {rolldown} from 'rolldown';
 import {isBuiltin} from 'node:module';
 import {notices} from './prepare-js.mjs';
 import {extractComponentCore, loadMiricl} from './miricl-loader.mjs';
 
+const libraryLoader = new URL('./launcher-image.lisp', import.meta.url);
+
 export async function writeLauncher(directory, name, files, notice = '') {
-  files = {...files, npm: await npmWorker()};
+  files = {...files, libraryLoader: await fs.readFile(libraryLoader), npm: await npmWorker()};
   // Single quotes delimit this argument in both shells. Backticks inside
   // avoid embedded double quotes in Windows PowerShell native arguments.
   const bootstrap = [
@@ -82,7 +85,9 @@ while ($i -lt $args.Count) {
 }
 $guestArgs = @()
 if ($i -lt $args.Count) { $guestArgs = $args[$i..($args.Count - 1)] }
-if ($MyInvocation.ExpectingInput) {
+# LSP options can appear in any order. Keep binary frames out of the text pipeline.
+$stdio = $i -lt $args.Count -and $args[$i] -cmatch '^--(lsp|stdio|clientProcessId(=.*)?)$'
+if ($MyInvocation.ExpectingInput -and !$stdio) {
   $input | & $node @nodeArgs -e $code -- $PSCommandPath @guestArgs
 } else {
   & $node @nodeArgs -e $code -- $PSCommandPath @guestArgs
@@ -99,7 +104,7 @@ export async function terminalImage(image, library, setup) {
   const vm = await loadMiricl(image);
   try {
     vm.mountFile('/launcher-library.wasm', library);
-    await vm.evaluateAsync(await fs.readFile(new URL('./launcher-image.lisp', import.meta.url), 'utf8'));
+    await vm.evaluateAsync(await fs.readFile(libraryLoader, 'utf8'));
     if (setup) await vm.evaluateAsync(await fs.readFile(setup, 'utf8'), {eof: true});
     return vm.saveImage();
   } finally { vm.close(); }
@@ -114,8 +119,7 @@ if (import.meta.main) {
     command: await fs.readFile(new URL('./launcher-command.lisp', import.meta.url)),
     startup: await fs.readFile(new URL('./launcher-startup.lisp', import.meta.url)),
     image: await terminalImage(await read('miricl.wasm'), await read('miricl-asdf.wasm')),
-    swank: await read('miricl-swank.wasm'),
-    slynk: await read('miricl-slynk.wasm'),
+    ...await editorAssets(directory, 'miricl'),
     bridge: extractComponentCore(await read('miricl-repl.wasm'), 'miricl.repl-bridge'),
   }, (await Promise.all(['editor/NOTICE', 'LICENSE'].map(file =>
     fs.readFile(new URL('../' + file, import.meta.url), 'utf8')))).join('\n\n'));

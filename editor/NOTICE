@@ -1,5 +1,7 @@
 Optional Common Lisp editor libraries for miricl
 
+These notices also apply to the individual images in editor-images/miricl/.
+
 The SELECT-MATCH source in swank/match.lisp and slynk/slynk-match.lisp
 is used unchanged from the respective upstream projects.
 
@@ -28,10 +30,11 @@ https://github.com/joaotavora/sly/tree/70350623eecd1f41837c9e57cbb6d5c06678a60d
 The upstream projects place the other Common Lisp files in the public domain.
 The miricl build applies the patches in patches/swank and patches/slynk.
 
-Both optional libraries contain documentation rendered from the Common
-Lisp MetaSpec 1.0.17, a mechanical conversion of the draft Common Lisp
-standard revision 15.17R (X3J13/94-101R). The text is provided for
-reference only. It predates the final published ANSI standard.
+miricl-swank.wasm, miricl-slynk.wasm and miricl-lsp.wasm contain
+documentation rendered from the Common Lisp MetaSpec 1.0.17, a
+mechanical conversion of the draft Common Lisp standard revision 15.17R
+(X3J13/94-101R). The text is provided for reference only. It predates
+the final published ANSI standard.
 
 https://metaspec.dev/about.html
 https://metaspec.dev/metaspec-1.0.17.sdoc

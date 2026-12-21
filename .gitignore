@@ -12,6 +12,7 @@ ansi-compiler-results.json
 ansi-results.html
 ansi-compiler-results.html
 /build/
+/editor-images/
 # Keep local performance experiments alongside the upstream benchmark submodules.
 /benchmarks/*
 !/benchmarks/cl-bench

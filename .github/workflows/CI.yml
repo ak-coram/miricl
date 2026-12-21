@@ -843,7 +843,7 @@ jobs:
           if-no-files-found: error
 
   common-lisp-editors:
-    name: Optional Swank and Slynk libraries
+    name: Optional Swank, Slynk and Common Lisp LSP libraries
     needs: runtime
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -851,8 +851,8 @@ jobs:
       CHROMIUM: google-chrome
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout the two pinned servers
-        run: git submodule update --init --depth 1 -- vendor/slime vendor/sly
+      - name: Checkout the pinned servers and LSP checker
+        run: git submodule update --init --depth 1 -- vendor/slime vendor/sly tests/lspdev
       - uses: ./.github/actions/setup-miricl
         with:
           native-tools: 'true'
@@ -878,10 +878,11 @@ jobs:
           path: |
             miricl-swank.wasm
             miricl-slynk.wasm
-          key: cl-editors-${{ steps.clients.outputs.slime }}-${{ steps.clients.outputs.sly }}-${{ hashFiles('miricl.wasm', 'miricl-asdf.wasm', 'editor/**', 'patches/swank/**', 'patches/slynk/**', 'compatibility/package-local-nicknames.lisp', 'compatibility/gray-streams/miricl-gray.lisp', 'compatibility/ide-backends/*.lisp', 'scripts/build-editor.mjs', 'scripts/build-metaspec.mjs', 'scripts/miricl-loader.mjs') }}
+            miricl-lsp.wasm
+          key: cl-editors-${{ steps.clients.outputs.slime }}-${{ steps.clients.outputs.sly }}-${{ hashFiles('miricl.wasm', 'miricl-asdf.wasm', 'editor/**', 'patches/swank/**', 'patches/slynk/**', 'compatibility/utf8.lisp', 'compatibility/package-local-nicknames.lisp', 'compatibility/gray-streams/miricl-gray.lisp', 'compatibility/ide-backends/*.lisp', 'compatibility/ide-services/*.lisp', 'scripts/build-editor.mjs', 'scripts/build-metaspec.mjs', 'scripts/miricl-loader.mjs') }}
       - name: Build standalone server libraries
         if: steps.editors.outputs.cache-hit != 'true'
-        run: just build-swank build-slynk
+        run: just build-swank build-slynk build-lsp
       - name: Test libraries, packets and loopback transports
         run: |
           just test-editor-libraries
@@ -893,25 +894,30 @@ jobs:
           done
       - name: Package and test the single-file miricl command
         run: |
+          just split-miricl-editors
           just build-launcher
           just test-launcher
           just test-launcher pwsh
+      - name: Check miricl --lsp with upstream lspdev
+        run: just test-miricl-lsp
       - name: Prepare editor downloads
         run: |
           cp editor/NOTICE editor-NOTICE.txt
-          node scripts/wasm-size.mjs --write-compressed miricl-swank.wasm miricl-slynk.wasm
+          node scripts/wasm-size.mjs --write-compressed miricl-swank.wasm miricl-slynk.wasm miricl-lsp.wasm
       - uses: actions/upload-artifact@v7
         with:
           name: miricl-editors
           path: |
             miricl-swank.wasm*
             miricl-slynk.wasm*
+            miricl-lsp.wasm*
+            editor-images/miricl/
             editor-NOTICE.txt
             build/launchers/miricl
           if-no-files-found: error
 
   clojure-editor:
-    name: Optional miriclj nREPL library
+    name: Optional miriclj nREPL and LSP libraries
     needs: [runtime, miriclj]
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -919,6 +925,8 @@ jobs:
       CHROMIUM: google-chrome
     steps:
       - uses: actions/checkout@v7
+      - name: Checkout the pinned LSP checker
+        run: git submodule update --init --depth 1 -- tests/lspdev
       - uses: ./.github/actions/setup-miricl
         with:
           cli: 'true'
@@ -931,27 +939,34 @@ jobs:
           name: application-miriclj
           path: build/miriclj/site
       - uses: actions/cache@v6
-        id: nrepl
+        id: editors
         with:
-          path: miriclj-nrepl.wasm
-          key: nrepl-${{ hashFiles('miricl.wasm', 'miricl-asdf.wasm', 'build/miriclj/site/miriclj-image.wasm.gz', 'miriclj/nrepl/**', 'editor/build.lisp', 'editor/utf8.lisp', 'compatibility/package-local-nicknames.lisp', 'compatibility/gray-streams/miricl-gray.lisp', 'scripts/build-editor.mjs', 'scripts/miricl-loader.mjs') }}
-      - name: Build the standalone nREPL library
-        if: steps.nrepl.outputs.cache-hit != 'true'
-        run: just build-nrepl
+          path: |
+            miriclj-nrepl.wasm
+            miriclj-lsp.wasm
+          key: clj-editors-${{ hashFiles('miricl.wasm', 'miricl-asdf.wasm', 'build/miriclj/site/miriclj-image.wasm.gz', 'miriclj/nrepl/**', 'miriclj/definition-info.lisp', 'editor/build.lisp', 'editor/lsp/**', 'compatibility/utf8.lisp', 'compatibility/package-local-nicknames.lisp', 'compatibility/gray-streams/miricl-gray.lisp', 'scripts/build-editor.mjs', 'scripts/miricl-loader.mjs') }}
+      - name: Build standalone server libraries
+        if: steps.editors.outputs.cache-hit != 'true'
+        run: just build-nrepl build-miriclj-lsp
       - name: Test bencode, library lifecycle, terminal and both browser relays
         run: just test-nrepl
       - name: Package and test the single-file miriclj command
         run: |
+          just split-miriclj-editors
           just build-miriclj-launcher
           just test-miriclj-launcher
           just test-miriclj-launcher pwsh
-      - name: Prepare nREPL downloads
-        run: node scripts/wasm-size.mjs --write-compressed miriclj-nrepl.wasm
+      - name: Check miriclj --lsp with upstream lspdev
+        run: just test-miriclj-lsp
+      - name: Prepare editor downloads
+        run: node scripts/wasm-size.mjs --write-compressed miriclj-nrepl.wasm miriclj-lsp.wasm
       - uses: actions/upload-artifact@v7
         with:
-          name: miriclj-nrepl
+          name: miriclj-editors
           path: |
             miriclj-nrepl.wasm*
+            miriclj-lsp.wasm*
+            editor-images/miriclj/
             build/launchers/miriclj
           if-no-files-found: error
 
@@ -1004,7 +1019,7 @@ jobs:
     timeout-minutes: 15
     env:
       LAUNCHER: miriclj
-      EDITOR_ARTIFACT: miriclj-nrepl
+      EDITOR_ARTIFACT: miriclj-editors
     outputs:
       react: ${{ steps.counter.outputs.react }}
     steps: *windows-launcher
@@ -1030,7 +1045,7 @@ jobs:
           name: miricl-editors
       - uses: actions/download-artifact@v8
         with:
-          name: miriclj-nrepl
+          name: miriclj-editors
       - name: Check project-local installs and offline reuse
         run: |
           npm ci --ignore-scripts
@@ -1161,7 +1176,7 @@ jobs:
           name: miricl-editors
       - uses: actions/download-artifact@v8
         with:
-          name: miriclj-nrepl
+          name: miriclj-editors
       - name: Assemble the static site and report published payload sizes
         run: |
           mkdir -p public/bin

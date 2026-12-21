@@ -1,0 +1,327 @@
+#+title: LSP method assessment for miricl and miriclj
+#+date: 2026-12-21
+#+options: toc:2 num:nil
+
+This worksheet accompanies the [[file:../../editor.org][editor guide]]. The feature
+groups and recommendations are local decisions. The method data comes from
+Microsoft's [[https://microsoft.github.io/language-server-protocol/specifications/lsp/3.19/metaModel/metaModel.json][3.19 draft metaModel]] and matches the [[https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/metaModel/metaModel.json][3.18 release metaModel]].
+
+* Reading the tables
+
+C → S means client to server, S → C means server to client, and ↔ means
+either direction. A dash in the result column identifies a notification.
+The literal =null= is a response value. Capability columns give the paths
+recorded in the model. A missing path does not imply unconditional support.
+The prose specification still governs negotiation, sequencing, document
+ownership and valid combinations of fields.
+
+| Message | C → S | S → C | ↔ | Total |
+|---------+-------+-------+---+-------|
+| Request | 54 | 15 | 0 | 69 |
+| Notification | 19 | 5 | 2 | 26 |
+
+The model also defines 387 structures, 40 enumerations and 23 aliases.
+The type counts follow named references recursively from =params=, =result= and
+=errorData=, including inherited properties, mixins, optional fields and
+all union branches. The counts include each name once and exclude registration
+options and partial results as roots. In both models =initialize= reaches
+198 names and the first release below reaches 260. This is a count of the
+full type graph. An implementation only needs the branches it consumes
+or produces.
+
+* Snapshot comparison
+
+Microsoft identifies [[https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/][3.18]] as current and [[https://microsoft.github.io/language-server-protocol/specifications/lsp/3.19/specification/][3.19]] as under development.
+Both model files report =metaData.version= equal to =3.18.0=. Their
+request, notification, enumeration and alias definitions match. The draft
+removes the =PartialResultParams= mixin from =InlineValueParams=,
+=InlayHintParams= and =InlineCompletionParams=. The schema and TypeScript
+descriptions of the model are byte-identical across the two versions.
+Pin by content, since a version label alone cannot identify these inputs.
+
+| Source | SHA-256 |
+|--------+---------|
+| [[https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/metaModel/metaModel.json][Current model]] | ce9e95e3c2a1ef333f5b7d64be7c8d31138af736a3d128cd5d99165e9dd26a5d |
+| [[https://microsoft.github.io/language-server-protocol/specifications/lsp/3.19/metaModel/metaModel.json][Draft model]] | caae8df639a4248520a3f589fd72945365e9d8ebca5baf564161a515430d9d41 |
+| [[https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/metaModel/metaModel.schema.json][Model schema]] | 0c18a4346b0d4af8f4ed7a168cae995bc8ce9b3df8f9fac93eb541d8acdf2f92 |
+| [[https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/metaModel/metaModel.ts][TypeScript model definitions]] | 34adc4972d75a29af15992a95157add17eb6a4c8820fbc2a47850fb84f3170ae |
+
+The following implementation details are easy to miss in a flat list of methods.
+
+- =InitializeParams= inherits two sets of properties. Preserve absent,
+  null and false values separately. Accept unknown capability fields.
+- =LanguageKind= is extensible. It includes =clojure= and has no dedicated
+  Common Lisp entry. Let the launcher choose the provider. Accept the
+  editor's Common Lisp identifiers, including =lisp= and =common-lisp=.
+- =TextDocumentContentChangeEvent= has distinct ranged and whole-document
+  shapes. Check the range branch when a range is present. A malformed
+  ranged edit must never turn into a replacement of the whole document.
+- =SignatureHelp.activeParameter= can be null in 3.18. Check the nested
+  =textDocument.signatureHelp.signatureInformation.noActiveParameterSupport=
+  capability defined by the model. Omit an unknown index for other clients.
+- =DocumentDiagnosticReport= allows a full report or an unchanged result.
+  An empty full result clears old diagnostics. The push notification has
+  a different shape and carries a document version when supported.
+
+* First release
+
+** Session lifecycle
+
+Both servers use the same state machine. Negotiate features once. Keep
+request IDs scoped to the connection and return one response per request,
+including cancelled requests.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| initialize | C → S | InitializeParams | InitializeResult | – | – |
+| initialized | C → S | InitializedParams | – | – | – |
+| shutdown | C → S | – | null | – | – |
+| exit | C → S | – | – | – | – |
+| $/cancelRequest | ↔ | CancelParams | – | – | – |
+
+** Open text
+
+Use one versioned text store. Accept whole replacements and ordered ranged
+edits. A save is a synchronization event. It never loads a file into the
+application.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/didOpen | C → S | DidOpenTextDocumentParams | – | textDocument.synchronization | textDocumentSync.openClose |
+| textDocument/didChange | C → S | DidChangeTextDocumentParams | – | textDocument.synchronization | textDocumentSync |
+| textDocument/didSave | C → S | DidSaveTextDocumentParams | – | textDocument.synchronization.didSave | textDocumentSync.save |
+| textDocument/didClose | C → S | DidCloseTextDocumentParams | – | textDocument.synchronization | textDocumentSync.openClose |
+
+** Language queries
+
+Use the language provider for binding, documentation, signatures and
+definitions. The LSP layer selects the result variant supported by the
+client. A document symbol needs a full form range and a name range for
+hierarchical results.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/completion | C → S | CompletionParams | (CompletionItem[] or CompletionList or null) | textDocument.completion | completionProvider |
+| textDocument/hover | C → S | HoverParams | (Hover or null) | textDocument.hover | hoverProvider |
+| textDocument/signatureHelp | C → S | SignatureHelpParams | (SignatureHelp or null) | textDocument.signatureHelp | signatureHelpProvider |
+| textDocument/definition | C → S | DefinitionParams | (Definition or DefinitionLink[] or null) | textDocument.definition | definitionProvider |
+| textDocument/documentSymbol | C → S | DocumentSymbolParams | (SymbolInformation[] or DocumentSymbol[] or null) | textDocument.documentSymbol | documentSymbolProvider |
+
+** Document diagnostics
+
+Select pull when negotiated, otherwise push to the client and clear on close.
+Serve both from the same revision-specific diagnostics. Do not send both for
+the same document.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/diagnostic | C → S | DocumentDiagnosticParams | DocumentDiagnosticReport | textDocument.diagnostic | diagnosticProvider |
+| textDocument/publishDiagnostics | S → C | PublishDiagnosticsParams | – | textDocument.publishDiagnostics | – |
+
+* Follow-up candidates
+
+** Structure and presentation
+
+Selection and folding need nested, accurate source ranges. A lazy completion
+lookup needs an identity that expires on edits or redefinition. Folding
+refresh only helps if ranges can change independently of text.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/selectionRange | C → S | SelectionRangeParams | (SelectionRange[] or null) | textDocument.selectionRange | selectionRangeProvider |
+| textDocument/foldingRange | C → S | FoldingRangeParams | (FoldingRange[] or null) | textDocument.foldingRange | foldingRangeProvider |
+| workspace/foldingRange/refresh | S → C | – | null | workspace.foldingRange.refreshSupport | – |
+| completionItem/resolve | C → S | CompletionItem | CompletionItem | textDocument.completion.completionItem.resolveSupport | completionProvider.resolveProvider |
+
+** Index and navigation
+
+Add bounded workspace indexing and exact occurrence ranges first. Preserve
+reference identity through shadowing and redefinition. Declaration,
+implementation and type definition need distinct evidence for each language.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| workspace/symbol | C → S | WorkspaceSymbolParams | (SymbolInformation[] or WorkspaceSymbol[] or null) | workspace.symbol | workspaceSymbolProvider |
+| workspaceSymbol/resolve | C → S | WorkspaceSymbol | WorkspaceSymbol | workspace.symbol.resolveSupport | workspaceSymbolProvider.resolveProvider |
+| textDocument/references | C → S | ReferenceParams | (Location[] or null) | textDocument.references | referencesProvider |
+| textDocument/documentHighlight | C → S | DocumentHighlightParams | (DocumentHighlight[] or null) | textDocument.documentHighlight | documentHighlightProvider |
+| textDocument/declaration | C → S | DeclarationParams | (Declaration or DeclarationLink[] or null) | textDocument.declaration | declarationProvider |
+| textDocument/implementation | C → S | ImplementationParams | (Definition or DefinitionLink[] or null) | textDocument.implementation | implementationProvider |
+| textDocument/typeDefinition | C → S | TypeDefinitionParams | (Definition or DefinitionLink[] or null) | textDocument.typeDefinition | typeDefinitionProvider |
+
+** Call and type hierarchies
+
+A call hierarchy needs call sites, directions and ranges. A Var dependency
+alone is insufficient. Use verified class, protocol and method relations for
+types.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/prepareCallHierarchy | C → S | CallHierarchyPrepareParams | (CallHierarchyItem[] or null) | textDocument.callHierarchy | callHierarchyProvider |
+| callHierarchy/incomingCalls | C → S | CallHierarchyIncomingCallsParams | (CallHierarchyIncomingCall[] or null) | textDocument.callHierarchy | callHierarchyProvider |
+| callHierarchy/outgoingCalls | C → S | CallHierarchyOutgoingCallsParams | (CallHierarchyOutgoingCall[] or null) | textDocument.callHierarchy | callHierarchyProvider |
+| textDocument/prepareTypeHierarchy | C → S | TypeHierarchyPrepareParams | (TypeHierarchyItem[] or null) | textDocument.typeHierarchy | typeHierarchyProvider |
+| typeHierarchy/supertypes | C → S | TypeHierarchySupertypesParams | (TypeHierarchyItem[] or null) | – | – |
+| typeHierarchy/subtypes | C → S | TypeHierarchySubtypesParams | (TypeHierarchyItem[] or null) | – | – |
+
+** Virtual documents
+
+The 3.18 content provider can expose explicitly published read-only source
+with stable URIs and invalidation. Do not turn arbitrary debug source strings
+into readable files.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| workspace/textDocumentContent | C → S | TextDocumentContentParams | TextDocumentContentResult | workspace.textDocumentContent | workspace.textDocumentContent |
+| workspace/textDocumentContent/refresh | S → C | TextDocumentContentRefreshParams | null | – | – |
+
+** Workspace changes and diagnostics
+
+Require an explicit root policy, file invalidation, bounded scanning and
+cache ownership. Only request refresh when supported by the client.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| workspace/workspaceFolders | S → C | – | (WorkspaceFolder[] or null) | workspace.workspaceFolders | workspace.workspaceFolders |
+| workspace/didChangeWorkspaceFolders | C → S | DidChangeWorkspaceFoldersParams | – | – | workspace.workspaceFolders.changeNotifications |
+| workspace/didChangeWatchedFiles | C → S | DidChangeWatchedFilesParams | – | workspace.didChangeWatchedFiles | – |
+| workspace/diagnostic | C → S | WorkspaceDiagnosticParams | WorkspaceDiagnosticReport | workspace.diagnostics | diagnosticProvider.workspaceDiagnostics |
+| workspace/diagnostic/refresh | S → C | – | null | workspace.diagnostics.refreshSupport | – |
+
+** Progress for long work
+
+Offer for long indexing jobs when needed. Progress tokens and request IDs
+have different lifetimes.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| window/workDoneProgress/create | S → C | WorkDoneProgressCreateParams | null | window.workDoneProgress | – |
+| window/workDoneProgress/cancel | C → S | WorkDoneProgressCancelParams | – | – | – |
+| $/progress | ↔ | ProgressParams | – | – | – |
+
+* Outside the current scope
+
+** Semantic tokens and inlay hints
+
+Need validated classification and inferred facts at written positions. Delta
+support requires a per-client baseline.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/semanticTokens/full | C → S | SemanticTokensParams | (SemanticTokens or null) | textDocument.semanticTokens | semanticTokensProvider |
+| textDocument/semanticTokens/full/delta | C → S | SemanticTokensDeltaParams | (SemanticTokens or SemanticTokensDelta or null) | textDocument.semanticTokens.requests.full.delta | semanticTokensProvider.full.delta |
+| textDocument/semanticTokens/range | C → S | SemanticTokensRangeParams | (SemanticTokens or null) | textDocument.semanticTokens.requests.range | semanticTokensProvider.range |
+| workspace/semanticTokens/refresh | S → C | – | null | workspace.semanticTokens.refreshSupport | – |
+| textDocument/inlayHint | C → S | InlayHintParams | (InlayHint[] or null) | textDocument.inlayHint | inlayHintProvider |
+| inlayHint/resolve | C → S | InlayHint | InlayHint | textDocument.inlayHint.resolveSupport | inlayHintProvider.resolveProvider |
+| workspace/inlayHint/refresh | S → C | – | null | workspace.inlayHint.refreshSupport | – |
+
+** Inline values and completions
+
+Inline values need a debugger integration contract. Inline completions would
+require a distinct suggestion provider. The draft mixin change affects these
+two features and inlay hints above.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/inlineValue | C → S | InlineValueParams | (InlineValue[] or null) | textDocument.inlineValue | inlineValueProvider |
+| workspace/inlineValue/refresh | S → C | – | null | workspace.inlineValue.refreshSupport | – |
+| textDocument/inlineCompletion | C → S | InlineCompletionParams | (InlineCompletionList or InlineCompletionItem[] or null) | textDocument.inlineCompletion | inlineCompletionProvider |
+
+** Refactoring and workspace edits
+
+Require verified targets, ownership and edit preconditions. No arbitrary
+evaluation, edit commands or automatic fixes in the first release.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/rename | C → S | RenameParams | (WorkspaceEdit or null) | textDocument.rename | renameProvider |
+| textDocument/prepareRename | C → S | PrepareRenameParams | (PrepareRenameResult or null) | textDocument.rename.prepareSupport | renameProvider.prepareProvider |
+| textDocument/codeAction | C → S | CodeActionParams | ((Command or CodeAction)[] or null) | textDocument.codeAction | codeActionProvider |
+| codeAction/resolve | C → S | CodeAction | CodeAction | textDocument.codeAction.resolveSupport | codeActionProvider.resolveProvider |
+| workspace/applyEdit | S → C | ApplyWorkspaceEditParams | ApplyWorkspaceEditResult | workspace.applyEdit | – |
+| workspace/executeCommand | C → S | ExecuteCommandParams | (LSPAny or null) | workspace.executeCommand | executeCommandProvider |
+| textDocument/linkedEditingRange | C → S | LinkedEditingRangeParams | (LinkedEditingRanges or null) | textDocument.linkedEditingRange | linkedEditingRangeProvider |
+
+** Formatting and save hooks
+
+Editor indentation hints and pretty-printers cannot guarantee a
+source-preserving rewrite of comments, quoting, reader syntax or whitespace.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/formatting | C → S | DocumentFormattingParams | (TextEdit[] or null) | textDocument.formatting | documentFormattingProvider |
+| textDocument/rangeFormatting | C → S | DocumentRangeFormattingParams | (TextEdit[] or null) | textDocument.rangeFormatting | documentRangeFormattingProvider |
+| textDocument/rangesFormatting | C → S | DocumentRangesFormattingParams | (TextEdit[] or null) | textDocument.rangeFormatting.rangesSupport | documentRangeFormattingProvider.rangesSupport |
+| textDocument/onTypeFormatting | C → S | DocumentOnTypeFormattingParams | (TextEdit[] or null) | textDocument.onTypeFormatting | documentOnTypeFormattingProvider |
+| textDocument/willSave | C → S | WillSaveTextDocumentParams | – | textDocument.synchronization.willSave | textDocumentSync.willSave |
+| textDocument/willSaveWaitUntil | C → S | WillSaveTextDocumentParams | (TextEdit[] or null) | textDocument.synchronization.willSaveWaitUntil | textDocumentSync.willSaveWaitUntil |
+
+** File operations
+
+Defer until the workspace model can update references consistently across
+file operations.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| workspace/willCreateFiles | C → S | CreateFilesParams | (WorkspaceEdit or null) | workspace.fileOperations.willCreate | workspace.fileOperations.willCreate |
+| workspace/willRenameFiles | C → S | RenameFilesParams | (WorkspaceEdit or null) | workspace.fileOperations.willRename | workspace.fileOperations.willRename |
+| workspace/willDeleteFiles | C → S | DeleteFilesParams | (WorkspaceEdit or null) | workspace.fileOperations.willDelete | workspace.fileOperations.willDelete |
+| workspace/didCreateFiles | C → S | CreateFilesParams | – | workspace.fileOperations.didCreate | workspace.fileOperations.didCreate |
+| workspace/didRenameFiles | C → S | RenameFilesParams | – | workspace.fileOperations.didRename | workspace.fileOperations.didRename |
+| workspace/didDeleteFiles | C → S | DeleteFilesParams | – | workspace.fileOperations.didDelete | workspace.fileOperations.didDelete |
+
+** Notebook synchronization
+
+Needs cell identities, lifetime and ordering semantics beyond plain text
+documents.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| notebookDocument/didOpen | C → S | DidOpenNotebookDocumentParams | – | – | – |
+| notebookDocument/didChange | C → S | DidChangeNotebookDocumentParams | – | – | – |
+| notebookDocument/didSave | C → S | DidSaveNotebookDocumentParams | – | – | – |
+| notebookDocument/didClose | C → S | DidCloseNotebookDocumentParams | – | – | – |
+
+** Links, colors, lenses and monikers
+
+No first-release user workflow requires these providers. Avoid speculative
+data and extra resolve requests.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/documentLink | C → S | DocumentLinkParams | (DocumentLink[] or null) | textDocument.documentLink | documentLinkProvider |
+| documentLink/resolve | C → S | DocumentLink | DocumentLink | textDocument.documentLink | documentLinkProvider.resolveProvider |
+| textDocument/documentColor | C → S | DocumentColorParams | ColorInformation[] | textDocument.colorProvider | colorProvider |
+| textDocument/colorPresentation | C → S | ColorPresentationParams | ColorPresentation[] | textDocument.colorProvider | colorProvider |
+| textDocument/codeLens | C → S | CodeLensParams | (CodeLens[] or null) | textDocument.codeLens | codeLensProvider |
+| codeLens/resolve | C → S | CodeLens | CodeLens | textDocument.codeLens.resolveSupport | codeLensProvider.resolveProvider |
+| workspace/codeLens/refresh | S → C | – | null | workspace.codeLens | – |
+| textDocument/moniker | C → S | MonikerParams | (Moniker[] or null) | textDocument.moniker | monikerProvider |
+
+** Configuration and dynamic registration
+
+Static negotiation is sufficient initially. No server-to-client requests are
+required for the current feature set.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| workspace/configuration | S → C | ConfigurationParams | LSPAny[] | workspace.configuration | – |
+| workspace/didChangeConfiguration | C → S | DidChangeConfigurationParams | – | workspace.didChangeConfiguration | – |
+| client/registerCapability | S → C | RegistrationParams | null | – | – |
+| client/unregisterCapability | S → C | UnregistrationParams | null | – | – |
+
+** UI, trace and telemetry
+
+Keep launcher logs on standard error. Ignore optional trace notifications
+until a trace feature is designed. Do not emit telemetry.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| window/showDocument | S → C | ShowDocumentParams | ShowDocumentResult | window.showDocument.support | – |
+| window/showMessageRequest | S → C | ShowMessageRequestParams | (MessageActionItem or null) | window.showMessage | – |
+| window/showMessage | S → C | ShowMessageParams | – | window.showMessage | – |
+| window/logMessage | S → C | LogMessageParams | – | – | – |
+| telemetry/event | S → C | LSPAny | – | – | – |
+| $/setTrace | C → S | SetTraceParams | – | – | – |
+| $/logTrace | S → C | LogTraceParams | – | – | – |

@@ -1,5 +1,5 @@
 ;;;; Portable server code loaded into an existing miriclj application.
-(defpackage #:miriclj.nrepl (:use #:cl))
+(defpackage #:miriclj.nrepl (:use #:cl #:miriclj.editor))
 (in-package #:miriclj.nrepl)
 
 (defvar *version*

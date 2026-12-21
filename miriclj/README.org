@@ -71,6 +71,26 @@ For ASDF builds with =miriclj --bundle= or
 =miriclj --optimize=, put the matching [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] in the project
 directory.
 
+* Connect a language server
+
+Set your editor's Clojure server command to =miriclj --lsp=. This starts
+a fresh image over standard input and output. Clients can also pass
+=--stdio= and =--clientProcessId PID=. Open buffers get completion,
+hover, signature help, go to definition, document symbols and diagnostics
+without running the code.
+
+To share live Vars with the terminal REPL and CIDER, run
+
+#+begin_src sh
+miriclj --lsp-port 4012 --nrepl-port 7888
+#+end_src
+
+Connect the LSP client to =127.0.0.1:4012= and CIDER to =127.0.0.1:7888=.
+Omit =--nrepl-port 7888= if you only need LSP. The Node.js launcher
+includes the server. In a browser guest, load [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]] and
+authorize the port with =--editor-port 4012= on the [[file:../editor.org][editor relay]].
+LSP requires a JavaScript host for JSON.
+
 * Run miriclj in a web page
 
 The miriclj browser image runs Clojure on MIRICL and includes its matching
@@ -220,14 +240,17 @@ The =miriclj-wasm= application artifact from [[https://github.com/ak-coram/miric
 Clojure overlay for =miricl.wasm= and the terminal component.
 
 Run the build commands from the repository root. To build the single-file
-Node.js command with its matching Clojure image and nREPL library, run
+Node.js command with its matching Clojure image, nREPL and LSP, run
 
 #+begin_src sh
 just build-miriclj
-just build-nrepl build-miriclj-launcher
+just build-nrepl build-miriclj-lsp build-miriclj-launcher
 #+end_src
 
-The resulting script is =build/launchers/miriclj=.
+The resulting script is =build/launchers/miriclj=. Run =just test-miriclj-lsp=
+to check its LSP support with [[https://github.com/phillarmonic/lspdev][lspdev]]. The check builds the pinned submodule
+with Go 1.27 unless =LSPDEV= names an existing executable. After
+[[file:../README.org::*Build miricl from source][building the miricl launcher]], run =just test-lsp= to check both servers.
 
 To include application code in the browser and WASI images themselves,
 pass =--source= for each file to =just build-miriclj=.
