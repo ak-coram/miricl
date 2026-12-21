@@ -25,7 +25,7 @@
     (list operator function (list 'quote name)
       (list 'quote (miricl-debugger::%definition-data parameters forms)) doc)))
 
-(defun %compile-evaluation (form name &optional named-definition retained-entry)
+(defun %compile-evaluation (form name &optional named-definition retained-entry definitions)
   ;; Interpretation uses the same checked source lowering and compact HIR as
   ;; minimal COMPILE. The dynamic guard covers preparation, not user execution.
   ;; A retained entry requested by COMPILE can use an already ready compiler.
@@ -58,11 +58,13 @@
                  (expanded (miricl-compiler::lower-source-to-hir form name nil nil
                              (and loops named-definition name (symbolp name) (list name))
                              nil (and loops :hir))))
-            (miricl-compiler::hir-unit-function expanded)))
+            (values (miricl-compiler::hir-unit-function expanded))))
         (let ((miricl-compiler::*wasm-single-use-entry* (and (null name) (not retained-entry))))
-          (miricl-compiler::compile-native-source form name named-definition)))))
+          (miricl-compiler::compile-native-source form name named-definition definitions)))))
 
-(defun %compiler-evaluate (form &optional path)
+(defun %compiler-evaluate (form &optional definitions path)
+  ;; Only the top-level LOAD continuation carries this invocation's table.
+  ;; A nested LOAD owns another. COMPILE and EVAL start with none.
   ;; Keep the validated source route for bootstrap/compiler preparation and
   ;; when automatic compilation is disabled. Explicit :INTERPRETED and
   ;; definitions requesting locations still use the checked HIR interpreter.
@@ -74,6 +76,7 @@
          (miricl-debugger::*phase* nil)
          (miricl-debugger::*definition* nil))
   (when miricl-compiler::*compiling-evaluation*
+    (when definitions (setf (car definitions) nil))
     (return-from %compiler-evaluate (%%eval form)))
   ;; Preserve EVAL's ordinary-call argument boundary before the compiler's
   ;; source validator. Special operators and macros keep their source errors.
@@ -82,6 +85,7 @@
              (not (and (listp (cdr form)) (%proper-sequence-p (cdr form)))))
     (error 'type-error :datum (cdr form) :expected-type %proper-list-type))
   (when (not miricl-compiler:*compile-evaluations*)
+    (when definitions (setf (car definitions) nil))
     (let ((miricl-compiler::*compiling-evaluation* t))
       (miricl-compiler::compiler-source-form form))
     ;; Preserve sequential top-level processing. Definitions requesting
@@ -108,23 +112,33 @@
     (case operator
       (progn
        (if (cdr form)
-           (progn (dolist (child (butlast (cdr form))) (%compiler-evaluate child path))
-                  (%compiler-evaluate (car (last form)) path)) nil))
+           (progn (dolist (child (butlast (cdr form))) (%compiler-evaluate child definitions path))
+                  (%compiler-evaluate (car (last form)) definitions path)) nil))
       (eval-when
        (unless (cdr form) (error 'program-error))
        (if (intersection (second form) '(:execute eval))
-           (%compiler-evaluate (cons 'progn (cddr form)) path) nil))
+           (%compiler-evaluate (cons 'progn (cddr form)) definitions path) nil))
       (defun
        (let* ((name (second form)) (body (cdddr form)) (prefix nil) (documentation nil))
          (loop while (or (and (stringp (car body)) (cdr body) (not documentation))
                          (and (consp (car body)) (eq (caar body) 'declare))) do
            (let ((item (pop body)))
              (if (stringp item) (setq documentation item) (push item prefix))))
-         (let* ((forms (append (nreverse prefix)
-                         (list (list* 'block (if (consp name) (second name) name) body))))
-                (function (%compile-evaluation (list* 'lambda (third form) forms) name t)))
-           (%install-defun function name
-             (miricl-debugger::%definition-data (third form) forms) documentation))))
+         (let ((forms (append (nreverse prefix)
+                        (list (list* 'block (if (consp name) (second name) name) body)))))
+           (multiple-value-bind (function template)
+               (%compile-evaluation (list* 'lambda (third form) forms) name t nil definitions)
+             (%install-defun function name
+               (miricl-debugger::%definition-data (third form) forms) documentation)
+             ;; Publish only successful direct installations. A later
+             ;; ineligible definition also withdraws its predecessor.
+             (when (and definitions (symbolp name))
+               (cond (template
+                      (when (or (null (car definitions)) (>= (hash-table-count (car definitions)) 256))
+                        (setf (car definitions) (make-hash-table :test 'eq)))
+                      (setf (gethash name (car definitions)) template))
+                     ((car definitions) (remhash name (car definitions)))))
+             name))))
       ;; Variable binding and package/declaration operations keep their native
       ;; evaluator entry points. Defining macros with executable bodies use
       ;; their ordinary expansions below, compiling methods, macro expanders
@@ -136,7 +150,7 @@
              (miricl-debugger::%record-object
                (if (and (cddr form) (or (not (eq operator 'defvar)) (not (boundp (second form)))))
                    (%%eval (list* operator (second form)
-                           (list 'quote (%compiler-evaluate (third form) path)) (cdddr form)))
+                           (list 'quote (%compiler-evaluate (third form) nil path)) (cdddr form)))
                    (%%eval form))
                (when (plusp %debug-default-level) (miricl-debugger::%anchor))))
            (%%eval form)))
@@ -145,5 +159,5 @@
       (otherwise
        (multiple-value-bind (expansion expanded)
            (let ((miricl-compiler::*compiling-evaluation* t)) (macroexpand-1 form))
-         (if expanded (%compiler-evaluate expansion path)
-             (funcall (%compile-evaluation (list 'lambda nil form) nil)))))))))
+         (if expanded (%compiler-evaluate expansion definitions path)
+             (funcall (%compile-evaluation (list 'lambda nil form) nil nil nil definitions)))))))))

@@ -1651,7 +1651,7 @@
     (reverse result)))
 
 (defun %bound-method-layout (ll)
-  ;; A short positional worker receives the complete set of bound variables.
+  ;; A positional worker reserves one of its sixteen slots for the context.
   ;; Literal initforms need no separate lexical evaluation. Leave other
   ;; initializations, supplied-p variables, REST and AUX to ordinary lowering.
   (let ((mode nil) (required 0) (variables nil) (suffix nil))
@@ -1673,7 +1673,7 @@
                    (progn (push (cadr head) variables) (push (car head) suffix))
                    (progn (push head variables) (push nil suffix)))
                (push default suffix)))))
-    (when (and mode variables (<= (length variables) 3))
+    (when (and mode variables (<= (length variables) 15))
       (values (coerce (list* required (eq mode '&key) (reverse suffix)) 'simple-vector)
               (reverse variables)))))
 

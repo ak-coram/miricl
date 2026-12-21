@@ -357,6 +357,20 @@ entry checkpoint, required parameters receive primary values and a final
 rest parameter receives NIL or the remaining values in order. FLET and
 LABELS materialize objects for transitively surviving references.
 
+During native source LOAD, direct global calls can reuse the resolved HIR
+of earlier top-level DEFUNs with symbol names. Each load by pathname or
+file stream with a known truename keeps a bounded table of installed
+definitions. Nested loads, EVAL, COMPILE and callbacks never inherit it.
+Reusing HIR preserves literal identities and avoids repeating macro
+expansion and LOAD-TIME-VALUE evaluation.
+
+The compiler copies small acyclic bodies with one return, no captures or
+nested closures and no new dynamic bindings. It specializes the binder
+for the supplied arguments and retains the ordinary call if it cannot
+validate arity and keyword names. Arguments still run once in order
+before the entry checkpoint. Defaults run only for missing arguments,
+and local exits preserve the full result group.
+
 Immediately applied literal lambdas with up to four required parameters
 or a sole rest parameter can expand even for single-list APPLY or
 single-group MULTIPLE-VALUE-CALL. List validation, arity and permitted
@@ -496,6 +510,13 @@ When promotion is possible it checks for overflow before committing
 the iteration. It publishes only completed iterations and leaves the
 first failing step to ordinary code.
 
+In grouped integer, floating-point and packed array loops, the compiler
+follows copies between private locals in both directions. Values connected
+to arithmetic, checks or specialized storage stay under the numeric rules.
+Independent copies can move ordinary references. The worker snapshots
+their sources before updating any destination and commits the moves once
+per completed step. This requires scalar stepping even for packed data.
+
 For small list loops the Wasm backend can group cons reads, simple
 queries and integer updates along one path. It can read a symbol's name
 or home package, a vector's active length, an array's shape or a
@@ -547,22 +568,22 @@ windows can share a block operation.
 
 Floating-point groups preserve evaluation order and round each
 [[*Floating point][operation]] to the selected precision. Private recurrences can test a
-conditional exit before any observable store. Comparisons widen the
-operands exactly, even when arithmetic uses single precision. A failed
-test discards the speculative iteration. Parallel updates retain old
-values through the last completed step, including copies used only at
-exit. A reduction over successive indices or packed elements can share
-vector operations for independent terms. The accumulator consumes them
-in source order and the final iteration runs normally to establish live
-exit values.
+conditional exit before any observable store. Repeated uses of a held
+operand can share a conversion only at the same precision. Comparisons
+widen the operands exactly, even when arithmetic uses single precision.
+A failed test leaves all live values at the last completed step, including
+copies used only at exit. A reduction over successive indices or packed
+elements can share vector operations for independent terms. The accumulator
+consumes them in source order and the final iteration runs normally to
+establish live exit values.
 
 For straight-line work on packed arrays of narrow integers or one
 floating-point format, the compiler can emit the loop body directly.
 Each access varies along one axis at ranks one through three or uses
 ROW-MAJOR-AREF at any rank. The runtime checks the live shape, fixed
 coordinates, displacement, backing storage, coefficients, held setters
-and both ends of each index range. Floating-point code keeps saved
-values and rereads storage after a write because views can overlap.
+and both ends of each index range. Floating-point code follows the
+[[*Checked access][rules for overlapping views]].
 Integer iterations finish all reads and check every intermediate result
 and destination width before the first write. With a common unit stride
 and equal slot sizes, aligned blocks either coincide or are disjoint.
@@ -1249,6 +1270,16 @@ array. A discarded setter result can leave an integer unboxed. Checked
 packed reads can yield scalar snapshots, including floats or signed
 i64 integers. Larger integers retain bignum handling.
 
+Adjacent rank-one AREF operations can form a copy group when read and
+write hints agree on one floating-point format and each store uses a
+preceding read. The module's growth budget allows at most one such
+group per body. The [[*Loop proofs][loop checks]] apply to a single visit and validate
+live storage, subscripts, bindings, source sites and work allowance
+before any write. On a miss the entire sequence runs normally,
+so a late error leaves earlier stores visible. Pure copies preserve the
+stored bits. Both groups and loops retain saved values and reread storage
+after a write because distinct views can overlap.
+
 Invariant flat vectors in loops can supply a typed owner and physical
 extent through a nonsignaling entry probe. Each use still checks live
 identity, subscript, scheduler and selected slot. Packed scale hints
@@ -1689,10 +1720,12 @@ uses required arguments, their classes and EQL specializers. Optional,
 rest and keyword arguments participate in validation and invocation.
 Method specializers alone supply no unchecked body declarations.
 
-CLASS-OF and dispatch read instance classes directly. Built-in values
-use checked tags and, where needed, value, array shape or stream kind.
-Class names resolve against live bindings. Uninitialized condition
-classes defer to ordinary dispatch.
+CLASS-OF and dispatch read an instance's current class even when its
+name has been rebound. Built-in values use checked tags and, where
+needed, value, array shape or stream kind to select a live class binding.
+Fixed CLASS-OF calls can use the same lookup when it is bounded and
+the remaining checkpoints cannot run Lisp. Other cases, including
+lazy condition class creation, use ordinary application.
 
 On a miss a bounded selector can rank current methods by finalized
 class precedence lists and EQL in argument precedence order. A positive
@@ -1734,8 +1767,8 @@ A callback or serviceable checkpoint ends the interval for these
 observations. Before commitment the runtime revalidates the live state.
 Failure returns to live dispatch, including a replacement discriminator.
 Class and protocol changes can renew both epochs. Long combination
-changes renew the dispatch epoch. Saved images omit derived indices and
-executable entries and installation renews both epochs.
+changes renew the dispatch epoch. Saved images omit derived indices,
+dispatch plans and cached workers. Installation renews both epochs.
 
 **** Invocation and continuation
 
@@ -1763,7 +1796,14 @@ reconstructs the argument list from that snapshot. Calls with a shared
 list retain the original spine.
 
 Each committed CALL-METHOD reads that method's current function at its
-stage. In standard combination without before or after methods, around
+stage. DEFMETHOD can store a STANDARD-METHOD's function in a separate
+cell shared by dispatch and the MOP. Custom method classes keep the
+function on the property list. Exposing raw slots moves any separate
+value back onto that list. Saved images retain the function in either
+representation. Reusing a cached method worker requires checking both the
+current cell and its value.
+
+In standard combination without before or after methods, around
 methods and primaries share one next-method chain. Otherwise the innermost
 around method continues into the complete before, primary and after
 sequence. The primary's complete results survive the after methods.

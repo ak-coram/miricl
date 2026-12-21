@@ -687,7 +687,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (then (return_call $generic-property (local.get $object)
       (struct.get $direct-function $slot (local.get $function)))))
   (wat-fail-when #@(i32.ne (call $tag (local.get $object)) (i32.const 23)) :expected-designator)
-  #@(call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))
+  #@(call $car (call $method-property-cell (ref.cast (ref $obj) (local.get $object))
     (struct.get $direct-function $slot (local.get $function)))))
 
 (define-runtime-function $structure-accessor-call
@@ -1849,7 +1849,11 @@ Generate only source forms here; the compiler-free guest needs no contract table
   (:locals ($values (ref null $objects)) ($descriptor (ref $objects)) ($index i32))
   #@(local.set $values (call $dense-values (local.get $object)))
   #@(if (ref.is_null (local.get $values))
-    (then (return_call $property-value (struct.get $obj $b (local.get $object)) (local.get $name) (local.get $default))))
+    (then
+      (if (ref.eq (local.get $name) ,(clos-library-reference :function))
+        (then (block $ordinary (return (struct.get $cons $car
+          (br_on_null $ordinary (call $method-execution-cell (local.get $object))))))))
+      (return_call $property-value (struct.get $obj $b (local.get $object)) (local.get $name) (local.get $default))))
   #@(local.set $descriptor (ref.cast (ref $objects) (struct.get $obj $b (local.get $object))))
   #@(if (ref.eq (local.get $name) ,(clos-library-reference '%layout))
     (then (return (array.get $objects (local.get $descriptor) (i32.const 0)))))
@@ -1858,7 +1862,18 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(array.get $objects (local.get $values) (local.get $index)))
 
 (define-runtime-function $materialize-instance-slots (($object (ref $obj))) (:nullable-object)
-  (:locals ($values (ref null $objects)) ($descriptor (ref $objects)) ($i i32) ($plist :nullable-object))
+  (:locals ($values (ref null $objects)) ($descriptor (ref $objects)) ($i i32) ($plist :nullable-object)
+           ($cell (ref $cons)))
+  ;; A raw borrower can edit every link. Move the execution value into
+  ;; the ordinary list before publication and abandon the separate slot.
+  #@(block $ordinary
+    (br_if $ordinary (i32.eqz (ref.test (ref $executable-method) (local.get $object))))
+    (local.set $cell (br_on_null $ordinary (call $method-execution-cell (local.get $object))))
+    (local.set $plist (call $cons ,(clos-library-reference :function)
+      (call $cons (struct.get $cons $car (local.get $cell)) (struct.get $obj $b (local.get $object)))))
+    (struct.set $obj $b (local.get $object) (local.get $plist))
+    (struct.set $executable-method $execution (ref.cast (ref $executable-method) (local.get $object)) (ref.null eq))
+    (return (local.get $plist)))
   #@(local.set $values (call $dense-values (local.get $object)))
   #@(if (ref.is_null (local.get $values)) (then (return (struct.get $obj $b (local.get $object)))))
   #@(local.set $descriptor (ref.cast (ref $objects) (struct.get $obj $b (local.get $object))))
@@ -2062,7 +2077,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (if (i32.eqz (ref.is_null (local.get $owner)))
         (then (return_call $put-funcallable-property (ref.cast (ref $generic-state) (local.get $a))
           (local.get $owner) (local.get $b) (local.get $value))))
-      (local.set $cell (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $a))) (local.get $b)))
+      (local.set $cell (call $method-property-cell (ref.cast (ref $obj) (local.get $a)) (local.get $b)))
       (if (ref.eq (local.get $b) ,(clos-library-reference :lambda-list))
         (then
           (if (ref.test (ref $method-initarg-profile) (struct.get $obj $c (ref.cast (ref $obj) (local.get $a))))
@@ -2141,7 +2156,10 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (else (struct.set $obj $c (ref.cast (ref $obj) (local.get $a)) (ref.null eq))))))
   #@(if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%set-raw-class)))
     (then (struct.set $obj $a (ref.cast (ref $obj) (local.get $a)) (local.get $b)))
-    (else (struct.set $obj $b (ref.cast (ref $obj) (local.get $a)) (local.get $b))))
+    (else
+      (if (ref.test (ref $executable-method) (local.get $a))
+        (then (struct.set $executable-method $execution (ref.cast (ref $executable-method) (local.get $a)) (ref.null eq))))
+      (struct.set $obj $b (ref.cast (ref $obj) (local.get $a)) (local.get $b))))
   #@(local.get $b))
 
 ;; REQUIRE-SYMBOL checks the immutable tag and physical header for non-NIL

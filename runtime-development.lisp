@@ -1011,6 +1011,7 @@
 
 (define-runtime-function $load-source-file (($path :nullable-object) ($options :nullable-object)) (:nullable-object)
   (:locals ($entry :nullable-object) ($value :nullable-object) ($env :nullable-object) ($options-value :nullable-object)
+           ($definitions :nullable-object)
            ($pathname :nullable-object) ($truename :nullable-object)
            ($source :nullable-object) ($source-end i32) ($generic i32) ($reader-stream :nullable-object) ($position i32) ($depth i32) ($bq-depth i32) ($labels :nullable-object) ($status i32) ($suppress i32) ($thrown i32))
   #@(local.set $options-value (call $apply ,(clos-library-reference '%load-options) (local.get $options)))
@@ -1062,6 +1063,9 @@
   #@(call $activate-bindings (local.get $env) (ref.null eq))
   #@(call $diagnostic-source (call $apply ,(clos-library-reference 'namestring)
        (call $cons (local.get $truename) (ref.null eq))) ,(clos-library-reference :load) (global.get $source))
+  ;; A source LOAD alone owns this table. Reader, macro and EVAL callbacks
+  ;; can see the same pathname but never inherit the table implicitly.
+  #@(local.set $definitions (call $cons (ref.null eq) (ref.null eq)))
   #@(local.set $thrown (i32.const 1))
   #@(block $failed
     (try_table (catch $transfer $failed)
@@ -1076,7 +1080,7 @@
         (local.set $value (call $source-form))
         ,(wat-fail-when #@(global.get $text-status) :incomplete-input)
         (call $diagnostic-phase (i32.const 2))
-        (local.set $value (call $evaluate-form (local.get $value)))
+        (local.set $value (call $evaluate-source-form (local.get $value) (local.get $definitions)))
         (if (i32.eqz (ref.is_null (call $car (call $cdr (local.get $options-value)))))
           (then (drop (call $apply (call $symbol (i32.const ,(runtime-symbol-id 'print)))
             (call $cons (local.get $value) (ref.null eq))))))

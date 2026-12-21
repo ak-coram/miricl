@@ -5104,38 +5104,84 @@
                      (then (return (extern.convert_any (local.get $result)))))
                    (br $ready (local.get $result)))))))))
 
+;; These built-ins need only a checked tag and bounded metadata reads for
+;; class selection. Leave callable wrappers, lazy conditions, stream
+;; designators, general array flags and extensions to ordinary APPLY.
+;; The caller handles NIL separately. CLASS-OF also accepts direct instances.
+(defun fixed-class-operand-wat (object &key instances (fallback '$miss))
+  (let ((kinds '(:integer :ratio :single-float :double-float :complex :symbol :cons
+                 :string :package :character :restart :pathname :hash-table :vector
+                 :bit-vector :readtable :input-stream :two-way-stream :synonym-stream
+                 :random-state :broadcast-stream :file-stream :concatenated-stream :echo-stream)))
+    (when instances (push :instance kinds))
+    (runtime-wat-sequence
+      #@(br_if $miss (i32.eqz (call $lisp-value-p ,object)))
+      #@(br_if ,fallback (i64.eqz (i64.and
+        (i64.shl (i64.const 1) (i64.extend_i32_u (call $tag ,object)))
+        (i64.const ,(reduce #'logior kinds :key (lambda (kind) (ash 1 (runtime-object-tag kind)))))))))))
+
 ;; The operation ID selects a canonical slot. Held callers read it from
 ;; the live function header. A standard call must also check its supplied
 ;; code against that header. No call here can service work before admission.
-(defun fixed-symbol-query-wat (name units demand &optional counted)
+(defun fixed-object-query-wat (name units demand &optional counted)
   ;; A primary STRING, SYMBOL-NAME or SYMBOLP already ends at the CALL1
   ;; leaf. All other queries and result conventions also reach APPLY.
   (let ((leaves '(string symbol-name symbolp)))
-   (wat-fragment #@(block $skip-predicate
-    ,@(when counted '((br_if $skip-predicate (i32.ne (local.get $count) (i32.const 1)))))
-    ,@(when (eq demand :ieee)
-        '((local.set $id (i32.sub (call $native-function-header-code (local.get $name)) (i32.const 1)))))
-    ,(wat-symbol-branch '(local.get $id)
-       (append '(fboundp special-operator-p boundp symbol-package keywordp)
-         (unless (and (eq demand :external) (not counted)) leaves))
-       (wat-fragment #@(block
-         ,@(when (eq demand :standard)
-             '((br_if $skip-predicate (i32.ne (call $native-function-header-code (local.get $function))
-                                       (local.get $code)))))
-         (call $fixed-symbol-query (local.get ,name) (local.get $id) (local.get $a)
-           ,(if (eq demand :standard)
-                (wat-fragment #@(block $polls (result i32)
-                  ,(wat-symbol-branch '(local.get $id) leaves (wat-fragment #@(br $polls (i32.const 1))))
-                  (i32.const ,units)))
-                `(i32.const ,units)))
-         (br_if $skip-predicate (i32.eqz))
-         ,@(ecase demand
-             (:full '((return)))
-             ((:standard :external) '((return (extern.convert_any))))
-             (:ieee '((local.set $result)
-                      (if (i32.eq (local.get $flags) (i32.const 2))
-                        (then (return (extern.convert_any (local.get $result)))))
-                      (br $ready (local.get $result))))))))))))
+    (wat-fragment #@(block $skip-predicate
+      ,@(when counted '((br_if $skip-predicate (i32.ne (local.get $count) (i32.const 1)))))
+      ,@(when (member demand '(:ieee :capture))
+          '((local.set $id (i32.sub (call $native-function-header-code (local.get $name)) (i32.const 1)))))
+      (block $query-result (result (ref null eq) i32)
+        ,(wat-symbol-branch '(local.get $id)
+           (append '(fboundp special-operator-p boundp symbol-package keywordp)
+             (unless (and (eq demand :external) (not counted)) leaves))
+           (wat-fragment #@(block
+             ,@(when (eq demand :standard)
+                 '((br_if $skip-predicate (i32.ne (call $native-function-header-code (local.get $function))
+                                           (local.get $code)))))
+             (br $query-result (call $fixed-symbol-query (local.get ,name) (local.get $id) (local.get $a)
+               ,(if (eq demand :standard)
+                    (wat-fragment #@(block $polls (result i32)
+                      ,(wat-symbol-branch '(local.get $id) leaves (wat-fragment #@(br $polls (i32.const 1))))
+                      (i32.const ,units)))
+                    `(i32.const ,units)))))))
+        (br_if $skip-predicate (i32.ne (local.get $id) (i32.const ,(runtime-symbol-id 'class-of))))
+        (call $fixed-class-query (local.get ,name) (i32.const ,(if (eq demand :standard) 1 0))
+          (local.get $a) (i32.const ,units)))
+      (br_if $skip-predicate (i32.eqz))
+      ,@(ecase demand
+          (:full '((return)))
+          (:capture '((return_call $native-fixed-captured-result)))
+          ((:standard :external) '((return (extern.convert_any))))
+          (:ieee '((local.set $result)
+                   (if (i32.eq (local.get $flags) (i32.const 2))
+                     (then (return (extern.convert_any (local.get $result)))))
+                   (br $ready (local.get $result)))))))))
+
+(define-runtime-function $fixed-class-query
+    (($name :nullable-object) ($standard i32) ($a :nullable-object) ($units i32)) (:nullable-object i32)
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.eqz (ref.eq (local.get $name)
+      (array.get $objects (global.get $canonical-builtin-functions)
+        (i32.const ,(* 2 (runtime-symbol-id 'class-of)))))))
+    (if (local.get $standard)
+      (then (br_if $miss (i32.ne (call $native-function-header-code (local.get $name))
+        (i32.const ,(1+ (runtime-symbol-id 'class-of)))))))
+    (block $ordinary
+      (if (i32.eqz (ref.test (ref null i31) (local.get $a)))
+        (then ,(fixed-class-operand-wat '(local.get $a) :instances t :fallback '$ordinary)))
+      (if (local.get $units) (then ,(native-bounded-work-debit-wat '(local.get $units))))
+      (call $clear-values)
+      (return (call $dispatch-class-known (local.get $a)) (i32.const 1)))
+    ;; A checked standard caller would otherwise repeat this probe in CALL1.
+    ;; Only pay CALL if it cannot service work. The original APPLY still owns
+    ;; its checkpoint, debugger, argument validation and all lazy class hooks.
+    (br_if $miss (i32.eqz (local.get $standard)))
+    ,(native-bounded-work-debit-wat '(i32.const 1))
+    (return (call $native-primary-apply (local.get $name)
+      (call $cons (local.get $a) (ref.null eq))) (i32.const 1)))
+  #@(ref.null eq) #@(i32.const 0))
 
 (define-runtime-function $fixed-symbol-query
     (($name :nullable-object) ($id i32) ($a :nullable-object) ($units i32)) (:nullable-object i32)
@@ -5259,7 +5305,7 @@
               (local.get $a) (local.get $b) (local.get $c) (local.get $d))) (i32.const 1)))))
     ,(fixed-structure-call-wat '(local.get $name) '(local.get $count) 1 :tail)
     (local.set $id (call $native-builtin-id (local.get $name)))
-    ,(fixed-symbol-query-wat '$name 1 :external t)
+    ,(fixed-object-query-wat '$name 1 :external t)
     ,(bounded-item-call-wat :tail)
     ,(native-fixed-list-map-wat :tail)
     ,(short-primitive-call-wat '(local.get $name) '(local.get $count)
@@ -6450,7 +6496,7 @@ This records implementations, not signatures or successful result counts."
      ;; The accessor decoder already provides checked fixed entries for this
      ;; shared implementation family; the contract join still proves arity
      ;; and exact value count independently for every member.
-     (1 (append '(car cdr not null identity consp atom symbolp listp stringp
+     (1 (append '(car cdr not null identity consp atom symbolp listp stringp class-of
                   integerp numberp rationalp realp complexp floatp 1+ 1- length list vector
                   string symbol-name char-upcase char-downcase alphanumericp oddp evenp abs signum)
                 *list-accessors*))
@@ -6654,7 +6700,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     ,(native-bit-predicates-wat '(local.get $id) '(local.get $a) '(local.get $b)
                                '(local.get $name) :ready t)
     ,(fixed-structure-call-wat '(local.get $name) '(local.get $count) 0)
-    ,(fixed-symbol-query-wat '$name 0 :full t)
+    ,(fixed-object-query-wat '$name 0 :full t)
     ,(bounded-item-call-wat :full)
     ,(native-fixed-list-map-wat :full)
     ;; Binary misses use the same storage selection as ordinary CALL2.
@@ -6914,7 +6960,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     ,(short-primitive-call-wat '(local.get $function-object) '(i32.const 1) '((local.get $a)) :full)
 
     ,(fixed-structure-call-wat '(local.get $function-object) '(i32.const 1) 1)
-    ,(fixed-symbol-query-wat '$function-object 1 :full)
+    ,(fixed-object-query-wat '$function-object 1 :full)
     (return_call $apply (local.get $function-object) ,(native-fixed-fallback-arguments-wat 1))))
 
 (defun native-capture-result-wat (capture &optional check-primary-and-count)
@@ -7447,18 +7493,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         (br_if $miss (i32.eqz (ref.eq (struct.get $obj $a (local.get $instance))
           (call $named-class ,(clos-library-reference 'structure-class)))))
         ;; CLHS 4.2.2 makes these built-ins disjoint from ordinary DEFSTRUCT
-        ;; types. RAW is still NIL. Leave generic and condition dispatch,
-        ;; stream designators, array flag checks and extensions to APPLY.
+        ;; types. RAW is still NIL.
         (br_if $found (ref.test (ref null i31) (local.get $object)))
-        (br_if $miss (i32.eqz (call $lisp-value-p (local.get $object))))
-        (br_if $miss (i64.eqz (i64.and
-          (i64.shl (i64.const 1) (i64.extend_i32_u (call $tag (local.get $object))))
-          (i64.const ,(reduce #'logior
-            '(:integer :ratio :single-float :double-float :complex :symbol :cons
-              :string :package :character :restart :pathname :hash-table :vector
-              :bit-vector :readtable :input-stream :two-way-stream :synonym-stream
-              :random-state :broadcast-stream :file-stream :concatenated-stream :echo-stream)
-            :key (lambda (kind) (ash 1 (runtime-object-tag kind))))))))
+        ,(fixed-class-operand-wat '(local.get $object))
         (br $found)))
       (local.set $raw (struct.get $obj $a (local.get $instance)))
       (if (struct.get $direct-function $mode (local.get $name))
@@ -7737,7 +7774,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (fixed-input-character-call-wat 1)
   (fixed-character-call-wat 1)
   (short-primitive-call-wat '(local.get $function-object) '(i32.const 1) '((local.get $a)) :primary)
-  (fixed-symbol-query-wat '$function-object 1 :external)
+  (fixed-object-query-wat '$function-object 1 :external)
 
   (native-symbol-fixed-call-wat 1 '(local.get $function-object))
   #@(return_call $native-primary-apply-external (local.get $function-object)
@@ -8442,7 +8479,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(local.set $a (call $native-checked-value (local.get $value)))
   #@(local.set $id (i32.sub (local.get $code) (i32.const 1)))
   (fixed-character-call-wat 1 :standard)
-  (fixed-symbol-query-wat '$function 2 :standard)
+  (fixed-object-query-wat '$function 2 :standard)
   ;; These operations have no signaling/callback path after ingress checks.
   ;; Shared semantic workers cover the other fixed operations without copies
   ;; of their checks, allocation loops or arbitrary-precision arithmetic.
@@ -9853,7 +9890,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       ,(native-short-scalar-wat '$count 2))
     ,(native-ieee-rounding-wat)
     ,(fixed-structure-call-wat '(local.get $name) '(local.get $count) 2 :ieee)
-    ,(fixed-symbol-query-wat '$name 2 :ieee t)
+    ,(fixed-object-query-wat '$name 2 :ieee t)
     ,(native-ieee-apply-wat)
     ,(native-fixed-list-map-wat :ieee)
     ;; Reconsider dispatch after service with all original operands.
@@ -9900,6 +9937,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (br_if $miss (i32.eqz (ref.test (ref $native-scalar-function) (local.get $name))))
     ,(native-short-scalar-wat '$count 2 :capture))
   (native-ieee-rounding-wat t)
+  (fixed-object-query-wat '$name 2 :capture t)
   ;; APPLY-MODE chooses the debugger after CALL's checkpoint.
   #@(local.set $args (call $generic-recent-small-packet (local.get $count)
     (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
@@ -10863,7 +10901,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-call-values1-ready) ($native-capture-result) ($native-call-values1) ($native-call-captured1)
   ($native-call-captured) ($native-fixed-call-captured)
   ($bound-structure-sequence) ($bound-structure-unary) ($native-direct-unary)
-  ($fixed-structure-values) ($fixed-structure-apply) ($fixed-symbol-query)
+  ($fixed-structure-values) ($fixed-structure-apply) ($fixed-symbol-query) ($fixed-class-query)
   ($native-call1-leaf) ($native-call1-other) ($native-call1-fallback) ($fixed-input-character) ($fixed-character)
   ($native-small-binary) ($native-cons-store) ($fixed-cons-mutation) ($fixed-deposit-apply)
   ($native-call0) ($native-named0) ($native-call0-dispatch)

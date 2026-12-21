@@ -84,6 +84,7 @@
 (defvar *hir-types* nil)
 (defvar *hir-inline-policy* nil)
 (defvar *hir-file-operator-references* nil)
+(defvar *hir-load-definitions* nil)
 (defvar *hir-named-definition* nil)
 (defvar *hir-named-unit* nil)
 (defvar *hir-self-calls* nil)
@@ -1886,12 +1887,16 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                            (t
                             ;; Argument evaluation can terminate this path before
                             ;; either an inlined body or an out-of-line call exists.
-                            (when inline-decision (compiler-statistic :decision/lexical-inline inline-decision))
-                            (let ((call (hir-emit :call (list* *hir-dynamic* function (nreverse values))
-                                          :multiple call-policy :call)))
-                              (when (eq *hir-unit* (car *hir-native-walks*))
-                                (hir-note-native-walk (hir-value-producer call)))
-                              call))))
+                            (when (keywordp inline-decision)
+                              (compiler-statistic :decision/lexical-inline inline-decision))
+                            (let ((actuals (nreverse values)))
+                              (or (and (consp inline-decision)
+                                       (hir-inline-load-call inline-decision function actuals))
+                                  (let ((call (hir-emit :call (list* *hir-dynamic* function actuals)
+                                                :multiple call-policy :call)))
+                                    (when (eq *hir-unit* (car *hir-native-walks*))
+                                      (hir-note-native-walk (hir-value-producer call)))
+                                    call))))))
                    (progn
                      (defer (lambda ()
                               (arguments (cdr forms) (cons (hir-single result) values)
@@ -1910,7 +1915,14 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                          *hir-inline-policy* *compilation-statistics*
                                          (and (eq *hir-inline-small-functions* :automatic)
                                               (< *hir-debug-level* 2)))
-                                     (hir-inline-candidate name (cdr form) functions))))
+                                     (hir-inline-candidate name (cdr form) functions)))
+                      ;; Keep the real reference until all argument expressions
+                      ;; have reached the continuation, including on a decline.
+                      (template (and *hir-load-definitions* (not (or traversal decision prepared))
+                                     (eq *hir-unit* (car *hir-native-walks*))
+                                     (not (eq name (car *hir-named-definition*)))
+                                     (not (hir-lexical-function-entry name functions))
+                                     (gethash name *hir-load-definitions*))))
                  (if traversal (lower traversal variables functions targets)
                      (arguments (cdr form) nil
                        (unless (and decision (not (keywordp decision)))
@@ -1928,7 +1940,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                       (not (eq (second (hir-instruction-attributes origin)) 'notinline)))
                              (funcall *hir-file-operator-references* value name))
                            (if functions (hir-note-local-entry value) value)))
-                       variables functions targets nil decision))))
+                       variables functions targets nil (or decision template)))))
              (function-call (form variables functions targets)
                (if (or (hir-lexical-function-entry 'funcall functions)
                        (eq (hir-reference-policy 'funcall) 'notinline))
@@ -2465,7 +2477,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
 Unsupported special operators and parameter syntax signal an error."
   (compile-source-hir lambda-expression name global-specials nil))
 
-(defun compile-source-hir (lambda-expression name global-specials named-definition &optional file-source-p native-only)
+(defun compile-source-hir (lambda-expression name global-specials named-definition &optional file-source-p native-only definitions)
   (declare (optimize (safety 3)))
   (let ((*compiling-evaluation* t))
     (compiler-source-form lambda-expression)
@@ -2475,7 +2487,7 @@ Unsupported special operators and parameter syntax signal an error."
     (if (fboundp 'ensure-compiler)
         (progn (ensure-compiler)
           (let* ((unit (lower-source-to-hir lambda-expression name global-specials nil named-definition
-                         file-source-p (if native-only :native :hir)))
+                         file-source-p (if native-only :native :hir) definitions))
                  (*hir-named-definition* named-definition))
             (optimize-hir-checked unit)))
         (lower-source-to-hir lambda-expression name global-specials nil named-definition file-source-p))))
@@ -2535,9 +2547,11 @@ Unsupported special operators and parameter syntax signal an error."
                   finally (setf (hir-function-value-count function) id))))))
     checks))
 
-(defun lower-source-to-hir (lambda-expression &optional name global-specials environment named-definition file-source-p tail-mode)
+(defun lower-source-to-hir (lambda-expression &optional name global-specials environment named-definition file-source-p tail-mode
+                                                      *hir-load-definitions*)
   ;; Internal lowering stage for validated source. The full compiler follows
   ;; it with optimization; the small image emits executable HIR directly.
+  ;; Bind the LOAD table afresh even for independent, reentrant lowerings.
   (let* ((*hir-unit* (make-hir-unit-record)) (*hir-specials* global-specials)
         ;; Portable, externally visible and reconstructed units never carry
         ;; the private cursor opcode. Reentrant lowering owns its own sites.

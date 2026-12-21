@@ -75,6 +75,7 @@ const rawCounterGroups = {
   'hir-local-tail': [['optimization/hir-sibling-tail', 'local function bodies moved into sibling callers'],
     ['optimization/hir-entry-tail', 'local loops moved into enclosing callers']],
   'lexical-inline': [['optimization/lexical-forwarder-inline', 'expanded forwarding calls by fixed or rest binder']],
+  'load-inline': [['optimization/load-inline', 'expanded same-file calls during source LOAD']],
   'compact-call-transport': [['optimization/compact-call', 'retained five- to eight-operand calls by disposition']],
   'fixed-worker-argument-slots': [['optimization/wide-fixed-worker', 'wide fixed workers exposed by arity']],
   'scalar-argument-entry': [['optimization/scalar-argument-entry', 'retained five-slot scalar binder entries']],
@@ -261,6 +262,8 @@ export const optimizationCatalog = Object.freeze([
 
   entry('lexical-inline', 'Lexical function inlining', 'inlining', 'HIR',
     'resolved lexical calls reaching the call continuation', 'Expands eligible lexical calls in the caller while preserving the callee’s bindings, declarations and policy.', ['lexical-inline']),
+  entry('load-inline', 'Same-file inlining during source LOAD', 'inlining', 'HIR',
+    'direct calls to earlier definitions in the same source file', 'Copies resolved HIR from an installed DEFUN and specializes its argument bindings while preserving the entry checkpoint.'),
   entry('inline-residual-cost', 'Residual inline growth estimation', 'inlining', 'HIR',
     'candidate inline bodies', 'Estimates residual encoded growth from calls, arguments, return traffic, literals and adapters, and can discard an IF arm under narrow literal facts.'),
   entry('literal-lambda-application', 'Literal lambda APPLY and MULTIPLE-VALUE-CALL inlining', 'inlining', 'HIR',

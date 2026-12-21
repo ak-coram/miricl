@@ -365,6 +365,10 @@
   #@(local.get $right))
 
 (define-runtime-function $evaluate-form (($form :nullable-object)) (:nullable-object)
+  #@(return_call $evaluate-source-form (local.get $form) (ref.null eq)))
+
+(define-runtime-function $evaluate-source-form
+    (($form :nullable-object) ($definitions :nullable-object)) (:nullable-object)
   ;; The public policy dispatcher preserves ordered top-level effects even
   ;; when native compilation is disabled. Lexical/internal evaluation shares
   ;; the same checked HIR frontend through EVALUATE-IN-ENVIRONMENT.
@@ -374,7 +378,10 @@
         (then
           (if (i32.eqz (ref.is_null (call $function-binding ,(clos-library-reference '%compiler-evaluate))))
             (then (return (call $apply ,(clos-library-reference '%compiler-evaluate)
-              (call $cons (local.get $form) (ref.null eq))))))))))
+              (call $cons (local.get $form)
+                (if (result (ref null eq)) (ref.is_null (local.get $definitions))
+                  (then (ref.null eq))
+                  (else (call $cons (local.get $definitions) (ref.null eq)))))))))))))
   #@(return_call $evaluate-in-environment (local.get $form) (ref.null eq)))
 
 (define-runtime-function $eval0
@@ -905,7 +912,7 @@
   ($eval1) ($eval-call-arguments) ($source-ieee-mode) ($source-default-environment))
 
 (define-runtime-section eval-runtime-wat ()
-  ($evaluate-form)
+  ($evaluate-form) ($evaluate-source-form)
   ($operator)
   ($ieee-dispatch-p) ($eval-apply) ($eval-apply-fixed)
   (if *source-bootstrap-p* (source-eval-runtime-wat) ""))

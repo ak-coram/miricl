@@ -88,6 +88,7 @@
 (defmethod tagged-read ((left evicted-b) (right (eql *left-key*))) :other)
 (defmethod tagged-read ((left evicted-base) (right (eql nil))) :nil)
 (defmethod tagged-read ((left evicted-base) (right (eql *integer-key*))) :integer)
+(defvar *detached-method-and-key*)
 
 (defgeneric wide-read (a b c d receiver tag))
 (defmethod wide-read (a b c d (receiver evicted-base) tag) (values :ordinary d))
@@ -146,7 +147,8 @@
       (check :ordinary)
       (let ((method (defmethod tagged-read ((left evicted-b) (right (eql other))) right)))
         (unwind-protect (check other)
-          (remove-method #'tagged-read method)))
+          (remove-method #'tagged-read method))
+        (setq *detached-method-and-key* (list method other)))
       (check :ordinary)
       ;; Both positions now discriminate by identity. B and PEER still
       ;; have the same class and OTHER is EQUAL to the two permanent keys.
@@ -154,6 +156,23 @@
         (unwind-protect (check :both :ordinary)
           (remove-method #'tagged-read method)))
       (check :ordinary))))
+
+(defun check-reattachment ()
+  ;; The image held this method while it belonged to no generic function.
+  ;; Its EQL key is distinct from the two equal keys still in use.
+  (destructuring-bind (method key) *detached-method-and-key*
+    (let ((gf #'tagged-read) (receiver (second *evicted-receivers*)))
+      (assert (null (miricl-mop:method-generic-function method)))
+      (assert (eq (funcall gf receiver key) :ordinary))
+      (unwind-protect
+           (progn
+             (add-method gf method)
+             (assert (eq (miricl-mop:method-generic-function method) gf))
+             (assert (eq method (find-method gf nil (list (class-of receiver) (list 'eql key)))))
+             (assert (eq (funcall (miricl-mop:method-function method) (list receiver key) nil) key))
+             (assert (eq (funcall gf receiver key) key)))
+        (remove-method gf method))
+      (assert (eq (funcall gf receiver key) :ordinary)))))
 
 (defun evicted-call (receiver) (multiple-value-list (evicted-read :read receiver)))
 (defun evicted-second-site (receiver) (multiple-value-list (evicted-read :other receiver)))
@@ -216,11 +235,14 @@
   (check-deferred-packet)
   (let ((receiver (first *evicted-receivers*)))
     (assert (equal (evicted-second-site receiver) '(:other 0)))
+    (check-reattachment)
     (evicted-warm)
     (let ((left (make-instance 'evicted-b)) (right (second *evicted-receivers*))
           (marker (list :marker)))
+      (assert (eq (class-of left) (find-class 'evicted-b)))
       (assert (equal (call-paired-key #'paired-key left right marker) (list marker right)))
       (change-class left 'evicted-a)
+      (assert (eq (class-of left) (find-class 'evicted-a)))
       (assert (equal (call-paired-key #'paired-key left right marker) (list left marker))))
     (eval '(defmethod evicted-read (marker (receiver evicted-a)) (values)))
     (assert (null (evicted-call receiver)))

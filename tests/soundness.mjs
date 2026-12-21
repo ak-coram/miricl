@@ -6407,6 +6407,10 @@ try {
   assert.equal((await vm.evaluateAsync(vectorCheckpoints, {eof: true})).output, 'T\n', 'SVREF read and write checkpoints');
   const inlinePoll = await fs.readFile(new URL('./soundness-lexical-inline-poll.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(inlinePoll, {eof: true})).output, 'T\n', 'lexical inline entry checkpoint');
+  await vm.mountFile('/soundness-load-inline.lisp',
+    await fs.readFile(new URL('./soundness-load-inline.lisp', import.meta.url)));
+  assert.equal((await vm.evaluateAsync(`(let ((miricl-compiler:*compile-evaluations* t))
+    (and (load "/soundness-load-inline.lisp") t))`, {eof: true})).output, 'T\n', 'source LOAD entry and redefinition');
   const packedIntegerFlow = await fs.readFile(new URL('./soundness-packed-integer-flow.lisp', import.meta.url), 'utf8');
   assert.equal((await vm.evaluateAsync(packedIntegerFlow, {eof: true})).output, 'T\n', 'packed integer flow');
   const packedWordIterations = await fs.readFile(new URL('./soundness-packed-word-iterations.lisp', import.meta.url), 'utf8');

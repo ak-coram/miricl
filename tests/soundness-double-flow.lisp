@@ -78,6 +78,26 @@
   (assert (eql (aref a n) 7f0))
   (values))
 
+;; A late bounds error must leave the first store visible. After adjustment
+;; that store changes the next read, while the saved value remains live.
+(let* ((move (miricl-compiler:compile-native
+              '(lambda (source target i j)
+                 (declare (type (array single-float (*)) source target))
+                 (let ((x (aref source i)) (before (aref source j)))
+                   (setf (aref target i) x)
+                   (let ((after (aref source j)))
+                     (setf (aref target j) before)
+                     (values before after))))))
+       (data (make-array 3 :element-type 'single-float :initial-contents '(-0f0 5f0 9f0)))
+       (view (make-array 1 :element-type 'single-float :adjustable t :fill-pointer 0
+                           :displaced-to data :displaced-index-offset 2)))
+  (assert (handler-case (progn (funcall move data view 0 1) nil) (error () t)))
+  (assert (equal (coerce data 'list) '(-0f0 5f0 -0f0)))
+  (adjust-array view 2 :displaced-to data :displaced-index-offset 1)
+  (assert (equal (multiple-value-list (funcall move data view 0 1)) '(5f0 -0f0)))
+  (assert (equal (coerce data 'list) '(-0f0 -0f0 5f0)))
+  (values))
+
 ;; A parallel step needs the previous value even when only the exit reads it.
 ;; Test the sign of a copied zero and a run spanning multiple work grants.
 (let ((advance

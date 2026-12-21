@@ -130,6 +130,21 @@
   (assert (handler-case (progn (funcall worker 3 :bad 1) nil) (type-error () t)))
   (assert (equal (multiple-value-list (funcall worker most-negative-fixnum 0 3)) '(3 2))))
 
+;; B enters arithmetic one step later. The independent pair must swap
+;; exactly once per step, including the step whose product promotes.
+(let ((worker (compile-native
+               '(lambda (n a b x y)
+                  (do ((i 0 (1+ i)) (a a b) (b b (+ (* a 2) i)) (x x y) (y y x))
+                      ((>= i n) (values a b x y))))))
+      (left (list :item)) (right (list :item)))
+  (assert (eq (funcall worker 1 2 :bad left right) :bad))
+  (assert (handler-case (progn (funcall worker 2 2 :bad left right) nil)
+            (type-error () t)))
+  (destructuring-bind (a b x y)
+      (multiple-value-list (funcall worker 3 (ash 1 61) (1+ (ash 1 62)) left right))
+    (assert (and (= a (+ 3 (ash 1 63))) (= b (+ 2 (ash 1 63)))
+                 (eq x right) (eq y left)))))
+
 ;; Check the optimized graph before wire emission can elide the BLOCK.
 ;; Its landing cannot assume a definition from inside the body dominates
 ;; it. Only one nested arm changes SAVED before the parallel steps.

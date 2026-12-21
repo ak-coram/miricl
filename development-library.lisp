@@ -849,12 +849,16 @@
   (let* ((*package* *package*) (*readtable* *readtable*)
          (*load-pathname* (when (typep stream 'file-stream) (merge-pathnames stream)))
          (*load-truename* (when *load-pathname* (truename stream)))
+         ;; A generic stream can span several files, or none.
+         (definitions (when *load-truename* (list nil)))
          (eof (list nil)))
     (%load-message stream (first options))
     (miricl-debugger:with-diagnostic-input
         (stream :source (if *load-truename* (namestring *load-truename*) "<stream>") :operation :load)
       (loop for form = (read stream nil eof) until (eq form eof) do
-        (let ((value (eval form))) (when (second options) (print value)))))
+        (let ((value (if (and definitions (consp form) (fboundp '%compiler-evaluate))
+                         (%compiler-evaluate form definitions) (eval form))))
+          (when (second options) (print value)))))
     t))
 
 (defun %featurep (expression &optional ancestors)

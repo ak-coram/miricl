@@ -53,7 +53,7 @@
       (i32.const ,(runtime-error-code :expected-designator)))))
   #@(if (ref.test (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))))
     (then (return_call $instance-property-value (ref.cast (ref $obj) (local.get $object)) (local.get $key) (ref.null eq))))
-  #@(call $car (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $key))))
+  #@(call $car (call $method-property-cell (ref.cast (ref $obj) (local.get $object)) (local.get $key))))
 
 (define-runtime-function $instance-slot-storage (($object :nullable-object)) (:nullable-object)
   (:locals ($storage :nullable-object))
@@ -248,6 +248,9 @@
           (local.set $actual (call $cdr (local.get $actual))) (br $parameter)))
         (br_if $miss (i32.eqz (ref.is_null (local.get $actual))))))
     (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $method))))
+    ;; Promoted system methods use the ordinary representation. Only
+    ;; those may underlie a direct constructor or protocol certificate.
+    (br_if $miss (ref.test (ref $executable-method) (local.get $method)))
     (local.set $root (struct.get $obj $b (ref.cast (ref $obj) (local.get $method))))
     (local.set $cell (call $call-next-property-cell (local.get $root) ,(clos-library-reference :function)))
     (br_if $miss (ref.is_null (local.get $cell)))
@@ -545,7 +548,7 @@
       (local.set $offset (call $dense-slot-index (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))) (local.get $name)))
       (if (local.get $offset) (then (return (ref.i31 (local.get $offset)))))
       (return (ref.null eq))))
-  #@(call $checked-slot-cell (call $property-cell (struct.get $obj $b (ref.cast (ref $obj) (local.get $object))) (local.get $name))))
+  #@(call $checked-slot-cell (call $method-property-cell (ref.cast (ref $obj) (local.get $object)) (local.get $name))))
 
 (define-runtime-function $initialization-slot-cell
     (($class :nullable-object) ($object :nullable-object) ($slot :nullable-object) ($needed i32)) (:nullable-object)
@@ -1897,16 +1900,43 @@
 
 (define-runtime-function $clos-allocate-method
     (($class :nullable-object) ($properties :nullable-object) ($canonical :nullable-object)) (:nullable-object)
-  (:locals ($method :nullable-object) ($count i32))
+  (:locals ($method :nullable-object) ($count i32) ($cursor :nullable-object)
+           ($previous (ref null $cons)) ($cell (ref $cons)))
   #@(call $check-type (local.get $class) ,(clos-library-reference 'class))
-  #@(local.set $count (call $length (local.get $properties)))
+  #@(local.set $count (call $checked-apply-count (local.get $properties)))
   (wat-fail-when #@(i32.and (local.get $count) (i32.const 1))
                  :wrong-arity :odd-keyword-count #@(call $int (local.get $count)))
   ;; Own the property spine before attaching a private descriptor. No caller
   ;; can retain its cells through the allocation input.
-  #@(local.set $properties (call $copy-spine (local.get $properties) (i32.const 0)))
-  #@(local.set $method (call $node (i32.const 23) (i32.const 0)
-    (local.get $class) (local.get $properties) (call $symbol (i32.const 1))))
+  #@(local.set $method (block $done (result (ref null eq))
+    (block $ordinary
+      (if (i32.gt_u (local.get $count) (i32.const 64))
+        (then
+          (local.set $properties (call $copy-spine (local.get $properties) (i32.const 0)))
+          (br $ordinary)))
+      (local.set $properties (call $copy-checked-spine (local.get $properties)))
+      ;; Only standard methods have a closed set of implementation slots.
+      ;; Lift the terminal :FUNCTION value from the fresh copy. A duplicate,
+      ;; non-terminal or absent key leaves the entire property list intact.
+      (br_if $ordinary (i32.eqz (ref.eq (local.get $class) (call $named-class ,(clos-library-reference 'standard-method)))))
+      (local.set $cursor (local.get $properties))
+      (loop $next
+        (br_if $ordinary (ref.is_null (local.get $cursor)))
+        (local.set $cell (ref.cast (ref $cons) (call $cdr (local.get $cursor))))
+        (if (ref.eq (call $car (local.get $cursor)) ,(clos-library-reference :function))
+          (then
+            (br_if $ordinary (i32.eqz (ref.is_null (struct.get $cons $cdr (local.get $cell)))))
+            (if (ref.is_null (local.get $previous))
+              (then (local.set $properties (ref.null eq)))
+              (else (struct.set $cons $cdr (local.get $previous) (ref.null eq))))
+            (br $done (struct.new $executable-method
+              (call $allocate-object-tag (i32.const 23)) (i32.const 0) (f64.const 0) (ref.null $digits)
+              (local.get $class) (local.get $properties) (call $symbol (i32.const 1)) (local.get $cell)))))
+        (local.set $previous (local.get $cell))
+        (local.set $cursor (struct.get $cons $cdr (local.get $cell)))
+        (br $next)))
+    (call $node (i32.const 23) (i32.const 0)
+      (local.get $class) (local.get $properties) (call $symbol (i32.const 1)))))
   #@(if (ref.is_null (local.get $canonical)) (then (return (local.get $method))))
   #@(call $clos-initialize-method-profile (local.get $method) (local.get $canonical)))
 
