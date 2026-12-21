@@ -189,6 +189,13 @@
   #@(if (i32.le_u (i32.sub (local.get $op) (i32.const 28)) (i32.const 1))
     (then (return_call $function-attribute (local.get $a) (local.get $b)
             (i32.sub (local.get $op) (i32.const 26)))))
+  ;; Give a closure a debug symbol without publishing a global binding.
+  #@(if (i32.eq (local.get $op) (i32.const 31))
+    (then ,(wat-arity 3)
+      (if (i32.ne (call $tag (local.get $a)) (i32.const 8))
+        (then (call $list-type-error (local.get $a) (i32.const ,(runtime-symbol-id 'function)))))
+      (call $require-symbol (local.get $b))
+      (return_call $maybe-name-function (local.get $b) (local.get $a))))
   #@(if (i32.ge_u (local.get $op) (i32.const 14))
     (then (return_call $diagnostic-operation (local.get $op) (local.get $a) (local.get $b))))
   #@(if (i32.eqz (local.get $op)) (then (return (call $copy-spine (global.get $debug-frames) (i32.const 0)))))

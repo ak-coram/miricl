@@ -787,10 +787,12 @@
               count rest))))
 
 (defun name-clj-worker (name worker)
-  ;; MIRICL assigns a native closure its function name on installation.
-  ;; The uninterned debug symbol belongs to this source function. Release its
-  ;; transient binding so closures with captured values can be collected.
-  (when name (unwind-protect (setf (fdefinition name) worker) (fmakunbound name)))
+  #-miricl (declare (ignore name))
+  ;; Resolve the private operator during expansion, once for all closures.
+  #+miricl
+  (macrolet ((attach-name (fn symbol)
+               (list (miricl-compiler::compiler-primitive 10 1 "%%DEBUGGER") 31 fn symbol)))
+    (when name (attach-name worker name)))
   worker)
 
 (defun fixed-clj-function (name count worker receiver)
@@ -842,8 +844,7 @@
                (qualified-name *current-namespace* (symbol-name name))
                (qualified-name (diagnostic-text (or *diagnostic-name* *current-namespace*) 128)
                                (anonymous-name "<fn>" form))))
-         ;; A native worker gets this name when NAME-CLJ-WORKER installs
-         ;; it. HIR frames use the entry's own symbol even without a site.
+         ;; Native workers and HIR frames share this symbol even without a site.
          (entry-name (make-symbol *diagnostic-name*))
          (debug-name (constant-hir entry-name))
          (*definition-name* nil)

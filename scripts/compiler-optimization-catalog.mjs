@@ -137,6 +137,7 @@ const rawCounterGroups = {
   'native-epoch-poll': [['optimization/epoch-poll', 'rewritten native poll sites'],
     ['optimization/private-iteration', 'emitted private loop paths'],
     ['optimization/private-iteration-cost', 'estimated bytes charged to the private loop budget']],
+  'repeated-loop-site': [['optimization/repeated-loop-site', 'loops admitted for source location reuse']],
   'cursor-prefix': [['optimization/cursor-prefix', 'emitted cursor reduction sites']],
   'wasm-local-forwarding': [['optimization/local-forward', 'forwarded local reads']],
   'wasm-local-patterns': [['optimization/local-copy-back', 'copy-back folds'],
@@ -462,6 +463,8 @@ export const optimizationCatalog = Object.freeze([
 
   entry('native-epoch-poll', 'Native epoch polling', 'scheduler-passes', 'Wasm body',
     'native poll sites', 'Pays for checkpoints using credit from the current scheduler epoch. A private loop can check a whole iteration at once and publish its source location on exit. Service resumes with the original checkpoints.'),
+  entry('repeated-loop-site', 'Loop source location reuse', 'scheduler-passes', 'Wasm body',
+    'loops with recurring call sites', 'After a call, checks the active frame’s source map and location. If both match and scheduler credit covers the poll, the next iteration can skip redundant source markers.'),
   entry('cursor-prefix', 'Batched cursor reductions', 'scheduler-passes', 'Wasm body',
     'integer reductions over lists, simple vectors and strong hash tables', 'Groups complete visits that add, subtract or multiply immediate integers within the work allowance. Ordinary traversal resumes at the first unconsumed entry.'),
   entry('interpreter-epoch-poll', 'Interpreter epoch polling', 'scheduler-passes', 'Runtime',

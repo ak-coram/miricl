@@ -834,15 +834,24 @@ roots unchanged. A recursive singleton proof needs a concrete producer
 and agreement across call plans. Failed use or executable audits retry
 ordinary emission without dependent proofs.
 
-For small numeric bodies with one result, a fixed worker can store
-non-tail continuations and their live inputs in private chunks. This
-keeps Wasm stack use bounded across those calls. A segment of immediate
-integer operations can run privately while scheduler credit and source
-locations remain valid. Before an observation the worker debits completed
+For small numeric bodies with one result, a fixed worker can keep
+non-tail continuations and their live inputs private while scheduler
+credit and source locations permit immediate integer operations. The
+final audit verifies the entire worker after relocation and rewriting.
+
+With unchanged dynamic roots, linked chunks keep Wasm stack use bounded
+across these calls. Before an observation the worker debits completed
 work and publishes pending frames with their call sites. Checked execution
 resumes at the first unfinished segment, including promotion, interrupts
-and errors. Returns and transfers restore displaced frames. The final
-audit verifies the entire worker after import relocation.
+and errors. Returns and transfers restore displaced frames.
+
+For branching DEFUN recursion under SPECIAL bindings, a bounded subtree
+can pass current values as hidden operands. The compiler tracks rebinding
+and restoration in each environment. At entry the worker checks distinct
+live names, writable bindings and immediate integer values without
+signaling. Only a complete subtree can commit its work and result. Any
+miss, including a depth limit, discards private state and starts the
+checked body with the original arguments and bindings.
 
 *** Executable permissions
 
@@ -903,11 +912,12 @@ extents. Private validators under a live observation remain synchronous.
 Structured loops can prepay bounded work with a token for the current
 scheduler epoch. Interrupt enqueue to the running thread, segment entry,
 external callback entry and refill invalidate credit. Polls separated
-by nontrapping private work can share a credit check. A complete private
-iteration can also defer source markers after checking the live location
-map. Its exit publishes the active expression. A gate miss or insufficient
-credit runs the ordinary path with its original observations in order.
-A path that calls out checks again after the call. The slow path
+by nontrapping private work can share a credit check. An iteration can
+defer source markers across private work when the live map admits
+every skipped site. After a call, the next iteration can reuse the call site
+only if the active frame still holds that exact map and location. Both
+paths publish the exit site before any observer. A failed check or
+insufficient credit retains the original observations in order. The slow path
 checkpoints before reserving again and leaves a unit for service.
 The source and HIR interpreters share a private token. Application
 checkpoints still clear multiple-value state. A paid repeat can share
@@ -2266,7 +2276,9 @@ and saved positions bound the walk to the remaining slice. Keys in
 array slot after the previous callback so writes remain visible.
 
 Array maps store alternating keys and values. Lookup selects the key
-comparison once per search and keeps the original key on replacement.
+comparison once per search and returns the first matching entry. Map
+literals reject duplicate keys. =array-map= and keyword argument
+destructuring keep the first key and the last value.
 =keys= and =vals= traverse the corresponding slots in insertion order.
 The cursor can bound a reduction privately while remaining uncounted.
 Keyword, symbol and map calls share lookup with =get=. Built-in
@@ -2319,6 +2331,8 @@ dispatch. =IKVReduce= receives the original callback.
 
 Miriclj supplies namespace, phase, exception data, expansion steps and
 Clojure frame names through the [[*Condition reports][condition report]] interface.
+The runtime attaches the source name directly to a closure. Creating
+another closure at the same site preserves any binding of that name.
 Ordinary submissions can use the current input. Later calls use a bounded
 session table of locations without text. The table stays outside saved
 images. Eviction or restoration leaves only information owned by the code.

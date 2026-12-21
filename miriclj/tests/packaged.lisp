@@ -32,6 +32,21 @@
 (defun check-packaged-calls (mode)
   (check-packaged-core-worker)
   (check-packaged-fset-map)
+  ;; A new closure from the same source location may reuse the debug
+  ;; symbol. Naming it must leave the symbol's current definition intact.
+  (let* ((factory (eval-source "(fn [x] (fn nested [] x))" :mode mode))
+         (first (invoke-value-1 factory 17))
+         (name (clj-function-name first))
+         (held (lambda () :held)))
+    (assert (and (symbolp name) (not (fboundp name))))
+    (unwind-protect
+         (progn
+           (setf (symbol-function name) held)
+           (let ((next (invoke-value-1 factory 25)))
+             (assert (eq held (symbol-function name)))
+             (assert (eql 17 (invoke-value-0 first)))
+             (assert (eql 25 (invoke-value-0 next)))))
+      (fmakunbound name)))
   ;; EVAL-SOURCE and READ-FORM come from different files in the implementation
   ;; block. Exercise its installed caller with a different global binding.
   (let ((reader (symbol-function 'read-form))

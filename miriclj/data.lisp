@@ -195,14 +195,21 @@
 (defstruct (list-link (:constructor list-link (head tail count))) head tail count)
 (defparameter *empty-list* (%collection :list nil))
 
-;; Only the shape is shared. The prototype never holds a cursor or
-;; metadata, and the fresh copy stays private until its storage is set.
-(defparameter *sequence-prototype* (%collection :seq nil))
+;; Keep the empty prototypes private, separate even from *EMPTY-LIST*.
+;; Only a fresh copy receives storage. Metadata and included structures
+;; still go through their own constructors.
+(eval-when (:compile-toplevel :execute)
+  (defmacro define-collection-wrapper (name prototype kind empty)
+    `(progn
+       (defparameter ,prototype (%collection ,kind ,empty))
+       (defun ,name (storage)
+         (let ((result (copy-collection ,prototype)))
+           (setf (collection-storage result) storage)
+           result)))))
 
-(defun sequence-wrapper (storage)
-  (let ((result (copy-collection *sequence-prototype*)))
-    (setf (collection-storage result) storage)
-    result))
+(define-collection-wrapper sequence-wrapper *sequence-prototype* :seq nil)
+(define-collection-wrapper list-wrapper *list-prototype* :list nil)
+(define-collection-wrapper map-wrapper *map-prototype* :map #())
 
 (defstruct (clj-function (:constructor make-clj-function
                             (name fixed variadic limit &optional meta receiver-arities)))
@@ -632,7 +639,7 @@
   ;; LIST-LINK retains CONJ's normalized tail, so both representations
   ;; yield NIL or an already nonempty list for REST and NEXT.
   (if (listp data)
-      (let ((tail (cdr data))) (when tail (%collection :list tail)))
+      (let ((tail (cdr data))) (when tail (list-wrapper tail)))
       (list-link-tail data)))
 
 (defun seq-first (seq)
@@ -851,6 +858,11 @@
        (eql (named-value-separator left) (named-value-separator right))
        (string= (named-value-text left) (named-value-text right))))
 
+(eval-when (:compile-toplevel :execute)
+  (defmacro named-map-key-matches-p (key old)
+    ;; Both arguments are local variables. Only KEY is known to be a name.
+    `(or (eq ,key ,old) (and (named-value-p ,old) (same-name-p ,key ,old)))))
+
 (defun array-map-index (pairs key used)
   ;; NIL searches a persistent map by value. Constructors and transients
   ;; pass the number of occupied slots and also accept identical NaNs,
@@ -871,7 +883,7 @@
                      return i)))
           ((named-value-p key)
            (loop for i from 0 below end by 2 for old = (svref pairs i)
-                 when (or (eq key old) (and (named-value-p old) (same-name-p key old))) return i))
+                 when (named-map-key-matches-p key old) return i))
           ((kindp key :vector)
            ;; Reuse the query's checked storage across probes. Its entries
            ;; can change while comparing an earlier candidate.
@@ -898,11 +910,15 @@
 
 (defun map-lookup (value key)
   (let ((storage (collection-storage value)))
-    (if (simple-vector-p storage)
-        (let ((index (array-map-index storage key nil)))
-          (if index (values (svref storage (1+ index)) t (svref storage index))
-              (values nil nil nil)))
-        (with-tree-order value (stored-map-lookup storage key)))))
+    (cond ((not (simple-vector-p storage))
+           (with-tree-order value (stored-map-lookup storage key)))
+          ;; Only an identical name at the front proves a hit without a
+          ;; search. Later matches cannot bypass earlier key comparisons.
+          ((and (>= (length storage) 2) (eq key (svref storage 0)) (named-value-p key))
+           (values (svref storage 1) t key))
+          (t (let ((index (array-map-index storage key nil)))
+               (if index (values (svref storage (1+ index)) t (svref storage index))
+                   (values nil nil nil)))))))
 
 (defun value-lookup (value key)
   (setf value (array-elements value))
@@ -1187,6 +1203,23 @@
 (defun array-map-from-even-pairs (items size reject-duplicates)
   ;; The caller checked SIZE against the private spine before any key
   ;; comparison. Keep reading the keys in order, even after callbacks.
+  ;; VECTOR has direct constructors through four slots. For two pairs
+  ;; there is only one possible duplicate, and only the first two slots
+  ;; participate in that search. Keep the first map-entry check below.
+  (when (and (<= size 4) (not (map-entry-p (car items))))
+    (let ((pairs
+            (ecase size
+              (0 (vector))
+              (2 (vector (car items) (cadr items)))
+              (4 (let* ((old (car items)) (key (caddr items)) (val (cadddr items))
+                        (both (vector old (cadr items) key val))
+                        (duplicate (if (named-value-p key)
+                                       (named-map-key-matches-p key old)
+                                       (array-map-index both key 2))))
+                   (cond ((not duplicate) both)
+                         (reject-duplicates (raise-clj :argument "Duplicate map key ~A" (pr-value key)))
+                         (t (vector old val))))))))
+      (return-from array-map-from-even-pairs (map-wrapper pairs))))
   ;; Explicit array-map keeps its insertion order even for large argument lists.
   ;; Only an assoc which adds a new key promotes the result to a hash map.
   (let ((pairs (make-array size)) (used 0))
@@ -1198,7 +1231,7 @@
                (setf (svref pairs (1+ i)) val))
             (t (setf (svref pairs used) key (svref pairs (1+ used)) val)
                (incf used 2))))
-    (%collection :map (if (= used size) pairs (subseq pairs 0 used)))))
+    (map-wrapper (if (= used size) pairs (subseq pairs 0 used)))))
 
 (defun array-map-from-pairs (items)
   (let ((size (length items)))
@@ -1243,13 +1276,13 @@
 
 (defun make-data (kind items)
   (ecase kind
-    (:list (if items (%collection :list items) *empty-list*))
+    (:list (if items (list-wrapper items) *empty-list*))
     (:vector (vector-value items))
     (:map
      (let ((size (length items)))
        (when (oddp size) (raise-clj :reader "Map literal requires an even number of forms"))
        (when (<= size +array-map-slots+) (return-from make-data (array-map-from-even-pairs items size t))))
-     (loop with map = (%collection :map (empty-map-storage))
+     (loop with map = (map-wrapper (empty-map-storage))
            for (k v) on items by #'cddr do
              (when (nth-value 1 (value-lookup map k)) (raise-clj :argument "Duplicate map key ~A" (pr-value k)))
              (setf map (assoc-pair map k v))
@@ -1309,7 +1342,7 @@
   (defmacro invoke-list-worker (worker limit args more)
     ;; Advance only the local cursor. MORE can preserve the original
     ;; applied suffix, including metadata. The final slot is always rest.
-    (let ((tail `(or ,more (and ,args (%collection :list ,args)))))
+    (let ((tail `(or ,more (and ,args (list-wrapper ,args)))))
       `(values
         (case ,limit
           ,@(loop for n from 0 to 7
@@ -1330,7 +1363,7 @@
   (let* ((limit (clj-function-limit function))
          (extra (and (clj-function-variadic function) (nthcdr limit args))))
     (if extra
-        (invoke-clj-variadic function limit args (%collection :list extra))
+        (invoke-clj-variadic function limit args (list-wrapper extra))
         (let* ((count (length args)) (fixed (assoc count (clj-function-fixed function))))
           (if fixed (values (apply (cdr fixed) args))
               (invoke-clj-variadic function count args nil))))))
@@ -1375,7 +1408,7 @@
       (case ,limit
         ,@(loop for n from 0 to (length args) for tail = (nthcdr n args)
                 collect `(,n (funcall ,worker ,@(subseq args 0 n)
-                                      ,(when tail `(%collection :list (list ,@tail)))))))))
+                                      ,(when tail `(list-wrapper (list ,@tail)))))))))
 
   (defmacro define-positional-invoker (name &rest args)
     (let ((n (length args)))
@@ -1602,13 +1635,13 @@
                (or (null cause) (typep cause 'clj-error)))
     (raise-clj :type "ex-info requires a message string, data map and optional exception cause"))
   (make-condition 'clj-error :category :ex-info :message message
-                  :data (or data (%collection :map #())) :cause cause))
+                  :data (or data (map-wrapper #())) :cause cause))
 
 (defun sequence-tail (tail)
   (if (or (kindp tail :seq) (kindp tail :list)) tail (seq-value tail)))
 
 (defun cons-value (head tail)
-  (if (null tail) (%collection :list (list head))
+  (if (null tail) (list-wrapper (list head))
       (sequence-cons head (sequence-tail tail))))
 
 (defun apply-prefix (function prefix count seq)
@@ -1622,7 +1655,7 @@
         (return-from apply-prefix
           (if extra
               (invoke-clj-variadic function limit args
-                (if (= count limit) seq (%collection :list extra)))
+                (if (= count limit) seq (list-wrapper extra)))
               (invoke-clj-function function args)))))
     ;; Clojure's longer APPLY arity uses SPREAD, which sequences its final
     ;; operand. The one-, two- and three-item prefixes use CONS directly.
@@ -2078,11 +2111,11 @@
         (t (raise-clj :type "Expected a reversible collection"))))
 (defun map-from-pairs (storage args &optional (comparator nil supplied))
   (when (oddp (length args)) (raise-clj :arity "Map constructor expects key/value pairs"))
-  (loop with result = (if supplied (%ordered-collection :map storage nil comparator) (%collection :map storage))
+  (loop with result = (if supplied (%ordered-collection :map storage nil comparator) (map-wrapper storage))
         for (k v) on args by #'cddr
         do (setf result (assoc-pair result k v)) finally (return result)))
 (defcore "hash-map" (0 nil) (&rest args)
-  (if args (map-from-pairs (empty-map-storage) args) (%collection :map #())))
+  (if args (map-from-pairs (empty-map-storage) args) (map-wrapper #())))
 (defcore "array-map" (0 nil) (&rest args) (array-map-from-pairs args))
 (defcore "hash-set" (0 nil) (&rest args)
   (let ((members (empty-map-storage)))

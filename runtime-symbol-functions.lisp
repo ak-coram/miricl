@@ -761,22 +761,28 @@
     (call $cons (call $symbol (i32.const ,(runtime-symbol-id 'setf)))
       (call $cons (call $symbol (local.get $id)) (ref.null eq)))))
 
+;; Callers validate the name and function. NIL clears a binding. Only
+;; native and HIR functions store a debug name after the optional marker.
+;; Keep the first name across aliases and leave source environments alone.
+(define-runtime-function $maybe-name-function (($name :nullable-object) ($value :nullable-object)) (:nullable-object)
+  (:locals ($marker :nullable-object))
+  #@(if (ref.is_null (local.get $value)) (then (return (local.get $value))))
+  #@(if (i32.or (ref.test (ref $native-function) (local.get $value))
+                (i32.eq (call $value-n (local.get $value)) (i32.const 2147483641)))
+    (then (if (ref.is_null (call $function-name-or-env (local.get $value)))
+      (then
+        (local.set $marker (call $function-marker (struct.get $obj $c (ref.cast (ref $obj) (local.get $value)))))
+        (struct.set $obj $c (ref.cast (ref $obj) (local.get $value))
+          (if (result (ref null eq)) (ref.is_null (local.get $marker)) (then (local.get $name))
+            (else (call $cons (local.get $marker) (local.get $name)))))))))
+  #@(local.get $value))
+
 (define-runtime-function $store-function (($name :nullable-object) ($value :nullable-object)) (:nullable-object)
   (:locals ($symbol :nullable-object) ($setf i32) ($id i32))
   #@(local.set $symbol (call $function-name-symbol (local.get $name)))
   #@(local.set $setf (i32.eqz (ref.eq (local.get $name) (local.get $symbol))))
   #@(local.set $id (call $id (local.get $symbol)))
-  ;; Initializer closures acquire their global name when installed. Preserve
-  ;; that name when the same function is subsequently installed as an alias.
-  #@(if (if (result i32) (ref.is_null (local.get $value)) (then (i32.const 0))
-          (else (i32.or (ref.test (ref $native-function) (local.get $value))
-                        (i32.eq (call $value-n (local.get $value)) (i32.const 2147483641)))))
-    (then (if (ref.is_null (call $function-name-or-env (local.get $value)))
-      (then
-        (local.set $symbol (call $function-marker (struct.get $obj $c (ref.cast (ref $obj) (local.get $value)))))
-        (struct.set $obj $c (ref.cast (ref $obj) (local.get $value))
-          (if (result (ref null eq)) (ref.is_null (local.get $symbol)) (then (local.get $name))
-            (else (call $cons (local.get $symbol) (local.get $name)))))))))
+  #@(drop (call $maybe-name-function (local.get $name) (local.get $value)))
   ;; A live slot holds the callable itself. NIL clears the slot and leaves
   ;; any never-used sparse page unallocated.
   #@(call $symbol-index-set
@@ -1036,7 +1042,7 @@
   ($function-lambda-expression-native)
   ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
   ($setf-name-binding) ($function-binding) ($fdefinition) ($canonical-builtin-function)
-  ($kernel-function-reference) ($kernel-setter-function-reference) ($store-function) ($set-fdefinition)
+  ($kernel-function-reference) ($kernel-setter-function-reference) ($maybe-name-function) ($store-function) ($set-fdefinition)
   ($standard-function-flags) ($register-standard-function) ($standard-function-code) ($standard-function-reference)
   ($symbol-fboundp)
   ($copy-symbol-cl) ($copy-symbol) ($generated-name-cl) ($generated-name) ($symbol-apply) ($symbol-setter)

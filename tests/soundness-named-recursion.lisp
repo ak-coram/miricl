@@ -138,6 +138,42 @@
        (assert (eq *soundness-named-scope* :caller)))
   (fmakunbound 'soundness-named-binding))
 
+;; One branch reads the new X in LET*, the other inherits Y. Only
+;; the rightmost leaf can observe an unbound Y, after N decrements.
+(let ((*compile-evaluations* t))
+  (eval '(defun soundness-named-tree (n)
+           (declare (special tree-x tree-y))
+           (if (< n 1) (+ tree-x tree-y)
+               (+ (let* ((tree-x (1+ tree-x)) (tree-y (1- tree-x)))
+                    (declare (special tree-x tree-y))
+                    (soundness-named-tree (1- n)))
+                  (let ((tree-x (1- tree-x)))
+                    (declare (special tree-x))
+                    (soundness-named-tree (1- n)))))))
+  (eval '(defun soundness-named-tree-run (n tree-x tree-y)
+           (declare (special tree-x tree-y))
+           (list (multiple-value-list (soundness-named-tree n)) tree-x tree-y))))
+(unwind-protect
+     (let ((fn #'soundness-named-tree))
+       (assert (compiled-function-p fn))
+       (progv '(tree-x tree-y) '(6)
+         (assert (equal (catch 'missing-input
+                          (handler-bind
+                              ((unbound-variable
+                                 (lambda (c)
+                                   (throw 'missing-input
+                                     (list (cell-error-name c) (symbol-value 'tree-x))))))
+                            (funcall fn 3)))
+                        '(tree-y 3)))
+         (assert (and (= (symbol-value 'tree-x) 6) (not (boundp 'tree-y)))))
+       ;; At depth N, the X coefficient doubles and gains one per level.
+       (dolist (x (list 6 0.5d0 (ash 1 27) (1- (ash 1 30))))
+         (dolist (n '(0 3 9))
+           (assert (equal (soundness-named-tree-run n x 11)
+                          (list (list (+ (* (1- (ash 1 (1+ n))) x) 11)) x 11))))))
+  (fmakunbound 'soundness-named-tree-run)
+  (fmakunbound 'soundness-named-tree))
+
 ;; A single worker can both project a recursive result and preserve the
 ;; entire group. Reenter from a handler with the older frames still live.
 (let ((*compile-evaluations* t))

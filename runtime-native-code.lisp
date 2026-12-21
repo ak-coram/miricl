@@ -465,6 +465,55 @@
   #@(if (i32.eqz (ref.is_null (array.get $vector (local.get ,data) ,length)))
     (then (br_if $miss (i32.lt_s (call $vector-shape-length (local.get ,data)) (i32.const 0))))))
 
+;; Fast publication and the read-only loop predicate follow the same live links.
+(define-runtime-section native-site-map-wat ()
+  #@(local.set $table (br_on_cast_fail $ordinary (ref null eq) (ref $vector)
+    (struct.get $obj $b (br_on_cast_fail $ordinary (ref null eq) (ref $obj)
+      (struct.get $native-located-function $debug-code (local.get $function))))))
+  #@(local.set $id (struct.get $native-located-function $debug-id (local.get $function)))
+  #@(local.set $length (i32.sub (array.len (local.get $table)) (i32.const 1)))
+  #@(br_if $miss (i32.or (i32.gt_u (local.get $length) (i32.const 536870910))
+                        (i32.ge_u (local.get $id) (local.get $length))))
+  (native-site-word-wat '$table '(local.get $length))
+  #@(local.set $map (br_on_cast_fail $ordinary (ref null eq) (ref $vector)
+    (array.get $vector (local.get $table) (local.get $id))))
+  #@(br_if $miss (i32.ne (array.len (local.get $map)) (i32.const 5)))
+  (native-site-word-wat '$map '(i32.const 4))
+  #@(local.set $count (i31.get_u (br_on_cast_fail $ordinary (ref null eq) (ref i31)
+    (array.get $vector (local.get $map) (i32.const 3)))))
+  #@(br_if $miss (i32.or (i32.gt_u (local.get $count) (i32.const 4096))
+                        (i32.gt_u (local.get $index) (local.get $count)))))
+
+;; This is a pure query. It never sets a location or grants a future
+;; permission. The bare slot must already have the requested index and
+;; exact live map, and every intervening marker must be valid in it.
+(define-runtime-function $native-site-current (($owner externref) ($expected i32) ($index i32)) (i32)
+  (:export-raw "native-site-current")
+  (:locals ($function (ref $native-located-function)) ($slot i32)
+           ($table (ref $vector)) ($map (ref $vector))
+           ($length i32) ($id i32) ($count i32))
+  #@(drop (block $unlocated (result (ref null any))
+    (local.set $function (br_on_cast_fail $unlocated (ref null any) (ref $native-located-function)
+      (any.convert_extern (local.get $owner))))
+    (drop (block $ordinary (result (ref null eq))
+      (block $miss
+        (br_if $miss (i32.eqz (global.get $backtrace-depth)))
+        (local.set $slot ,(backtrace-slot-wat))
+        (br_if $miss (i32.eqz (ref.eq (local.get $function)
+          (array.get $objects (global.get $backtrace-frames) (local.get $slot)))))
+        (br_if $miss (ref.eq (local.get $function)
+          (struct.get $native-located-function $debug-code (local.get $function))))
+        (br_if $miss (i32.or (i32.eqz (local.get $expected))
+                             (i32.gt_u (local.get $expected) (local.get $index))))
+        (br_if $miss (i32.eqz (ref.eq (ref.i31 (local.get $expected))
+          (array.get $objects (global.get $backtrace-frames) (i32.add (local.get $slot) (i32.const 2))))))
+        ,(native-site-map-wat)
+        (return (ref.eq (local.get $map)
+          (array.get $objects (global.get $backtrace-frames) (i32.add (local.get $slot) (i32.const 1))))))
+      (ref.null eq)))
+    (ref.null any)))
+  #@(i32.const 0))
+
 (define-runtime-function $native-site (($owner externref) ($index i32)) ()
   (:export-raw "native-site")
   ;; Check the actual owner and all live links, even on a repeated site.
@@ -481,22 +530,7 @@
       (block $miss
         (br_if $miss (i32.eqz (ref.eq (local.get $frame) (local.get $function))))
         (br_if $miss (i32.eqz (local.get $index)))
-        (local.set $table (br_on_cast_fail $ordinary (ref null eq) (ref $vector)
-          (struct.get $obj $b (br_on_cast_fail $ordinary (ref null eq) (ref $obj)
-            (struct.get $native-located-function $debug-code (local.get $function))))))
-        (local.set $id (struct.get $native-located-function $debug-id (local.get $function)))
-        (local.set $length (i32.sub (array.len (local.get $table)) (i32.const 1)))
-        (br_if $miss (i32.or (i32.gt_u (local.get $length) (i32.const 536870910))
-                              (i32.ge_u (local.get $id) (local.get $length))))
-        ,(native-site-word-wat '$table '(local.get $length))
-        (local.set $map (br_on_cast_fail $ordinary (ref null eq) (ref $vector)
-          (array.get $vector (local.get $table) (local.get $id))))
-        (br_if $miss (i32.ne (array.len (local.get $map)) (i32.const 5)))
-        ,(native-site-word-wat '$map '(i32.const 4))
-        (local.set $count (i31.get_u (br_on_cast_fail $ordinary (ref null eq) (ref i31)
-          (array.get $vector (local.get $map) (i32.const 3)))))
-        (br_if $miss (i32.or (i32.gt_u (local.get $count) (i32.const 4096))
-                              (i32.gt_u (local.get $index) (local.get $count))))
+        ,(native-site-map-wat)
         (if (i32.eqz (ref.eq (local.get $map) (array.get $objects (global.get $backtrace-frames)
           (i32.add (local.get $slot) (i32.const 1)))))
           (then (array.set $objects (global.get $backtrace-frames)
@@ -1523,24 +1557,68 @@
     (br_if $more (local.get $strip))))
   #@(local.get $sum) #@(local.get $done) #@(local.get $hits))
 
-;; Probe the same location as SYMBOL-VALUE without signaling before the
-;; ordinary read. A read-only group can reuse its value until the next
-;; possible callback or thread service. Never cache the value across groups.
-(define-runtime-function $native-transfer-special (($owner externref) ($slot i32)) (:nullable-object)
+;; A live symbol slot for a speculative SPECIAL read. Resolve its owner
+;; and bank on every attempt. Self-valued symbols and *PACKAGE* cannot
+;; supply ordinary dynamic inputs.
+(define-runtime-function $native-special-id (($owner externref) ($slot i32)) (i32)
   (:locals ($bank (ref null $vector-base)) ($length i32) ($value :nullable-object)
-           ($symbol (ref $obj)) ($id i32) ($state i32) ($cell (ref $vector)))
+           ($symbol (ref $obj)) ($id i32))
   #@(block $miss
     (call $native-transfer-bank (local.get $owner)) (local.set $length) (local.set $bank)
     (br_if $miss (i32.ge_u (local.get $slot) (local.get $length)))
+    ;; A nonempty bank implies a physical native function.
+    (br_if $miss (i32.ne ,(wat-header-kind '(ref.cast (ref $native-function)
+      (any.convert_extern (local.get $owner)))) (i32.const 8)))
     (local.set $value (array.get $vector-base (local.get $bank) (local.get $slot)))
     (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $value))))
     (local.set $symbol (ref.cast (ref $obj) (local.get $value)))
     (br_if $miss (i32.ne ,(wat-header-kind '(local.get $symbol)) (i32.const 6)))
     (local.set $id (struct.get $obj $n (local.get $symbol)))
-    ;; Self-valued symbols and *PACKAGE* cannot supply a valid array.
     (br_if $miss (i32.or (i32.lt_s (local.get $id) (i32.const 2))
       (i32.or (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id '*package*)))
               (ref.eq (struct.get $obj $b (local.get $symbol)) (global.get $keyword-package)))))
+    (return (local.get $id)))
+  #@(i32.const 0))
+
+;; The private numeric path can both read and rebind this name. Check
+;; global writability independently of the nearest binding. Probe a
+;; bounded prefix of native contexts without changing the lookup cache.
+;; An unknown link, unbound cell or non-immediate value requests replay
+;; from entry. No runtime permission or reference escapes this query.
+(define-runtime-function $native-special-input (($owner externref) ($slot i32)) (i32 i32)
+  (:export-raw "native-special-input")
+  (:locals ($id i32) ($scan :nullable-object) ($binding (ref $bound-context))
+           ($value :nullable-object) ($left i32))
+  #@(block $miss
+    (br_if $miss (i32.eqz (local.tee $id (call $native-special-id (local.get $owner) (local.get $slot)))))
+    (local.set $value (call $global-binding (local.get $id)))
+    (if (i32.eqz (ref.is_null (local.get $value)))
+      (then
+        (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $value))))
+        (br_if $miss (i32.gt_u (call $cell-record-state
+          (struct.get $obj $a (ref.cast (ref $obj) (local.get $value)))) (i32.const 1)))))
+    (local.set $scan (global.get $dynamic-variables))
+    (local.set $left (i32.const 4))
+    (loop $next
+      (br_if $miss (i32.eqz (ref.test (ref $bound-context) (local.get $scan))))
+      (local.set $binding (ref.cast (ref $bound-context) (local.get $scan)))
+      (if (i32.eq (struct.get $bound-context $id (local.get $binding)) (local.get $id))
+        (then
+          (br_if $miss (struct.get $bound-context $state (local.get $binding)))
+          (local.set $value (struct.get $bound-context $value (local.get $binding)))
+          (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $value))))
+          (return (local.get $id) (i31.get_s (ref.cast (ref i31) (local.get $value))))))
+      (local.set $scan (struct.get $native-context $variables (local.get $binding)))
+      (br_if $next (local.tee $left (i32.sub (local.get $left) (i32.const 1))))))
+  #@(i32.const 0) #@(i32.const 0))
+
+;; Probe the same location as SYMBOL-VALUE without signaling before the
+;; ordinary read. A read-only group can reuse its value until the next
+;; possible callback or thread service. Never cache the value across groups.
+(define-runtime-function $native-transfer-special (($owner externref) ($slot i32)) (:nullable-object)
+  (:locals ($value :nullable-object) ($id i32) ($state i32) ($cell (ref $vector)))
+  #@(block $miss
+    (br_if $miss (i32.eqz (local.tee $id (call $native-special-id (local.get $owner) (local.get $slot)))))
     (local.set $value (call $value-binding (local.get $id)))
     (if (ref.test (ref $bound-context) (local.get $value))
       (then
@@ -10685,7 +10763,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(global $native-debug-data (mut (ref null $native-bytes)) (ref.null $native-bytes))
   #@(global $native-debug-module (mut (ref null $native-bytes)) (ref.null $native-bytes))
   ($native-location-code) ($native-debug-wrap) ($native-debug-attach) ($native-debug-close) ($native-location-map)
-  ($native-site-slow) ($native-site) ($native-sites-valid) ($native-debug-info)
+  ($native-site-slow) ($native-site) ($native-site-current) ($native-sites-valid) ($native-debug-info)
   ($native-required-arity) ($native-wide-call) ($native-make-arity-code) ($native-arity-code-for) ($core-intern-restored-arity) ($native-code-usage) ($native-narrow-entry) ($native-attach-code) ($native-attach-direct) ($native-attach-direct-root) ($core-attach-direct-root-usage) ($native-attach-certified-root) ($native-shared-argument) ($native-set-argument-usage) ($native-attach-direct-usage) ($native-direct-apply) ($native-ordinary-list) ($native-direct-apply-ready) ($native-shared-entry)
   #@(global $native-argument-empty (mut (ref null eq)) (ref.null eq))
   #@(global $native-ingress-transfer (mut (ref null $objects)) (ref.null $objects))
@@ -10713,7 +10791,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-transfer-bank) ($native-loop-literals-p) ($packed-transfer-scalar) ($packed-transfer)
   ($native-projection-safe-p) ($native-i31-filter) ($native-reduction-prefix) ($native-transfer-reader-p)
   ($native-packed-predicate) ($native-predicate-prefix) ($native-conditional-strips)
-  ($native-transfer-special) ($native-transfer-range)
+  ($native-special-id) ($native-special-input) ($native-transfer-special) ($native-transfer-range)
   ($native-packed-loop-limit) ($native-packed-kind-layout) ($native-packed-loop-data) ($native-packed-loop-complete)
   ($native-function-reference) ($native-standard-function-reference) ($native-literal-function) ($native-literal-standard-function)
   ($native-entry-valid) ($native-module-error)

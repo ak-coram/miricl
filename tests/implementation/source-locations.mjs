@@ -140,6 +140,50 @@ function checkLoopMarkers(vm) {
   assert.equal(submit(vm, 'swap-integer'), expected);
 }
 
+// The callback changes the live map on its first return. Compare a small
+// limit with a wide one, stopping both at the fourth call. A shortened
+// map must reject before the same next observable effect in either path.
+function checkCallbackMarkers(vm) {
+  submit(vm, 'visit-charges', 'visits.lisp');
+  const {maps, ordinal, table, at, set, make} = locationTable(vm, 'capture-visits');
+  const count = at(table, 3), replacement = make(4);
+  for (let i = 0; i < 4; i++) set(replacement, i, at(table, i));
+  function run(name, change) {
+    const callback = vm.javascript.callback;
+    let calls = 0;
+    vm.javascript.callback = function (value) {
+      if (++calls === 1) change();
+      return callback.call(this, value);
+    };
+    try {
+      const result = submit(vm, name);
+      assert.ok(calls > 0);
+      return [result, calls];
+    } finally {
+      vm.javascript.callback = callback;
+      set(table, 3, count);
+      set(maps, ordinal, table);
+    }
+  }
+  const done = ['(3 NIL :DONE :TAIL)\n', 4];
+  assert.deepEqual(run('short-visits', () => {}), done);
+  for (let i = 0; i <= count; i++) {
+    const shorten = () => set(table, 3, i);
+    const ordinary = run('wide-visits', shorten);
+    if (!i) assert.deepEqual(ordinary, [':REJECTED\n', 1]);
+    assert.deepEqual(run('short-visits', shorten), ordinary, 'Changed map count ' + i);
+  }
+  assert.deepEqual(run('short-visits', () => {
+    set(maps, ordinal, replacement);
+    set(table, 3, 0);
+  }), done);
+  const report = failure(vm, 'failed-visit');
+  const site = report.frames.find(row => row.site?.source === 'visits.lisp')?.site;
+  assert.ok(site, report.text);
+  assert.equal(programs.get('visit-charges').slice(site.start, site.end), '(funcall callback x)');
+  assert.deepEqual(run('short-visits', () => {}), done);
+}
+
 async function rejectImages(vm, {at, set}, invalid) {
   for (const [object, slot, poison] of invalid) {
     const old = at(object, slot);
@@ -362,6 +406,7 @@ async function checkSession(image, native) {
       await checkUnopenedChild(vm);
       assert.equal(submit(vm, 'loop-closures').trim().split('\n').at(-1), '(2 NIL 4)');
       checkLoopMarkers(vm);
+      checkCallbackMarkers(vm);
     }
   } finally {vm.close();}
 }

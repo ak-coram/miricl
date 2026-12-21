@@ -501,6 +501,31 @@
 ;;; swap-float
 (swapped-prefix 6.0d0)
 
+;;; visit-charges
+(defun visit-charges (limit x callback)
+  (dotimes (i limit)
+    (setq x (funcall callback x)))
+  (values x :after))
+(defun stop-at-four (x)
+  (js:callback #'identity)
+  (if (= x 3) (throw 'finished (values x nil :done :tail)) (values (1+ x) :noise)))
+(defun checked-visits (limit)
+  (declare (notinline visit-charges))
+  (handler-case
+      (multiple-value-list (catch 'finished (visit-charges limit 0 #'stop-at-four)))
+    (program-error () :rejected)))
+
+;;; capture-visits
+(progn (js:callback #'visit-charges) (values))
+;;; short-visits
+(checked-visits 4)
+;;; wide-visits
+(checked-visits 2147483648)
+;;; failed-visit
+(locally
+  (declare (notinline visit-charges))
+  (visit-charges 4 0 (lambda (x) (if (= x 3) (car x) (1+ x)))))
+
 ;;; capture
 (progn (js:callback #'invoice) (values))
 
