@@ -71,16 +71,29 @@
 ;; definitions with primitive or compiled functions. Run once, after those
 ;; replacements. All definitions in a source file share their descriptor.
 (defun %install-extension-metadata (groups)
+  (miricl-compiler::compiler-list-length groups "extension files")
   (dolist (group groups)
+    (miricl-compiler::compiler-list-length group "extension file")
+    (unless (stringp (car group))
+      (miricl-compiler::hir-code-error group "missing extension source name"))
     (let ((source (vector 9 (car group) nil)))
       (dolist (entry (cdr group))
-        (destructuring-bind (name parameters position &optional doc) entry
-          (let ((fn (%function-object name)) (anchor (cons position source)))
-            (when fn
+        ;; The source evaluator would expand DESTRUCTURING-BIND for every
+        ;; entry. Check the builder's fixed record shape before reading it.
+        (unless (<= 3 (miricl-compiler::compiler-list-length entry "extension metadata") 4)
+          (miricl-compiler::hir-code-error entry "expected name, parameters, position and optional documentation"))
+        (let ((fn (%function-object (car entry))) (parameters (cadr entry))
+              (position (caddr entry)) (doc (cadddr entry)))
+          (unless (and (stringp position) (or (null doc) (stringp doc)))
+            (miricl-compiler::hir-code-error entry "invalid extension metadata"))
+          (when fn
+            (let ((anchor (cons position source)))
               (if (eq fn (miricl::%%generic-info fn))
                   (miricl::%%debugger 29 fn (cons parameters anchor))
                   (setf (miricl::%get fn '%source) anchor))
-              (when doc (setf (documentation fn t) doc)))))))))
+              ;; At bootstrap the FUNCTION/T method writes through this
+              ;; helper for both ordinary and generic functions.
+              (when doc (miricl::%function-documentation fn doc t)))))))))
 
 (defun %definition-debug-level (body)
   ;; A defining macro can be expanded during file preparation or directly

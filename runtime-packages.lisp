@@ -284,16 +284,28 @@
       :fixed-callbacks '((2 %%package-node-ref))))))
 
 (define-runtime-function $present (($name :nullable-object) ($p :nullable-object)) (:nullable-object)
-  (:locals ($values :nullable-object) ($result :nullable-object) ($count i32) ($size :nullable-object))
+  (:locals ($values :nullable-object) ($result :nullable-object) ($count i32)
+           ($table (ref $objects)) ($entries :nullable-object) ($slot i32))
   #@(local.set $values (call $extra-value-list))
   #@(local.set $count (global.get $value-count))
   #@(local.set $name (call $string-contents (local.get $name)))
-  #@(local.set $size (call $package-node-ref (local.get $p) (i32.const 0) (ref.null eq)))
-  #@(local.set $result (call $present-entry-cl (local.get $name)
-    (call $package-node-ref (local.get $p) (i32.const 1)
-      (call $int (call $package-name-bucket (local.get $name)
-        (i32.sub (i32.wrap_i64 (call $scalar-integer-value (local.get $size))) (i32.const 1)))))
-    (call $package-entry-function (i32.const 0)) (call $package-entry-function (i32.const 3))))
+  ;; A checked bucket callback can service an interrupt. Insertion and
+  ;; removal replace the entries spine, and a rehash replaces the index.
+  ;; Restart before committing a stale miss or operating on a detached hit.
+  #@(loop $retry
+    (local.set $table (ref.as_non_null (call $package-index-table (local.get $p) (i32.const 0))))
+    (local.set $entries (struct.get $obj $b (ref.cast (ref $obj) (local.get $p))))
+    (local.set $slot (call $package-name-bucket (local.get $name)
+      (i32.sub (array.len (local.get $table)) (i32.const 1))))
+    ,(wat-fail-when #@(i32.ge_u (local.get $slot) (array.len (local.get $table))) :invalid-package)
+    (local.set $result (call $present-entry-cl (local.get $name)
+      (array.get $objects (local.get $table) (local.get $slot))
+      (call $package-entry-function (i32.const 0)) (call $package-entry-function (i32.const 3))))
+    (if (i32.or (global.get $thread-active) (global.get $debug-evaluating)) (then
+      (br_if $retry (i32.eqz (ref.eq (local.get $entries)
+        (struct.get $obj $b (ref.cast (ref $obj) (local.get $p))))))
+      (br_if $retry (i32.eqz (ref.eq (local.get $table)
+        (call $package-index-table (local.get $p) (i32.const 0))))))))
   #@(global.set $extra-values (local.get $values))
   #@(global.set $value-count (local.get $count))
   #@(local.get $result))
@@ -343,13 +355,26 @@
     (wat-fragment (miricl-cross:runtime-kernel-wat '$inherited-entry-cl 'miricl-runtime:find-inherited-package-entry
       :fixed-callbacks '((2 %%package-node-ref) (3 %%package-present-entry))))))
 
+;; A callback during an inherited lookup can change a previously
+;; visited package without changing the receiver. Share a fresh identity
+;; across overlapping reads until membership, status or a use-list changes.
+;; No package or symbol is retained by this transient observation.
+(define-runtime-function $observe-packages () ((ref null $objects))
+  #@(if (i32.or (global.get $thread-active) (global.get $debug-evaluating))
+    (then (if (ref.is_null (global.get $package-visibility))
+      (then (global.set $package-visibility (array.new_default $objects (i32.const 0)))))))
+  #@(global.get $package-visibility))
+
 (define-runtime-function $inherited (($name :nullable-object) ($p :nullable-object)) (:nullable-object)
-  (:locals ($values :nullable-object) ($result :nullable-object) ($count i32))
+  (:locals ($values :nullable-object) ($result :nullable-object) ($count i32) ($token (ref null $objects)))
   #@(local.set $values (call $extra-value-list))
   #@(local.set $count (global.get $value-count))
-  #@(local.set $result (call $inherited-entry-cl (call $string-contents (local.get $name))
-    (call $package-node-ref (local.get $p) (i32.const 2) (ref.null eq))
-    (call $package-entry-function (i32.const 0)) (call $package-entry-function (i32.const 1))))
+  #@(loop $retry
+    (local.set $token (call $observe-packages))
+    (local.set $result (call $inherited-entry-cl (call $string-contents (local.get $name))
+      (call $package-node-ref (local.get $p) (i32.const 2) (ref.null eq))
+      (call $package-entry-function (i32.const 0)) (call $package-entry-function (i32.const 1))))
+    (br_if $retry (i32.eqz (ref.eq (local.get $token) (global.get $package-visibility)))))
   #@(global.set $extra-values (local.get $values))
   #@(global.set $value-count (local.get $count))
   (wat-fail-when #@(i32.eq (call $tag (local.get $result)) (i32.const 1)) :package-conflict
@@ -362,28 +387,44 @@
       :fixed-callbacks '((2 %%package-present-entry) (3 %%package-inherited-entry))))))
 
 (define-runtime-function $accessible (($name :nullable-object) ($p :nullable-object)) (:nullable-object)
-  (:locals ($values :nullable-object) ($result :nullable-object) ($count i32))
+  (:locals ($values :nullable-object) ($result :nullable-object) ($count i32) ($token (ref null $objects)))
   #@(local.set $values (call $extra-value-list))
   #@(local.set $count (global.get $value-count))
-  #@(local.set $result (call $accessible-entry-cl (local.get $name) (local.get $p)
-    (call $package-entry-function (i32.const 1)) (call $package-entry-function (i32.const 2))))
+  #@(loop $retry
+    (local.set $token (call $observe-packages))
+    (local.set $result (call $accessible-entry-cl (local.get $name) (local.get $p)
+      (call $package-entry-function (i32.const 1)) (call $package-entry-function (i32.const 2))))
+    (br_if $retry (i32.eqz (ref.eq (local.get $token) (global.get $package-visibility)))))
   #@(global.set $extra-values (local.get $values))
   #@(global.set $value-count (local.get $count))
   #@(local.get $result))
 
+;; FIND-SYMBOL and IMPORT both need to distinguish a present entry
+;; from an inherited one. The second result is the accessible entry.
+(define-runtime-function $package-lookup
+    (($name :nullable-object) ($p :nullable-object)) (:nullable-object :nullable-object)
+  (:locals ($entry :nullable-object) ($token (ref null $objects)))
+  #@(loop $retry
+    (local.set $entry (call $present (local.get $name) (local.get $p)))
+    (if (i32.eqz (ref.is_null (local.get $entry)))
+      (then (return (local.get $entry) (local.get $entry))))
+    (local.set $token (call $observe-packages))
+    (local.set $entry (call $inherited (local.get $name) (local.get $p)))
+    (br_if $retry (i32.eqz (ref.eq (local.get $token) (global.get $package-visibility)))))
+  #@(ref.null eq) #@(local.get $entry))
+
 (define-runtime-function $find-symbol
     (($name :nullable-object) ($p :nullable-object))
     (:nullable-object)
-  (:locals ($entry :nullable-object))
-  #@(local.set $name (call $string-contents (local.get $name)))
-  #@(local.set $entry (call $present (local.get $name) (local.get $p)))
+  (:locals ($entry :nullable-object) ($found :nullable-object))
+  #@(call $package-lookup (call $string-contents (local.get $name)) (local.get $p))
+  #@(local.set $found) #@(local.set $entry)
   #@(if (i32.eqz (ref.is_null (local.get $entry)))
       (then (return (call $two-values (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry)))
         (call $symbol (if (result i32) (i32.eq (call $value-n (local.get $entry)) (i32.const 2))
           (then (i32.const ,(runtime-symbol-id :external))) (else (i32.const ,(runtime-symbol-id :internal)))))))))
-  #@(local.set $entry (call $inherited (local.get $name) (local.get $p)))
-  #@(if (i32.eqz (ref.is_null (local.get $entry)))
-      (then (return (call $two-values (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))) (call $symbol (i32.const ,(runtime-symbol-id :inherited)))))))
+  #@(if (i32.eqz (ref.is_null (local.get $found)))
+      (then (return (call $two-values (struct.get $obj $a (ref.cast (ref $obj) (local.get $found))) (call $symbol (i32.const ,(runtime-symbol-id :inherited)))))))
   #@(call $two-values (ref.null eq) (ref.null eq)))
 
 (define-runtime-function $add-entry
@@ -395,6 +436,7 @@
   #@(local.set $bucket (call $package-name-bucket (call $symbol-name (local.get $symbol)) (i32.sub (array.len (local.get $table)) (i32.const 1))))
   #@(local.set $entry (call $node (i32.const 13) (local.get $status) (local.get $symbol)
     (ref.null eq) (array.get $objects (local.get $table) (local.get $bucket))))
+  #@(global.set $package-visibility (ref.null $objects))
   #@(array.set $objects (local.get $table) (local.get $bucket) (local.get $entry))
   #@(struct.set $obj $b (ref.cast (ref $obj) (local.get $p))
     (call $cons (local.get $entry)
@@ -545,6 +587,7 @@
     (if (i32.eq (call $value-n (local.get $entry)) (i32.const 2))
         (then (call $check-conflict (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))) (local.get $p))))
     (local.set $list (call $cdr (local.get $list))) (br $next)))
+  #@(global.set $package-visibility (ref.null $objects))
   #@(struct.set $obj $a (ref.cast (ref $obj) (local.get $meta)) (call $cons (local.get $used) (struct.get $obj $a (ref.cast (ref $obj) (local.get $meta))))))
 
 (define-runtime-function $unuse-package
@@ -552,6 +595,7 @@
     ()
   (:locals ($meta :nullable-object))
   #@(local.set $meta (struct.get $obj $c (ref.cast (ref $obj) (local.get $p))))
+  #@(global.set $package-visibility (ref.null $objects))
   #@(struct.set $obj $a (ref.cast (ref $obj) (local.get $meta)) (call $remove-eq (local.get $used) (struct.get $obj $a (ref.cast (ref $obj) (local.get $meta))))))
 
 (defun $package-users-cl ()
@@ -583,43 +627,133 @@
   (runtime-function-definition '$live-packages-cl
     (wat-fragment (miricl-cross:runtime-kernel-wat '$live-packages-cl 'miricl-runtime:collect-live-packages))))
 
+;; Check the whole live spine even if the requested symbol occurs early.
+;; The caller can hold the shadow list, so no result survives a callback.
+(define-runtime-function $checked-shadow-member
+    (($symbol :nullable-object) ($list :nullable-object)) (i32)
+  (:locals ($slow :nullable-object) ($scan :nullable-object) ($tail :nullable-object)
+           ($phase i32) ($found i32))
+  #@(local.set $scan (local.get $list))
+  #@(local.set $slow (local.get $list))
+  #@(block $done (loop $next
+    (br_if $done (ref.is_null (local.get $scan)))
+    (local.set $tail (call $proper-tail-cdr (local.get $scan)))
+    (local.set $found (i32.or (local.get $found)
+      (ref.eq (local.get $symbol) (struct.get $cons $car (ref.cast (ref $cons) (local.get $scan))))))
+    (local.set $scan (local.get $tail))
+    (if (local.get $phase) (then
+      (local.set $slow (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $slow))))
+      (if (ref.eq (local.get $scan) (local.get $slow))
+        (then (call $list-cycle-error (local.get $list))))))
+    (local.set $phase (i32.eqz (local.get $phase))) (br $next)))
+  #@(local.get $found))
+
+;; Partition a single SHADOW or SHADOWING-IMPORT by symbol identity. An
+;; ID only selects a bucket. EQ still handles collisions and NIL. No
+;; cached facts about the caller-visible list survive the operation.
+(define-runtime-function $index-shadow
+    (($index (ref $objects)) ($item :nullable-object) ($remove i32)) (i32)
+  (:locals ($bucket :nullable-object) ($slot i32))
+  #@(local.set $slot (call $id (local.get $item)))
+  (wat-fail-when #@(i32.eq (local.get $slot) (i32.const -1)) :invalid-package)
+  #@(local.set $slot (i32.rem_u (local.get $slot) (array.len (local.get $index))))
+  #@(local.set $bucket (array.get $objects (local.get $index) (local.get $slot)))
+  #@(if (local.get $remove)
+    (then (local.set $bucket (call $remove-eq (local.get $item) (local.get $bucket))))
+    (else
+      (if (call $member-eq (local.get $item) (local.get $bucket)) (then (return (i32.const 1))))
+      (local.set $bucket (call $cons (local.get $item) (local.get $bucket)))))
+  #@(array.set $objects (local.get $index) (local.get $slot) (local.get $bucket))
+  #@(i32.const 0))
+
+(define-runtime-function $package-shadow-index (($p :nullable-object) ($count i32)) ((ref null $objects))
+  (:locals ($scan :nullable-object) ($index (ref $objects)) ($size i32))
+  ;; A checked bucket callback can service the debugger or scheduler.
+  ;; Leave membership and cycle checks on the live list in that case.
+  #@(if (i32.or (i32.lt_u (local.get $count) (i32.const 16))
+        (i32.or (global.get $thread-active) (global.get $debug-evaluating)))
+    (then (return (ref.null $objects))))
+  #@(local.set $scan (call $package-node-ref (local.get $p) (i32.const 3) (ref.null eq)))
+  #@(local.set $size (call $length (local.get $scan)))
+  #@(if (i32.lt_u (local.get $size) (local.get $count)) (then (local.set $size (local.get $count))))
+  #@(if (i32.gt_u (local.get $size) (i32.const 65536)) (then (local.set $size (i32.const 65536))))
+  #@(local.set $index (array.new_default $objects (local.get $size)))
+  #@(block $done (loop $next
+    (br_if $done (ref.is_null (local.get $scan)))
+    ,(wat-fail-when #@(call $index-shadow (local.get $index) (call $car (local.get $scan)) (i32.const 0))
+      :invalid-package)
+    (local.set $scan (call $cdr (local.get $scan))) (br $next)))
+  #@(local.get $index))
+
 (define-runtime-function $import
-    (($symbol :nullable-object) ($p :nullable-object) ($shadow i32))
+    (($symbol :nullable-object) ($p :nullable-object) ($shadow i32) ($index (ref null $objects)))
     ()
-  (:locals ($entry :nullable-object)
-           ($old :nullable-object)
-           ($meta :nullable-object))
-  (wat-fail-when #@(i32.eqz (call $symbolp (local.get $symbol))) :expected-designator)
-  #@(if (i32.eqz (local.get $shadow))
-      (then (local.set $entry (call $accessible (call $symbol-name (local.get $symbol)) (local.get $p)))))
-  #@(if (i32.eqz (ref.is_null (local.get $entry)))
-      (then (if (i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))) (local.get $symbol)))
-                (then (if (i32.eqz (local.get $shadow))
-                  (then (call $package-cerror ,(wat-text-literal "Skip this import.") (local.get $p)
-                          ,(clos-library-reference :symbol-conflict)
-                          (call $cons (call $symbol-name (local.get $symbol)) (local.get $p)))
-                    (return)))))))
-  #@(local.set $entry (call $present (call $symbol-name (local.get $symbol)) (local.get $p)))
-  #@(if (i32.eqz (ref.is_null (local.get $entry)))
-      (then (local.set $old (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))))
-            (if (i32.eqz (ref.eq (local.get $old) (local.get $symbol)))
-                (then (call $remove-present (local.get $old) (local.get $p)) (local.set $entry (ref.null eq))))))
-  #@(if (ref.is_null (local.get $entry)) (then (call $add-entry (local.get $symbol) (local.get $p) (i32.const 1))))
-  #@(if (i32.eq (local.get $shadow) (i32.const 1))
-      (then (struct.set $obj $n (ref.cast (ref $obj) (call $present (call $symbol-name (local.get $symbol)) (local.get $p))) (i32.const 1))))
-  #@(if (ref.is_null (call $symbol-home (local.get $symbol))) (then (call $set-home (local.get $symbol) (local.get $p))))
+  (:locals ($entry :nullable-object) ($name :nullable-object) ($old :nullable-object)
+           ($found :nullable-object) ($shadows :nullable-object) ($member i32))
+  ;; SHADOW receives a name. The import operations receive a symbol,
+  ;; which can itself be NIL. Only a null entry denotes absence.
+  #@(if (i32.eq (local.get $shadow) (i32.const 2))
+    (then (local.set $name (call $string-contents (call $string-designator (local.get $symbol)))))
+    (else
+      ,(wat-fail-when #@(i32.eqz (call $symbolp (local.get $symbol))) :expected-designator)
+      (local.set $name (call $symbol-name (local.get $symbol)))))
   #@(if (local.get $shadow)
-      (then (local.set $meta (struct.get $obj $c (ref.cast (ref $obj) (local.get $p))))
-            (if (i32.eqz (call $member-eq (local.get $symbol) (struct.get $obj $b (ref.cast (ref $obj) (local.get $meta)))))
-                (then (struct.set $obj $b (ref.cast (ref $obj) (local.get $meta)) (call $cons (local.get $symbol) (struct.get $obj $b (ref.cast (ref $obj) (local.get $meta))))))))))
+    (then (local.set $entry (call $present (local.get $name) (local.get $p))))
+    (else
+      (call $package-lookup (local.get $name) (local.get $p))
+      (local.set $found) (local.set $entry)
+      (if (i32.eqz (ref.is_null (local.get $found))) (then
+        (if (i32.eqz (ref.eq (call $package-entry-symbol (ref.cast (ref $obj) (local.get $found)))
+                           (local.get $symbol))) (then
+          (call $package-cerror ,(wat-text-literal "Skip this import.") (local.get $p)
+            ,(clos-library-reference :symbol-conflict) (call $cons (local.get $name) (local.get $p)))
+          (return)))))))
+  ;; No callback from the live membership observation through publication.
+  #@(if (local.get $shadow) (then
+    (local.set $shadows (call $package-node-ref (local.get $p) (i32.const 3) (ref.null eq)))
+    (if (i32.eq (local.get $shadow) (i32.const 2))
+      (then (local.set $symbol (if (result (ref null eq)) (ref.is_null (local.get $entry))
+        (then (call $new-symbol (local.get $name) (local.get $p)))
+        (else (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))))))))
+    (local.set $member (if (result i32) (ref.is_null (local.get $index))
+      (then (call $checked-shadow-member (local.get $symbol) (local.get $shadows)))
+      (else (call $index-shadow (ref.as_non_null (local.get $index)) (local.get $symbol) (i32.const 0)))))))
+  #@(if (ref.is_null (local.get $entry))
+    (then (call $add-entry (local.get $symbol) (local.get $p) (i32.const 1)))
+    (else (if (i32.eq (local.get $shadow) (i32.const 1)) (then
+      ;; The displaced symbol has the same name and bucket. Keep the
+      ;; entry and copy the shadow prefix, which can alias the inputs.
+      (global.set $package-visibility (ref.null $objects))
+      (local.set $old (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))))
+      (if (i32.eqz (ref.eq (local.get $old) (local.get $symbol))) (then
+        (local.set $shadows (call $remove-eq (local.get $old) (local.get $shadows)))
+        (if (i32.eqz (ref.is_null (local.get $index))) (then
+          (drop (call $index-shadow (ref.as_non_null (local.get $index)) (local.get $old) (i32.const 1)))))
+        (if (ref.eq (call $symbol-home (local.get $old)) (local.get $p))
+          (then (call $set-home (local.get $old) (ref.null eq))))
+        (struct.set $obj $a (ref.cast (ref $obj) (local.get $entry)) (local.get $symbol))))
+      (struct.set $obj $n (ref.cast (ref $obj) (local.get $entry)) (i32.const 1))))))
+  ;; SHADOW marks a present symbol without adopting it. A symbol
+  ;; created by NEW-SYMBOL already has the receiver as its home.
+  #@(if (i32.and (i32.ne (local.get $shadow) (i32.const 2))
+          (ref.is_null (call $symbol-home (local.get $symbol))))
+    (then (call $set-home (local.get $symbol) (local.get $p))))
+  #@(if (local.get $shadow) (then
+    (if (i32.eqz (local.get $member))
+      (then (local.set $shadows (call $cons (local.get $symbol) (local.get $shadows)))))
+    (struct.set $obj $b (ref.cast (ref $obj) (struct.get $obj $c (ref.cast (ref $obj) (local.get $p))))
+      (local.get $shadows)))))
 
 (define-runtime-function $remove-present
-    (($symbol :nullable-object) ($p :nullable-object))
+    (($entry :nullable-object) ($p :nullable-object))
     ()
-  (:locals ($entry :nullable-object)
+  (:locals ($symbol :nullable-object)
            ($meta :nullable-object) ($table (ref $objects)) ($bucket i32)
            ($scan :nullable-object) ($previous :nullable-object))
-  #@(local.set $entry (call $present (call $symbol-name (local.get $symbol)) (local.get $p)))
+  ;; The caller selected the live entry without an intervening checkpoint.
+  #@(local.set $symbol (call $package-entry-symbol (ref.as_non_null
+    (call $package-node-header (local.get $entry) (i32.const 13) (i32.const 0)))))
+  #@(global.set $package-visibility (ref.null $objects))
   #@(local.set $table (ref.as_non_null
     (array.get $package-indexes (global.get $package-indexes) (call $value-n (local.get $p)))))
   #@(local.set $bucket (call $package-name-bucket (call $symbol-name (local.get $symbol)) (i32.sub (array.len (local.get $table)) (i32.const 1))))
@@ -636,33 +770,30 @@
     (local.set $scan (struct.get $obj $c (ref.cast (ref $obj) (local.get $scan)))) (br $next)))
   #@(struct.set $obj $b (ref.cast (ref $obj) (local.get $p)) (call $remove-eq (local.get $entry) (struct.get $obj $b (ref.cast (ref $obj) (local.get $p)))))
   #@(local.set $meta (struct.get $obj $c (ref.cast (ref $obj) (local.get $p))))
-  #@(if (i32.eqz (ref.is_null (local.get $entry)))
-    (then (struct.set $obj $n (ref.cast (ref $obj) (local.get $meta)) (i32.sub (call $value-n (local.get $meta)) (i32.const 1)))))
+  #@(struct.set $obj $n (ref.cast (ref $obj) (local.get $meta))
+    (i32.sub (call $value-n (local.get $meta)) (i32.const 1)))
   #@(struct.set $obj $b (ref.cast (ref $obj) (local.get $meta)) (call $remove-eq (local.get $symbol) (struct.get $obj $b (ref.cast (ref $obj) (local.get $meta)))))
   #@(if (ref.eq (call $symbol-home (local.get $symbol)) (local.get $p)) (then (call $set-home (local.get $symbol) (ref.null eq)))))
 
 (define-runtime-function $unintern
     (($symbol :nullable-object) ($p :nullable-object))
     (i32)
-  (:locals ($entry :nullable-object))
-  #@(local.set $entry (call $present (call $symbol-name (local.get $symbol)) (local.get $p)))
-  #@(if (ref.is_null (local.get $entry)) (then (return (i32.const 0))))
-  #@(if (i32.eqz (ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))) (local.get $symbol))) (then (return (i32.const 0))))
-  #@(drop (call $inherited (call $symbol-name (local.get $symbol)) (local.get $p)))
-  #@(call $remove-present (local.get $symbol) (local.get $p))
+  (:locals ($entry :nullable-object) ($token (ref null $objects)))
+  #@(loop $retry
+    (local.set $entry (call $present (call $symbol-name (local.get $symbol)) (local.get $p)))
+    (if (ref.is_null (local.get $entry)) (then (return (i32.const 0))))
+    (if (i32.eqz (ref.eq (call $package-entry-symbol (ref.cast (ref $obj) (local.get $entry)))
+                       (local.get $symbol))) (then (return (i32.const 0))))
+    (local.set $token (call $observe-packages))
+    (drop (call $inherited (call $symbol-name (local.get $symbol)) (local.get $p)))
+    (br_if $retry (i32.eqz (ref.eq (local.get $token) (global.get $package-visibility)))))
+  #@(call $remove-present (local.get $entry) (local.get $p))
   #@(i32.const 1))
 
 (define-runtime-function $shadow
     (($name :nullable-object) ($p :nullable-object))
     ()
-  (:locals ($entry :nullable-object)
-           ($symbol :nullable-object))
-  #@(local.set $name (call $string-contents (call $string-designator (local.get $name))))
-  #@(local.set $entry (call $present (local.get $name) (local.get $p)))
-  #@(if (ref.is_null (local.get $entry))
-      (then (local.set $symbol (call $new-symbol (local.get $name) (local.get $p))))
-      (else (local.set $symbol (struct.get $obj $a (ref.cast (ref $obj) (local.get $entry))))))
-  #@(call $import (local.get $symbol) (local.get $p) (i32.const 2)))
+  #@(return_call $import (local.get $name) (local.get $p) (i32.const 2) (ref.null $objects)))
 
 (define-runtime-function $export
     (($symbol :nullable-object) ($p :nullable-object) ($export i32))
@@ -680,11 +811,14 @@
         (block $done (loop $next (br_if $done (ref.is_null (local.get $list)))
           (call $check-conflict (local.get $symbol) (call $car (local.get $list)))
           (local.set $list (call $cdr (local.get $list))) (br $next)))
-        (call $import (local.get $symbol) (local.get $p) (i32.const 0))
-        (struct.set $obj $n (ref.cast (ref $obj) (call $present (call $symbol-name (local.get $symbol)) (local.get $p))) (i32.const 2)))
-      (else (local.set $entry (call $present (call $symbol-name (local.get $symbol)) (local.get $p)))
-            (if (i32.eqz (ref.is_null (local.get $entry)))
-                (then (struct.set $obj $n (ref.cast (ref $obj) (local.get $entry)) (i32.const 1)))))))
+        (call $import (local.get $symbol) (local.get $p) (i32.const 0) (ref.null $objects))))
+  #@(local.set $entry (call $present (call $symbol-name (local.get $symbol)) (local.get $p)))
+  #@(if (i32.eqz (ref.is_null (local.get $entry))) (then
+    (if (ref.eq (call $package-entry-symbol (ref.cast (ref $obj) (local.get $entry))) (local.get $symbol))
+      (then
+        (global.set $package-visibility (ref.null $objects))
+        (struct.set $obj $n (ref.cast (ref $obj) (local.get $entry))
+          (i32.add (i32.const 1) (local.get $export))))))))
 
 (define-runtime-function $rename-package
     (($p :nullable-object) ($name :nullable-object) ($nicknames :nullable-object))
@@ -707,10 +841,17 @@
       (block $done (loop $next (br_if $done (ref.is_null (local.get $users)))
         (call $unuse-package (local.get $p) (call $car (local.get $users)))
         (local.set $users (call $cdr (local.get $users))) (br $next)))))
-  #@(local.set $entries (struct.get $obj $b (ref.cast (ref $obj) (local.get $p))))
-  #@(block $done (loop $next (br_if $done (ref.is_null (local.get $entries)))
-    (call $remove-present (struct.get $obj $a (ref.cast (ref $obj) (call $car (local.get $entries)))) (local.get $p))
-    (local.set $entries (call $cdr (local.get $entries))) (br $next)))
+  ;; Each removal drops the live head. An interrupt may have removed it
+  ;; already, added another symbol, or even deleted the package.
+  #@(block $done (loop $next
+    (if (global.get $thread-active) (then
+      (call $thread-checkpoint)
+      (if (ref.is_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $p))))
+        (then (return (i32.const 0))))))
+    (local.set $entries (struct.get $obj $b (ref.cast (ref $obj) (local.get $p))))
+    (br_if $done (ref.is_null (local.get $entries)))
+    (call $remove-present (call $car (local.get $entries)) (local.get $p))
+    (br $next)))
   ;; Remove incoming aliases and the owner's own state from the one registry.
   #@(block $done (loop $owner
     (br_if $done (i32.ge_u (local.get $id) (array.len (global.get $package-local-names))))
@@ -724,6 +865,7 @@
         (local.set $names (call $cdr (local.get $names))) (br $name)))))
     (array.set $objects (global.get $package-local-names) (local.get $id) (local.get $kept))
     (local.set $id (i32.add (local.get $id) (i32.const 1))) (br $owner)))
+  #@(global.set $package-visibility (ref.null $objects))
   #@(struct.set $obj $a (ref.cast (ref $obj) (local.get $p)) (ref.null eq))
   #@(struct.set $obj $a (ref.cast (ref $obj) (struct.get $obj $c (ref.cast (ref $obj) (local.get $p)))) (ref.null eq))
   #@(array.set $package-indexes (global.get $package-indexes) (call $value-n (local.get $p))
@@ -1158,7 +1300,7 @@
             (call $cons (call $symbol (i32.const ,(runtime-symbol-id :package)))
               (call $cons (local.get $source) (ref.null eq)))))))
       (return)))
-  #@(call $import (local.get $symbol) (local.get $target) (local.get $shadow)))
+  #@(call $import (local.get $symbol) (local.get $target) (local.get $shadow) (ref.null $objects)))
 
 (define-runtime-function $defpackage-local-names
     (($options :nullable-object) ($p :nullable-object)) (:nullable-object)
@@ -1250,7 +1392,8 @@
     (if (i32.and (i32.eqz (local.get $pass)) (local.get $nicknames-p))
       (then (call $rename-package (local.get $p) (call $car (struct.get $obj $a (ref.cast (ref $obj) (local.get $p)))) (local.get $nicknames))))
     (if (i32.eq (local.get $pass) (i32.const 1))
-        (then (struct.set $obj $a (ref.cast (ref $obj) (struct.get $obj $c (ref.cast (ref $obj) (local.get $p)))) (ref.null eq))
+        (then (global.set $package-visibility (ref.null $objects))
+              (struct.set $obj $a (ref.cast (ref $obj) (struct.get $obj $c (ref.cast (ref $obj) (local.get $p)))) (ref.null eq))
               (if (i32.eqz (local.get $use-specified)) (then (call $use-package (global.get $cl-package) (local.get $p))))))
     (local.set $pass (i32.add (local.get $pass) (i32.const 1)))
     (br_if $passes (i32.lt_u (local.get $pass) (i32.const 5)))))
@@ -1282,7 +1425,7 @@
            ($result :nullable-object)
            ($options :nullable-object)
            ($nicknames :nullable-object)
-           ($uses :nullable-object))
+           ($uses :nullable-object) ($left i32) ($mode i32) ($index (ref null $objects)))
   #@(local.set $a (call $car (local.get $args)))
   #@(local.set $rest (call $cdr (local.get $args)))
   #@(local.set $b (call $car (local.get $rest)))
@@ -1375,15 +1518,22 @@
     (unintern
       #@(return (call $bool (call $unintern (local.get $a) (local.get $p))))))
   #@(local.set $rest (call $as-list (local.get $a)))
+  #@(local.set $left (call $length (local.get $rest)))
+  #@(local.set $mode (select (i32.const 2)
+    (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'shadowing-import)))
+    (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'shadow)))))
+  #@(if (local.get $mode)
+    (then (local.set $index (call $package-shadow-index (local.get $p) (local.get $left)))))
   #@(block $done (loop $next (br_if $done (ref.is_null (local.get $rest)))
+    ,(wat-fail-when #@(i32.eqz (local.get $left)) :malformed-form)
+    (local.set $left (i32.sub (local.get $left) (i32.const 1)))
+    (if (global.get $thread-active) (then (call $thread-checkpoint)))
     (local.set $item (call $car (local.get $rest)))
     (if (i32.or (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'export)))
                 (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'unexport))))
         (then (call $export (local.get $item) (local.get $p) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'export))))))
-    (if (i32.or (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'import)))
-                (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'shadowing-import))))
-        (then (call $import (local.get $item) (local.get $p) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'shadowing-import))))))
-    (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'shadow))) (then (call $shadow (local.get $item) (local.get $p))))
+    (if (i32.or (local.get $mode) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'import))))
+        (then (call $import (local.get $item) (local.get $p) (local.get $mode) (local.get $index))))
     (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'use-package))) (then (call $use-package (call $require-package (local.get $item)) (local.get $p))))
     (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'unuse-package))) (then (call $unuse-package (call $require-package (local.get $item)) (local.get $p))))
     (local.set $rest (call $cdr (local.get $rest))) (br $next)))
@@ -1395,6 +1545,7 @@
   #@(data $bootstrap-name-data ,(runtime-library-data
     (compress-runtime-library-bytes (bootstrap-public-symbol-bytes))))
   #@(type $package-indexes (array (mut (ref null $objects))))
+  #@(global $package-visibility (mut (ref null $objects)) (ref.null $objects))
   #@(global $package-indexes (mut (ref $package-indexes))
     (array.new_default $package-indexes (i32.const 16)))
   #@(global $mop-package (mut (ref null eq)) (ref.null eq))
@@ -1436,7 +1587,8 @@
   ($use-package)
   ($unuse-package)
   ($package-kernel-function) ($package-users-cl) ($used-by) ($live-packages-cl)
-  ($import)
+  ($observe-packages) ($package-lookup)
+  ($checked-shadow-member) ($index-shadow) ($package-shadow-index) ($import)
   ($remove-present)
   ($unintern)
   ($shadow)

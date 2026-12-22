@@ -3366,28 +3366,17 @@
   (mapcar (lambda (name) (let ((code (1+ (runtime-symbol-id name)))) (if write (- code) code)))
           (fixed-array-operations write)))
 
-(define-runtime-function $native-apply-snapshot
-    (($function :nullable-object) ($raw externref)) (:nullable-object)
-  #@(return_call $native-apply-packet (local.get $function) (local.get $raw) (i32.const 1)))
-
-(defun native-packet-apply-wat ()
-  '(call $native-apply-snapshot (call $native-checked-designator (local.get $function)) (local.get $args)))
-
 (define-runtime-function $native-call
     (($environment externref) ($function externref) ($args externref)) (externref)
   (:export-raw "native-call")
-  (:locals ($values :nullable-object))
-  #@(local.set $values (call $value-list ,(native-packet-apply-wat)))
-  #@(call $clear-values)
-  #@(extern.convert_any (local.get $values)))
+  #@(return_call $native-packet-value (call $native-checked-designator (local.get $function))
+    (local.get $args) (i32.const 1) (i32.const 0)))
 
 (define-runtime-function $native-primary-call
     (($environment externref) ($function externref) ($args externref)) (externref)
   (:export-raw "native-primary-call")
-  ;; Keep ordinary application checks and frames, but discard secondary values
-  ;; without constructing a result list for a primary-only consumer.
-  #@(return_call $native-primary-apply-snapshot
-    (call $native-checked-designator (local.get $function)) (local.get $args)))
+  #@(return_call $native-packet-value (call $native-checked-designator (local.get $function))
+    (local.get $args) (i32.const 1) (i32.const 1)))
 
 ;; The selector and public adapter expire before arbitrary guest execution.
 ;; A nonnegative mask commits one nonservicing entry observation. A null
@@ -3449,12 +3438,11 @@
       ,@(unless captured '((i32.and (local.get $flags) (i32.const 32)))))))
   ;; No entry observation was committed. Build a private packet before
   ;; callbacks and use the same checked dispatch as other owned packets.
-  #@(return_call ,(if captured '$native-compact-capture '$native-compact-result)
+  #@(return_call ,(if captured '$native-packet-capture '$native-packet-value)
     (local.get $name)
-    (ref.cast (ref $objects) (any.convert_extern
-      (call $native-args-prefix (i32.and (local.get $flags) (i32.const 31))
-        ,@(loop for name in '($a $b $c $d $e $f $g $h) collect `(local.get ,name)))))
-    ,@(unless captured '((i32.and (local.get $flags) (i32.const 32))))))
+    (call $native-args-prefix (i32.and (local.get $flags) (i32.const 31))
+      ,@(loop for name in '($a $b $c $d $e $f $g $h) collect `(local.get ,name)))
+    (i32.const 0) ,@(unless captured '((i32.shr_u (local.get $flags) (i32.const 5))))))
 
 ;; Keep just one activation for application and result handling. The
 ;; checked operands are already masked. No service or callout separates
@@ -3508,73 +3496,99 @@
 
 ;; Bit 0 borrows slot storage until extraction or snapshot. Otherwise this
 ;; is a private checked packet. Bit 1 requests the computed IEEE checkpoint.
-(define-runtime-function $native-apply-packet
-    (($name :nullable-object) ($raw externref) ($mode i32)) (:nullable-object)
-  (:locals ($packet (ref $objects)) ($count i32) ($body (ref $native-function))
-           ($code (ref null $native-direct-code)) ($entry (ref null $native-wide-entry))
-           ($usage i32) ($proof i32) ($id i32) ($args :nullable-object) ($ieee i32) ($borrowed i32))
+;; The selector and public adapters expire before invoking a direct worker.
+;; No guest call, service or poll may separate the committed mask from slot
+;; extraction. The ordinary miss path starts from its own checked snapshot.
+(define-runtime-section native-packet-dispatch-wat (captured)
   #@(local.set $ieee (i32.shr_u (local.get $mode) (i32.const 1)))
   #@(local.set $borrowed (i32.and (local.get $mode) (i32.const 1)))
-  #@(block $miss
-    (br_if $miss (i32.eqz (ref.test (ref $objects) (any.convert_extern (local.get $raw)))))
-    (local.set $packet (ref.cast (ref $objects) (any.convert_extern (local.get $raw))))
-    (local.set $count (array.len (local.get $packet)))
-    (if (i32.and (i32.eq (local.get $mode) (i32.const 1))
-                 (i32.le_u (i32.sub (local.get $count) (i32.const 3)) (i32.const 2)))
-      (then
-        (local.set $id (call $native-function-header-code (local.get $name)))
-        ,(wat-integer-branch '(local.get $id) (append (fixed-array-codes nil) (fixed-array-codes t))
-          (wat-fragment #@(block $ordinary
-            (call $array-packet-result (local.get $name) (local.get $id) (local.get $packet) (i32.const 1))
-            (i32.eqz) (br_if $ordinary)
-            (return))))))
-    (br_if $miss (i32.gt_u (local.get $count) (i32.const 16)))
-    (br_if $miss (global.get $debug-evaluating))
-    (br_if $miss (i32.eqz (ref.test (ref $native-function) (local.get $name))))
-    (br_if $miss (ref.test (ref $native-debug-function) (local.get $name)))
-    (local.set $body (ref.cast (ref $native-function) (local.get $name)))
-    (local.set $code (struct.get $native-function $direct (local.get $body)))
-    (if (ref.is_null (local.get $code))
-      (then
-        (br_if $miss (i32.ne (local.get $count) (i32.const 5)))
-        (br_if $miss (i32.eqz (ref.test (ref $native-scalar-function) (local.get $body))))
-        ;; Scalar ownership can consult a host service on eviction. Snapshot
-        ;; first and keep IEEE calls on their ordinary wrapper path.
-        (br_if $miss (local.get $ieee))
-        (if (local.get $borrowed) (then
-          (return_call $native-apply-packet (local.get $name)
-            (call $native-ingress-arguments (local.get $raw)) (i32.const 0))))
-        (br_if $miss (i32.eqz (call $native-scalar-owner-p
-          (ref.cast (ref $native-scalar-function) (local.get $body))))))
-      (else
-        (br_if $miss (f64.ne (struct.get $obj $f (local.get $body))
-          (f64.convert_i32_u (i32.add (local.get $count) (i32.const 2)))))
-        (if (i32.gt_u (local.get $count) (i32.const 4)) (then
-          (br_if $miss (i32.eqz (ref.test (ref $native-wide-entry)
-            (struct.get $native-direct-code $entry (ref.as_non_null (local.get $code))))))
-          (local.set $entry (ref.cast (ref $native-wide-entry)
-            (struct.get $native-direct-code $entry (ref.as_non_null (local.get $code)))))))
-        (local.set $usage (call $native-packet-usage (ref.as_non_null (local.get $code)) (local.get $count)))))
-    ;; Validate ignored slots too. A computed IEEE call owns an extra entry
-    ;; observation. Neither observation can service work on this path.
-    (if (local.get $borrowed) (then (call $native-validate-packet (local.get $packet))))
-    ,(native-bounded-work-debit-wat '(i32.add (i32.const 1) (local.get $ieee)))
-    ;; The extractor reads only checked slots and supplies NIL for padding.
-    ;; An audited projection calls RETURN1 with one of those values. It cannot
-    ;; inspect a frame or change dynamic state before normalizing the group.
-    (if (i32.and (i32.eqz (local.get $ieee)) (i32.eqz (ref.is_null (local.get $entry)))) (then
-      (local.set $proof (struct.get $native-direct-code $call-proof (ref.as_non_null (local.get $code))))
-      (if (local.get $proof) (then
-        (if ,(wat-fragment (native-call-proof-wat nil '(local.get $code))) (then
-          (return (ref.cast (ref null eq) (any.convert_extern
-            (call $native-shared-wide-packet (local.get $packet) (extern.convert_any (local.get $body))
-              (local.get $usage) (ref.as_non_null (local.get $entry))))))))))))
-    (return_call $native-packet-worker (local.get $body) (local.get $packet)
-      (local.get $entry) (local.get $usage)))
-  ;; No debit on a miss. Own every slot before a checkpoint, then resolve
-  ;; dispatch afresh. IEEE chooses its debugger envelope after the first poll.
-  #@(if (local.get $borrowed) (then (local.set $raw (call $native-ingress-arguments (local.get $raw)))))
-  #@(local.set $args ,(native-object '(local.get $raw)))
+  #@(block $ready
+    (block $miss
+      (br_if $miss (i32.eqz (ref.test (ref $objects) (any.convert_extern (local.get $raw)))))
+      (local.set $packet (ref.cast (ref $objects) (any.convert_extern (local.get $raw))))
+      (local.set $count (array.len (local.get $packet)))
+      (if (i32.and (i32.eq (local.get $mode) (i32.const 1))
+                   (i32.le_u (i32.sub (local.get $count) (i32.const 3)) (i32.const 2)))
+        (then
+          (local.set $id (call $native-function-header-code (local.get $name)))
+          ,(wat-integer-branch '(local.get $id) (append (fixed-array-codes nil) (fixed-array-codes t))
+            (wat-fragment #@(block $ordinary
+              (call $array-packet-result (local.get $name) (local.get $id) (local.get $packet) (i32.const 1))
+              (i32.eqz) (br_if $ordinary)
+              (local.set $result) (br $ready))))))
+      (br_if $miss (i32.gt_u (local.get $count) (i32.const 16)))
+      (br_if $miss (global.get $debug-evaluating))
+      (br_if $miss (i32.eqz (ref.test (ref $native-function) (local.get $name))))
+      (br_if $miss (ref.test (ref $native-debug-function) (local.get $name)))
+      (local.set $body (ref.cast (ref $native-function) (local.get $name)))
+      (local.set $code (struct.get $native-function $direct (local.get $body)))
+      (if (ref.is_null (local.get $code))
+        (then
+          (br_if $miss (i32.ne (local.get $count) (i32.const 5)))
+          (br_if $miss (i32.eqz (ref.test (ref $native-scalar-function) (local.get $body))))
+          ;; Scalar ownership can consult a host service on eviction. Snapshot
+          ;; first and keep IEEE calls on their ordinary wrapper path.
+          (br_if $miss (local.get $ieee))
+          (if (local.get $borrowed) (then
+            (return_call ,(if captured '$native-packet-capture '$native-packet-value) (local.get $name)
+              (call $native-ingress-arguments (local.get $raw)) (i32.const 0)
+              ,@(unless captured '((local.get $flags))))))
+          (br_if $miss (i32.eqz (call $native-scalar-owner-p
+            (ref.cast (ref $native-scalar-function) (local.get $body))))))
+        (else
+          (br_if $miss (f64.ne (struct.get $obj $f (local.get $body))
+            (f64.convert_i32_u (i32.add (local.get $count) (i32.const 2)))))
+          (if (i32.gt_u (local.get $count) (i32.const 4)) (then
+            (br_if $miss (i32.eqz (ref.test (ref $native-wide-entry)
+              (struct.get $native-direct-code $entry (ref.as_non_null (local.get $code))))))
+            (local.set $entry (ref.cast (ref $native-wide-entry)
+              (struct.get $native-direct-code $entry (ref.as_non_null (local.get $code)))))))
+          (local.set $usage (call $native-packet-usage (ref.as_non_null (local.get $code)) (local.get $count)))))
+      ;; Validate ignored slots too. A computed IEEE call owns an extra entry
+      ;; observation. Neither observation can service work on this path.
+      (if (local.get $borrowed) (then (call $native-validate-packet (local.get $packet))))
+      ,(native-bounded-work-debit-wat '(i32.add (i32.const 1) (local.get $ieee)))
+      ;; The extractor reads only checked slots and supplies NIL for padding.
+      ;; An audited projection calls RETURN1 with one of those values. It cannot
+      ;; inspect a frame or change dynamic state before normalizing the group.
+      (if (i32.and (i32.eqz (local.get $ieee)) (i32.eqz (ref.is_null (local.get $entry)))) (then
+        (local.set $proof (struct.get $native-direct-code $call-proof (ref.as_non_null (local.get $code))))
+        (if (local.get $proof) (then
+          (if ,(wat-fragment (native-call-proof-wat nil '(local.get $code))) (then
+            (local.set $result (ref.cast (ref null eq) (any.convert_extern
+              (call $native-shared-wide-packet (local.get $packet) (extern.convert_any (local.get $body))
+                (local.get $usage) (ref.as_non_null (local.get $entry))))))
+            (br $ready)))))))
+      (return_call ,(if captured '$native-packet-worker-captured '$native-packet-worker-value)
+        (local.get $body) (local.get $packet) (local.get $entry) (local.get $usage)
+        ,@(unless captured '((local.get $flags)))))
+    ;; No debit on a miss. Own every slot before a checkpoint, then resolve
+    ;; dispatch afresh. IEEE chooses its debugger envelope after the first poll.
+    (if (local.get $borrowed) (then (local.set $raw (call $native-ingress-arguments (local.get $raw)))))
+    (return_call ,(if captured '$native-miss-captured '$native-miss-value)
+      (local.get $name) ,(native-object '(local.get $raw)) (local.get $ieee)
+      ,@(unless captured '((local.get $flags)))))
+  (if captured
+      #@(return_call $native-compact-captured-result (local.get $result))
+      (native-ieee-result-wat)))
+
+(define-runtime-function $native-packet-value
+    (($name :nullable-object) ($raw externref) ($mode i32) ($flags i32)) (externref)
+  (:locals ($packet (ref $objects)) ($count i32) ($body (ref $native-function))
+           ($code (ref null $native-direct-code)) ($entry (ref null $native-wide-entry))
+           ($usage i32) ($proof i32) ($id i32) ($ieee i32) ($borrowed i32) ($result :nullable-object))
+  (native-packet-dispatch-wat nil))
+
+(define-runtime-function $native-packet-capture
+    (($name :nullable-object) ($raw externref) ($mode i32)) (externref externref externref externref i32)
+  (:locals ($packet (ref $objects)) ($count i32) ($body (ref $native-function))
+           ($code (ref null $native-direct-code)) ($entry (ref null $native-wide-entry))
+           ($usage i32) ($proof i32) ($id i32) ($ieee i32) ($borrowed i32) ($result :nullable-object))
+  (native-packet-dispatch-wat t))
+
+(define-runtime-function $native-apply-packet-miss
+    (($name :nullable-object) ($args :nullable-object) ($ieee i32)) (:nullable-object)
+  (:locals ($body (ref $native-function)) ($proof i32))
   ;; Keep the fresh, fully checked snapshot when the callee is about to
   ;; take exactly the same one. Its first operation must consume the transfer.
   ;; APPLY0-READY-MODE only enters the ordinary frame and clears values
@@ -3612,6 +3626,17 @@
     (then (return_call $debug-apply (local.get $name) (local.get $args) (i32.const 0))))
   #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
   #@(return_call $apply0-ready (local.get $name) (local.get $args)))
+
+(define-runtime-function $native-miss-value
+    (($name :nullable-object) ($args :nullable-object) ($ieee i32) ($flags i32)) (externref)
+  (:locals ($result :nullable-object))
+  #@(local.set $result (call $native-apply-packet-miss (local.get $name) (local.get $args) (local.get $ieee)))
+  (native-ieee-result-wat))
+
+(define-runtime-function $native-miss-captured
+    (($name :nullable-object) ($args :nullable-object) ($ieee i32)) (externref externref externref externref i32)
+  #@(return_call $native-compact-captured-result
+    (call $native-apply-packet-miss (local.get $name) (local.get $args) (local.get $ieee))))
 
 ;; The direct exits in WAT-ADMIT-VALUE depend only on immutable shape or
 ;; header tag. Array admission can read a mutable identity word or hash.
@@ -3710,35 +3735,25 @@
 (define-runtime-function $native-prepared-call
     (($function externref) ($key externref) ($flags i32)) (externref)
   (:export-raw "native-prepared-call")
-  (:locals ($packet (ref $objects)) ($name :nullable-object) ($result :nullable-object) ($ieee i32))
+  (:locals ($packet (ref $objects)) ($name :nullable-object) ($ieee i32))
   #@(local.set $packet (call $native-take-prepared (local.get $key)))
   (wat-fail-when #@(i32.or (i32.gt_u (local.get $flags) (i32.const 6))
     (i32.eq (local.get $flags) (i32.const 3))) :malformed-form)
   #@(local.set $name (call $native-checked-designator (local.get $function)))
-  ;; Release the preparation adapter before ordinary recursive application.
-  #@(if (i32.le_u (local.get $flags) (i32.const 1))
-    (then (return_call $native-compact-result (local.get $name) (local.get $packet) (local.get $flags))))
   #@(local.set $ieee (i32.shr_u (local.get $flags) (i32.const 2)))
   #@(if (i32.and (local.get $flags) (i32.const 2))
     (then (return_call $native-tail-dispatch-mode (local.get $name) (local.get $packet)
       (i32.const 0) (local.get $ieee))))
-  #@(local.set $result (call $native-apply-packet (local.get $name)
-    (extern.convert_any (local.get $packet)) (i32.const 2)))
-  (native-ieee-result-wat))
+  #@(return_call $native-packet-value (local.get $name) (extern.convert_any (local.get $packet))
+    (i32.shl (local.get $ieee) (i32.const 1)) (local.get $flags)))
 
 (define-runtime-function $native-prepared-captured
     (($function externref) ($key externref)) (externref externref externref externref i32)
   (:export-raw "native-prepared-captured")
   (:locals ($packet (ref $objects)))
   #@(local.set $packet (call $native-take-prepared (local.get $key)))
-  #@(return_call $native-compact-capture
-    (call $native-checked-designator (local.get $function)) (local.get $packet)))
-
-(define-runtime-function $native-compact-result
-    (($name :nullable-object) ($packet (ref $objects)) ($primary i32)) (externref)
-  (:locals ($result :nullable-object))
-  #@(local.set $result (call $native-apply-packet (local.get $name) (extern.convert_any (local.get $packet)) (i32.const 0)))
-  (finish-compact-result-wat))
+  #@(return_call $native-packet-capture (call $native-checked-designator (local.get $function))
+    (extern.convert_any (local.get $packet)) (i32.const 0)))
 
 ;; Signed i31 operands suffice to bound every intermediate sum of eight terms
 ;; by 2^33. Other arithmetic keeps the normal checked numeric tower on a miss.
@@ -4975,11 +4990,6 @@
   (:locals ($value :nullable-object))
   (native-primary-apply-wat '$apply t))
 
-(define-runtime-function $native-primary-apply-snapshot
-    (($function :nullable-object) ($args externref)) (externref)
-  (:locals ($value :nullable-object))
-  (native-primary-apply-wat '$native-apply-snapshot t))
-
 (define-runtime-function $native-builtin-id (($function :nullable-object)) (i32)
   (:locals ($header (ref $obj)) ($kind i32))
   (wat-designator-header '$function 8
@@ -6052,26 +6062,52 @@
             (then (extern.convert_any (array.get $objects (local.get $packet) (i32.const ,index))))
             (else (ref.null extern))))))
 
+;; The null entry case is either an exact direct call with up to four slots
+;; or a runtime-authenticated five-argument scalar. Check a narrow descriptor
+;; inside the frame. All packet reads precede transfer to the guest worker.
+(define-runtime-function $native-short-packet
+    (($name (ref $native-function)) ($packet (ref $objects)) ($usage i32)) (externref)
+  #@(if (i32.le_u (array.len (local.get $packet)) (i32.const 4))
+    (then (return_call_ref $native-direct-entry (extern.convert_any (local.get $name))
+      ,@(native-packet-slots-wat 4)
+      (call $native-narrow-entry (local.get $name)
+        (ref.as_non_null (struct.get $native-function $direct (local.get $name)))))))
+  #@(return_call_ref $native-scalar-entry (extern.convert_any (local.get $name)) (i32.const 5)
+    ,@(loop for i below 5 collect `(extern.convert_any (array.get $objects (local.get $packet) (i32.const ,i))))
+    (struct.get $native-scalar-function $worker (ref.cast (ref $native-scalar-function) (local.get $name)))))
+
+;; Frame setup and root capture cannot poll or call out. The same activation
+;; admits the primary inside the protected frame, restores the dynamic roots
+;; and consumes the group in the caller's requested representation.
+(defun native-packet-worker-wat (internal)
+  (native-framed-worker-wat
+    #@(if (result externref) (ref.is_null (local.get $entry))
+      (then (call $native-short-packet (local.get $name) (local.get $packet) (local.get $usage)))
+      (else (call $native-shared-wide-packet (local.get $packet) (extern.convert_any (local.get $name))
+        (local.get $usage) (ref.as_non_null (local.get $entry)))))
+    internal))
+
 (define-runtime-function $native-packet-worker
     (($name (ref $native-function)) ($packet (ref $objects)) ($entry (ref null $native-wide-entry))
      ($usage i32)) (:nullable-object)
   (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
            ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
-  ;; Frame setup and root capture cannot poll or call out. Extract borrowed
-  ;; values before entering guest code. Check narrow descriptors in the frame.
-  (native-framed-worker-wat
-    #@(if (result externref) (ref.is_null (local.get $entry))
-      (then (if (result externref) (i32.le_u (array.len (local.get $packet)) (i32.const 4))
-        (then (call_ref $native-direct-entry (extern.convert_any (local.get $name))
-          ,@(native-packet-slots-wat 4)
-          (call $native-narrow-entry (local.get $name)
-            (ref.as_non_null (struct.get $native-function $direct (local.get $name))))))
-        (else (call_ref $native-scalar-entry (extern.convert_any (local.get $name)) (i32.const 5)
-          ,@(loop for i below 5 collect `(extern.convert_any (array.get $objects (local.get $packet) (i32.const ,i))))
-          (struct.get $native-scalar-function $worker (ref.cast (ref $native-scalar-function) (local.get $name)))))))
-      (else (call $native-shared-wide-packet (local.get $packet) (extern.convert_any (local.get $name))
-        (local.get $usage) (ref.as_non_null (local.get $entry)))))
-    t))
+  (native-packet-worker-wat t))
+
+(define-runtime-function $native-packet-worker-value
+    (($name (ref $native-function)) ($packet (ref $objects)) ($entry (ref null $native-wide-entry))
+     ($usage i32) ($flags i32)) (externref)
+  (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
+           ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
+  (native-packet-worker-wat nil))
+
+(define-runtime-function $native-packet-worker-captured
+    (($name (ref $native-function)) ($packet (ref $objects)) ($entry (ref null $native-wide-entry))
+     ($usage i32)) (externref externref externref externref i32)
+  (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
+           ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
+  (native-packet-worker-wat t)
+  #@(return_call $native-compact-captured-result))
 
 (defmacro define-native-workers (full captured paired parameters invoke &key external spread-check)
   (let ((locals '(:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
@@ -6724,10 +6760,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (wat-symbol-branch id functions
       (wat-fragment #@(if (ref.eq (local.get $function-object)
           (array.get $objects (global.get $canonical-builtin-functions) (i32.shl ,id (i32.const 1))))
-        (then (return_call $native-compact-result (local.get $function-object)
-          (array.new_fixed $objects ,arity
-            ,@(loop for name in names collect (native-object `(local.get ,name))))
-          (i32.const 1))))))))
+        (then (return_call $native-packet-value (local.get $function-object)
+          (extern.convert_any (array.new_fixed $objects ,arity
+            ,@(loop for name in names collect (native-object `(local.get ,name)))))
+          (i32.const 0) (i32.const 1))))))))
 
 (defun native-fixed-fallback-arguments-wat (arity
                                             &optional (function-object '(local.get $function-object)))
@@ -7119,17 +7155,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $native-call-captured
     (($environment externref) ($function externref) ($args externref)) (externref externref externref externref i32)
   (:export-raw "native-call-captured")
-  (:locals ($result :nullable-object) ($b :nullable-object) ($c :nullable-object)
-           ($extra :nullable-object) ($count i32))
-  ;; APPLY owns the frame and scratch state until its normal return. Snapshot
-  ;; the result here, before any other call can publish a new group.
-  #@(local.set $result ,(native-packet-apply-wat))
-  (native-capture-result-wat #@(call $capture-values)))
+  #@(return_call $native-packet-capture (call $native-checked-designator (local.get $function))
+    (local.get $args) (i32.const 1)))
 
-(define-runtime-function $native-compact-capture
-    (($name :nullable-object) ($packet (ref $objects))) (externref externref externref externref i32)
-  #@(return_call $native-compact-captured-result
-    (call $native-apply-packet (local.get $name) (extern.convert_any (local.get $packet)) (i32.const 0))))
 
 (define-runtime-function $native-compact-captured-result
     (($result :nullable-object)) (externref externref externref externref i32)
@@ -10322,7 +10350,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         (br_on_non_null $ready (call $native-ieee-number-packet
           (local.get $name) (any.convert_extern (local.get $arguments)) (local.get $code)))
         (if (i32.eqz (local.get $code))
-          (then (br $ready (call $native-apply-packet (local.get $name) (local.get $arguments) (i32.const 3)))))))
+          (then (return_call $native-packet-value (local.get $name) (local.get $arguments)
+            (i32.const 3) (local.get $flags))))))
     (local.set $args (if (result (ref null eq)) (i32.and (local.get $flags) (i32.const 4))
       (then (call $native-value-arguments (local.get $arguments)))
       (else ,(native-object '(call $native-ingress-arguments (local.get $arguments))))))
@@ -11146,15 +11175,16 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-function-reference) ($native-standard-function-reference) ($native-literal-function) ($native-literal-standard-function)
   ($native-entry-valid) ($native-module-error)
   ($native-cons) ($native-cons2) ($native-list2) ($native-cell) ($native-cell-read) ($native-primary) ($native-cell-write)
-  ($native-apply-snapshot) ($native-call) ($native-primary-call) ($native-primary-apply-snapshot)
+  ($native-call) ($native-primary-call) ($native-packet-value) ($native-packet-capture)
   ($native-compact-select) ($native-compact-worker) ($native-compact-worker-captured)
-  ($native-compact-captured-result) ($native-apply-packet) ($native-packet-worker) ($native-packet-usage)
+  ($native-compact-captured-result) ($native-miss-value) ($native-miss-captured) ($native-apply-packet-miss) ($native-packet-usage)
+  ($native-short-packet) ($native-packet-worker) ($native-packet-worker-value) ($native-packet-worker-captured)
   ($native-bulk-value) ($native-fill-bulk) ($native-args16) ($native-args32)
   ($native-forget-prepared) ($native-prepare32) ($native-take-prepared)
   ($native-prepared-call) ($native-prepared-captured)
   ($native-short-integer4) ($native-short-integer8) ($native-short-integer-aux)
-  ($native-compact-result) ($native-compact-call) ($native-compact-tail)
-  ($native-compact-capture) ($native-compact-call-captured)
+  ($native-compact-call) ($native-compact-tail)
+  ($native-compact-call-captured)
   ($native-value-arguments-cl) ($native-value-arguments) ($native-multiple-value-call) ($native-tail-multiple-value-call)
   ($native-multiple-value-call-mode) ($native-ieee-call) ($native-tail-dispatch-mode)
   ($native-ieee0) ($native-ieee1) ($native-ieee2) ($native-ieee3) ($native-ieee4) ($native-exact-ieee)

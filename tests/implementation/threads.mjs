@@ -207,6 +207,11 @@ assert.equal((await vm.evaluateAsync(
   'An ordinary wide call delivers queued work, retains the held callable or resolves the live symbol, and returns all values.');
 console.log('PASS ordinary wide call checkpoint, dynamic owner, rebinding and values');
 
+const packageImport = await fs.readFile(new URL('./package-import-checkpoint.lisp', import.meta.url), 'utf8');
+assert.equal((await vm.evaluateAsync(packageImport, {eof: true})).output, 'T\n',
+  'IMPORT checks for conflicts with symbols exported during a lookup.');
+console.log('PASS package import observes exports made by an interrupt');
+
 // Fixed array access observes adjustment before reading dimensions or backing.
 vm.evaluate(`(defvar *thread-rank1-fired* nil)
   (defvar *thread-rank1-base* nil)
