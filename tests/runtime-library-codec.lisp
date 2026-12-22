@@ -141,6 +141,29 @@
           (let ((package (find-package name)))
             (when package (delete-package package))))))))
 
+(let* ((local 'miricl::%fasl-object) (shared 'miricl::%%while) (imported 'miricl::%map)
+       (ambiguous 'miricl::%finish) (duplicate 'miricl::%%arithmetic-step)
+       ;; Both names occur in both banks. A quoted reference in CLOS
+       ;; reaches only the LOOP slot for the deliberately shared operator.
+       (miricl::*clos-library-symbols*
+         (list local shared imported ambiguous (make-symbol (symbol-name ambiguous))
+               'miricl-js::%module-string :name))
+       (miricl::*loop-library-symbols* (list local shared duplicate duplicate))
+       (miricl::*shared-loop-symbols* (list shared duplicate))
+       (imports (make-hash-table :test 'equal))
+       (records '((4 "%FASL-OBJECT" nil 1) (4 "%%WHILE" nil 2) (4 "%MAP" "TEST" 0))))
+  (setf (gethash "TEST" imports) (list imported))
+  (assert (equal (miricl::compiler-image-symbol-seeds records imports) (list local shared imported)))
+  (assert (null (miricl::compiler-image-symbol-seeds (cons '(10 1) records) imports)))
+  ;; Leave wrong routes, fresh symbols, imports and duplicate bank slots
+  ;; (including a repeated host identity) for the ordinary FASL reader.
+  (assert (null (miricl::compiler-image-symbol-seeds
+                  '((4 "%FASL-OBJECT" nil 2) (4 "%%WHILE" nil 1) (4 "%FASL-OBJECT" nil 0)
+                    (4 "%fasl-object" nil 1) (4 "%FASL-OBJECT" "TEST" 1) (4 "%MAP" nil 1)
+                    (4 "%MODULE-STRING" nil 1) (4 "NAME" nil 1)
+                    (4 "%FINISH" nil 1) (4 "%%ARITHMETIC-STEP" nil 2))
+                  imports))))
+
 (let* ((miricl::*runtime-library-optimize-prefixes* nil)
        (directory (merge-pathnames
                    (format nil "miricl-library-codec-~D-~D/" (get-universal-time) (random most-positive-fixnum))

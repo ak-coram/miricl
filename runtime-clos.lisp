@@ -292,6 +292,145 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (loop for (name parameters doc) in bindings
               collect (list* name parameters position (when doc (list doc))))))))
 
+(defun boot-library-generic-p (name library)
+  ;; The two fresh standard generics have no options and specialize only
+  ;; their first parameter. Keep the ordinary protocol for a redefinition,
+  ;; qualifier, unknown class, duplicate signature or different tail.
+  (let* ((definitions (loop for form in library
+                        when (and (consp form) (member (car form) '(defun defmacro defgeneric defmethod))
+                                  (eq (second form) name))
+                          collect form))
+         (declaration (pop definitions))
+         (parameters (third declaration))
+         (classes nil))
+    (and (eq (car declaration) 'defgeneric) (null (cdddr declaration))
+         (equal parameters (if (eq name 'make-load-form) '(object &optional environment) '(object stream)))
+         (loop for method in definitions for ll = (third method)
+               always (and (eq (first method) 'defmethod)
+                           (consp ll) (equal (cdr ll) (cdr parameters))
+                           (consp (car ll)) (= (length (car ll)) 2)
+                           (member (cadar ll) '(t standard-object structure-object condition class miricl-js:value))
+                           (not (member (cadar ll) classes))
+                           (push (cadar ll) classes))))))
+
+(defun boot-record-form (form)
+  ;; Keep DEFINE-HIR-RECORD visible through signature and package collection.
+  ;; Only the library's fixed, named vectors have a positional constructor
+  ;; whose defaults can be inserted literally.
+  (destructuring-bind (op name . slots) form
+    (declare (ignore op))
+    (miricl-compiler::compiler-lambda-list (cons '&optional slots))
+    (assert (every (lambda (slot)
+                     (or (symbolp slot) (and (= (length slot) 2)
+                                             (or (integerp (second slot)) (member (second slot) '(nil t))))))
+                   slots))
+    (destructuring-bind (predicate copier maker test . accessors)
+        (runtime-library-structure-symbols (list form))
+      (assert (= (length slots) (length (remove-duplicates accessors))))
+      ;; The package preamble imports these generated names. The positional
+      ;; macro alone must be interned at the original guest definition site.
+      `(progn
+         (%boot-record ',name ',slots ',accessors ',maker ',copier ',predicate ',test
+           (intern ,(concatenate 'string "MAKE-" (symbol-name name) "-RECORD") (symbol-package ',name)))
+         (deftype ,name nil '(satisfies ,predicate))))))
+
+(defun prepare-library-definitions (library)
+  ;; These transformations apply only to the initial packed library. User
+  ;; definitions still run the public macros and the live CLOS protocols.
+  (let ((generics (loop for name in '(make-load-form describe-object)
+                        when (boot-library-generic-p name library) collect name)))
+    (loop for form in library for op = (and (consp form) (car form)) collect
+      (cond
+        ((or (member op '(define-condition defstruct %boot-class))
+             (and (eq op 'defmethod) (member (second form) generics)))
+         `(let ((%booting t)) ,form))
+        ((and (eq op 'defgeneric) (member (second form) generics))
+         `(%boot-generic ',(second form) ',(third form)))
+        ((eq op 'miricl-compiler::define-hir-record) (boot-record-form form))
+        ;; All installed documentation methods share the original writer.
+        ;; Preserve evaluation order and handle only literal assignments.
+        ((and (eq op 'setf) (cdr form)
+              (loop for (place doc) on (cdr form) by #'cddr always
+                (and (consp place) (eq (car place) 'documentation) (= (length place) 3)
+                     (every (lambda (x) (and (consp x) (eq (car x) 'quote) (= (length x) 2))) (cdr place))
+                     (stringp doc))))
+         `(progn ,@(loop for (place doc) on (cdr form) by #'cddr
+                         collect `(funcall %raw-set-documentation ,doc ,@(cdr place)))))
+        (t form)))))
+
+;; Ask the target normalizer for both the source and executable syntax of
+;; each lambda-list shape. Give it placeholders so a default expression,
+;; declaration or implicit BLOCK occurs just once in the packed library.
+;; Negative integers in the template index the corresponding objects. The
+;; normalizer itself emits only nonnegative counts.
+(defun library-lambda-template (name parameters body normalizer)
+  (let ((inputs nil) (actions nil) (slots nil) (params nil))
+    (labels ((record (symbol)
+               (let ((index (lognot (length slots))))
+                 (push (cons symbol index) slots)
+                 index))
+             (input (value)
+               (let ((symbol (make-symbol (if (symbolp value) (symbol-name value) ""))))
+                 (push value inputs)
+                 (record symbol)
+                 symbol))
+             (parameter (p)
+               (cond ((member p lambda-list-keywords) p)
+                     ((symbolp p) (input p))
+                     (t (cons (if (consp (car p)) (mapcar #'input (car p)) (input (car p)))
+                              (mapcar #'input (cdr p))))))
+             (keyword-variable (key)
+               ;; The normalizer makes implicit keyword names explicit in
+               ;; PARAMS. Resolve them at the definition site in the live
+               ;; guest package from the corresponding variable's name.
+               (let ((spec (find-if (lambda (p)
+                                      (and (consp p) (consp (car p)) (eq (caar p) key)))
+                                    params)))
+                 (lognot (cdr (assoc (cadar spec) slots)))))
+             (template (x)
+               (cond ((consp x)
+                      (if (eq (car x) 'declare) (template (second x))
+                          (cons (template (car x)) (template (cdr x)))))
+                     ((and (symbolp x) (or (not (symbol-package x)) (keywordp x)))
+                      (or (cdr (assoc x slots))
+                          (progn
+                            ;; Other new symbols are the normalizer's GENSYMs.
+                            (push (when (keywordp x) (keyword-variable x)) actions)
+                            (record x))))
+                     (t (assert (or (symbolp x) (typep x '(integer 0 *)))) x))))
+      (setq params (mapcar #'parameter parameters))
+      (let* ((forms (miricl-runtime:function-block-forms (if (consp name) (second name) name) body))
+             (forms (loop for f in forms collect
+                      (if (eq (car f) 'declare) (list 'declare (input f)) (input f))))
+             (normalized (funcall normalizer params forms t))
+             (pattern (template (list* (cons params forms) (first normalized) (second normalized)))))
+        (values (cons (nreverse actions) pattern) (nreverse inputs))))))
+
+(defun prepare-library-functions (library)
+  ;; Run after factory selection. Only top-level DEFUNs in this trusted
+  ;; stream may refer to a template. Nested and user definitions still
+  ;; enter the checked source evaluator.
+  (miricl-cross::prepare-bootstrap-source-adapters)
+  (let ((normalizer (fdefinition '%normalize-lambda))
+        (indices (make-hash-table :test 'equal)) (templates nil))
+    (labels ((index (template)
+               (or (gethash template indices)
+                   (progn
+                     (push template templates)
+                     (setf (gethash template indices) (hash-table-count indices)))))
+             (prepare (form)
+               (unless (and (consp form) (eq (first form) 'defun)) (return-from prepare form))
+               (destructuring-bind (op name parameters . definition) form
+                 (miricl-compiler::compiler-function-name name "library function")
+                 (miricl-compiler::compiler-lambda-list parameters)
+                 (unless (intersection parameters '(&optional &key &aux)) (return-from prepare form))
+                 (multiple-value-bind (body doc) (miricl-compiler::compiler-declaration-body definition)
+                   (multiple-value-bind (template inputs)
+                       (library-lambda-template name parameters body normalizer)
+                     (list* op name (index template) doc inputs))))))
+      (let ((forms (mapcar #'prepare library)))
+        (cons (nreverse templates) forms)))))
+
 (defun read-clos-library (&optional (compiler t))
   ;; Share one uninterned symbol per library for closed HIR macro bodies.
   ;; Keep other symbols fresh and their names independent of ASDF activity.
@@ -447,14 +586,8 @@ Generate only source forms here; the compiler-free guest needs no contract table
                  (shadowing-import ',(remove-if-not
                    (lambda (symbol) (eq (symbol-package symbol) package)) symbols) package)
                  (export ',exports package))) forms)))
-        ;; Wrap only the library's own top-level definitions after collecting
-        ;; the generated symbols and source metadata. Both macros still run
-        ;; their normal validation and install the guest's own functions.
-        (loop for form in forms collect
-          (if (and (consp form) (member (car form) '(define-condition defstruct)))
-              `(let ((%booting t)) ,form)
-              form))))) into library
-    finally (setf library (nconc library
+        forms))) into library
+    finally (setf library (nconc (prepare-library-definitions library)
                       (list (lower-runtime-library
                               `(miricl-debugger::%install-extension-metadata ',extension-signatures)))))
             (return
@@ -2387,13 +2520,13 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(global.set $cursor (local.get $position))
   #@(local.get $value))
 
-(define-runtime-function $library-private-symbol (($symbols (ref $objects)) ($index i32)) (:nullable-object)
-  (wat-fail-when #@(i32.ge_u (local.get $index) (array.len (local.get $symbols))) :malformed-form)
-  #@(array.get $objects (local.get $symbols) (local.get $index)))
+(define-runtime-function $library-slot (($slots (ref $objects)) ($index i32)) (:nullable-object)
+  (wat-fail-when #@(i32.ge_u (local.get $index) (array.len (local.get $slots))) :malformed-form)
+  #@(array.get $objects (local.get $slots) (local.get $index)))
 
 (define-runtime-function $library-symbol (($code i32)) (:nullable-object)
   #@(if (result (ref null eq)) (i32.and (local.get $code) (i32.const 3221225472))
-    (then (call $library-private-symbol
+    (then (call $library-slot
       (if (result (ref $objects)) (i32.and (local.get $code) (i32.const 1073741824))
         (then (global.get $clos-library-symbols)) (else (global.get $loop-library-symbols)))
       (i32.shr_u (i32.and (local.get $code) (i32.const 1073741823)) (i32.const 3))))
@@ -2484,7 +2617,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (array.get $digits (global.get $library-prefixes) (local.get $tag))))))
   #@(if (i32.lt_u (local.tee $n (i32.sub (local.get $tag) (i32.const ,+library-clos-first-tag+)))
                   (i32.const ,+library-clos-tag-count+))
-    (then (return_call $library-private-symbol (global.get $clos-library-symbols)
+    (then (return_call $library-slot (global.get $clos-library-symbols)
       (i32.or (i32.shl (local.get $n) (i32.const 8)) (call $read-library-byte)))))
   #@(if (i32.eq (local.get $tag) (i32.const 1))
     (then (return (call $read-library-integer))))
@@ -2495,9 +2628,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (then (return (call $node (i32.const 16) (call $read-library-unsigned) (ref.null eq) (ref.null eq) (ref.null eq)))))
   #@(if (i32.eq (local.get $tag) (i32.const 6)) (then (return (call $symbol-object (call $read-library-unsigned)))))
   #@(if (i32.eq (local.get $tag) (i32.const 24))
-    (then (return_call $library-private-symbol (global.get $clos-library-symbols) (call $read-library-unsigned))))
+    (then (return_call $library-slot (global.get $clos-library-symbols) (call $read-library-unsigned))))
   #@(if (i32.eq (local.get $tag) (i32.const 25))
-    (then (return_call $library-private-symbol (global.get $loop-library-symbols) (call $read-library-unsigned))))
+    (then (return_call $library-slot (global.get $loop-library-symbols) (call $read-library-unsigned))))
   #@(if (i32.or (i32.lt_u (local.get $tag) (i32.const 32)) (i32.ge_u (local.get $tag) (i32.const 64)))
     (then (local.set $prefix (array.get $digits (global.get $library-prefixes)
       (local.get $tag)))))
@@ -2603,8 +2736,60 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(global.set $cursor (local.get $cursor))
   #@(global.set $limit (local.get $limit)))
 
+;; Templates contain negative indices for slots and nonnegative constants
+;; emitted by the ordinary target normalization. They never contain source
+;; operands, so recursion is bounded by the builder's lambda-list shape.
+(define-runtime-function $library-lambda-form
+    (($template :nullable-object) ($slots (ref $objects))) (:nullable-object)
+  (:locals ($index i32))
+  #@(if (ref.test (ref $cons) (local.get $template))
+    (then (return (call $cons
+      (call $library-lambda-form (call $car (local.get $template)) (local.get $slots))
+      (call $library-lambda-form (call $cdr (local.get $template)) (local.get $slots))))))
+  #@(if (ref.test (ref i31) (local.get $template))
+    (then
+      (local.set $index (i31.get_s (ref.cast (ref i31) (local.get $template))))
+      (if (i32.lt_s (local.get $index) (i32.const 0))
+        (then (return (call $library-slot (local.get $slots)
+          (i32.xor (local.get $index) (i32.const -1))))))))
+  #@(local.get $template))
+
+(define-runtime-function $bootstrap-defun (($form :nullable-object) ($templates :nullable-object)) ()
+  (:locals ($name :nullable-object) ($index :nullable-object) ($doc :nullable-object)
+           ($template :nullable-object) ($actions :nullable-object) ($action :nullable-object)
+           ($slots (ref $objects)) ($i i32) ($parts :nullable-object) ($env :nullable-object))
+  #@(local.set $name (call $car (local.get $form)))
+  #@(local.set $form (call $cdr (local.get $form)))
+  #@(local.set $index (call $car (local.get $form)))
+  #@(local.set $form (call $cdr (local.get $form)))
+  #@(local.set $doc (call $car (local.get $form)))
+  #@(local.set $form (call $cdr (local.get $form)))
+  #@(local.set $template (call $car (call $nthcdr-native (local.get $index) (local.get $templates))))
+  (wat-fail-when #@(ref.is_null (local.get $template)) :malformed-form)
+  #@(local.set $actions (call $car (local.get $template)))
+  #@(local.set $slots (array.new_default $objects
+    (i32.add (call $checked-apply-count (local.get $form)) (call $checked-apply-count (local.get $actions)))))
+  (wat-list-loop ($form)
+    #@(array.set $objects (local.get $slots) (local.get $i) (call $car (local.get $form)))
+    #@(local.set $i (i32.add (local.get $i) (i32.const 1))))
+  (wat-list-loop ($actions)
+    #@(local.set $action (call $car (local.get $actions)))
+    #@(array.set $objects (local.get $slots) (local.get $i)
+      (if (result (ref null eq)) (ref.is_null (local.get $action))
+        (then (call $new-symbol ,(wat-text-literal "G") (ref.null eq)))
+        (else (call $intern
+          (call $symbol-name (call $library-slot (local.get $slots) (call $natural-count (local.get $action))))
+          (global.get $keyword-package)))))
+    #@(local.set $i (i32.add (local.get $i) (i32.const 1))))
+  #@(local.set $parts (call $library-lambda-form (call $cdr (local.get $template)) (local.get $slots)))
+  #@(local.set $env (call $cons (call $node (i32.const 9) (i32.const -1)
+    (local.get $doc) (ref.null eq) (call $car (local.get $parts))) (call $source-default-environment (ref.null eq))))
+  #@(local.set $parts (call $cdr (local.get $parts)))
+  #@(drop (call $set-fdefinition (local.get $name)
+    (call $closure (call $car (local.get $parts)) (call $cdr (local.get $parts)) (local.get $env)))))
+
 (define-runtime-function $initialize-clos () ()
-  (:locals ($forms :nullable-object) ($scan :nullable-object))
+  (:locals ($forms :nullable-object) ($scan :nullable-object) ($templates :nullable-object) ($form :nullable-object))
   #@(call $initialize-clos-symbols)
   #@(call $initialize-standard-dispatch)
   ;; %PROMOTE captures the ordinary binding before installing each GF.
@@ -2627,8 +2812,15 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (local.set $forms (call $cons (call $read-library-literal) (local.get $forms))) (br $next)))
   #@(call $reset-library-reader)
   #@(local.set $scan (call $reverse-onto (local.get $forms) (ref.null eq) (i32.const 0)))
+  #@(local.set $templates (call $car (local.get $scan)))
+  #@(local.set $scan (call $cdr (local.get $scan)))
   (wat-list-loop ($scan)
-    #@(drop (call $evaluate-in-environment (call $car (local.get $scan)) (ref.null eq))))
+    #@(local.set $form (call $car (local.get $scan)))
+    #@(if (if (result i32) (i32.eq (call $operator (local.get $form)) (i32.const ,(runtime-symbol-id 'defun)))
+            (then (ref.test (ref i31) (call $car (call $cdr (call $cdr (local.get $form))))))
+            (else (i32.const 0)))
+      (then (call $bootstrap-defun (call $cdr (local.get $form)) (local.get $templates)))
+      (else (drop (call $evaluate-in-environment (local.get $form) (ref.null eq))))))
   #@(global.set $debug-ready (i32.const 1))
   #@(drop (call $set-symbol-value (call $symbol (i32.const ,(runtime-symbol-id '*gensym-counter*)))
     (call $int (i32.const 0))))
@@ -2665,4 +2857,5 @@ Generate only source forms here; the compiler-free guest needs no contract table
   ($put-funcallable-property) ($store-funcallable-property) ($clear-generic-index) ($clear-funcallable-history)
   ($named-class) ($set-named-class) ($class-metaobject-flag) ($require-cpl-class) ($clos-primitive) ($clos-find-class) ($class-subclassp) ($clos-typep)
   ($read-library-byte) ($read-library-code) ($unpack-bytes) ($copy-to-cursor) ($unpack-library-bytes) ($read-library-unsigned) ($read-library-integer) ($reset-library-reader) ($prepare-library-reader) ($read-library-string)
-  ($library-private-symbol) ($library-symbol) ($read-library-literal) ($initialize-clos-symbols) ($initialize-clos))
+  ($library-slot) ($library-symbol) ($read-library-literal) ($initialize-clos-symbols)
+  ($library-lambda-form) ($bootstrap-defun) ($initialize-clos))

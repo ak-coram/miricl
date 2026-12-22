@@ -154,7 +154,8 @@
          (*clos-library* (remove-if #'standard-dispatch-definition-p *clos-library*))
          (*compile-evaluations-default* (and *native-compiler-image* (not wasi) t))
          (libraries (list (list *loop-library* *loop-library-symbols* 25 *loop-library-symbols*)
-                          (list (compiler-image-library-forms imports) *clos-library-symbols* 24 *loop-library-symbols*)))
+                          (list (prepare-library-functions (compiler-image-library-forms imports))
+                                *clos-library-symbols* 24 *loop-library-symbols*)))
          (*runtime-library-prefixes* (if *runtime-library-optimize-prefixes*
                                         (runtime-library-prefixes libraries) *runtime-library-prefixes*))
          (*runtime-library-symbol-codes*

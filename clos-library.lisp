@@ -2024,6 +2024,10 @@
 (define-closure-factory %struct-access-functions (class slot)
   (values (lambda (object) (%%structure-access object class slot nil nil))
           (lambda (value object) (%%structure-access object class slot value t))))
+(defun %install-struct-accessor (class slot name readp writep)
+  (multiple-value-bind (reader writer) (%struct-access-functions class slot)
+    (when readp (setf (fdefinition name) (%%structure-function reader class slot 0)))
+    (when writep (setf (fdefinition (list 'setf name)) (%%structure-function writer class slot 1)))))
 (define-closure-factory %install-structure-functions (class representation constructors predicate copier printer-option)
   ;; Keep actual generated names, including custom and BOA constructors.
   ;; Typed structures have a descriptor even when they have no class.
@@ -2157,15 +2161,58 @@
             ;; must continue to accept parent instances as well as children.
             (unless (%member accessor (and include (%get include :struct-accessors)))
               (push accessor accessors)
-              (multiple-value-bind (reader writer) (%struct-access-functions class slot)
-                (setf (fdefinition accessor) (%%structure-function reader class slot 0))
-                (unless (%member slot-name readonly)
-                  (setf (fdefinition (list 'setf accessor))
-                    (%%structure-function writer class slot 1)))))))
+              (%install-struct-accessor class slot accessor t (not (%member slot-name readonly))))))
         (setf (%get class :struct-accessors) accessors))
       (unless constructor-option (setq constructors (list (list (%struct-name "MAKE-" text package)))))
       (%install-structure-functions class representation constructors predicate copier printer-option)
       name)))
+
+;; The builder checks that each initial HIR record is a named vector with
+;; constant defaults. Consume at most one operand per slot, even on a
+;; circular macro call. Missing arguments contribute their literal defaults.
+(define-closure-factory %record-constructor (name slots)
+  (lambda (form environment)
+    (declare (ignore environment))
+    (unless (consp form)
+      (miricl-compiler::compiler-input-fail "record constructor" form "expected a macro call"))
+    (let ((args (cdr form)) (scan slots) (values nil))
+      (%%while scan
+        (let ((slot (pop scan)))
+          (push (if (consp args) (pop args) (and (consp slot) (cadr slot))) values)))
+      (when args
+        (miricl-compiler::compiler-input-fail "record constructor" form "excess arguments or improper list"))
+      (list* 'vector (%quote name) (nreverse values)))))
+(define-closure-factory %record-default (value) (lambda () value))
+(defun %boot-record (name slots accessors maker copier predicate test constructor)
+  (let ((scan slots) (definitions nil) (args nil))
+    (%%while scan
+      (let* ((slot (pop scan)) (explicit (consp slot)) (var (if explicit (car slot) slot))
+             (key (%keyword var)) (default (and explicit (cadr slot))))
+        (push key args)
+        (push (list :name var :initform default
+                    :initfunction (if explicit (%record-default default) %empty-slot-init)
+                    :initargs (list key) :type t :allocation :instance) definitions)))
+    (let* ((representation '(vector t))
+           (class (%typed-structure-descriptor name representation (nreverse definitions) nil 0 t nil))
+           (cursor (%get class :slots)) (index 1))
+      (setf (get name '%typed-structure) class)
+      (%%put class :read-only-slots nil)
+      (%%put class :struct-reader-constructor nil)
+      (%%put class :documentation nil)
+      (%%put class :struct-initargs (nreverse args))
+      (%%put class :struct-accessors (reverse accessors))
+      ;; The field macro would immediately replace a reader function.
+      ;; Keep the separate SETF function and the ordinary typed operations.
+      (%%while cursor
+        (let ((accessor (pop accessors)))
+          (%install-struct-accessor class (pop cursor) accessor nil t)
+          (miricl-compiler::install-hir-record-macro accessor index nil)
+          (incf index)))
+      (%install-structure-functions class representation (list (list maker)) predicate copier nil)
+      (miricl-compiler::install-hir-record-macro test index name)
+      (setf (get constructor 'runtime-inline-macro) t
+            (macro-function constructor) (%record-constructor name slots)))))
+
 (defun %expand-struct-spec (spec)
   (if (symbolp spec) (%quote spec)
       (append (list 'list (%quote (car spec))
@@ -2336,6 +2383,7 @@
 
 (defparameter %raw-find-method (fdefinition 'find-method))
 (defparameter %raw-add-direct-method (fdefinition 'add-direct-method))
+(defparameter %raw-set-documentation (fdefinition '(setf documentation)))
 ;; Initial protocol signatures are unique and congruent by construction.
 ;; Link each fresh method once per specializer, even when several arguments
 ;; specialize on the same class. The caller publishes the completed list.

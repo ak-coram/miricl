@@ -2107,18 +2107,27 @@ stay outside the saved graph. Each keyword common to LOOP and CLOS has
 one slot in the LOOP symbol table so that the dense startup IDs match
 those checked at image restoration.
 
-Cold startup evaluates the packed libraries in order. Before user methods
-exist, CLOS builds each class after its superclasses and links protocol
-methods directly to their generic functions and specializers. For the
-library's own conditions and structures, a single declaration can supply
-both direct and effective slot definitions. Each has its own storage.
-Application classes use the live metaobject protocol.
+Cold startup evaluates the packed libraries in order. For top-level library
+functions with optional, keyword or auxiliary parameters, the builder runs
+the target lambda-list normalizer once per definition and shares matching
+templates. Startup supplies the original parameters, defaults and body,
+creates fresh temporary symbols and installs both source and executable
+forms. User definitions still use the ordinary evaluator.
+
+Before user methods exist, CLOS builds each class after its superclasses
+and links methods directly to fresh generic functions and specializers.
+For the library's own conditions and structures, one declaration can
+supply direct and effective slot definitions with separate storage. Named
+HIR vectors use the same structure descriptors and checked setters as
+ordinary definitions. Application classes use the live metaobject protocol.
 
 For passive literal graphs from the validated local compiler bootstrap,
 startup reuses standard CL symbols, keywords and package imports whose
-bindings remain fixed during installation. References retain their graph
-indices. Private namespaces, fresh symbols and graphs with initializers
-use ordinary FASL resolution.
+bindings remain fixed during installation. A private implementation symbol
+can also be reused when its name identifies a unique slot in the requested
+CLOS or LOOP namespace and its library reference resolves to that slot.
+References retain their graph indices. Ambiguous names, fresh symbols and
+graphs with initializers use ordinary FASL resolution.
 The adapter preserves base symbol-name data before passive segments drop.
 A saved image can omit cold library bodies and then requires a saved graph.
 
@@ -2295,8 +2304,12 @@ confers no [[*Executable permissions][execution permission]].
    indices and canonical builtin slots require checked storage and entries.
    For a saved closure, module bytes must have byte encoding, the recorded
    length and private storage shared with its direct entries and wrappers.
-   Installation validates the decoded module, arity, mask and selected
-   entry. Restored functions retain their captures and literal identities.
+   In browsers a private worker can unpack and compile a large native code
+   column while the loader discovers the graph. The loader uses the same
+   checks synchronously if the worker is unavailable. The restoring VM
+   binds imports and verifies arity, masks, source locations and selected
+   entries before publishing roots. Restored functions retain their
+   captures and literal identities.
 5. The adapter reestablishes eligible projection and scalar packet proofs
    against installed functions. Certificates used only at first installation
    stay absent. Decoders, scheduler and dispatch rebuild transient state or

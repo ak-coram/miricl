@@ -4,10 +4,28 @@
 (defun passive-compiler-image-p (records)
   (every (lambda (record) (<= 0 (first record) 6)) records))
 
+(defun compiler-image-bank-symbol (name bank)
+  ;; Check every raw slot before filtering. Even two occurrences of the same
+  ;; host symbol can allocate distinct uninterned symbols in the guest.
+  (when (= 1 (count name bank :test #'string= :key #'symbol-name))
+    (find name bank :test #'string= :key #'symbol-name)))
+
+(defun compiler-image-private-seed (name namespace imports)
+  (let* ((bank (case namespace (1 *clos-library-symbols*) (2 *loop-library-symbols*)))
+         (symbol (compiler-image-bank-symbol name bank)))
+    ;; The producing bootstrap saw an uninterned symbol. Restrict reuse to
+    ;; implementation symbols outside package preambles and the JS libraries'
+    ;; explicit imports. The quoted seed must also encode the requested bank
+    ;; in RUNTIME-LIBRARY-BYTES, which routes shared references through LOOP.
+    (and symbol (eq (symbol-package symbol) (find-package :miricl))
+         (loop for imported being the hash-values of imports never (member symbol imported))
+         (not (member symbol *runtime-symbols*))
+         (= namespace (if (member symbol *shared-loop-symbols*) 2 1))
+         symbol)))
+
 (defun compiler-image-symbol-seeds (records imports)
   ;; Active records can change package contents during reconstruction. For
   ;; passive graphs reuse only the exact symbols installed before the factory.
-  ;; Private namespaces and fresh symbols still need the ordinary FASL reader.
   (when (passive-compiler-image-p records)
     (let ((symbols (make-hash-table :test 'equal)))
       (flet ((record (package symbol)
@@ -26,9 +44,11 @@
         (maphash (lambda (package imported)
                    (dolist (symbol imported) (record package symbol)))
                  imports))
-      (let ((seeds (loop for record in records collect
-                     (and (= 4 (first record)) (zerop (fourth record)) (third record)
-                          (gethash (cons (third record) (second record)) symbols)))))
+      (let ((seeds (loop for (kind name package namespace) in records collect
+                     (when (= kind 4)
+                       (if (zerop namespace)
+                           (and package (gethash (cons package name) symbols))
+                           (and (null package) (compiler-image-private-seed name namespace imports)))))))
         (when (some #'identity seeds) seeds)))))
 
 (defun compiler-image-records-string (records seeds)
@@ -112,11 +132,10 @@
   ;; Retain the source evaluator's backquote hook and the passive record
   ;; reader, including %FASL-OBJECT-SLOW for numeric literals.
   (loop for symbol in *compiler-image-private-names*
-        for name = (and (symbolp symbol) (symbol-name symbol))
+        for name = (and symbol (symbolp symbol) (symbol-name symbol))
         when (and name (not (member symbol '(%expand-backquote %fasl-object %fasl-object-slow)))
                   (member (list nil name 1) names :test #'equal)
-                  (eq symbol (find name *clos-library-symbols* :test #'string= :key #'symbol-name))
-                  (= 1 (count name *clos-library-symbols* :test #'string= :key #'symbol-name)))
+                  (eq symbol (compiler-image-bank-symbol name *clos-library-symbols*)))
           collect symbol))
 
 (defun native-compiler-image-from-manifest (manifest &key bootstrap-ownership-p)

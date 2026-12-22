@@ -2811,7 +2811,7 @@ function nativeLayout(module, bytes, listed) {
 // Check executable sites once per module, even when the image contains
 // only a factory. A private worker can hold every site of its otherwise
 // empty packet. Equal packets can have different attached workers.
-function nativeLocationBounds(bytes, imports, exports, compact) {
+function nativeLocationBounds(bytes, imports, exports, compact, serialized) {
   // Classify imports once. Most calls do not affect a source marker,
   // closure constructor or worker attachment.
   const names = imports.filter(row => row.kind === 'function').map(({module, name}) => {
@@ -2822,7 +2822,9 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
     }
     return null;
   });
-  const first = names.length, named = new Map(), children = [], entries = [], sites = [], boxed = new Map();
+  // Four words per role: child ordinal, packet, optional worker and
+  // highest marker. -1 is outside both the ordinal and function domains.
+  const first = names.length, named = new Map(), roles = [], sites = [], boxed = new Map();
   const fail = () => { throw new Error('Invalid native source instruction or owner.'); };
   const closures = names.includes('debug-close');
   let table;
@@ -2911,7 +2913,7 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
           if (name === 'site') max = Math.max(max, immediate);
           else {
             if (!child || n !== after + 3) fail();
-            children.push([immediate, child]);
+            roles.push(immediate, child[0], child[1] ?? -1, 0);
             child = null;
           }
         } else if (closures && name === 'same-entry') {
@@ -2965,16 +2967,7 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
   }
   const single = named.has('entry');
   if (compact && !table) fail();
-  const claimed = new Uint8Array(sites.length);
-  function role(packet, worker) {
-    if (sites[packet] === undefined || worker !== undefined && sites[worker] === undefined) fail();
-    const target = boxed.get(worker);
-    claimed[packet] = 1;
-    if (worker !== undefined) claimed[worker] = 1;
-    if (target !== undefined) claimed[target] = 1;
-    return [packet, worker, Math.max(sites[packet], sites[worker] || 0, sites[target] || 0)];
-  }
-  for (const item of children) item[1] = role(item[1][0], item[1][1]);
+  const entryStart = roles.length;
   let direct = compact?.count;
   for (let j = 0; ; j++) {
     const name = single ? 'entry' : 'entry' + j;
@@ -2987,51 +2980,69 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
         if (target !== undefined) {worker = target; break;}
       }
     }
-    entries.push(role(packet, worker));
+    roles.push(-1, packet, worker ?? -1, 0);
     if (single) break;
   }
-  if (!entries.length || sites.some((max, index) => max && !claimed[index])) fail();
-  return [first, sites.length, bytes.length, (indices, maps, ids, vectors, saved) => {
+  const claimed = new Uint8Array(sites.length);
+  for (let i = 0; i < roles.length; i += 4) {
+    const packet = roles[i + 1], worker = roles[i + 2], target = boxed.get(worker);
+    if (sites[packet] === undefined || worker >= 0 && sites[worker] === undefined) fail();
+    claimed[packet] = 1;
+    if (worker >= 0) claimed[worker] = 1;
+    if (target !== undefined) claimed[target] = 1;
+    roles[i + 3] = Math.max(sites[packet], sites[worker] || 0, sites[target] || 0);
+  }
+  if (roles.length === entryStart || sites.some((max, index) => max && !claimed[index])) fail();
+  const data = {roles: serialized ? new Float64Array(roles) : roles, entryStart, single, marked: sites.some(Boolean)};
+  return [first, sites.length, bytes.length, serialized ? data : nativeLocationChecker(data), roles.length / 4];
+}
+
+// Keep the scanner's results separate from the closure over the restoring
+// VM's vectors. Only the former can cross a worker boundary.
+function nativeLocationChecker({roles, entryStart, single, marked}) {
+  const fail = () => { throw new Error('Invalid native source instruction or owner.'); };
+  return (indices, maps, ids, vectors, saved) => {
     if (indices === null) {
-      if (sites.some(Boolean)) throw new Error('Missing native source descriptor.');
+      if (marked) throw new Error('Missing native source descriptor.');
       return;
     }
     const at = vectors.read, count = vectors.length(indices);
     const length = ids === null ? 0 : vectors.length(ids);
-    if (!saved && length !== (single ? 0 : entries.length)) fail();
+    const entries = (roles.length - entryStart) / 4;
+    if (!saved && length !== (single ? 0 : entries)) fail();
     const owners = new Map(), unlisted = new Set();
     function check(id, role) {
-      const [packet, worker, max] = role;
+      const packet = roles[role + 1], worker = roles[role + 2], max = roles[role + 3];
       if (!Number.isInteger(id) || id < 0 || id >= count) fail();
       const index = at(indices, id), map = maps === null ? null : at(maps, id);
       const old = owners.get(id);
-      if (old && (old[0] !== packet || old[1] !== worker) ||
+      if (old !== undefined && (roles[old + 1] !== packet || roles[old + 2] !== worker) ||
           index !== null && index !== packet || map !== null && at(map, 0) !== packet) fail();
       if ((map === null ? 0 : at(map, 3)) !== max)
         throw new Error('Invalid native source marker range at ordinal ' + id + '.');
       owners.set(id, role);
     }
-    for (const [id, child] of children) check(id, child);
+    for (let i = 0; i < entryStart; i += 4) check(roles[i], i);
     let next = 0;
-    for (let i = 0; i < entries.length; i++) {
-      if (single) check(0, entries[i]);
-      else if (!saved) check(at(ids, i), entries[i]);
+    for (let i = 0, role = entryStart; i < entries; i++, role += 4) {
+      if (single) check(0, role);
+      else if (!saved) check(at(ids, i), role);
       else if (next < length && at(ids, next) === i) {
         if (next + 1 >= length) fail();
-        check(at(ids, next + 1), entries[i]);
+        check(at(ids, next + 1), role);
         next += 2;
-      } else if (entries[i][2]) fail();
-      else unlisted.add(entries[i][0]);
+      } else if (roles[role + 3]) fail();
+      else unlisted.add(roles[role + 1]);
     }
     if (saved && next !== length) fail();
     for (let id = 0; id < count; id++)
       if (!owners.has(id) && (at(indices, id) !== null || maps !== null && at(maps, id) !== null)) fail();
     return (id, packet, worker) => {
       const expected = owners.get(id);
-      if (expected ? expected[0] !== packet || worker !== undefined && worker !== expected[1]
+      if (expected !== undefined ? roles[expected + 1] !== packet || worker !== undefined && worker !== roles[expected + 2]
                    : !unlisted.has(packet)) fail();
     };
-  }, children.length + entries.length];
+  };
 }
 
 // Preflighting a bundle without a descriptor must inspect the module
@@ -3437,6 +3448,7 @@ function bindProjectionAuthority(vm) {
     return p && p.width === (arity <= 4 ? 4 : 16) && p.origin <= arity + 1 ? p.origin : 0;
   }}}).exports.service);
 }
+const nativeInterfaceLimit = 1 << 20;
 function instantiateNative(module, bytes, vm, imports, descriptors) {
   // WebAssembly ref.eq accepts eqref operands. Compare the actual exported
   // Wasm functions here, preserving identity across every module instance.
@@ -3455,7 +3467,7 @@ function instantiateNative(module, bytes, vm, imports, descriptors) {
     if (++sectionCount > 256) fail("too many Wasm sections");
     if (kind === 8) fail("start function");
     if (kind !== 2 && kind !== 7) continue;
-    if (payload.length > 1 << 20) fail("oversized import or export section");
+    if (payload.length > nativeInterfaceLimit) fail("oversized import or export section");
     const section = new CoreReader(payload);
     const skipName = () => section.take(section.word());
     const count = section.word();
@@ -3525,12 +3537,15 @@ function exposeNativeEntries(bytes, indices, aliases) {
     section.append(payload.subarray(reader.position));
     for (const index of indices) {
       // Aliases contain only ASCII digits and underscores.
-      const name = aliases.get(index);
+      const name = aliases ? aliases.get(index) : '_' + index;
       section.word(name.length);
       for (let i = 0; i < name.length; i++) section.byte(name.charCodeAt(i));
       section.word(0);
       section.word(index);
     }
+    // Speculative aliases must not make an otherwise valid set of
+    // requested exports exceed the poll validator's section bound.
+    if (!aliases && section.position > nativeInterfaceLimit) return;
     const result = new CoreWriter();
     result.append(bytes.subarray(0, start));
     result.word(7);
@@ -3542,9 +3557,15 @@ function exposeNativeEntries(bytes, indices, aliases) {
   throw new Error("A saved native module has no export section.");
 }
 
-function loadNativeInstance(module, bytes, vm, imports, requested, listed) {
-  const {imports: descriptors, exports, compact, bounds} = nativeLayout(module, bytes, listed);
-  const proofs = nativeDirectProofs(bytes, compact, descriptors, exports, requested);
+function loadNativeInstance(module, bytes, vm, imports, requested, listed, prepared) {
+  // Only discovery can tell which saved modules require source checks.
+  // Repeat a failed speculative scan for the ordinary diagnostic.
+  if (listed && !prepared?.bounds) prepared = undefined;
+  const layout = prepared ?? nativeLayout(module, bytes, listed);
+  const {compact, bounds} = layout;
+  const descriptors = layout.imports ?? WebAssembly.Module.imports(module);
+  if (prepared && listed) bounds[3] = nativeLocationChecker(bounds[3]);
+  const proofs = prepared ? prepared.proofs : nativeDirectProofs(bytes, compact, descriptors, layout.exports, requested);
   const known = projectionAuthorities.get(vm);
   const candidates = known && imports.m.return1 === vm['native-return1'] && proofs?.projections;
   const packets = scalarPacketAuthorities.get(vm);
@@ -3555,11 +3576,16 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed) {
   if (candidates) for (const index of candidates.keys()) targets.add(index);
   if (scalars) for (const [packet, {target}] of scalars) { targets.add(packet); targets.add(target); }
   const names = new Map(), missing = new Set();
-  if (targets.size) {
+  // Use the worker's private aliases only when they cover every requested
+  // and proven target. Imported or missing indices need the ordinary path.
+  const expanded = prepared?.expanded &&
+    [...targets].every(index => index >= bounds[0] && index < bounds[1]);
+  if (expanded) ({module, bytes} = prepared.expanded);
+  else if (targets.size) {
     for (const [name, index] of proofs?.functionExports ?? []) {
       if (targets.has(index)) names.set(index, name);
     }
-    const used = new Set(exports.map(entry => entry.name));
+    const used = new Set((layout.exports ?? WebAssembly.Module.exports(module)).map(entry => entry.name));
     for (const index of targets) {
       if (names.has(index)) continue;
       let alias = '_' + index;
@@ -3573,7 +3599,7 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed) {
     module = new WebAssembly.Module(bytes);
   }
   const instance = instantiateNative(module, bytes, vm, imports, descriptors);
-  const entry = index => instance.exports[names.get(index)];
+  const entry = index => instance.exports[expanded ? '_' + index : names.get(index)];
   if (candidates) for (const [index, proof] of candidates) known.set(entry(index), proof);
   if (scalars) for (const [packet, {target, mask}] of scalars)
     packets.set(entry(packet), {worker:entry(target), mask});
@@ -3588,10 +3614,99 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed) {
   const entries = bindCompactNativeEntries(compact, instance, vm, proofs, requested);
   const bindings = requested && new Map();
   if (bindings) for (const index of requested) bindings.set(index, entry(index));
-  return {instance, entries, proofs, bindings, bounds};
+  return {instance, entries, proofs, bindings, bounds: listed && bounds};
 }
 
-function restoreCore(vm, imageBytes, runtimeImports, tables) {
+// A disposable worker imports this exact embedded adapter. It receives
+// only private copies of the packed native column and its length stream.
+// The executable, its layout and its proofs all come from the same slice.
+const nativeWorkerTag = '#miricl-native';
+function prepareNativeColumn(source, lengths, transfers) {
+  const bytes = unpackCoreBytes(new CoreReader(source)), data = new CoreReader(bytes);
+  transfers.push(bytes.buffer);
+  const sizes = new CoreReader(lengths), items = [];
+  // Bound speculative metadata and its structured clone independently
+  // of the byte budget. Larger graphs still have the ordinary reader.
+  let budget = 65536;
+  while (sizes.position < lengths.length) {
+    const part = data.take(sizes.word()), module = new WebAssembly.Module(part);
+    for (const {kind, payload} of wasmSections(part)) {
+      if ((kind === 2 || kind === 3 || kind === 7) && (budget -= new CoreReader(payload).word()) < 0) return;
+    }
+    const layout = nativeLayout(module, part, false), {imports, exports, compact} = layout;
+    if ((budget -= compact?.size ?? 0) < 0) return;
+    // Code without a listing can use instructions outside the source
+    // scanner's subset. A listed module must pass the scan at load time.
+    try { layout.bounds = nativeLocationBounds(part, imports, exports, compact, true); }
+    catch {}
+    if (layout.bounds && (budget -= layout.bounds[4]) < 0) return;
+    const proofs = nativeDirectProofs(part, compact, imports, exports, true);
+    // Discovery has not yet supplied the live indices. Bound the growth
+    // of the extra export section and never alias an import or collide
+    // with an existing name. Keep the exact bytes for poll validation.
+    if (layout.bounds && !exports.some(row => row.name.startsWith('_'))) {
+      const [first, end] = layout.bounds;
+      if (16 * (end - first) < part.length) {
+        const indices = new Set();
+        for (let i = first; i < end; i++) indices.add(i);
+        const bytes = exposeNativeEntries(part, indices);
+        if (bytes) {
+          layout.expanded = {module: new WebAssembly.Module(bytes), bytes};
+          transfers.push(bytes.buffer);
+        }
+      }
+    }
+    if (layout.bounds) transfers.push(layout.bounds[3].roles.buffer);
+    items.push({module, compact, bounds: layout.bounds, expanded: layout.expanded, proofs});
+  }
+  if (data.position === bytes.length) return {bytes, items};
+}
+
+if (import.meta.url.endsWith(nativeWorkerTag) && typeof DedicatedWorkerGlobalScope === 'function') {
+  self.onmessage = ({data}) => {
+    try {
+      const transfers = [], result = prepareNativeColumn(...data, transfers);
+      self.postMessage(result, result ? transfers : []);
+    } catch { self.postMessage(null); }
+  };
+}
+
+function startNativeWorker(payload) {
+  if (!payload || payload.byteLength < 262144 ||
+      typeof Worker !== 'function' || !import.meta.url.startsWith('data:')) return;
+  let worker, url, timer;
+  function close() {
+    clearTimeout(timer);
+    worker?.terminate();
+    if (url) URL.revokeObjectURL(url);
+    worker = url = null;
+  }
+  try {
+    const script = 'import ' + JSON.stringify(import.meta.url + nativeWorkerTag);
+    url = URL.createObjectURL(new Blob([script], {type: 'text/javascript'}));
+    worker = new Worker(url, {type: 'module'});
+    const pending = new Promise(resolve => {
+      worker.onmessage = event => resolve(event.isTrusted ? event.data : null);
+      worker.onerror = event => {event.preventDefault(); resolve(null);};
+      worker.onmessageerror = () => resolve(null);
+      timer = setTimeout(() => resolve(null), 5000);
+    }).finally(close);
+    function submit(source, lengths) {
+      if (!worker || source.length < 131072 || source.length > 2 * 1024 * 1024 || lengths.length > 1024) return;
+      try {
+        const data = [source.slice(), lengths.slice()];
+        worker.postMessage(data, data.map(a => a.buffer));
+        return pending;
+      } catch { close(); }
+    }
+    return {submit, close};
+  } catch {
+    // CSP, unavailable nested workers or unsupported transfers.
+    close();
+  }
+}
+
+function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
   const preset = coreNameLookup(tables);
   const arrayType = vm["core-array-type"].value;
   const hashTableType = vm["core-hash-table-type"]?.value;
@@ -3751,6 +3866,7 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
     }
   }
   const nativeBytes = new Map(), nativeBytesType = vm['core-native-bytes-type'].value;
+  let nativeColumn;
   const listingBounds = new Map(), locationOwners = [];
   let packedBytes = 0, blockWords, packedOwner, orphan;
   const digitsType = vm['core-digits-type'].value;
@@ -3830,37 +3946,44 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
     if (!(id >= 1 && id <= discovered)) throw new Error('Missing or undiscovered object reference in Miricl image.');
     return 2 * id;
   }
+  function packedArray(layout, packed) {
+    const native = layout.type === nativeBytesType, length = packed.length;
+    // Bound transient linear memory independently of the module length.
+    if ((native || layout.type === digitsType) && scratch) {
+      const make = native ? vm['core-native-code'] : vm['core-digits-from-bytes'];
+      if (length <= maxScratchBytes) return make(null, stageBytes(packed), length);
+      const array = layout.create(length);
+      for (let offset = 0; offset < length; offset += maxScratchBytes) {
+        const chunk = packed.subarray(offset, offset + maxScratchBytes);
+        // With a destination, make reads from the current scratch cursor.
+        stageBytes(chunk);
+        make(array, offset, chunk.length);
+      }
+      return array;
+    }
+    const array = layout.create(length);
+    for (let j = 0; j < length; j++) layout.set(array, j, packed[j]);
+    return array;
+  }
   function numericArray(id, layout, length) {
     const cols = layout.columns, integer = layout.signature === 'i';
     if (integer) {
       const mode = coreColumn(cols, 2, open).byte();
-      const native = layout.type === nativeBytesType;
-      if (native && mode !== 1) throw new Error('Native code must use packed byte storage in Miricl image.');
+      if (layout.type === nativeBytesType) {
+        if (mode !== 1) throw new Error('Native code must use packed byte storage in Miricl image.');
+        // All native rows share a single opaque byte stream. Record their
+        // validated lengths in encounter order before attaching any code.
+        if (!nativeColumn) {
+          const frame = open();
+          nativeColumn = {source: frame.take(frame.bytes.length), lengths: cols[0].bytes};
+        }
+        nativeBytes.set(id, {length});
+        incoming[id] = 255;
+        return;
+      }
       if (mode > 2) throw new Error('Invalid array encoding in Miricl image.');
       const data = coreColumn(cols, 3, openBytes);
-      if (mode === 1) {
-        const packed = data.take(length);
-        if (native) {
-          nativeBytes.set(id, packed);
-          incoming[id] = 255;
-        }
-        // Bound transient linear memory independently of the module length.
-        if ((native || layout.type === digitsType) && scratch) {
-          const make = native ? vm['core-native-code'] : vm['core-digits-from-bytes'];
-          if (length <= maxScratchBytes) return make(null, stageBytes(packed), length);
-          const array = layout.create(length);
-          for (let offset = 0; offset < length; offset += maxScratchBytes) {
-            const chunk = packed.subarray(offset, offset + maxScratchBytes);
-            // With a destination, make reads from the current scratch cursor.
-            stageBytes(chunk);
-            make(array, offset, chunk.length);
-          }
-          return array;
-        }
-        const array = layout.create(length);
-        for (let j = 0; j < length; j++) layout.set(array, j, packed[j]);
-        return array;
-      }
+      if (mode === 1) return packedArray(layout, data.take(length));
       if (mode === 2) {
         const start = data.position;
         data.take(4 * length);
@@ -4002,8 +4125,8 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       }
     } else if (!layout.immutable.length) objects[id] = layout.create();
   }
-  function discoverObjects() {
-    for (let index = 0; index < objectCount; index++) {
+  function discoverObjects(start) {
+    for (let index = start; index < objectCount; index++) {
       const id = top ? pending[--top] : head > tail ? pending[--head] : 0;
       if (!id) throw new Error('Unreachable object in Miricl image.');
       let header = headers.word();
@@ -4026,6 +4149,7 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       if (layout.typedStorage) typedObjects.push(id);
       if (layout.array) {
         decodeArray(id, layout, origin);
+        if (!start && parallel && nativeColumn) return index + 1;
       } else if (layout.rowWidth) {
         decodeMutableRow(id, layout);
       } else {
@@ -4033,7 +4157,26 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       }
     }
   }
-  discoverObjects();
+  const resume = discoverObjects(0);
+  if (nativeColumn) {
+    const {source, lengths} = nativeColumn;
+    const job = resume && parallel.submit(source, lengths);
+    // Let the browser dispatch the worker's message before running
+    // the rest of discovery. A microtask does not afford that turn.
+    if (job) yield new Promise(resolve => setTimeout(resolve, 0));
+    if (resume) discoverObjects(resume);
+    const prepared = job && (yield job);
+    if (prepared && prepared.items.length !== nativeBytes.size)
+      throw new Error('Invalid native module count in Miricl image.');
+    const data = new RestoreColumn(prepared?.bytes ?? unpackCoreBytes(new CoreReader(source)));
+    streams.push(data);
+    let index = 0;
+    for (const [id, row] of nativeBytes) {
+      row.bytes = data.take(row.length);
+      row.prepared = prepared?.items[index++];
+      objects[id] = packedArray(types[nativeBytesType], row.bytes);
+    }
+  }
   if (wire.position !== imageBytes.length || group.next !== group.bounds.length ||
       streams.some(column => column.position !== column.bytes.length))
     throw new Error("Unexpected data after Miricl image.");
@@ -4061,12 +4204,13 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
   }
   for (const [code, module] of modules) {
     if (code) {
-      const bytes = nativeBytes.get(code >>> 1);
-      if (!bytes) throw new Error('Invalid native code reference in Miricl image.');
+      const row = nativeBytes.get(code >>> 1);
+      if (!row) throw new Error('Invalid native code reference in Miricl image.');
+      const {bytes, prepared} = row;
       if (module.size !== undefined && bytes.length !== module.size)
         throw new Error('Invalid native code size in Miricl image.');
-      const {bindings, bounds} = loadNativeInstance(new WebAssembly.Module(bytes), bytes, vm, runtimeImports,
-        module.entries, module.debug);
+      const {bindings, bounds} = loadNativeInstance(prepared?.module ?? new WebAssembly.Module(bytes),
+        bytes, vm, runtimeImports, module.entries, module.debug, prepared);
       if (bounds) listingBounds.set(objects[code >>> 1], bounds);
       modules.set(code, bindings);
     } else {
@@ -4672,11 +4816,18 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
   return weakTables;
 }
 
+const deferredLoad = Symbol();
 export class Miricl {
   #nameRecords;
   #coldSize;
 
-  constructor(instance, {imports = {}, onOutput, onThreadError, onDebugger, onInspect, moduleRegistry, moduleDirectory, moduleBundle} = {}, payload, imageBase) {
+  constructor(instance, options = {}, payload, imageBase) {
+    // Direct construction always runs to completion synchronously. Only
+    // instantiate can drive the private initializer across worker waits.
+    if (instance !== deferredLoad) this.#initialize(instance, options, payload, imageBase, false).next();
+  }
+
+  *#initialize(instance, {imports = {}, onOutput, onThreadError, onDebugger, onInspect, moduleRegistry, moduleDirectory, moduleBundle} = {}, payload, imageBase, parallel) {
     this.moduleBundle = moduleBundle;
     this.vm = instance.exports;
     // Keep actual Wasm functions and tags, shared by every native module and
@@ -4716,7 +4867,7 @@ export class Miricl {
     bindScalarOwners(this.vm);
     bindArityDescriptors(this.vm);
     bindNativeLocations(this, runtimeImports);
-    const restoredWeak = payload ? restoreCore(this.vm, new Uint8Array(payload), runtimeImports, nameRecords) : [];
+    const restoredWeak = payload ? yield* restoreCore(this.vm, new Uint8Array(payload), runtimeImports, nameRecords, parallel) : [];
     if (this.vm['native-services']) {
       this.nativeModules = new WeakMap();
       const bridge = new WebAssembly.Instance(nativeCompilerBridge, {host: {service: (code, literals, name) => {
@@ -4804,8 +4955,16 @@ export class Miricl {
     if (sections.length > 1) throw new Error('Duplicate Miricl image sections.');
     const {base, payload} = isModule ? {base: bytes, payload: sections[0]}
       : coreImageParts(await Miricl.decompress(bytes));
-    const result = await WebAssembly.instantiate(base);
-    const interpreter = new Miricl(result.instance ?? result, options, payload, isModule ? undefined : base);
+    // Start the worker before instantiation so it can accept the native
+    // column as soon as the graph's typed traversal identifies it.
+    const parallel = startNativeWorker(payload);
+    let interpreter;
+    try {
+      const result = await WebAssembly.instantiate(base);
+      interpreter = new Miricl(deferredLoad);
+      const load = interpreter.#initialize(result.instance ?? result, options, payload, isModule ? undefined : base, parallel);
+      for (let step = load.next(); !step.done;) step = load.next(await step.value);
+    } finally { parallel?.close(); }
     try {
       if (interpreter.vm['filesystem-services'] && interpreter.threads)
         interpreter.downloads = await interpreter.openFilesystem(true, 1);
