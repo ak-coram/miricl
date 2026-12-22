@@ -527,15 +527,16 @@ Independent copies can move ordinary references. The worker snapshots
 their sources before updating any destination and commits the moves once
 per completed step. This requires scalar stepping even for packed data.
 
-For small list loops the Wasm backend can group cons reads, simple
-queries and integer updates along one path. It can read a symbol's name
-or home package, a vector's active length, an array's shape or a
-character's code. A check covers only the tested value and its
-unchanged copies. The path can change locals but cannot call Lisp or
-write shared state. A failed check restores every overwritten input
-live at the loop header, including those needed only on another exit.
-Ordinary code retries the iteration and handles promotion, errors and
-termination.
+For small list loops the Wasm backend can group bounded CAR and CDR
+paths, fresh list construction, simple queries and integer updates.
+Queries include a symbol's name or home package, a vector's active
+length, an array's shape and a character's code. A check covers only
+the tested value and its unchanged copies. The selected path can
+change locals and build fresh conses with shared elements or tails.
+It cannot call Lisp or write shared state. A failed check discards
+unpublished cells and restores every overwritten input live at the
+loop header, including those needed only on another exit. Ordinary
+code retries the iteration and handles promotion, errors and termination.
 
 An integer accumulator can also add or subtract array elements or
 their character codes along one axis or in row-major order. Each group
@@ -587,6 +588,13 @@ copies used only at exit. A reduction over successive indices or packed
 elements can share vector operations for independent terms. The accumulator
 consumes them in source order and the final iteration runs normally to
 establish live exit values.
+
+A floating-point group can span complete runs of an inner loop when a
+private outer counter supplies each starting index and the runs have
+equal length. Recurrence updates and array accesses stay in source
+order. The proof accounts for each outer step and excludes observable
+effects at skipped exits and restarts. If the wider range fails a check,
+the worker retries the inner loop alone.
 
 For straight-line work on packed arrays of narrow integers or one
 floating-point format, the compiler can emit the loop body directly.
@@ -1660,12 +1668,13 @@ with the original symbol.
 
 Special-variable assignment and =MAKUNBOUND= check the symbol's global
 binding for constant status. A dynamic binding takes precedence. On a
-dynamic miss, the writer uses the global binding it just checked. This
-lookup does not invoke Lisp or service a thread. Assignment checks the
-value against the binding's type before loading the destination cell, since a
-type predicate can run Lisp. The writer stores the cell state and value
-together. Interpreted lexical assignment and assignment to a dynamically
-bound =*PACKAGE*= use the same paired store.
+dynamic miss, the writer can reuse the checked global cell while no Lisp
+callback or thread switch can intervene. Assignment validates the incoming
+value. For a binding type other than =T=, it checks that type and reloads
+the destination cell afterward because a type predicate can run Lisp.
+The writer stores the cell state and value together. Interpreted lexical
+assignment and assignment to a dynamically bound =*PACKAGE*= use the
+same paired store.
 
 *** Classes and structures
 
@@ -2298,8 +2307,13 @@ The caller's namespace can set =:miriclj/direct-linking= metadata to
 override the build default. An explicit =:direct-linking= entry in
 =*compiler-options*= takes precedence over both. A dynamic Var or a
 Var marked =^:redef= keeps its live call.
-Function-value expressions and explicit Var calls read the current
-binding. The caller evaluates operands in source order under each policy.
+The caller evaluates operands in source order under each policy.
+
+An ordinary linked reference reads the original Var's current root
+in the primary registry. An isolated registry resolves the qualified
+name and supplies its own bindings. Loop code can inline a bounded
+number of ordinary reads, checking the registry at each use. Dynamic
+references and explicit Var calls observe active bindings.
 
 During nREPL evaluation the frontend reports Var operands and function
 definitions to the editor. Each function's private name carries its source

@@ -1597,6 +1597,13 @@
             ,@(unless captured '((local.get $flags)))))
         (br $completed (call $generic-recent-invoke-ready (local.get $name) ,@args (local.get $result)))))))
 
+;; Validate the current private history once, before either index reader.
+(define-runtime-section generic-checked-history-wat (miss)
+  #@(local.set $history (br_on_null ,miss (call $car (array.get $objects (local.get $recent)
+    (i32.const ,(1+ (position :cache *generic-property-cache-keys*)))))))
+  #@(br_if ,miss (i32.eqz (ref.eq (local.get $history)
+    (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*))))))
+
 ;; The named and held primary entries have already checked the generic
 ;; header and every actual and generated NIL padding. No entry service
 ;; intervened. Status 2 extends that observation through a short lookup.
@@ -1605,20 +1612,38 @@
     (($name (ref $obj)) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object)) (externref)
   (:locals ($selected :nullable-object) ($status i32) ($result :nullable-object)
+           ($recent (ref $objects)) ($history :nullable-object)
            ($step (ref $direct-function)) ($data :nullable-object) ($method :nullable-object)
            ($rest :nullable-object) ($next :nullable-object) ($cell (ref $cons))
            ($adapter (ref $direct-function)) ($body :nullable-object)
            ($direct (ref null $native-function)) ($entry (ref null $native-wide-entry))
            ($scalar (ref null $native-scalar-function)) ($packet (ref $objects))
            ($context (ref $method-context)))
-  #@(call $generic-recent-plan-ready (local.get $name) (local.get $count)
-    (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 2) (i32.const 0) (i32.const 0))
-  #@(local.set $status)
-  #@(local.set $selected)
   #@(local.set $result (block $done (result (ref null eq))
     (block $public
-      (if (i32.ne (local.get $status) (i32.const 2))
-        (then
+      (local.set $step (block $committed (result (ref $direct-function))
+        (block $selection (result (ref null eq) i32)
+          (block $restart
+            (br_if $restart (global.get $debug-evaluating))
+            (local.set $recent (br_on_null $restart
+              (call $generic-checked-metadata-cache (call $funcallable-state (local.get $name)))))
+            (br_if $restart (i32.gt_u (local.get $count) (i32.const 4)))
+            ,(generic-checked-history-wat '$restart)
+            (block $ordinary
+              (br_if $ordinary (ref.is_null (array.get $objects (local.get $recent) (i32.const ,*generic-bank-index*))))
+              (br_on_non_null $committed (call $generic-bank-program
+                (local.get $name) (local.get $recent) (local.get $history) (local.get $count)
+                (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
+            (br $selection (call $generic-history-lookup (local.get $name) (local.get $count)
+              (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+              (i32.const 2) (i32.const 0) (local.get $recent) (local.get $history))))
+          ;; A refresh cannot reuse entry validation after a callback.
+          (call $generic-recent-plan-ready (local.get $name) (local.get $count)
+            (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 1) (i32.const 0) (i32.const 0)))
+        (local.set $status) (local.set $selected)
+        (if (i32.eq (local.get $status) (i32.const 2))
+          (then (br $committed (ref.cast (ref $direct-function) (local.get $selected)))))
+        (block (result (ref $direct-function))
           ;; Completed accessors include NIL. An uncommitted miss must see
           ;; live dispatch, including any new custom discriminator.
           (if (local.get $status) (then (br $done (local.get $selected))))
@@ -1631,10 +1656,10 @@
           (br_on_null $public)
           (return_call $method-fixed (local.get $count)
             (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
-            (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d)) (i32.const 1))))
+            (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d)) (i32.const 1)))))
+      (local.set $selected (local.get $step))
       (block $miss
         (block $not-object (result (ref null eq))
-          (local.set $step (ref.cast (ref $direct-function) (local.get $selected)))
           ,(method-target-wat t)
           ,(native-bounded-work-debit-wat '(i32.const 1))
           (local.set $packet (call $generic-recent-small-packet (local.get $count)
@@ -3124,10 +3149,7 @@
         (array.get $objects (local.get $plan) (i32.const 3)))))
       (if (local.get $writer)
         (then
-          (br_if $miss (i32.eqz (call $lisp-value-p (local.get $value))))
           (local.set $raw (array.get $objects (local.get $plan) (i32.const 5)))
-          ;; The STRING predicate can signal on malformed array-kind bits.
-          (br_if $miss (ref.eq (local.get $raw) ,(clos-library-reference 'string)))
           (br_if $miss (i32.eqz (call $initialization-value-proven-p (local.get $value) (local.get $raw))))
           (array.set $objects (local.get $values) (local.get $position) (local.get $value))
           (return (local.get $value) (i32.const 1))))
@@ -4080,20 +4102,13 @@
 
 ;; The standard table nominates a row before the final nonpolling checks.
 ;; Packet callers retain the complete owned packet for the effective call.
-;; VALIDATE 1 and 2 allow one metadata refresh. Only the checked primary
-;; caller requests status 2 for a public program reached without service.
-;; Other results remain status 0 for selection/miss and 1 for completion.
+;; VALIDATE 1 allows one metadata refresh. These callers always receive
+;; status 0 for selection/miss and 1 for completion.
 (define-runtime-function $generic-recent-plan-ready
     (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($validate i32) ($packet i32) ($tail i32))
     (:nullable-object i32)
-  (:locals ($recent (ref $objects)) ($plan (ref $generic-fixed-plan)) ($plan-object :nullable-object)
-           ($row (ref null $objects)) ($accessor (ref $direct-function)) ($value :nullable-object) ($receiver :nullable-object) ($ok i32)
-           ($version :nullable-object) ($history :nullable-object) ($program (ref $direct-function))
-           ($method (ref null $obj)) ($body (ref null $native-function))
-           ($expected :nullable-object) ($observed-class :nullable-object) ($specializer (ref null $obj))
-           ($required i32) ($layout i32) ($tuple-layout i32) ($full-lookup i32) ($observation :nullable-object) ($poll i64) ($hint (ref $generic-variable-plan))
-           ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object))
+  (:locals ($recent (ref $objects)) ($history :nullable-object) ($program (ref $direct-function)))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (local.set $recent (block $prepared (result (ref $objects))
@@ -4104,7 +4119,7 @@
           (br $prepared
             (br_on_null $unchecked
               (call $generic-checked-metadata-cache (call $funcallable-state (local.get $gf))))))
-        (br_if $miss (i32.gt_u (i32.sub (local.get $validate) (i32.const 1)) (i32.const 1)))
+        (br_if $miss (i32.ne (local.get $validate) (i32.const 1)))
         (drop (call $generic-dispatch-metadata-value (call $int (i32.const 2))
           (local.get $gf) (ref.null eq)))
         (br_if $miss (global.get $debug-evaluating))
@@ -4113,19 +4128,34 @@
       (unreachable)))
     (br_if $miss (i32.and (i32.eqz (local.get $packet))
       (i32.gt_u (local.get $count) (i32.const 4))))
-    (local.set $history (call $car (array.get $objects (local.get $recent)
-      (i32.const ,(1+ (position :cache *generic-property-cache-keys*))))))
-    (br_if $miss (ref.is_null (local.get $history)))
-    (br_if $miss (i32.eqz (ref.eq (local.get $history)
-      (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*)))))
+    ,(generic-checked-history-wat '$miss)
     (block $ordinary
       (br_if $ordinary (local.get $tail))
       (br_if $ordinary (ref.is_null (array.get $objects (local.get $recent) (i32.const ,*generic-bank-index*))))
       (local.set $program (br_on_null $ordinary (call $generic-bank-program
         (local.get $gf) (local.get $recent) (local.get $history) (local.get $count)
         (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
-      (return (local.get $program) (select (i32.const 2) (i32.const 0)
-        (i32.eq (local.get $validate) (i32.const 2)))))
+      (return (local.get $program) (i32.const 0)))
+    (return_call $generic-history-lookup (local.get $gf) (local.get $count)
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+      (i32.const 0) (local.get $tail) (local.get $recent) (local.get $history)))
+  #@(ref.null eq) #@(i32.const 0))
+
+;; Only a primary caller that passed entry without service may request
+;; status 2 on a short lookup. A full table search cancels that privilege.
+(define-runtime-function $generic-history-lookup
+    (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($d :nullable-object) ($validate i32) ($tail i32)
+     ($recent (ref $objects)) ($history :nullable-object))
+    (:nullable-object i32)
+  (:locals ($plan (ref $generic-fixed-plan)) ($plan-object :nullable-object)
+           ($row (ref null $objects)) ($accessor (ref $direct-function)) ($value :nullable-object) ($receiver :nullable-object) ($ok i32)
+           ($version :nullable-object) ($program (ref $direct-function))
+           ($method (ref null $obj)) ($body (ref null $native-function))
+           ($expected :nullable-object) ($observed-class :nullable-object) ($specializer (ref null $obj))
+           ($required i32) ($layout i32) ($tuple-layout i32) ($full-lookup i32) ($observation :nullable-object) ($poll i64) ($hint (ref $generic-variable-plan))
+           ($ca :nullable-object) ($cb :nullable-object) ($cc :nullable-object) ($cd :nullable-object))
+  #@(block $miss
     (block $looked-up
       (block $full
         ;; Reader and writer layouts constrain just their receiver. Reuse its
@@ -5264,7 +5294,7 @@
   ($make-funcallable) ($funcallable-state) ($live-dispatch-protocol-p) ($clos-protocol-changed)
   ($clear-constructor-plans) ($clos-protocol-binding-changed) ($clos-protocol-owner-changed) ($copy-instance-storage) ($generic-protocol-pristine)
   ($generic-default-discriminator-p) ($change-funcallable-storage) ($snapshot-instance)
-  ($dispatch-eql-key) ($generic-discriminator) ($generic-property) ($invoke-method) ($method-context-element) ($dispatch-class-known) ($dispatch-class) ($generic-key-match) ($generic-fixed-arity-p) ($generic-variable-arity-ready-p) ($generic-recent-call) ($generic-recent-key-ready-p) ($generic-recent-plan-ready) ($generic-recent-context) ($generic-recent-call-ready) ($generic-cache-permitted-p) ($generic-apply)
+  ($dispatch-eql-key) ($generic-discriminator) ($generic-property) ($invoke-method) ($method-context-element) ($dispatch-class-known) ($dispatch-class) ($generic-key-match) ($generic-fixed-arity-p) ($generic-variable-arity-ready-p) ($generic-recent-call) ($generic-recent-key-ready-p) ($generic-recent-plan-ready) ($generic-history-lookup) ($generic-recent-context) ($generic-recent-call-ready) ($generic-cache-permitted-p) ($generic-apply)
   ($standard-property-generic-p) ($find-instance-slot) ($instance-slot-operation-general) ($restore-saved-slots) ($property-effective) ($ensure-instance-layout)
   #@(type $generic-bank (struct
     (field $history (ref null eq)) (field $table (ref $hash-table))

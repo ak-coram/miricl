@@ -118,12 +118,17 @@
   #@(array.set $vector (call $vector-data (local.get $cell)) (i32.const 0)
     (ref.i31 (i32.add (i32.const ,+cell-header+) (local.get $state)))))
 
+(defun store-cell-data-wat (data state value)
+  (runtime-wat-sequence
+    #@(array.set $vector (local.get ,data) (i32.const 0)
+      (ref.i31 ,(if (integerp state) `(i32.const ,(+ +cell-header+ state))
+                    `(i32.add (i32.const ,+cell-header+) ,state))))
+    #@(array.set $vector (local.get ,data) (i32.const 1) ,value)))
+
 (define-runtime-function $store-cell (($cell :nullable-object) ($state i32) ($value :nullable-object)) ()
   (:locals ($data (ref $vector)))
   #@(local.set $data (call $vector-data (local.get $cell)))
-  #@(array.set $vector (local.get $data) (i32.const 0)
-    (ref.i31 (i32.add (i32.const ,+cell-header+) (local.get $state))))
-  #@(array.set $vector (local.get $data) (i32.const 1) (local.get $value)))
+  (store-cell-data-wat '$data '(local.get $state) '(local.get $value)))
 
 (define-runtime-function $bind
     (($env :nullable-object) ($name :nullable-object) ($value :nullable-object))

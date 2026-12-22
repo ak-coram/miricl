@@ -463,30 +463,126 @@
   #@(if (i32.ne (call $tag (local.get $object)) (i32.const 23)) (then (return (i32.const 0))))
   #@(ref.eq (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))) (call $named-class (local.get $name))))
 
-(define-runtime-function $initialization-predicate (($type :nullable-object)) (i32 i32)
-  ;; Return the exact bootstrap symbol and callback-free test. Zero type
-  ;; means unknown. Only T has no test.
-  #@(if (ref.eq (local.get $type) (call $symbol (i32.const 1)))
-    (then (return (i32.const 1) (i32.const 0))))
-  (runtime-wat-forms
-    (loop for (type predicate) in '((null null) (atom atom) (cons consp) (list listp)
-                                    (number numberp) (integer integerp) (string stringp))
-          collect `(if (ref.eq (local.get $type) ,(clos-library-reference type))
-                    (then (return (i32.const ,(runtime-symbol-id type)) (i32.const ,(runtime-symbol-id predicate)))))))
-  #@(i32.const 0) #@(i32.const 0))
+(defun initialization-tag-ranges ()
+  ;; Each positive entry covers whole target representation kinds. The
+  ;; high byte is the first tag, the low byte the distance to the last.
+  ;; Zero leaves a more specific test or the ordinary protocol in charge.
+  (let ((ranges (make-array (length *runtime-symbols*) :initial-element 0))
+        (numbers '((:integer integer signed-byte) (:ratio ratio) (:complex complex)
+                   (:single-float single-float) (:double-float double-float))))
+    (dolist (entry (append numbers
+                    '((:cons cons) (:function function) (:character character base-char)
+                      (:vector simple-vector) (:package package) (:hash-table hash-table)
+                      (:pathname pathname) (:random-state random-state) (:readtable readtable)
+                      (:restart restart) (:two-way-stream two-way-stream) (:synonym-stream synonym-stream)
+                      (:broadcast-stream broadcast-stream) (:file-stream file-stream)
+                      (:concatenated-stream concatenated-stream) (:echo-stream echo-stream))))
+      (dolist (name (cdr entry))
+        (setf (aref ranges (runtime-symbol-id name)) (ash (runtime-object-tag (car entry)) 8))))
+    (dolist (name '(short-float long-float))
+      (setf (aref ranges (runtime-symbol-id name)) (ash (miricl-compiler::native-float-type-precision name) 8)))
+    (dolist (name '(rational real float number))
+      (let* ((tags (loop for (kind type) in numbers
+                         when (miricl-compiler::hir-type-proves-p type name)
+                           collect (runtime-object-tag kind)))
+             (first (reduce #'min tags)) (span (- (reduce #'max tags) first)))
+        (assert (loop for tag from first to (+ first span) always (member tag tags)))
+        (setf (aref ranges (runtime-symbol-id name)) (logior (ash first 8) span))))
+    ranges))
+
+;; ID names an authenticated bootstrap symbol and VALUE has passed physical
+;; validation. Only prove stable memberships since templates retain defaults.
+;; A writer can hold a selected location, so neither outcome may signal,
+;; poll or call Lisp. User types and mutable tests such as KEYWORD miss.
+(define-runtime-function $initialization-predicate (($id i32) ($value :nullable-object)) (i32)
+  (:locals ($bits i64) ($kind i32) ($range i32))
+  #@(if (i32.eq (local.get $id) (i32.const 1)) (then (return (i32.const 1))))
+  ;; Only request a tag when needed. Packed vector predicates can use the
+  ;; validated representation without checking storage capacity again.
+  #@(local.set $range (array.get $digits (global.get $initialization-tag-ranges) (local.get $id)))
+  #@(if (local.get $range)
+    (then (return (i32.le_u (i32.sub (call $tag (local.get $value)) (i32.shr_u (local.get $range) (i32.const 8)))
+      (i32.and (local.get $range) (i32.const 255))))))
+  ;; $array-kind can signal on malformed flags even after header admission.
+  #@(if (ref.test (ref $array) (local.get $value))
+    (then (if (i32.gt_u (call $array-flags-kind (struct.get $obj $n (ref.cast (ref $array) (local.get $value))))
+                        (i32.const 38)) (then (return (i32.const 0))))))
+  (wat-symbol-case #@(local.get $id)
+    (null #@(return (ref.is_null (local.get $value))))
+    (atom #@(return (i32.eqz (ref.test (ref $cons) (local.get $value)))))
+    (list #@(return (i32.or (ref.is_null (local.get $value)) (ref.test (ref $cons) (local.get $value)))))
+    (symbol #@(return_call $symbolp (local.get $value)))
+    (boolean #@(return (i32.or (ref.is_null (local.get $value))
+      (ref.eq (local.get $value) (call $symbol (i32.const 1))))))
+    ((fixnum bit unsigned-byte bignum)
+      ;; A failed scalar decode cannot establish BIGNUM. Check a boxed
+      ;; scalar's payload and sign together, including for UNSIGNED-BYTE.
+      #@(if (call $scalar-integer-p (local.get $value))
+        (then
+          (call $decode-scalar-integer (local.get $value))
+          (local.set $kind) (local.set $bits)
+          (if (local.get $kind) (then (return (i32.const 0))))
+          (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'bit)))
+            (then (return (i64.le_u (local.get $bits) (i64.const 1)))))
+          (if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'unsigned-byte)))
+            (then (return (i64.ge_s (local.get $bits) (i64.const 0)))))
+          (return (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'fixnum))))))
+      #@(if (i32.ne (call $tag (local.get $value)) (i32.const ,(runtime-object-tag :integer))) (then (return (i32.const 0))))
+      #@(if (ref.is_null (struct.get $obj $digits (ref.cast (ref $obj) (local.get $value))))
+        (then (return (i32.const 0))))
+      #@(return (i32.or (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'bignum)))
+        (i32.and (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'unsigned-byte)))
+          (i32.eq (call $value-n (local.get $value)) (i32.const 1))))))
+    (standard-char
+      #@(if (i32.ne (call $tag (local.get $value)) (i32.const ,(runtime-object-tag :character))) (then (return (i32.const 0))))
+      #@(local.set $kind (call $value-n (local.get $value)))
+      #@(return (i32.or (i32.eq (local.get $kind) (i32.const 10))
+        (i32.le_u (i32.sub (local.get $kind) (i32.const 32)) (i32.const 94)))))
+    (logical-pathname
+      #@(if (i32.ne (call $tag (local.get $value)) (i32.const ,(runtime-object-tag :pathname))) (then (return (i32.const 0))))
+      #@(return (i32.eq (call $value-n (local.get $value)) (i32.const 1))))
+    ;; Gray instances require live dispatch even when other calls hit.
+    (stream #@(return_call $streamp-native (local.get $value)))
+    (string-stream
+      #@(if (i32.eq (call $tag (local.get $value)) (i32.const ,(runtime-object-tag :input-stream))) (then (return (i32.const 1))))
+      #@(if (i32.ne (call $tag (local.get $value)) (i32.const ,(runtime-object-tag :report-stream))) (then (return (i32.const 0))))
+      ;; CLOSE changes the closed flag, leaving the console marker intact.
+      #@(if (i32.eqz (call $lisp-value-p (struct.get $obj $c (ref.cast (ref $obj) (local.get $value)))))
+        (then (return (i32.const 0))))
+      #@(return (i32.eqz (call $console-stream-p (local.get $value)))))
+    (array #@(return_call $arrayp-native (local.get $value)))
+    (simple-array #@(return_call $array-simple-p (local.get $value)))
+    (vector #@(return_call $vectorp-native (local.get $value)))
+    (sequence #@(return (i32.or (call $vectorp-native (local.get $value))
+      (i32.or (ref.is_null (local.get $value)) (ref.test (ref $cons) (local.get $value))))))
+    ((string simple-string)
+      #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'simple-string)))
+        (then (if (i32.eqz (call $array-simple-p (local.get $value))) (then (return (i32.const 0))))))
+      #@(return_call $stringp-native (local.get $value)))
+    ((base-string simple-base-string bit-vector simple-bit-vector)
+      #@(if (i32.eqz (call $vectorp-native (local.get $value))) (then (return (i32.const 0))))
+      (wat-symbol-branch '(local.get $id) '(simple-base-string simple-bit-vector)
+        (wat-fragment #@(if (i32.eqz (call $array-simple-p (local.get $value))) (then (return (i32.const 0))))))
+      #@(local.set $kind (call $array-kind (local.get $value)))
+      (wat-symbol-branch '(local.get $id) '(bit-vector simple-bit-vector)
+        (wat-fragment #@(return (i32.eq (local.get $kind) (i32.const 2)))))
+      ;; NIL-element strings do not have BASE-CHAR specialization.
+      #@(return (i32.eq (local.get $kind) (i32.const 1)))))
+  #@(i32.const 0))
 
 (define-runtime-function $initialization-value-proven-p (($value :nullable-object) ($type :nullable-object)) (i32)
-  (:locals ($id i32) ($predicate i32))
-  ;; FIXNUM includes checked boxed scalars as well as immediate integers.
-  ;; A failed decode leaves errors and every other case to ordinary TYPEP.
-  #@(if (ref.eq (local.get $type) ,(clos-library-reference 'fixnum))
-    (then (call $decode-scalar-integer (local.get $value))
-      (local.set $predicate) (drop) (return (i32.eqz (local.get $predicate)))))
-  #@(call $initialization-predicate (local.get $type))
-  #@(local.set $predicate) #@(local.set $id)
-  #@(if (i32.eqz (local.get $id)) (then (return (i32.const 0))))
-  #@(if (i32.eqz (local.get $predicate)) (then (return (i32.const 1))))
-  #@(return_call $simple-predicate-value (local.get $predicate) (local.get $value)))
+  (:locals ($id i32) ($header (ref $obj)))
+  ;; Authenticate the bootstrap symbol before using its ID. NIL is empty.
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $type))))
+    (local.set $header (ref.cast (ref $obj) (local.get $type)))
+    (br_if $miss (i32.ne ,(wat-header-kind '(local.get $header)) (i32.const ,(runtime-object-tag :symbol))))
+    (local.set $id (struct.get $obj $n (local.get $header)))
+    (br_if $miss (i32.ge_u (i32.sub (local.get $id) (i32.const 1)) (i32.const ,(1- (length *runtime-symbols*)))))
+    (br_if $miss (i32.eqz (ref.eq (array.get $objects (global.get $symbols) (local.get $id)) (local.get $type))))
+    (br_if $miss (i32.eqz (call $lisp-value-p (local.get $value))))
+    (return (i32.eq (call $initialization-predicate (local.get $id) (local.get $value)) (i32.const 1))))
+  #@(i32.const 0))
 
 ;; Runtime metaobjects have separately owned property storage for dispatch.
 ;; Check the complete CPL once, including the built-in allocation exclusion.
@@ -2281,7 +2377,7 @@
            ($hit (ref null $constructor-plan)) ($plan (ref $constructor-plan))
            ($binding (ref $initialization-check)) ($symbol-make (ref $initialization-check))
            ($slot (ref $objects)) ($slots (ref $objects)) ($template (ref $objects)) ($moves (ref $digits))
-           ($type :nullable-object) ($id i32) ($predicate i32)
+           ($type :nullable-object) ($id i32)
            ($constants :nullable-object) ($i i32) ($arity i32) ($pos :nullable-object) ($offset i32) ($key-index i32))
   #@(block $miss
     (br_if $miss (ref.is_null (global.get $constructor-plans)))
@@ -2369,7 +2465,7 @@
     (local.set $slots (struct.get $constructor-plan $slots (local.get $plan)))
     (local.set $arity (i32.shr_u (array.len (local.get $packet)) (i32.const 1)))
     (local.set $template (array.new_default $objects (array.len (struct.get $constructor-plan $descriptor (local.get $plan)))))
-    (local.set $moves (array.new_default $digits (i32.mul (i32.const 3) (struct.get $constructor-plan $count (local.get $plan)))))
+    (local.set $moves (array.new_default $digits (i32.mul (i32.const 2) (struct.get $constructor-plan $count (local.get $plan)))))
     (block $residual
       (br_if $residual (i32.eqz (call $constructor-fill-values (local.get $plan) (local.get $args) (local.get $template))))
       (array.set $objects (local.get $template) (i32.const 0) (struct.get $constructor-plan $descriptor (local.get $plan)))
@@ -2386,19 +2482,17 @@
           (else
             (if (i32.lt_u (i31.get_u (ref.cast (ref i31) (local.get $pos))) (local.get $arity))
               (then
-                ;; Keep the type in place of the first call's value. Each
-                ;; move selects the destination, argument, type and test.
+                ;; The successful fill authenticated this type's bootstrap
+                ;; symbol and proved the first value in the same interval.
+                ;; Keep its identity for the check on each subsequent move.
                 (local.set $type (array.get $objects (local.get $slot) (i32.const 2)))
-                (call $initialization-predicate (local.get $type))
-                (local.set $predicate) (local.set $id)
-                (br_if $residual (i32.eqz (local.get $id)))
+                (local.set $id (struct.get $obj $n (ref.cast (ref $obj) (local.get $type))))
                 (array.set $objects (local.get $template) (i32.add (local.get $i) (i32.const 1)) (local.get $type))
                 (array.set $digits (local.get $moves) (local.get $offset)
                   (i32.or (i32.shl (i32.add (local.get $i) (i32.const 1)) (i32.const 3))
                           (i31.get_u (ref.cast (ref i31) (local.get $pos)))))
                 (array.set $digits (local.get $moves) (i32.add (local.get $offset) (i32.const 1)) (local.get $id))
-                (array.set $digits (local.get $moves) (i32.add (local.get $offset) (i32.const 2)) (local.get $predicate))
-                (local.set $offset (i32.add (local.get $offset) (i32.const 3)))))))
+                (local.set $offset (i32.add (local.get $offset) (i32.const 2)))))))
         (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $slot-loop)))
       (struct.set $constructor-site $moves (local.get $row) (local.get $moves))
       (struct.set $constructor-site $constants (local.get $row) (local.get $constants))
@@ -2624,7 +2718,7 @@
     (($row (ref $constructor-site)) ($packet (ref null $objects)) ($single :nullable-object)
      ($name :nullable-object)) (:nullable-object)
   (:locals ($plan (ref $constructor-plan)) ($descriptor (ref $objects)) ($source (ref $objects))
-           ($values (ref $objects)) ($moves (ref $digits)) ($i i32) ($predicate i32)
+           ($values (ref $objects)) ($moves (ref $digits)) ($i i32) ($id i32)
            ($position i32) ($offset i32) ($item :nullable-object) ($object :nullable-object)
            ($scope-snapshot (ref $objects)) ($thrown i32) ($result :nullable-object)
            ($backtrace-depth i32) ($backtrace-slot i32) ($backtrace-frame :nullable-object))
@@ -2651,16 +2745,14 @@
     ;; Recheck each supplied value, including each destination of a
     ;; shared key. No object is observable until every move has succeeded.
     ;; On failure leave the checked call to the original captured callee.
-    (if (i32.eqz (ref.eq (call $symbol-object
-        (array.get $digits (local.get $moves) (i32.add (local.get $i) (i32.const 1))))
+    (local.set $id (array.get $digits (local.get $moves) (i32.add (local.get $i) (i32.const 1))))
+    (if (i32.eqz (ref.eq (array.get $objects (global.get $symbols) (local.get $id))
         (array.get $objects (local.get $source) (local.get $offset))))
       (then (return (ref.null eq))))
-    (local.set $predicate (array.get $digits (local.get $moves) (i32.add (local.get $i) (i32.const 2))))
-    (if (local.get $predicate)
-      (then (if (i32.eqz (call $simple-predicate-value (local.get $predicate) (local.get $item)))
-        (then (return (ref.null eq))))))
+    (if (i32.ne (call $initialization-predicate (local.get $id) (local.get $item)) (i32.const 1))
+      (then (return (ref.null eq))))
     (array.set $objects (local.get $values) (local.get $offset) (local.get $item))
-    (local.set $i (i32.add (local.get $i) (i32.const 3))) (br $move-loop)))
+    (local.set $i (i32.add (local.get $i) (i32.const 2))) (br $move-loop)))
   #@(call $node (i32.const 23) (i32.const 0) (struct.get $constructor-site $class (local.get $row)) (local.get $descriptor) (local.get $values)))
 
 ;; Fixed callers pass one or three checked operands directly. Only cold
@@ -2762,6 +2854,7 @@
   #@(global $initialization-headers (mut (ref null $objects)) (ref.null $objects))
   #@(global $initialization-scopes (mut (ref null $objects)) (ref.null $objects))
   #@(global $initialization-standard (mut i32) (i32.const 0))
+  (runtime-word-table '$initialization-tag-ranges (initialization-tag-ranges))
   ($initialization-predicate) ($initialization-value-proven-p) ($initialization-sole-method) ($initialization-arity-p) ($initialization-primary-p)
   ($initialization-binding) ($initialization-method-p) ($initialization-certify) ($initialization-current-p)
   ($ordinary-dense-class-p) ($instance-slot-location) ($checked-slot-cell)

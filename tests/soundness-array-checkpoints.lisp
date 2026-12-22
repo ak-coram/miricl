@@ -1,3 +1,41 @@
+;; Each column reads the previous column's stores through an overlapping
+;; view. The short target fails at index 12, after stores at 2 and 7.
+(let* ((worker
+         (compile-native
+           '(lambda (source target n width)
+              (declare (type (array single-float (*)) source target) (fixnum n width))
+              (do ((j 0 (1+ j))) ((>= j width) (values j :done))
+                (do ((i j (+ i width))) ((>= i n))
+                  (setf (aref target i) (+ 1f0 (aref source i))))))))
+       (old (make-array 15 :element-type 'single-float :initial-element 0f0))
+       (next (make-array 15 :element-type 'single-float :initial-element 0f0))
+       (source (make-array 14 :element-type 'single-float :adjustable t :displaced-to old))
+       (target (make-array 12 :element-type 'single-float :adjustable t :displaced-to old
+                              :displaced-index-offset 1 :fill-pointer 0))
+       (owner (miricl-threads:current-thread))
+       (retries 2048))
+  (assert (handler-case (progn (funcall worker source target 14 5) nil) (error () t)))
+  (assert (equalp old #(0 1 2 3 0 0 1 2 3 0 0 1 2 0 0)))
+  ;; Wait for an observable partial write, then move both views and
+  ;; extend the target. Avoid assuming how many checkpoints preceded it.
+  (fill old 0f0)
+  (labels ((relocate ()
+             (when (minusp (decf retries))
+               (error "The interrupted array loop never reached its second column."))
+             (if (zerop (aref old 2))
+                 (miricl-threads:interrupt-thread owner #'relocate)
+                 (progn
+                   (replace next old)
+                   (adjust-array source 14 :displaced-to next)
+                   (adjust-array target 14 :displaced-to next :displaced-index-offset 1)))))
+    (miricl-threads:without-interrupts
+      (miricl-threads:interrupt-thread owner #'relocate))
+    (assert (equal (multiple-value-list (funcall worker source target 14 5)) '(5 :done))))
+  (assert (eq (array-displacement target) next))
+  (assert (and (= (aref old 2) 2) (zerop (aref old 13))))
+  (assert (equalp next #(0 1 2 3 4 5 1 2 3 4 5 1 2 3 4)))
+  (values))
+
 ;; Arm an interrupt just before an array observation. The callback changes the
 ;; offset or stride and displaced storage. Observe delivery across the access.
 (loop for rank in '(1 2 3) always

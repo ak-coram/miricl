@@ -474,6 +474,14 @@
     (cond ((not linked) (named-hir (if quoted 'var-at-key 'read-var-key) location))
           (quoted (named-hir 'linked-var location))
           ((clj-var-dynamic-p var) (named-hir 'var-value (named-hir 'linked-var location)))
+          ((and *bind-loop-call* (not *debug-region*) (funcall *bind-loop-call*))
+           ;; The literal holds the Var, never its root or registry. Observe
+           ;; the current tables here, before evaluating any call operands.
+           (miriclj.hir::conditional
+             (named-hir 'eq (miriclj.hir::hir-read-variable '*vars* nil)
+                            (miriclj.hir::hir-read-variable '*primary-vars* nil))
+             (lambda () (named-hir 'clj-var-root location))
+             (lambda () (named-hir 'linked-root location))))
           (t (named-hir 'linked-root location)))))
 
 (defun lower-var-object (form &optional quoted)
@@ -636,9 +644,27 @@
           pattern origins)
         environment)))
 
+(defun speed-priority-p ()
+  ;; Use this payload's policy even during a surrounding CL inline expansion.
+  (let ((miricl-compiler::*hir-inline-growth-policy* nil))
+    (plusp (miricl-compiler::hir-inline-limit :priority))))
+
+(defun loop-call-binder (entry)
+  (let ((function miriclj.hir::*hir-function*)
+        (reads (if (speed-priority-p) 4 1)) (sites 4))
+    (lambda (&optional owner worker)
+      ;; A Var read reserves only expansion space. Positional calls get
+      ;; their own budget and private locals in this loop's preheader.
+      (when (and *recurrence* (eq function miriclj.hir::*hir-function*))
+        (cond ((null owner) (when (plusp reads) (decf reads) t))
+              ((plusp sites)
+               (decf sites)
+               (let ((miriclj.hir::*hir-block* entry))
+                 (miriclj.hir::bind-value owner (constant-hir nil)
+                   (miriclj.hir::bind-value worker (constant-hir nil) nil)))))))))
+
 (defun recurrent-body (patterns values environment emitter &optional loop-p)
   (let* ((entry miriclj.hir::*hir-block*)
-         (function miriclj.hir::*hir-function*)
          (block (miriclj.hir::hir-new-block))
          ;; Only the backedge writes these private cells. Bind source names
          ;; anew below so an escaping closure keeps its own iteration's values.
@@ -646,18 +672,8 @@
                   (miriclj.hir::bind-value (gensym) value nil)))
          (*recurrence-site* miriclj.hir::*hir-origin*)
          (*recurrence* (cons block slots))
-         (sites 4)
          (*bind-loop-call*
-           (when (and loop-p (not *debug-region*))
-             (lambda (owner worker)
-               ;; Private locals belong to this loop activation. Keep them out
-               ;; of source environments, nested functions and debug scopes.
-               (when (and *recurrence* (eq function miriclj.hir::*hir-function*)
-                          (plusp sites))
-                 (decf sites)
-                 (let ((miriclj.hir::*hir-block* entry))
-                   (miriclj.hir::bind-value owner (constant-hir nil)
-                     (miriclj.hir::bind-value worker (constant-hir nil) nil))))))))
+           (when (and loop-p (not *debug-region*)) (loop-call-binder entry))))
     (setq miriclj.hir::*hir-block* block)
     (miriclj.hir::hir-emit :poll nil nil nil :control)
     ;; All raw arguments are in scope before parameter destructuring. A loop
@@ -735,8 +751,7 @@
   (when (and environment (not *debug-region*))
     (let* ((outer miriclj.hir::*hir-function*) (block miriclj.hir::*hir-block*)
            (dynamic miriclj.hir::*hir-dynamic*) (location miricl-compiler::*hir-location*)
-           (policy miricl-compiler::*hir-size-policy*)
-           (room (if (> (logand policy 3) (logand (ash policy -2) 3)) 6 3))
+           (room (if (speed-priority-p) 6 3))
            (entries nil))
       (lambda (binding selector)
         ;; Exclude helper closures, parameters and shadowing bindings.
@@ -885,8 +900,7 @@
          (dynamic miriclj.hir::*hir-dynamic*) (location miricl-compiler::*hir-location*)
          (short (symbol-name name)) (qualified (qualified-name *current-namespace* short))
          (local (and self (assoc name environment)))
-         (policy miricl-compiler::*hir-size-policy*)
-         (speed (> (logand policy 3) (logand (ash policy -2) 3)))
+         (speed (speed-priority-p))
          (room (if speed 6 3)) (sites (if speed 24 8))
          (owner nil) (entries nil))
     (flet ((cell ()

@@ -84,6 +84,24 @@
     (assert (equal (reverse seen) '((0 1 nil) (1 2 nil) (2 3 nil)))))
   (values))
 
+;; A grouped walk must undo the first PUSH before retrying an exit
+;; or a failed CDDR. The same tail is both an element and the final link.
+(let* ((walk (miricl-compiler:compile-native
+               '(lambda (rows tail)
+                  (dolist (row rows (values))
+                    (push row tail)
+                    (when (null row) (return (values tail rows :short row)))
+                    (push (cddr row) tail)))))
+       (row (list :a :b :c)) (tail (cddr row)) (rows (list row row nil 42)))
+  (assert (handler-case (progn (funcall walk (list row row '(bad . 42)) tail) nil)
+            (type-error (condition) (eql (type-error-datum condition) 42))))
+  (let* ((got (multiple-value-list (funcall walk rows tail))) (out (car got)))
+    (assert (and (eq (second got) rows) (equal (cddr got) '(:short nil))
+                 (null (first out)) (eq (second out) tail) (eq (third out) row)
+                 (eq (fourth out) tail) (eq (fifth out) row) (eq (nthcdr 5 out) tail))))
+  (assert (null (multiple-value-list (funcall walk (list row row) tail))))
+  (values))
+
 ;; A private spine can contain references into the shared final tail.
 ;; The callback updates that graph after the first element is evaluated.
 (let ((join (miricl-compiler:compile-native

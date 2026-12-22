@@ -466,31 +466,35 @@
       (local.get $map) (global.get $location-marker) (ref.as_non_null (local.get $code))
       (ref.as_non_null (local.get $table)))))
 
-;; The array length already includes the checked trailer slot. Untouched
-;; maps and tables have a null identity word. Delegate the uncommon
-;; non-null case to the ordinary shape check, including malformed words.
+;; The caller has checked the extent. Inline the remaining test from
+;; $vector-shape-length so the live links need not spill across a call.
+;; The identity word must be null or an i31 in [1, 2^26 - 1].
 (define-runtime-section native-site-word-wat (data length)
-  #@(if (i32.eqz (ref.is_null (array.get $vector (local.get ,data) ,length)))
-    (then (br_if $miss (i32.lt_s (call $vector-shape-length (local.get ,data)) (i32.const 0))))))
+  #@(block $done
+    (br_if $miss (i32.ge_u (i32.sub (i31.get_u (br_on_cast_fail $ordinary (ref eq) (ref i31)
+      (br_on_null $done (array.get $vector (local.get ,data) ,length)))) (i32.const 1))
+      (i32.const 67108863)))))
 
 ;; Fast publication and the read-only loop predicate follow the same live links.
+;; Each extent guards its own reads. No call or write can intervene
+;; before both live identity words have been checked.
 (define-runtime-section native-site-map-wat ()
   #@(local.set $table (br_on_cast_fail $ordinary (ref null eq) (ref $vector)
     (struct.get $obj $b (br_on_cast_fail $ordinary (ref null eq) (ref $obj)
       (struct.get $native-located-function $debug-code (local.get $function))))))
   #@(local.set $id (struct.get $native-located-function $debug-id (local.get $function)))
   #@(local.set $length (i32.sub (array.len (local.get $table)) (i32.const 1)))
-  #@(br_if $miss (i32.or (i32.gt_u (local.get $length) (i32.const 536870910))
-                        (i32.ge_u (local.get $id) (local.get $length))))
-  (native-site-word-wat '$table '(local.get $length))
+  #@(br_if $miss (i32.gt_u (local.get $length) (i32.const 536870910)))
+  #@(br_if $miss (i32.ge_u (local.get $id) (local.get $length)))
   #@(local.set $map (br_on_cast_fail $ordinary (ref null eq) (ref $vector)
     (array.get $vector (local.get $table) (local.get $id))))
   #@(br_if $miss (i32.ne (array.len (local.get $map)) (i32.const 5)))
-  (native-site-word-wat '$map '(i32.const 4))
   #@(local.set $count (i31.get_u (br_on_cast_fail $ordinary (ref null eq) (ref i31)
     (array.get $vector (local.get $map) (i32.const 3)))))
-  #@(br_if $miss (i32.or (i32.gt_u (local.get $count) (i32.const 4096))
-                        (i32.gt_u (local.get $index) (local.get $count)))))
+  #@(br_if $miss (i32.gt_u (local.get $count) (i32.const 4096)))
+  #@(br_if $miss (i32.gt_u (local.get $index) (local.get $count)))
+  (native-site-word-wat '$table '(local.get $length))
+  (native-site-word-wat '$map '(i32.const 4)))
 
 ;; This is a pure query. It never sets a location or grants a future
 ;; permission. The bare slot must already have the requested index and
@@ -527,23 +531,26 @@
   ;; Check the actual owner and all live links, even on a repeated site.
   ;; A foreign or materialized frame keeps the general sentinel checks.
   (:locals ($function (ref $native-located-function))
-           ($slot i32) ($frame :nullable-object)
+           ($slot i32) ($frames (ref $objects))
            ($table (ref $vector)) ($map (ref $vector))
            ($length i32) ($id i32) ($count i32))
   #@(drop (block $unlocated (result (ref null any))
     (local.set $function (br_on_cast_fail $unlocated (ref null any) (ref $native-located-function)
       (any.convert_extern (local.get $owner))))
-    ,(active-frame-wat)
+    (if (i32.eqz (global.get $backtrace-depth)) (then (return)))
+    (local.set $slot ,(backtrace-slot-wat))
+    (local.set $frames (global.get $backtrace-frames))
     (drop (block $ordinary (result (ref null eq))
       (block $miss
-        (br_if $miss (i32.eqz (ref.eq (local.get $frame) (local.get $function))))
         (br_if $miss (i32.eqz (local.get $index)))
+        (br_if $miss (i32.eqz (ref.eq (local.get $function)
+          (array.get $objects (local.get $frames) (local.get $slot)))))
         ,(native-site-map-wat)
-        (if (i32.eqz (ref.eq (local.get $map) (array.get $objects (global.get $backtrace-frames)
+        (if (i32.eqz (ref.eq (local.get $map) (array.get $objects (local.get $frames)
           (i32.add (local.get $slot) (i32.const 1)))))
-          (then (array.set $objects (global.get $backtrace-frames)
+          (then (array.set $objects (local.get $frames)
             (i32.add (local.get $slot) (i32.const 1)) (local.get $map))))
-        (array.set $objects (global.get $backtrace-frames)
+        (array.set $objects (local.get $frames)
           (i32.add (local.get $slot) (i32.const 2)) (ref.i31 (local.get $index)))
         (return))
       (ref.null eq)))
@@ -1056,14 +1063,31 @@
   #@(i32.const -1))
 
 ;; Only the caller commits polls and value cleanup. Nonpositive selectors
-;; represent existing inline calls. Positive selectors must be exact live
-;; standard readers, even when called by independently supplied Wasm.
+;; cover inline reads and encoded list paths. Positive selectors must be
+;; exact live standard readers, even when called by independently supplied Wasm.
 (define-runtime-function $native-loop-read (($value externref) ($code i32)) (externref i32)
   (:export-raw "native-loop-read")
-  (:locals ($x :nullable-object) ($id i32) ($header (ref $obj)) ($size i32))
+  (:locals ($x :nullable-object) ($id i32) ($header (ref $obj)) ($size i32) ($cell (ref $cons)))
   #@(block $miss
     (br_if $miss (i32.eqz (ref.test (ref null eq) (any.convert_extern (local.get $value)))))
     (local.set $x ,(native-object '(local.get $value)))
+    ;; Selectors below -3 carry a low-bit-first path with one high
+    ;; terminator. Accept at most ten steps, even on a circular list.
+    (if (i32.lt_s (local.get $code) (i32.const -3))
+      (then
+        (local.set $code (i32.sub (i32.const -2) (local.get $code)))
+        (br_if $miss (i32.gt_u (local.get $code) (i32.const 2047)))
+        (block $done (loop $step
+          (br_if $done (ref.is_null (local.get $x)))
+          (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $x))))
+          (local.set $cell (ref.cast (ref $cons) (local.get $x)))
+          (local.set $x (if (result (ref null eq)) (i32.and (local.get $code) (i32.const 1))
+            (then (struct.get $cons $cdr (local.get $cell)))
+            (else (struct.get $cons $car (local.get $cell)))))
+          (local.set $code (i32.shr_u (local.get $code) (i32.const 1)))
+          (br_if $step (i32.gt_u (local.get $code) (i32.const 1)))))
+        (br_if $miss (i32.eqz (call $lisp-value-p (local.get $x))))
+        (return (extern.convert_any (local.get $x)) (i32.const 1))))
     (block $number
       (block $length
         (block $character
@@ -1193,6 +1217,74 @@
         `(br_if $miss (i32.eqz (call $native-transfer-reader-p (i32.const ,(runtime-symbol-id name))))))
     (return (local.get $index) (local.get $step) (local.get $n)))
   #@(i32.const 0) #@(i32.const 0) #@(i32.const 0))
+
+;; Extend a granted inner row across a checked outer progression. The grant
+;; remains unreserved until all array and scalar witnesses have passed.
+;; RETRY asks for the original row after rejecting a wider rectangle.
+(define-runtime-function $native-packed-loop-rows
+    (($i i32) ($s i32) ($n i32) ($bound externref) ($mode i32)
+     ($owner externref) ($highest i32) ($jb i64) ($jt i32) ($jo externref)
+     ($end externref) ($step externref) ($outer i32) ($retry i32))
+    (i32 i32 i32 i32 i32)
+  (:export-raw "native-packed-loop-rows")
+  (:locals ($price i32) ($last i32) ($j i32) ($h i32) ($count i32) ($fee i32)
+           ($room i32) ($rest i32) ($size i32) ($extra i32) ($move i32) ($after i64))
+  #@(local.set $price (i32.mul (local.get $n) (i32.and (local.get $mode) (i32.const 255))))
+  #@(local.set $last (i32.add (local.get $i)
+    (i32.mul (i32.sub (local.get $n) (i32.const 1)) (local.get $s))))
+  #@(block $one
+    (br_if $one (local.get $retry))
+    (br_if $one (i32.ge_u (local.get $outer) (i32.const 2048)))
+    (br_if $one (i32.ge_u (local.get $mode) (i32.const 512)))
+    (br_if $one (i32.ge_u (i32.sub (local.get $price) (i32.const 1))
+      (i32.const ,+thread-work-max-units+)))
+    (br_if $one (i32.eqz (ref.test (ref i31) (any.convert_extern (local.get $bound)))))
+    ;; The distance to the last admitted index must be smaller than one
+    ;; stride. Otherwise service clamped the inner grant mid-row.
+    (local.set $rest (i32.sub (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $bound))))
+      (local.get $last)))
+    (local.set $size (local.get $s))
+    (if (i32.lt_s (local.get $s) (i32.const 0))
+      (then (local.set $rest (i32.sub (i32.const 0) (local.get $rest)))
+            (local.set $size (i32.sub (i32.const 0) (local.get $size)))))
+    (local.set $rest (i32.sub (local.get $rest) (i32.shr_u (local.get $mode) (i32.const 8))))
+    (br_if $one (i32.ge_u (local.get $rest) (local.get $size)))
+    (local.set $fee (i32.and (local.get $outer) (i32.const 255)))
+    (local.set $room (call $native-loop-limit (i32.const ,+thread-work-max-units+) (i32.const 1)))
+    (br_if $one (i32.lt_u (local.get $room) (i32.add (local.get $fee)
+      (i32.mul (local.get $price) (i32.const 2)))))
+    ;; Reuse the exact checked sign, bound, site and post-latch proofs.
+    ;; From this point both strides are nonzero and both counters i31.
+    (call $native-packed-loop-limit (local.get $jb) (local.get $jt) (local.get $jo)
+      (local.get $end) (local.get $step) (local.get $owner) (local.get $highest)
+      (i32.const 0) (local.get $outer))
+    (local.set $count) (local.set $h) (local.set $j)
+    (br_if $one (i32.lt_u (local.get $count) (i32.const 2)))
+    (br_if $one (i32.ne (local.get $i) (local.get $j)))
+    (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+    (local.set $fee (i32.add (local.get $fee) (local.get $price)))
+    (local.set $room (i32.div_u (i32.sub (local.get $room) (local.get $price)) (local.get $fee)))
+    (local.set $extra ,(wat-unsigned-min '(local.get $room) '(local.get $count)))
+    ;; Moving against the inner direction grows the remainder instead
+    ;; of shrinking it. Do not let the next omitted position become live.
+    (if (i32.lt_s (i32.xor (local.get $h) (local.get $s)) (i32.const 0))
+      (then (local.set $rest (i32.sub (i32.sub (local.get $size) (i32.const 1))
+        (local.get $rest)))))
+    (local.set $count (i32.div_u (local.get $rest)
+      (select (local.get $h) (i32.sub (i32.const 0) (local.get $h)) (i32.gt_s (local.get $h) (i32.const 0)))))
+    (local.set $extra ,(wat-unsigned-min '(local.get $extra) '(local.get $count)))
+    (br_if $one (i32.eqz (local.get $extra)))
+    (local.set $move (i32.mul (local.get $extra) (local.get $h)))
+    (local.set $after (i64.add (i64.extend_i32_s (i32.add (local.get $last) (local.get $s)))
+      (i64.extend_i32_s (local.get $move))))
+    (br_if $one (i64.gt_u (i64.add (local.get $after) (i64.const 1073741824)) (i64.const 2147483647)))
+    (return
+      (i32.add (local.get $price) (i32.mul (local.get $extra) (local.get $fee)))
+      (select (local.get $last) (i32.add (local.get $last) (local.get $move))
+        (i32.lt_s (i32.xor (local.get $h) (local.get $s)) (i32.const 0)))
+      (i32.sub (i32.add (local.get $i) (local.get $h)) (local.get $last))
+      (i32.add (local.get $j) (local.get $move)) (local.get $extra)))
+  #@(local.get $price) #@(local.get $last) #@(i32.const 0) #@(local.get $i) #@(i32.const 0))
 
 ;; Integer lanes of at most 31 signed or 30 unsigned bits fit i31.
 ;; A zero extent declines. Both callers have checked the actual capacity.
@@ -11024,7 +11116,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-projection-safe-p) ($native-i31-filter) ($native-reduction-prefix) ($native-transfer-reader-p)
   ($native-packed-predicate) ($native-predicate-prefix) ($native-conditional-strips)
   ($native-special-id) ($native-special-input) ($native-transfer-special) ($native-transfer-range)
-  ($native-packed-loop-limit) ($native-packed-kind-layout) ($native-packed-loop-data) ($native-packed-loop-complete)
+  ($native-packed-loop-limit) ($native-packed-loop-rows) ($native-packed-kind-layout) ($native-packed-loop-data) ($native-packed-loop-complete)
   ($native-function-reference) ($native-standard-function-reference) ($native-literal-function) ($native-literal-standard-function)
   ($native-entry-valid) ($native-module-error)
   ($native-cons) ($native-cons2) ($native-list2) ($native-cell) ($native-cell-read) ($native-primary) ($native-cell-write)

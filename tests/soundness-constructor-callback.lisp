@@ -42,9 +42,11 @@
                   (eq (slot-value object 'written-slot) 'computed))))
       (when method (remove-method #'(setf miricl-mop:slot-value-using-class) method)))))
 
+;; Both the warmup values and NIL satisfy the slot type. A new writer
+;; installed by an initform must still see that initform's result.
 (defclass paired-record ()
-  ((left :initform (funcall *compute*))
-   (right :initform (funcall *compute*))))
+  ((left :type symbol :initform (funcall *compute*))
+   (right :type symbol :initform (funcall *compute*))))
 
 (defun check-compiled-initfunction-writer ()
   (let ((worker (miricl-compiler:compile-native
