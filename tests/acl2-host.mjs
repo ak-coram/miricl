@@ -63,5 +63,5 @@ try {
            (eq (nthcdr 10000 result) seed)
            (loop for entry in result for i from 1 to 10000
              always (equal entry (cons i (make-sharp-atsign i)))))))`);
-  console.log('ACL2 cache and I/O constants: source, compilation, repeated load identity and fresh portable FASL loads pass.');
+  console.log('ACL2 cache and I/O constants: source, compilation, repeated load identity and fresh FASL loads pass.');
 } finally {vm.close();}

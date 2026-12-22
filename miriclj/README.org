@@ -237,11 +237,9 @@ the default for their current namespace.
 ** Build miriclj from source
 
 The =miriclj-wasm= application artifact from [[https://github.com/ak-coram/miricl/actions][miricl CI]] includes
-=miriclj.wasm=, the precompiled Clojure library for =miricl.wasm=,
-and =miriclj-repl.wasm=, the standalone terminal component. The build
+=miriclj.wasm=, the precompiled Clojure library for =miricl.wasm=. The build
 compiles the dependencies, frontend, core and terminal driver once.
-It loads the library into a saved image for browsers and Node.js and
-links the same compiled functions into the WASI component.
+It loads the library into a saved image for browsers and Node.js.
 
 Run the build commands from the repository root. To build the single-file
 Node.js command with its matching Clojure image, nREPL and LSP, run
@@ -260,7 +258,7 @@ With the miricl launcher available, run =just build-miriclj-html= to
 package the [[file:../repl/README.org][browser worksheet]] from these images. The combined recipe
 =just build-miriclj= builds the images, LSP library and browser page.
 
-To include application code in the browser and WASI images themselves,
+To include application code in the saved image,
 pass =--source= for each file to =just build-miriclj=.
 
 In a MIRICL compiler image with the miriclj overlay loaded, load
@@ -798,19 +796,3 @@ inspect the value JavaScript threw.
 module aliases, referred exports, local bindings or Vars. A typed
 JavaScript catch binds the original exception. =throw= accepts
 JavaScript =Error= instances.
-
-* Run with Wasmtime
-
-Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-repl.wasm][miriclj-repl.wasm]] and start the Clojure REPL with [[https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.0][Wasmtime 52.0.0]].
-
-#+begin_src sh
-wasmtime run -W stack-switching=y -S p3=y -S http=y miriclj-repl.wasm
-#+end_src
-
-For the browser development example, add =-S inherit-network=y= and
-~--dir .::.~ before the image and =--dev-server --repl-bridge --editor-port 7888=
-after it. The standalone REPL has no JavaScript host. Wasmtime runs
-the precompiled frontend and core. Forms entered at the prompt use
-the HIR interpreter because WASI cannot load new Wasm modules.
-The WASI command reports success for status zero and failure for any
-other status.

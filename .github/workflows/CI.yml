@@ -1141,7 +1141,10 @@ jobs:
           RUNTIME: ${{ matrix.runtime }}
         run: |
           just test-editor-transport "$RUNTIME"
-          just test-editor-rpc "$RUNTIME" local
+          # Native editor libraries load in Node or in the browser behind either relay.
+          if [[ "$RUNTIME" == node ]]; then
+            just test-editor-rpc "$RUNTIME" local
+          fi
           just test-editor-rpc "$RUNTIME" browser
 
   worksheet-tests:

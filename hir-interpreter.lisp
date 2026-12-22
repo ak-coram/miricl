@@ -253,6 +253,9 @@
                             (inputs (hir-instruction-inputs instruction))
                             (output (hir-instruction-output instruction))
                             (attributes (hir-instruction-attributes instruction))
+                            ;; LOAD resolves the literal bank before running
+                            ;; the wire. No file-only opcode escapes into it.
+                            (opcode (if (eq opcode :file-literal) :constant opcode))
                             ;; An aliased cell's register supplies the initializer.
                             ;; The copy keeps the read's result and scoped safety.
                             (opcode (if (and (eq opcode :cell-read)
@@ -392,7 +395,9 @@
 (defun compile-hir-in-scope (source scope registers captures &optional name debugger-p source-environment)
   ;; The factory's parameters hold existing cells and target tokens, rather
   ;; than their values. Escaping closures therefore retain the original cell.
-  (let ((miricl-compiler::*compiling-evaluation* t))
+  (let ((miricl-compiler::*compiling-evaluation* t)
+        (*hir-load-time-evaluator* (and (not *hir-file-values*) *hir-load-time-evaluator*))
+        (*hir-file-values* nil))
     (compiler-source-form source)
     (unless (and (consp source) (eq (car source) 'lambda))
       (compiler-input-fail "lambda expression" source "expected a lambda expression"))

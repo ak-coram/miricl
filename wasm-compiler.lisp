@@ -50,6 +50,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-reference-image-unit* nil)
 (defvar *wasm-reference-candidates* nil)
 (defvar *wasm-file-reference-targets* nil)
+(defvar *wasm-file-literals* nil)
 (defvar *wasm-reference-sites* nil)
 (defvar *wasm-reference-sources* nil)
 (defvar *wasm-reference-workers* nil)
@@ -1072,7 +1073,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
                         (- (length (hir-instruction-inputs instruction)) 2))))))))
     ;; Entry checks are independent of parameter reads. Initializer calls
     ;; and global lookups remain live even when their results are dead.
-    ((:constant :primary :truth :value-ref :values :list :capture
+    ((:constant :file-literal :primary :truth :value-ref :values :list :capture
       :argument :argument-present :keyword-present :keyword-argument :rest-argument :dynamic-rest-argument
       :closure :cell-new :block-enter :block-environment) t)))
 
@@ -1535,7 +1536,13 @@ Bind to NIL to interpret forms, including forms without native lowering.")
             (incf (native-value-slot uses input) weight)))))
     (dolist (block blocks)
       (dolist (instruction (hir-block-instructions block))
-        (when (and (eq (hir-instruction-opcode instruction) :constant)
+        (when (and (case (hir-instruction-opcode instruction)
+                     (:constant t)
+                     ;; WASM-GET rematerializes through WASM-LITERAL. Only
+                     ;; inline opaque keys that always read the bank.
+                     (:file-literal
+                      (let ((key (first (hir-instruction-attributes instruction))))
+                        (not (or (member key '(nil t)) (typep key '(signed-byte 31)))))))
                    (or (null (first (hir-instruction-attributes instruction)))
                        (= (native-value-slot uses (hir-instruction-output instruction)) 1)))
           (setf (native-value-slot constants (hir-instruction-output instruction)) t))))
@@ -2166,7 +2173,7 @@ exhausted work budgets keep every incoming value group."
       (dolist (instruction (hir-block-instructions block))
         (when (minusp (decf budget)) (return-from native-simple-body-p nil))
         (case (hir-instruction-opcode instruction)
-          ((:constant :copy :argument :checked-argument :check-arguments :truth
+          ((:constant :file-literal :copy :argument :checked-argument :check-arguments :truth
             :function-reference :global-read :values :values-list :list :value-ref
             :cell-new :cell-read :cell-write :primary :capture :closure))
           ((:dynamic-bind :environment-restore)
@@ -6409,7 +6416,7 @@ local transfers alone. Visit all observers, including recursive edges."
         ;; and lexical cell moves introduce no observation when both ends
         ;; are locals. Keep checked or guarded accesses, packet conversions
         ;; and explicit transitions to spans without a source location.
-        (unless (or (member op '(:constant :copy :primary :truth :values :value-ref))
+        (unless (or (member op '(:constant :file-literal :copy :primary :truth :values :value-ref))
                     (and (eq op :call) (< (hir-function-debug-level *wasm-current-function*) 2)
                          (member (gethash instruction *wasm-inline-simple-calls*) '(:car-cons :cdr-cons))
                          (hir-location-p (hir-instruction-origin instruction))
@@ -6427,6 +6434,7 @@ local transfers alone. Visit all observers, including recursive edges."
     (when (emit-native-tiered-instruction instruction) (return-from emit-native-instruction nil))
     (case (hir-instruction-opcode instruction)
       (:constant (wasm-literal (first attributes)))
+      (:file-literal (wasm-literal-operands (first attributes)) (wasm-call "native-literal"))
       (:copy
        (let ((locals (and *wasm-multiple-result-locals* (native-value-slot *wasm-multiple-result-locals* output))))
          (if locals (emit-native-results (first inputs) (length locals)) (wasm-get (first inputs)))))
@@ -8568,7 +8576,10 @@ local transfers alone. Visit all observers, including recursive edges."
                     ;; retain their small checked wrapper outside the worker.
                     (and checked-entry (eq opcode :check-arguments)))
           (return-from native-loop-literals nil))
-        (when (and (member opcode '(:constant :function-reference :global-read :global-write :dynamic-bind))
+        (when (and (or (member opcode '(:constant :function-reference :global-read :global-write :dynamic-bind))
+                       ;; Only a rematerialized file literal uses the cache.
+                       (and (eq opcode :file-literal)
+                            (native-value-slot *wasm-inline-constants* (hir-instruction-output instruction))))
                    (or (not removable) (native-value-slot *wasm-live-values* (hir-instruction-output instruction))))
           (let ((value (first (hir-instruction-attributes instruction))))
             ;; Immediate literals bypass the cache in WASM-LITERAL. Giving
@@ -12987,9 +12998,17 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       ;; siblings, exactly as EMIT-NATIVE-FUNCTION-BODY selects it.
       (let* ((root (loop for root = entry then (hir-function-parent root)
                          while (hir-function-parent root) finally (return root)))
+             (seeds (and *wasm-file-literals* (gethash entry *wasm-file-literals*)))
              (group (or (gethash root groups)
                         (setf (gethash root groups)
                           (list (make-array 16 :adjustable t :fill-pointer 0) (make-hash-table :test 'eq))))))
+        ;; Instantiate each file recipe at its owning entry even when
+        ;; native liveness removes every read. Start with a fresh bank
+        ;; on each emission attempt, without modifying the saved seeds.
+        (when seeds
+          (loop for value across seeds
+                unless (gethash value (second group)) do
+                  (setf (gethash value (second group)) (vector-push-extend value (first group)))))
         (setf (gethash entry groups) group)))
     groups))
 

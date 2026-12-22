@@ -13,6 +13,8 @@ export const servers = choice === 'both' ? Object.keys(ports) : [choice];
 for (const name of servers) assert.ok(Object.hasOwn(ports, name));
 assert.ok(['node', 'wasmtime'].includes(runtime));
 assert.ok(['local', 'browser'].includes(mode));
+if (runtime === 'wasmtime' && mode === 'local')
+  throw Error('The WASI interpreter cannot load native editor libraries. Use node local or wasmtime browser.');
 
 export async function withEditorGuest(test) {
   const pageMode = mode === 'browser';

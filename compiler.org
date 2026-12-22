@@ -200,6 +200,12 @@ can still have an observable checkpoint.
 
 ** File and whole-program compilation
 
+COMPILE-FILE emits native Wasm by default when the compiler and a dynamic
+module loader are available. Bind =miricl-compiler:*compile-fasl-initializers*=
+to NIL during compilation to produce executable HIR for the interpreter.
+DEBUG 3 bodies retain HIR for lexical debugging. LOAD uses the representation
+in the file and does not invoke the compiler to translate initializers.
+
 By default, COMPILE-FILE records =:miricl-ir= definitions, references, effects and
 reflection barriers. =analyze-file= reconstructs definition IR directly
 from these records without loading the application. With
@@ -220,11 +226,15 @@ by nested compilation. Local directives still take precedence.
 Reference analysis visits default forms in binding order. Source checks
 extend to raw debugger forms, delayed block bodies and creation recipes.
 
-With =:compact t=, COMPILE-FILE needs the whole-program compiler but keeps
-all initializers in order. After block compilation it validates and
-compacts the in-memory graph and writes a portable FASL without the
-definition directory or reachability metadata. Both compiler and
-compiler-free images can load it.
+With =:compact t=, COMPILE-FILE uses the whole-program compiler to validate
+and compact the graph in memory. It keeps all initializers in order and
+omits the definition directory and reachability metadata. This choice is
+independent of native code generation.
+
+=miricl-bundle:dump-system= uses a separate ASDF output directory for
+HIR files. This lets =optimize-system= prune definitions before code
+generation. Pruning a native file removes unused initializers but cannot
+remove individual functions from a shared Wasm module.
 
 The compactor compares record kinds and canonical child identities to
 share eligible similar constants and immutable code. Canonical lexical
@@ -2046,21 +2056,17 @@ the instance before initialization follows its slot values. Back edges
 can share that identity. An initialization waiting for an unfinished
 creation or a partially filled literal graph is retried after construction.
 
-Image builders can bind =miricl-compiler:*compile-fasl-initializers*= to
-T around LOAD or ASDF:LOAD-SYSTEM. The loader compiles each validated
-portable initializer to native Wasm after resolving its literals and
-before executing it. This preserves load order, including recipes that
-call functions defined earlier in the file. DEBUG 3 bodies retain their
-interactive HIR. The file stays portable and later loads use their own
-policy. Native installation requires the compiler and a dynamic module
-loader.
+During [[*File and whole-program compilation][file compilation]], deferred literal values are opaque to
+optimization. Each native initializer keeps its own literal references
+in the file graph, including creation recipes whose results are unused.
+Initializers and their recipes share a module. LOAD resolves each entry's
+literals after running preceding initializers, so a recipe can call a
+function defined earlier in the file.
 
-=compile-native-bundle= emits initializer closures. Creation and
-initializer entries can share a module with separate function instances
-and literal graphs. Load-time recipes index ordinary literal identities
-so aliases preserve sharing. LOAD executes each initializer before
-decoding the next dependent unit. Nested loads preserve the unit's
-dynamic context and traversal checkpoints. An eager build can use a
+=compile-native-bundle= reuses native units and their original graphs,
+preserving recipe identity and effects across repeated loads. It converts
+ordinary HIR units to native initializer closures. Nested loads preserve
+the unit's dynamic context and traversal checkpoints. An eager build can use a
 verified nullary literal return below DEBUG 2 while retaining the
 entry checkpoint, literal identity and original output module.
 Final native bundles use the [[*Loop proofs][loop planner]] to group iterations within

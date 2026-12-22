@@ -89,6 +89,22 @@
                                  (first (asdf:input-files op root)))
                                (asdf:output-file op root) (bundle-files root)))
 
+(defun portable-bundle (component)
+  ;; DUMP-SYSTEM and the whole-program linker require portable units.
+  ;; Keep their cached inputs separate from ordinary native LOAD-SYSTEM
+  ;; results, including when both operations run in the same process.
+  (let* ((translate uiop/pathname:*output-translation-function*)
+         (uiop/pathname:*output-translation-function*
+           (lambda (path)
+             (let ((file (funcall translate path)))
+               (make-pathname :defaults file
+                              :directory (append (pathname-directory file) '("portable"))))))
+         (operation (asdf:make-operation
+                     (if (bundle-files component) 'bundle-op 'asdf:monolithic-compile-bundle-op))))
+    (asdf/session:with-asdf-session (:override t :override-cache t)
+      (asdf:operate operation component)
+      (first (asdf:output-files operation component)))))
+
 ;; IMAGE-OP and PROGRAM-OP snapshot a live VM. Its JavaScript has already
 ;; been loaded by the normal ASDF actions, but static files have no LOAD-OP.
 (defmethod asdf:perform :before ((op asdf:image-op) (root system))

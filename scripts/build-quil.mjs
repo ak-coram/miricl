@@ -37,7 +37,7 @@ async function buildImage() {
     await run('startup.lisp');
     console.log('Loading cl-quil and QVM with guest ASDF');
     await collectCompilationStatistics(vm, {
-      workload: 'quil', phase: 'guest ASDF compilation and native installation',
+      workload: 'quil', phase: 'guest ASDF compilation and load',
       workloadScope: 'application', compilationMode: 'mixed'
     }, () => run('load.lisp'));
     console.log('Saving the Quil image');

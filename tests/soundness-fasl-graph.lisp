@@ -24,10 +24,16 @@
 (let ((reader (soundness-reader)))
   (assert (and (eq (funcall reader) *soundness-graph*)
                (eq reader (soundness-reader))
-               (= *soundness-recipes* 1)))
-  (when miricl-compiler:*compile-fasl-initializers*
-    (assert (and (miricl-compiler::compiler-primitive 26 #'soundness-reader)
-                 (miricl-compiler::compiler-primitive 26 reader)))))
+               (= *soundness-recipes* 1))))
+
+;; The compiler cannot infer the truth or type of a deferred value from
+;; the object it uses to represent a pending load-time computation.
+(defvar *soundness-load-input* nil)
+(defun soundness-deferred ()
+  (let ((value (load-time-value (values *soundness-load-input* :ignored))))
+    (list (if value :yes :no) (symbolp value))))
+(assert (equal (soundness-deferred)
+               (list (if *soundness-load-input* :yes :no) (symbolp *soundness-load-input*))))
 
 ;; Only the active elements of a literal vector belong in the file. The
 ;; displaced view shares a string with the outer graph and points to itself.

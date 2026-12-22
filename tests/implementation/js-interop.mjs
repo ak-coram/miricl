@@ -225,7 +225,9 @@ async function exercise(load, binary, source, compile, ForeignPromise) {
     await check('check-js-full-printing');
     await run();
     if (compile) {
-      await evaluate('(compile-file "/interop.lisp" :output-file "/interop.wasm") (load "/interop.wasm") (values)');
+      await evaluate(`(let ((miricl-compiler:*compile-fasl-initializers* nil))
+        (compile-file "/interop.lisp" :output-file "/interop.wasm"))
+        (load "/interop.wasm") (values)`);
       await run();
       await evaluate('(miricl-compiler:compile-native-bundle "/interop.wasm" "/native.wasm") (load "/native.wasm") (values)');
       await run();

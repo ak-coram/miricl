@@ -67,7 +67,8 @@ export async function checkScalarTransport(image, {sourceCompiler = false} = {})
     }
     runtime.evaluate(`
       (setq miricl-compiler:*compile-evaluations* nil)
-      (compile-file "/scalar-transport.lisp" :output-file "/scalar-portable.fasl" :verbose nil :print nil)
+      (let ((miricl-compiler:*compile-fasl-initializers* nil))
+        (compile-file "/scalar-transport.lisp" :output-file "/scalar-portable.fasl" :verbose nil :print nil))
       (miricl-compiler:compile-native-bundle "/scalar-portable.fasl" "/scalar-native.fasl")
       (load "/scalar-native.fasl")
       (values)`, {eof: true});

@@ -49,10 +49,11 @@ events and a screenshot before browser cleanup.
 
 The image retains the ready compiler, ASDF/UIOP, selected sources, resources and
 licenses for interactive compilation and runtime system/version queries. The
-separate application image includes its compiler once; the default MIRICL compiler
-image remains independent. Application forms are compiled inside Wasm as portable
-FASLs. This build does not establish native optimized application entries. The
-page requires the actual asynchronous Wasm scheduler and reports an error when it is unavailable. =LEM-BROWSER:START-EDITOR= focuses an existing live
+separate application image contains one copy of the compiler. The default miricl
+compiler image remains independent. During the build, ASDF compiles the editor
+to native Wasm. Code requesting full lexical debugging retains its interactive
+representation. The page requires the asynchronous Wasm scheduler and reports
+an error when it is unavailable. =LEM-BROWSER:START-EDITOR= focuses an existing live
 editor; =STOP-EDITOR= requests normal editor exit and resource cleanup.
 =EDITOR-STATUS= returns scalar lifecycle and queue diagnostics.
 
@@ -408,8 +409,8 @@ publication workflow is required. Workflow source integration does not establish
 that a remote run or external deployment has succeeded.
 
 =MIRICL_COMPILER_STATISTICS_DIRECTORY= enables statistics around actual guest
-ASDF compilation. Portable compilation is reported as a measurement; the native
-application stage is explicitly skipped. Cache reuse records cached coverage and
+ASDF compilation and loading, including native code generation.
+Cache reuse records cached coverage and
 no invented fresh counters. Instrumented durations include counter collection.
 The size report includes the complete image with its embedded adapter and the
 separate loader/application JavaScript, with raw, gzip level 9 and Brotli quality 11 measurements; the compiler

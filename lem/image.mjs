@@ -53,7 +53,7 @@ export async function buildImage(runtime, asdf, output, options = {}) {
       if (digest(bytes) !== manifest.sha256) throw new Error('LEM image cache digest mismatch.');
       await checkImage(bytes, {onOutput});
       await writeCompilationStatistics({workload: 'lem', phase: 'guest ASDF image cache', status: 'cached',
-        workloadScope: 'application', compilationMode: 'portable',
+        workloadScope: 'application', compilationMode: 'mixed',
         counters: [], reason: 'Guest compilation reused; no current-run compiler counters.'});
       return {...manifest, cached: true, output};
     }
@@ -61,7 +61,7 @@ export async function buildImage(runtime, asdf, output, options = {}) {
   const started = performance.now();
   const stage = name => onOutput(`[LEM ${name}] ${JSON.stringify(process.memoryUsage())}\n`);
   const marker = await writeCompilationStatistics({workload: 'lem', phase: 'complete guest image',
-    workloadScope: 'application', compilationMode: 'portable',
+    workloadScope: 'application', compilationMode: 'mixed',
     recordType: 'measurement', status: 'partial', counters: [], failure: 'Image build and fresh restore have not completed.'});
   let vm, bytes, manifest;
   try {
@@ -90,12 +90,9 @@ export async function buildImage(runtime, asdf, output, options = {}) {
         '/lem-browser-lisp-mode/lem-browser-lisp-mode.asd');
       await evaluate(`(dolist (file '(${definitions.map(lispString).join(' ')})) (asdf:load-asd file)) (values)`);
       stage('guest-ASDF-start');
-      await collectCompilationStatistics(vm, {workload: 'lem', phase: 'guest ASDF portable compilation',
-        workloadScope: 'application', compilationMode: 'portable', reason: 'Guest ASDF COMPILE-FILE and LOAD.'},
+      await collectCompilationStatistics(vm, {workload: 'lem', phase: 'guest ASDF compilation and load',
+        workloadScope: 'application', compilationMode: 'mixed'},
         () => evaluate('(asdf:load-system "lem-browser-lisp-mode") (values)'));
-      await writeCompilationStatistics({workload: 'lem', phase: 'native application compilation', status: 'skipped',
-        workloadScope: 'application', compilationMode: 'native',
-        counters: [], reason: 'This build emits portable guest FASLs; no native application bundle stage runs.'});
       stage('application-check');
       await evaluate(applicationCheck);
       stage('save-start');
@@ -104,7 +101,7 @@ export async function buildImage(runtime, asdf, output, options = {}) {
       stage('save-complete');
       manifest = {key, inputs, bytes: bytes.length, sha256: digest(bytes),
         elapsedMs: performance.now() - started, statisticsEnabled: Boolean(process.env.MIRICL_COMPILER_STATISTICS_DIRECTORY),
-        mode: 'guest-asdf-portable', sourceFiles: files.size};
+        mode: 'guest-asdf-native', sourceFiles: files.size};
     } finally {vm?.close(); vm = null;}
     // Release pending scheduler closures before the independent restore allocates
     // a second graph. CLOSE stops scheduling; it does not release this reference.

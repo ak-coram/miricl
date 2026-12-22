@@ -104,8 +104,9 @@ export async function compileAsdf(source, image, output) {
   const lisp = await loadMiricl(fs.readFileSync(image));
   try {
     lisp.mountFile('/asdf.lisp', fs.readFileSync(source, 'utf8'));
-    // Retain every ASDF definition in a portable FASL for WASI hosts.
-    await lisp.evaluateAsync('(compile-file "/asdf.lisp" :output-file "/miricl-asdf.wasm" :compact t)',
+    // The standalone interpreter loads this same installer without a module loader.
+    await lisp.evaluateAsync(`(let ((miricl-compiler:*compile-fasl-initializers* nil))
+      (compile-file "/asdf.lisp" :output-file "/miricl-asdf.wasm" :compact t))`,
       {eof: true});
     const bytes = await lisp.readFile('/miricl-asdf.wasm');
     const filename = path.resolve(output);

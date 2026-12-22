@@ -7,6 +7,8 @@
 
 (defvar *hir-load-time-recipes* nil)
 (defvar *hir-load-time-evaluator* nil)
+(defvar *hir-file-values* nil)
+(defvar *hir-file-owner* nil)
 (defvar *hir-source-environments* nil)
 
 ;; Share the layout check across the private predicates. Longer records are
@@ -374,6 +376,26 @@
               (t (hir-emit :value-ref (list value) :single (list index)))))
       (if (zerop index) value (hir-constant nil))))
 
+(defun hir-file-constant-p (value)
+  ;; A recipe key says nothing about the loaded value, even its truth.
+  ;; Keep small literal trees (notably type specifiers and function names)
+  ;; transparent only when every part survives externalization. Bound the
+  ;; walk for cyclic or shared data. Vectors with fill pointers can change
+  ;; dimensions and MAKE-LOAD-FORM can run arbitrary creation code.
+  (let ((pending nil) (fuel 32))
+    (loop
+      (cond ((gethash value *hir-file-values*) (return nil))
+            ((consp value)
+             (when (minusp (decf fuel 2)) (return nil))
+             (push (cdr value) pending) (push (car value) pending))
+            ((simple-vector-p value)
+             (when (minusp (decf fuel (length value))) (return nil))
+             (loop for element across value do (push element pending)))
+            ((not (or (symbolp value) (numberp value) (characterp value)
+                      (simple-string-p value) (simple-bit-vector-p value))) (return nil)))
+      (unless pending (return t))
+      (setq value (pop pending)))))
+
 (defun hir-literal-value-index (form)
   ;; Recognize only exact NTH-VALUE syntax. A macro can produce malformed
   ;; syntax here, and a quoted object can have arbitrary structure.
@@ -383,9 +405,15 @@
                  (consp (cdr index)) (null (cddr index)))
         (setq index (second index)))
       ;; The generic packet path encodes the index as a signed i32 immediate.
-      (and (typep index '(unsigned-byte 31)) index))))
+      (and (typep index '(unsigned-byte 31))
+           (not (and *hir-file-values* (gethash index *hir-file-values*))) index))))
 
-(defun hir-constant (value) (hir-emit :constant nil :single (list value)))
+(defun hir-constant (value)
+  ;; Only the file frontend produces :FILE-LITERAL. Keep it out of the
+  ;; public opcode grammar and analyses that inspect :CONSTANT.
+  (hir-emit (if (and *hir-file-owner* (eq *hir-unit* *hir-file-owner*)
+                     (not (hir-file-constant-p value))) :file-literal :constant)
+            nil :single (list value)))
 
 (defun hir-capture (identity kind)
   (declare (type simple-vector identity *hir-function*) (type symbol kind))
@@ -615,7 +643,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                         ((and (consp test) (eq (car test) 'quote)) (cons nil (second test)))
                         ((or (null test) (eq test t) (keywordp test) (numberp test)
                              (characterp test) (stringp test)) (cons nil test)))))
-       (if fact (hir-inline-cost (if (cdr fact) (third form) (fourth form)) constants (1- depth))
+       (if (and fact (or (not *hir-file-values*) (hir-file-constant-p (cdr fact))))
+           (hir-inline-cost (if (cdr fact) (third form) (fourth form)) constants (1- depth))
            (+ 8 (hir-inline-cost test constants (1- depth))
               (hir-inline-cost (third form) constants (1- depth))
               (hir-inline-cost (fourth form) constants (1- depth))))))
@@ -1762,7 +1791,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
     (when (and (= (length form) 3) (consp (third form)) (eq (car (third form)) 'quote))
       (compiler-source-form (third form))
       (let* ((elements (second (third form)))
-             (size (and (listp elements) (ignore-errors (list-length elements)))))
+             (size (and (listp elements) (or (not *hir-file-values*) (hir-file-constant-p elements))
+                        (ignore-errors (list-length elements)))))
         (when (and size (<= size 8)) (cons (second form) elements))))))
 
 (defun hir-application-form (form variables functions targets)
@@ -2568,6 +2598,12 @@ Unsupported special operators and parameter syntax signal an error."
         (*hir-named-definition* named-definition)
         (*hir-named-unit* (and (or named-definition tail-mode) *hir-unit*))
         (*hir-self-calls* nil)
+        ;; A reentrant COMPILE or EVAL owns no file recipes. Preserve the
+        ;; cross compiler's independent target evaluation adapter.
+        (*hir-load-time-evaluator*
+          (and (or file-source-p (not *hir-file-values*)) *hir-load-time-evaluator*))
+        (*hir-file-values* (and file-source-p *hir-file-values*))
+        (*hir-file-owner* (and *hir-file-values* *hir-unit*))
         (*hir-file-write-checks* (when file-source-p (list *hir-unit*)))
         (*hir-source-path* (and (consp lambda-expression) (list lambda-expression)))
         (*hir-debug-sites* nil) (*hir-location* nil) (*hir-location-budget* 65536)

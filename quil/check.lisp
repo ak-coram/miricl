@@ -1,6 +1,5 @@
 ;;;; Check what the restored image actually runs, before it sees a program.
 (in-package #:cl-user)
-(assert (not miricl-compiler:*compile-fasl-initializers*))
 (flet ((native (function)
          (unless (plusp (or (miricl-compiler::compiler-primitive 26 function) 0))
            (error "Expected a native Wasm entry for ~S." function))))

@@ -334,7 +334,8 @@ try {
   // executable HIR, including the actual expander functions in its metadata.
   vm.mountFile('/hir-debugger.lisp', await fs.readFile(new URL('./debugger-file.lisp', import.meta.url)));
   for (const blockCompile of ['nil', 't']) {
-  assert.equal(evaluate(`(and (pathnamep (compile-file "/hir-debugger.lisp" :verbose nil :block-compile ${blockCompile}))
+  assert.equal(evaluate(`(and (pathnamep (let ((miricl-compiler:*compile-fasl-initializers* nil))
+      (compile-file "/hir-debugger.lisp" :verbose nil :block-compile ${blockCompile})))
     (load "/hir-debugger.wasm")
     (verify-file-breakpoint)
     (every (lambda (function) (let ((edited nil) (rejected nil))

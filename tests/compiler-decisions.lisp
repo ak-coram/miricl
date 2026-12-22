@@ -184,8 +184,9 @@
             (write definition :stream stream :readably t)
             (terpri stream)))
         (miricl-compiler:with-compilation-statistics (statistics)
-          (assert (compile-file source :output-file portable :verbose nil
-                                :block-compile t :entry-points (list entry)))
+          (let ((miricl-compiler:*compile-fasl-initializers* nil))
+            (assert (compile-file source :output-file portable :verbose nil
+                                  :block-compile t :entry-points (list entry))))
           (check-decision statistics :decision/lexical-inline decision :file-block))
         (load portable :verbose nil)
         (check-entry (fdefinition entry))

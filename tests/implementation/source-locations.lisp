@@ -544,13 +544,16 @@
   (1+ (pair-cost x)))
 
 ;;; compile
-(compile-file "/price.lisp" :output-file "/price-hir.wasm" :verbose nil :block-compile nil)
+(let ((miricl-compiler:*compile-fasl-initializers* nil))
+  (compile-file "/price.lisp" :output-file "/price-hir.wasm" :verbose nil :block-compile nil))
 
 ;;; compact
-(compile-file "/price.lisp" :output-file "/price-compact.wasm" :verbose nil :compact t)
+(let ((miricl-compiler:*compile-fasl-initializers* nil))
+  (compile-file "/price.lisp" :output-file "/price-compact.wasm" :verbose nil :compact t))
 
 ;;; block
-(compile-file "/price.lisp" :output-file "/price-block.wasm" :verbose nil :block-compile t)
+(let ((miricl-compiler:*compile-fasl-initializers* nil))
+  (compile-file "/price.lisp" :output-file "/price-block.wasm" :verbose nil :block-compile t))
 
 ;;; bundle
 (miricl-compiler:compile-native-bundle "/price-hir.wasm" "/price-native.wasm")

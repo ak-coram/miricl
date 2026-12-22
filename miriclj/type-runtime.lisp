@@ -94,7 +94,13 @@
   (if (typep receiver 'clj-error) (or (clj-error-proxy receiver) receiver) receiver))
 
 (defun receiver-type (receiver)
-  (gethash (class-of (method-object receiver)) *concrete-types*))
+  ;; Only fresh generated classes enter the registry. A throwable proxy's
+  ;; condition belongs to a different class from its reified methods.
+  (values
+    (or (gethash (class-of receiver) *concrete-types*)
+        (when (typep receiver 'clj-error)
+          (let ((proxy (clj-error-proxy receiver)))
+            (when proxy (gethash (class-of proxy) *concrete-types*)))))))
 
 (defun implements-protocol-p (receiver protocol)
   (directly-implements-p (receiver-type receiver) protocol))
@@ -169,18 +175,30 @@
     (raise-clj :compile "Expected a list of distinct ~A" label)))
 
 (defmacro positional-protocol-worker (protocol method arity)
-  ;; Match the eight positional invokers. Generated classes use immutable
-  ;; method descriptors. Look up the current receiver on every call, even
-  ;; through a captured dispatcher. External and metadata methods stay live.
+  ;; A dispatcher fixes the descriptor and arity. Only the current type
+  ;; from the live registry can reuse a direct worker. Reified workers
+  ;; still read per-object closures. Leave extensions and metadata live.
+  ;; Publish immutable pairs so an interrupt during a fill can at most lose
+  ;; a hit. Beyond two types, use the ordinary lookup without allocating.
   `(case ,arity
      ,@(loop for n from 1 to 8
              for args = (loop repeat n collect (gensym "ARG"))
              collect
-             `(,n (lambda ,args
-                    (let* ((type (receiver-type ,(car args)))
-                           (worker (direct-method type ,method ,n)))
-                      (if worker (values (funcall worker ,@args))
-                          (dispatch-protocol-fallback ,protocol ,method type (list ,@args)))))))
+             `(,n (let ((primary nil) (secondary nil))
+                    (lambda ,args
+                      (let* ((type (receiver-type ,(car args)))
+                             (one primary) (two secondary)
+                             (worker
+                               (cond ((null type) nil)
+                                     ((eq type (car one)) (cdr one))
+                                     ((eq type (car two)) (cdr two))
+                                     (t (let ((target (direct-method type ,method ,n)))
+                                          (when target
+                                            (cond ((not one) (setf primary (cons type target)))
+                                                  ((not two) (setf secondary (cons type target)))))
+                                          target)))))
+                        (if worker (values (funcall worker ,@args))
+                            (dispatch-protocol-fallback ,protocol ,method type (list ,@args))))))))
      (otherwise (lambda (&rest args) (dispatch-protocol ,protocol ,method args)))))
 
 (defun protocol-dispatcher (protocol method)

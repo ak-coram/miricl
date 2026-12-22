@@ -56,8 +56,9 @@ try {
   for (const name of ['file-reference-provider', 'file-reference-callers']) {
     await vm.mountFile('/' + name + '.lisp', await fs.readFile(new URL(name + '.lisp', import.meta.url), 'utf8'));
   }
-  evaluate(`(compile-file '("/file-reference-provider.lisp" "/file-reference-callers.lisp")
-              :output-file "/file-reference.wasm" :block-compile nil :verbose nil)
+  evaluate(`(let ((miricl-compiler:*compile-fasl-initializers* nil))
+    (compile-file '("/file-reference-provider.lisp" "/file-reference-callers.lisp")
+      :output-file "/file-reference.wasm" :block-compile nil :verbose nil))
     (miricl-compiler:shake-file "/file-reference.wasm" "/file-reference-shaken.wasm"
       :entry-points '(check-file-reference-bindings) :index-definitions nil)
     (miricl-compiler:compile-native-bundle "/file-reference-shaken.wasm" "/file-reference-native.wasm")
@@ -87,7 +88,8 @@ try {
     (defun optimization-prepared-shadow () ${policy}
       (flet ((optimization-shadow::funcall (x) (values (+ x 2) :shadow)))
         (optimization-shadow::funcall 40)))`);
-  evaluate(`(compile-file "/optimization-prepared.lisp" :verbose nil :block-compile nil)
+  evaluate(`(let ((miricl-compiler:*compile-fasl-initializers* nil))
+    (compile-file "/optimization-prepared.lisp" :verbose nil :block-compile nil))
     (miricl-compiler:compile-native-bundle "/optimization-prepared.wasm" "/optimization-prepared-native.wasm")
     (load "/optimization-prepared-native.wasm") (values)`);
   check('prepared indirect tail calls preserve depth and multiple values', `(and
@@ -143,8 +145,9 @@ try {
                      (list 'optimization-shadow::values x)))
           (optimization-shadow::multiple-value-bind 42))))`);
   for (const blockCompile of ['nil', 't']) {
-    evaluate(`(compile-file "/optimization-prepared-values.lisp" :verbose nil
-        :block-compile ${blockCompile})
+    evaluate(`(let ((miricl-compiler:*compile-fasl-initializers* nil))
+      (compile-file "/optimization-prepared-values.lisp" :verbose nil
+        :block-compile ${blockCompile}))
       (defmacro optimization-prepared-expand (form)
         (declare (ignore form)) (error "Prepared code must retain its expansion."))
       (miricl-compiler:compile-native-bundle "/optimization-prepared-values.wasm"
@@ -762,7 +765,8 @@ try {
       (values prefix (length xs)))
     (defun optimization-dx-out-of-line (&rest xs)
       (declare (dynamic-extent xs) (notinline length)) (length xs))`);
-  evaluate(`(compile-file "/optimization-dx-rest.lisp" :verbose nil :block-compile nil)
+  evaluate(`(let ((miricl-compiler:*compile-fasl-initializers* nil))
+    (compile-file "/optimization-dx-rest.lisp" :verbose nil :block-compile nil))
     (miricl-compiler:compile-native-bundle "/optimization-dx-rest.wasm" "/optimization-dx-rest-native.wasm")
     (load "/optimization-dx-rest-native.wasm") (values)`);
   check('dynamic-extent REST survives file preparation and native conversion', `(and

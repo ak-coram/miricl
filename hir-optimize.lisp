@@ -814,7 +814,7 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
                        ;; lexical identities or captured landing sites is not.
                        (every (lambda (instruction)
                                 (member (hir-instruction-opcode instruction)
-                                  '(:constant :copy :primary :truth :values :values-list :value-ref
+                                  '(:constant :file-literal :copy :primary :truth :values :values-list :value-ref
                                     :list :function-reference :cell-read :cell-write
                                     :global-read :global-write :call :multiple-value-call
                                     :check-apply-list :check-apply-arguments)))

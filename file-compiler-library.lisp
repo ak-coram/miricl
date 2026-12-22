@@ -15,6 +15,8 @@
 (defvar %file-definition-id 0)
 (defvar %file-earlier-defuns nil)
 (defvar %file-defun nil)
+(defvar %file-native nil)
+(defvar %file-load-roots nil)
 (defvar %file-ir nil)
 (defvar %file-object-references nil)
 (defvar %file-object-barriers nil)
@@ -22,8 +24,8 @@
 (defvar %file-collect-object-references t)
 (defvar miricl-compiler:*block-compile-default* nil
   "Default value of the :BLOCK-COMPILE option to COMPILE-FILE.")
-(defvar miricl-compiler:*compile-fasl-initializers* nil
-  "When true, LOAD compiles portable initializers to native Wasm in load order.")
+(defvar miricl-compiler:*compile-fasl-initializers* t
+  "COMPILE-FILE emits native Wasm when available. Bind NIL for portable output.")
 (defvar %file-block-mode nil)
 (defvar %file-block-active nil)
 (defvar %file-block-entries nil)
@@ -128,7 +130,11 @@
     function))
 
 (defun %fasl-hir-initializer (form &optional environment source-p)
-  (let* ((references (when %file-defun (list nil)))
+  ;; A callback may run a different dumper in the same dynamic scope.
+  ;; Only the current file's graph owns its markers and definition IDs.
+  (let* ((%file-load-roots (and (eq (car %file-load-roots) %fasl-records) %file-load-roots))
+         (%file-defun (and %file-load-roots %file-defun))
+         (references (when %file-defun (list nil)))
          (miricl-compiler::*hir-file-operator-references*
            (when references
              (lambda (value name)
@@ -137,26 +143,34 @@
                    (unless (cdr references) (setf (cdr references) (make-hash-table :test 'eq)))
                    (setf (gethash value (cdr references)) target))))))
          (miricl-compiler::*compiling-evaluation* t)
-        (miricl-compiler::*hir-omit-entry-locations* t)
-        (miricl-compiler::*hir-debug-info-enabled* t)
-        (miricl-compiler::*hir-debug-write-types* t)
-        (miricl-compiler::*hir-load-time-evaluator*
-          (when source-p
-            (lambda (form)
-              (let ((marker (gensym)))
-                (setf (gethash marker %file-load-values) (list (%compile-form form nil)))
-                marker)))))
-    (declare (special miricl-compiler::*hir-file-operator-references*))
+         (miricl-compiler::*hir-omit-entry-locations* t)
+         (miricl-compiler::*hir-debug-info-enabled* t)
+         (miricl-compiler::*hir-debug-write-types* t)
+         (miricl-compiler::*hir-file-values* (and %file-load-roots %file-load-values))
+         (miricl-compiler::*hir-load-time-evaluator*
+           (when miricl-compiler::*hir-file-values*
+             (lambda (form)
+               (let ((marker (gensym)))
+                 (setf (gethash marker %file-load-values) (list (%compile-form form nil)))
+                 (push marker (cdr %file-load-roots))
+                 marker)))))
+    (declare (special miricl-compiler::*hir-file-operator-references* miricl-compiler::*hir-file-values*))
+    ;; Include nested recipes and markers introduced during debug lowering.
+    (when miricl-compiler::*hir-file-values*
+      (setf (cdr %file-load-roots) (nconc (%file-load-value-markers form) (cdr %file-load-roots))))
     (let* ((unit (if source-p
                      (miricl-compiler::lower-source-to-hir (list 'lambda nil form) nil nil environment nil t)
                      (miricl-compiler::compile-source-hir (list 'lambda nil form) nil nil nil t)))
-           (wire (miricl-compiler::emit-hir-code-checked unit nil (and (cdr references) references))))
-      ;; Bundle preparation independently checks the executable installer.
-      (if (and references (= (length (svref wire 1)) 2))
+           (native (when (and %file-native %file-load-roots)
+                     (miricl-compiler::queue-native-file-entry %file-native unit (cdr %file-defun) (cdr references))))
+           (wire (unless native
+                   (miricl-compiler::emit-hir-code-checked unit nil (and (cdr references) references)))))
+      ;; Both emitters independently check the executable installer.
+      (if (and references (= (length (miricl-compiler::hir-unit-functions unit)) 2))
           (progn
             (setf (gethash (car %file-defun) %file-earlier-defuns) (cdr %file-defun))
-            (vector :hir wire (cdr %file-defun) (coerce (car references) 'simple-vector)))
-          (vector :hir wire)))))
+            (or native (vector :hir wire (cdr %file-defun) (coerce (car references) 'simple-vector))))
+          (or native (vector :hir wire))))))
 
 (defun %check-file-hir-initializer (initializer)
   (declare (optimize (safety 3)))
@@ -220,19 +234,8 @@
       (error "Invalid compiled initializer."))
     (case (svref initializer 0)
       (:hir
-       ;; Only compile a root once the loader has resolved its literals.
-       ;; An earlier root can install a function used by a later recipe.
-       (let ((function
-               (if miricl-compiler:*compile-fasl-initializers*
-                   (progn
-                     (unless (fboundp 'miricl-compiler::native-initializer-function)
-                       (error "Native FASL loading requires the whole-program compiler."))
-                     (miricl-compiler::ensure-compiler)
-                     (miricl-compiler::native-initializer-function
-                       (miricl-compiler::initializer-hir-unit initializer) t))
-                   (progn
-                     (%check-file-hir-initializer initializer)
-                     (miricl-compiler:load-hir-code (svref initializer 1))))))
+       (%check-file-hir-initializer initializer)
+       (let ((function (miricl-compiler:load-hir-code (svref initializer 1))))
          (setq miricl-debugger::*phase* :initialize)
          (funcall function)))
       (:native
@@ -244,10 +247,19 @@
            (funcall function))))
       (otherwise (error "Unknown compiled initializer kind.")))))
 
-(defun %fasl-dump (object)
+(defun %fasl-dump (object &optional slot)
   ;; Reserve graph references before encoding their contents. A worklist keeps
   ;; large constants independent of the host's control-stack depth.
-  (let* ((%fasl-work nil) (root (%fasl-reference object))
+  (let* ((%fasl-work nil)
+         ;; A queued native entry first dumps its literal operands. Replace
+         ;; only its private vector, keeping all graph and metadata indices.
+         (root (if slot
+                   (let ((index (or (gethash slot %fasl-seen) (error "Missing file initializer."))))
+                     (remhash slot %fasl-seen)
+                     (setf (aref %fasl-records index) object (gethash object %fasl-seen) index)
+                     (push index %fasl-work)
+                     index)
+                   (%fasl-reference object)))
          ;; Ordinary files and compiler manifests seed NIL at zero and
          ;; retain discovery order. Compact files lay out their own runs.
          (group-conses (eql (gethash nil %fasl-seen) 0)))
@@ -489,11 +501,13 @@
 
 (defun %file-emit-body (body complete &optional environment source-p block-p)
   (let* ((%file-object-references nil) (%file-object-barriers nil) (%file-object-effects nil)
-         (load-values (%file-load-value-markers body))
+         (%file-load-roots (list %fasl-records))
          (body (if complete (%file-lexical-form body nil nil nil nil) body))
-         (root (let ((miricl-compiler::*hir-inline-file-block* (when block-p body)))
-                 (%fasl-dump (%fasl-hir-initializer body environment source-p)))))
-    (dolist (marker load-values)
+         (initializer (let ((miricl-compiler::*hir-inline-file-block* (when block-p body)))
+                        (%fasl-hir-initializer body environment source-p)))
+         (%file-defun nil)
+         (root (%fasl-dump initializer)))
+    (dolist (marker (cdr %file-load-roots))
       (unless (nth-value 1 (gethash marker %fasl-seen))
         ;; A separate initializer returns the value so both portable and native
         ;; output retain its creation recipe. Emit it before the owning form.
@@ -832,6 +846,10 @@
          (miricl-compiler::*location-dictionary* (make-hash-table :test 'equal))
          (%fasl-records (make-array 32 :adjustable t :fill-pointer 0))
          (%fasl-seen (make-hash-table :test 'eq)) (%fasl-roots nil) (%file-top-declarations nil)
+         (%file-native
+           (when (and miricl-compiler:*compile-fasl-initializers*
+                      (fboundp 'miricl-compiler::queue-native-file-entry) (%%compile 21 nil))
+             (list nil (make-hash-table) (make-hash-table :test 'eq))))
          (%file-definition nil) (%file-definition-id 0) (%file-ir (when compact :compact))
          ;; Object recipes from MAKE-LOAD-FORM and LOAD-TIME-VALUE can
          ;; supply their own syntax independently of the enclosing body.
@@ -868,6 +886,9 @@
       (let ((miricl-debugger::*artifact* (namestring target)) (miricl-debugger::*section-start* nil)
             (miricl-debugger::*phase* :encode)
             (roots (nreverse %fasl-roots)))
+        (when (car %file-native)
+          (let ((batch %file-native) (%file-native nil) (%file-defun nil))
+            (miricl-compiler::emit-native-file-entries batch roots)))
         (if compact
             (let ((records (coerce %fasl-records 'simple-vector)))
               (setq %fasl-records nil %fasl-seen nil %file-load-values nil

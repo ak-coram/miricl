@@ -117,5 +117,5 @@ try {
       (assert (equal (all-fnnames1-invariant-risk nil deep nil nil nil) '(deep)))
       (assert (equal (all-fnnames1-invariant-risk t wide nil nil nil) '(wide))))
     (values)`);
-  console.log(`ACL2 invariant-risk walker: ${cases.length * 6} comparisons preserve results, query order, sharing and inputs; raw/logical feature selection, portable FASL loading and 100,000-level/argument traversals pass with default stacks.`);
+  console.log(`ACL2 invariant-risk walker: ${cases.length * 6} comparisons preserve results, query order, sharing and inputs; raw/logical feature selection, FASL loading and 100,000-level/argument traversals pass with default stacks.`);
 } finally {vm.close();}

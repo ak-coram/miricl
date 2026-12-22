@@ -1055,7 +1055,7 @@
 (defun shake-file (input output &key entry-points keep report index-definitions (strip t))
   "Retain ENTRY-POINTS, KEEP and observable initialization, without running INPUT.
 Unbounded reflection or units without analysis conservatively retain the whole input.
-OUTPUT is a loadable FASL, not yet native application code.
+OUTPUT is a loadable FASL retaining the input's executable representation.
 With STRIP NIL, retain every definition and compact only the representation."
   (when (and strip (null entry-points)) (error "Whole-program optimization requires explicit entry points."))
   (write-program (mark-program (analyze-file input :records nil) entry-points keep strip)
@@ -1091,9 +1091,10 @@ With STRIP NIL, retain every definition and compact only the representation."
        ;; Native reconstruction intentionally discards those sites; retain the
        ;; compact executable HIR behind a native initializer instead.
        (if (some (lambda (function) (= (svref function 12) 3)) (svref payload 1))
-           (compile-to-hir
-             (list 'lambda nil (list 'funcall (list 'load-hir-code (list 'quote wire)))))
-           (hir-code-to-unit-checked payload))))
+           (values (compile-to-hir
+                     (list 'lambda nil (list 'funcall (list 'load-hir-code (list 'quote wire)))))
+                   t)
+           (values (hir-code-to-unit-checked payload)))))
     (:native
      (miricl::%check-native-initializer initializer)
      (compile-to-hir
@@ -1115,7 +1116,7 @@ With STRIP NIL, retain every definition and compact only the representation."
                    (every (lambda (ins)
                             (or (eq ins call)
                                 (member (hir-instruction-opcode ins)
-                                        '(:check-arguments :constant :closure :function-reference :copy))))
+                                        '(:check-arguments :constant :file-literal :closure :function-reference :copy))))
                           (hir-block-instructions block)))
           (let ((setter (hir-value-producer (hir-copy-source (second inputs))))
                 (closure (hir-value-producer (hir-copy-source (third inputs))))
@@ -1125,12 +1126,23 @@ With STRIP NIL, retain every definition and compact only the representation."
                        (every (lambda (value)
                                 (let ((ins (hir-value-producer (hir-copy-source value))))
                                   (and (%hir-instruction-p ins)
-                                       (eq :constant (hir-instruction-opcode ins)))))
+                                       (member (hir-instruction-opcode ins) '(:constant :file-literal)))))
                               (cddddr inputs))
                        (%hir-instruction-p closure) (eq :closure (hir-instruction-opcode closure))
                        (eq child (first (hir-instruction-attributes closure)))
                        (%hir-instruction-p name) (eq :constant (hir-instruction-opcode name)))
               (values child (first (hir-instruction-attributes name))))))))))
+
+(defun note-file-target (call target targets)
+  ;; Both fresh and reconstructed call sites must still refer to the
+  ;; installed name. The backend guards the actual target at execution.
+  (when (and target (%hir-instruction-p call) (eq :call (hir-instruction-opcode call)))
+    (let* ((value (second (hir-instruction-inputs call)))
+           (reference (hir-value-producer value)))
+      (when (and (%hir-instruction-p reference) (eq :function-reference (hir-instruction-opcode reference))
+                 (not (eq 'notinline (second (hir-instruction-attributes reference))))
+                 (equal (first (hir-instruction-attributes reference)) (car target)))
+        (setf (gethash call targets) (cons value (cdr target)))))))
 
 (defun file-reference-targets (hir initializer installed targets)
   (multiple-value-bind (child name) (file-installed-child hir)
@@ -1144,15 +1156,73 @@ With STRIP NIL, retain every definition and compact only the representation."
                  ;; The compact primary-call opcode reconstructs a call and
                  ;; a projection. Only this call can consume the permission.
                  (call (if (and (%hir-instruction-p producer) (eq :primary (hir-instruction-opcode producer)))
-                           (hir-value-producer (first (hir-instruction-inputs producer))) producer))
-                 (reference (when (and (%hir-instruction-p call) (eq :call (hir-instruction-opcode call)))
-                              (hir-value-producer (second (hir-instruction-inputs call))))))
-            (when (and target value (= id (hir-value-id value)) (%hir-instruction-p reference)
-                       (eq :function-reference (hir-instruction-opcode reference))
-                       (not (eq 'notinline (second (hir-instruction-attributes reference))))
-                       (equal (first (hir-instruction-attributes reference)) (car target)))
-              (setf (gethash call targets) (cons (second (hir-instruction-inputs call)) (cdr target))))))
+                           (hir-value-producer (first (hir-instruction-inputs producer))) producer)))
+            (when (and value (= id (hir-value-id value)))
+              (note-file-target call target targets))))
         (setf (gethash (svref initializer 2) installed) (cons name child))))))
+
+(defun queue-native-file-entry (batch unit id references)
+  ;; Keep each factory's literal operands in the original file graph. Dump
+  ;; them now, while its compile-time environment, package names, object
+  ;; dependencies and MAKE-LOAD-FORM methods are still in effect. The
+  ;; vector reserves this entry's record until the module is complete.
+  (let ((functions (hir-unit-functions unit))
+        (literals (make-array 4 :adjustable t :fill-pointer 0)))
+    ;; Preserve lexical debugger sites on the portable execution path.
+    (when (some (lambda (f) (= (hir-function-debug-level f) 3)) functions)
+      (return-from queue-native-file-entry nil))
+    (multiple-value-bind (child name) (when id (file-installed-child unit))
+      (dolist (function functions)
+        (dolist (block (hir-function-blocks function))
+          (dolist (instruction (hir-block-instructions block))
+            (let ((attributes (hir-instruction-attributes instruction)))
+              (case (hir-instruction-opcode instruction)
+                (:file-literal (vector-push-extend (first attributes) literals))
+                ((:constant :function-reference :global-read :global-write :dynamic-bind)
+                 (let ((value (first attributes)))
+                   (unless (or (null value) (eq value t) (rationalp value) (characterp value))
+                     (vector-push-extend value literals))))
+                ((:keyword-argument :keyword-present :check-keywords)
+                 (vector-push-extend (second attributes) literals))
+                (:call
+                 ;; Fresh HIR carries the actual operator identity. Portable
+                 ;; registers are assigned only by the other emitter.
+                 (when (and references (eq function child))
+                   (let ((target (gethash (second (hir-instruction-inputs instruction)) references)))
+                     (when target
+                       (note-file-target instruction (gethash target (second batch)) (third batch)))))))))))
+      (when child (setf (gethash id (second batch)) (cons name child))))
+    (push (cons literals functions) (car batch))
+    literals))
+
+(defun native-file-entry (code debug index literals)
+  (vector :native (cons code index) literals debug (if debug (svref (svref debug 2) index) 0)))
+
+(defun emit-native-file-entries (batch roots)
+  ;; A discarded local function can add an earlier load-time root. Assign
+  ;; module ordinals in final root order, then the nested object recipes.
+  (let* ((by-id (make-hash-table)) (ordered nil)
+         (*wasm-file-reference-targets* (third batch))
+         (*wasm-file-literals* (make-hash-table :test 'eq)))
+    (declare (special miricl::%fasl-seen *wasm-file-reference-targets* *wasm-file-literals*))
+    (dolist (pair (car batch))
+      (setf (gethash (gethash (car pair) miricl::%fasl-seen) by-id) pair
+            (gethash (second pair) *wasm-file-literals*) (car pair)))
+    (dolist (root roots)
+      (let ((pair (gethash root by-id)))
+        (when pair (push pair ordered) (remhash root by-id))))
+    (dolist (pair (nreverse (car batch)))
+      (when (gethash (gethash (car pair) miricl::%fasl-seen) by-id)
+        (push pair ordered)))
+    (setq ordered (nreverse ordered))
+    (multiple-value-bind (bytes literals debug)
+        (emit-native-module-checked
+          (make-hir-unit :functions (loop for pair in ordered append (cdr pair)))
+          (mapcar #'second ordered) t nil nil :ranges)
+      (let ((code (map 'string #'code-char bytes)))
+        (when debug (setf (svref debug 0) code))
+        (loop for pair in ordered for index from 0 for vector in literals do
+          (miricl::%fasl-dump (native-file-entry code debug index vector) (car pair)))))))
 
 (defun constant-initializer-function (hir)
   ;; HIR is the verified, reconstructed unit. The eager caller supplies no
@@ -1182,15 +1252,13 @@ With STRIP NIL, retain every definition and compact only the representation."
                     (constantly (first (hir-instruction-attributes producer)))))
                 #'values)))))))
 
-(defun native-initializer-function (hir &optional retained)
+(defun native-initializer-function (hir)
   ;; A bundle's eager installation still needs HIR for the final module.
-  ;; A standalone LOAD owns the reconstructed unit and keeps the code it
-  ;; installs, so use the same loop planning as COMPILE-NATIVE-HIR.
   (unless (compiler-primitive 21 nil)
     (error "This host cannot execute native initializers."))
   (or (constant-initializer-function hir)
       (multiple-value-bind (bytes literals debug)
-          (emit-native-module-checked hir nil t nil nil retained retained)
+          (emit-native-module-checked hir nil)
         (let ((miricl-debugger::*phase* :link))
           (multiple-value-bind (function native) (compiler-primitive 17 bytes literals nil)
             (unless native (error "This host cannot execute native initializers."))
@@ -1199,30 +1267,63 @@ With STRIP NIL, retain every definition and compact only the representation."
 (defun prepare-native-unit (unit count progress load)
   (declare (type ir-unit unit) (type (unsigned-byte 32) count))
   (let ((functions nil) (entries nil) (recipes nil) (initializer-count 0)
-        (ordinary nil) (seen nil)
+        (ordinary nil) (seen nil) (compiled nil) (convert nil)
         (installed (make-hash-table)) (targets (make-hash-table :test 'eq))
         (*hir-load-time-recipes* (make-hash-table :test 'eq)))
     (declare (type list functions entries recipes) (type (unsigned-byte 32) initializer-count)
              (type (or null hash-table) ordinary seen *hir-load-time-recipes*))
-    (let* ((*location-dictionary* (make-hash-table :test 'equal))
+    ;; As in %LOAD-COMPILED-UNIT, package and readtable changes apply
+    ;; to subsequent forms in this unit only.
+    (let* ((*package* *package*) (*readtable* *readtable*)
+           (*location-dictionary* (make-hash-table :test 'equal))
            (miricl::%fasl-records (coerce (read-unit-records unit) 'vector))
            (miricl::%fasl-values (make-array (length miricl::%fasl-records)))
            (miricl::%fasl-states (make-array (length miricl::%fasl-records) :initial-element 0))
            (miricl::%fasl-readtable (copy-readtable nil)) (miricl::%fasl-pending nil))
       (declare (special miricl::%fasl-records miricl::%fasl-values miricl::%fasl-states
                         miricl::%fasl-readtable miricl::%fasl-pending))
-      (dolist (root (ir-unit-roots unit))
-        (let ((form (miricl::%fasl-object root)))
-          (miricl::%fasl-finish-initializations)
-          (incf count)
-          (when progress (funcall progress (ir-unit-source unit) count))
-          (let ((hir
-                  (initializer-hir-unit form)))
-            (when (and (eq :hir (svref form 0)) (= (length form) 4))
-              (file-reference-targets hir form installed targets))
-            (push (first (hir-unit-functions hir)) entries)
-            (push (hir-unit-functions hir) functions)
-            (when load (funcall (native-initializer-function hir))))))
+      (flet ((native (form)
+               (and (simple-vector-p form) (plusp (length form)) (eq :native (svref form 0)))))
+        (dolist (root (ir-unit-roots unit))
+          (let ((form (miricl::%fasl-object root)))
+            (miricl::%fasl-finish-initializations)
+            (incf count)
+            (when progress (funcall progress (ir-unit-source unit) count))
+            (if (native form)
+                (progn
+                  (setq compiled t)
+                  (push form functions)
+                  (if load (miricl::%execute-fasl-initializer form)
+                      (miricl::%check-native-initializer form)))
+                (multiple-value-bind (hir debug) (initializer-hir-unit form)
+                  (unless debug (setq convert t))
+                  (when (= (length form) 4)
+                    (file-reference-targets hir form installed targets))
+                  (push (hir-unit-functions hir) functions)
+                  (when load (funcall (native-initializer-function hir)))))))
+        ;; Native files can retain DEBUG 3 HIR, even for every top-level
+        ;; root. Inspect only recipes already resolved by the loader.
+        ;; Retain the graph so an immediate or aliased result still runs
+        ;; its creation recipe on each subsequent load.
+        (when (and (not convert)
+                   (or compiled
+                       (loop for record across miricl::%fasl-records
+                             thereis (and (member (car record) '(9 10))
+                                          (some (lambda (id)
+                                                  (and (= (aref miricl::%fasl-states id) 4)
+                                                       (native (aref miricl::%fasl-values id))))
+                                                (cdr record))))))
+          (return-from prepare-native-unit
+            (values nil nil nil nil 0 count miricl::%fasl-records))))
+      ;; Only a mixed unit with ordinary portable code needs wrappers
+      ;; for the existing native entries in the new module.
+      (when compiled
+        (setq functions
+          (mapcar (lambda (group)
+                    (if (simple-vector-p group)
+                        (hir-unit-functions (initializer-hir-unit group)) group))
+                  functions)))
+      (setq entries (mapcar #'first functions))
       ;; A LOAD-TIME-VALUE can create objects that cannot be dumped,
       ;; including closures or instances containing functions. Retain its
       ;; creation recipe instead of imposing MAKE-LOAD-FORM on the result.
@@ -1274,8 +1375,9 @@ With STRIP NIL, retain every definition and compact only the representation."
         (let ((*wasm-file-reference-targets* targets))
           (declare (special *wasm-file-reference-targets*))
           (multiple-value-bind (code literals debug)
-              (emit-native-module-checked (make-hir-unit :functions (apply #'append (nreverse functions)))
-                                         entries t nil nil :ranges)
+              (emit-native-module-checked
+                (make-hir-unit :functions (loop for group in (nreverse functions) append group))
+                entries t nil nil :ranges)
             (values code literals debug (mapcar #'car recipes) initializer-count count)))
         (values nil nil nil nil initializer-count count))))
 
@@ -1283,8 +1385,13 @@ With STRIP NIL, retain every definition and compact only the representation."
   (declare (type ir-unit unit) (type (unsigned-byte 32) count))
   ;; Return from the HIR's owning frame before building the output graph.
   ;; Its blocks, values and source forms can then be collected during dumping.
-  (multiple-value-bind (code literals debug recipe-values initializer-count next-count)
-      (prepare-native-unit unit count progress load)
+  (multiple-value-bind (code literals debug recipe-values initializer-count next-count original)
+      (let ((miricl::%fasl-debug t))
+        (declare (special miricl::%fasl-debug))
+        (unwind-protect (prepare-native-unit unit count progress load)
+          (when (consp miricl::%fasl-debug) (compiler-primitive 34 nil nil 0))))
+    (when original
+      (return-from native-unit-records (values (ir-unit-roots unit) original next-count)))
     (let ((miricl::%fasl-records (make-array 32 :adjustable t :fill-pointer 0))
           (miricl::%fasl-seen (make-hash-table :test 'eq))
           (miricl::%file-load-values (make-hash-table :test 'eq))
@@ -1298,18 +1405,15 @@ With STRIP NIL, retain every definition and compact only the representation."
         ;; literals only after preceding initializers ran.
         (setq code (map 'string #'code-char code))
         (when debug (setf (svref debug 0) code))
-        (flet ((entry-form (index literal-vector)
-                 (vector :native (cons code index) literal-vector debug
-                         (if debug (svref (svref debug 2) index) 0))))
-          ;; Creation recipes are native entries in the same module, invoked
-          ;; by the loader when their opaque result is first needed.
-          (loop for value in recipe-values
-                for literal-vector in (nthcdr initializer-count literals)
-                for index from initializer-count do
-            (setf (gethash value miricl::%file-load-values)
-                  (list (entry-form index literal-vector))))
-          (loop for literal-vector in literals for index from 0 below initializer-count do
-            (push (miricl::%fasl-dump (entry-form index literal-vector)) roots))))
+        ;; Creation recipes are native entries in the same module, invoked
+        ;; by the loader when their opaque result is first needed.
+        (loop for value in recipe-values
+              for literal-vector in (nthcdr initializer-count literals)
+              for index from initializer-count do
+          (setf (gethash value miricl::%file-load-values)
+                (list (native-file-entry code debug index literal-vector))))
+        (loop for literal-vector in literals for index from 0 below initializer-count do
+          (push (miricl::%fasl-dump (native-file-entry code debug index literal-vector)) roots)))
       ;; Record indices now preserve sharing. Release the identity tables
       ;; before returning, including references cached in dynamic cells.
       (let ((roots (nreverse roots))

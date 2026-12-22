@@ -15,13 +15,17 @@ For separate files, download the library and language image from the same build.
 runs inside the application and sees the definitions used by its terminal
 and web page. Servers on distinct ports can run side by side.
 
-| Download | Editor | Browser relay | Standalone terminal |
-|----------+--------+---------------+---------------------|
-| [[https://ak-coram.github.io/miricl/miricl-swank.wasm][miricl-swank.wasm]] | SLIME | Node or Wasmtime | Node or Wasmtime |
-| [[https://ak-coram.github.io/miricl/miricl-slynk.wasm][miricl-slynk.wasm]] | SLY | Node or Wasmtime | Node or Wasmtime |
-| [[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm][miriclj-nrepl.wasm]] | Clojure nREPL clients | Node or Wasmtime | Node |
-| [[https://ak-coram.github.io/miricl/miricl-lsp.wasm][miricl-lsp.wasm]] | LSP for Common Lisp | Node or Wasmtime | Node |
-| [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]] | LSP for Clojure | Node or Wasmtime | Node |
+Use Node for a standalone editor server. The WASI interpreter cannot
+load native editor libraries. For a browser session, Node or Wasmtime
+can run the relay while the browser loads the libraries.
+
+| Download | Editor |
+|----------+--------|
+| [[https://ak-coram.github.io/miricl/miricl-swank.wasm][miricl-swank.wasm]] | SLIME |
+| [[https://ak-coram.github.io/miricl/miricl-slynk.wasm][miricl-slynk.wasm]] | SLY |
+| [[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm][miriclj-nrepl.wasm]] | Clojure nREPL clients |
+| [[https://ak-coram.github.io/miricl/miricl-lsp.wasm][miricl-lsp.wasm]] | LSP for Common Lisp |
+| [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]] | LSP for Clojure |
 
 Treat every enabled port as local code execution. The servers bind to
 IPv4 loopback. A repeatable =--editor-port= authorizes a port. The
@@ -94,14 +98,11 @@ before saving an image.
 
 ** Common Lisp
 
-Put the chosen download beside [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] and, for Node, [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]].
-Run one command. Omit a port you don't need.
+For a standalone terminal, put the chosen download beside [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]]
+and [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]]. Run the following command and omit any port you don't need.
 
 #+begin_src sh
 node miricl.js miricl-repl.wasm --directory . --editor-port 4010 --editor-port 4011
-
-wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
-  --dir .::. miricl-repl.wasm --editor-port 4010 --editor-port 4011
 #+end_src
 
 In the connected terminal, enter the forms for your editor separately
@@ -118,8 +119,7 @@ launcher already started the server with =--swank-port= or =--slynk-port=.
 
 In Emacs, use =M-x slime-connect= with =127.0.0.1= port =4010= or
 =M-x sly-connect= with port =4011=. Try =(defun answer () 42)= in
-the editor and =(answer)= in the terminal. Add =--repl-bridge= for
-an inferior Lisp connection on port 4005.
+the editor and =(answer)= in the terminal.
 
 Disconnect the client and stop its listener with =(swank:stop-server 4010)=
 or =(slynk:stop-server 4011)=. Stop all listeners and clients before
@@ -254,11 +254,16 @@ Use this module script in =index.html=.
 </script>
 #+end_src
 
-Start the bridge from the project directory. For just one editor,
-omit the other server's two forms and its =--editor-port= option.
+Start the bridge from the project directory with either command below.
+For just one editor, omit the other server's two forms and its
+=--editor-port= option. Add =--repl-bridge= for an inferior Lisp
+connection on port 4005.
 
 #+begin_src sh
 miricl --dev-server --editor-port 4010 --editor-port 4011
+
+wasmtime run -W stack-switching=y -S p3=y -S http=y -S inherit-network=y \
+  --dir .::. miricl-repl.wasm --dev-server --editor-port 4010 --editor-port 4011
 #+end_src
 
 Open [[http://localhost:8000/index.html?dev][index.html?dev]] and connect SLIME to port 4010 or SLY to port 4011.
@@ -640,9 +645,10 @@ and draft Microsoft metaModels.
 
 The [[https://ak-coram.github.io/miricl/image-sizes.html][image size report]] records editor downloads with the base images.
 Release validation uses the full interpreted then native compiler bootstrap.
-Run =just test-editor-libraries= and =just test-nrepl=. For each of
-=node= and =wasmtime=, run the following checks. The browser checks use
-Chromium. The client and reconnect checks use Emacs with SLIME and SLY.
+Run =just test-editor-libraries= and =just test-nrepl=. Run the checks
+below with Node. Repeat the transport, browser and reconnect checks with
+=wasmtime= in place of =node=. The browser checks use Chromium.
+The client and reconnect checks use Emacs with SLIME and SLY.
 
 #+begin_src sh
 just test-editor-transport node

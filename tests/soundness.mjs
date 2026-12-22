@@ -947,7 +947,8 @@ try {
       (declare (ignore object))
       (push soundness-definition-key *soundness-keyword-timing-events*)
       soundness-definition-key)`);
-  evaluate(`(compile-file "/soundness-keyword-timing.lisp" :verbose nil :block-compile nil)
+  evaluate(`(let ((*compile-fasl-initializers* nil))
+      (compile-file "/soundness-keyword-timing.lisp" :verbose nil :block-compile nil))
     (compile-native-bundle "/soundness-keyword-timing.wasm" "/soundness-keyword-timing-native.wasm")
     (load "/soundness-keyword-timing-native.wasm") (values)`);
   check(`(let* ((object *soundness-keyword-timing-object*)
@@ -6945,7 +6946,8 @@ try {
       (funcall suffix field value count field))`;
   await vm.mountFile('/soundness-field-shift.lisp', `(in-package :miricl-compiler)
     (defun soundness-field-shift ${shiftBody})`);
-  evaluate(`(compile-file "/soundness-field-shift.lisp" :verbose nil)
+  evaluate(`(let ((*compile-fasl-initializers* nil))
+      (compile-file "/soundness-field-shift.lisp" :verbose nil))
     (load "/soundness-field-shift.wasm")
     (compile-native-bundle "/soundness-field-shift.wasm" "/soundness-field-shift-native.wasm")
     (load "/soundness-field-shift-native.wasm") (values)`);
@@ -7687,7 +7689,8 @@ try {
           (declare (inline consp) (optimize (debug ${debug})))
           (consp (miricl-compiler::soundness-policy-probe :late object)))
         (declaim (optimize (space 0) (speed 0)))`);
-      check(`(let ((result (multiple-value-list (compile-file "/soundness-policy.lisp"
+      check(`(let* ((*compile-fasl-initializers* nil)
+          (result (multiple-value-list (compile-file "/soundness-policy.lisp"
           :verbose nil :block-compile t))))
         (and (pathnamep (first result)) (null (third result))
           (load "/soundness-policy.wasm")))`);
@@ -7782,8 +7785,22 @@ check(`(let ((saved-policy (compiler-primitive 52 nil))
            (= (funcall (svref graph 2) 2) 42)
            (= (funcall (svref graph 0) 0) 42)
            (eq (svref graph 3) (funcall (svref graph 4) :arguments)))))`;
-  check(`(let ((*compile-fasl-initializers* t)) ${graphCheck})`);
-  check(graphCheck);
+  // COMPILE-FILE chooses the representation. Repeated loads must run
+  // each recipe afresh without calling back into the compiler.
+  check(`(let ((*compiler-state* :failed) (*compile-fasl-initializers* nil))
+    (and ${graphCheck}
+         (every (lambda (fn) (plusp (or (compiler-primitive 26 fn) 0)))
+                (list #'cl-user::soundness-reader (cl-user::soundness-reader)))))`);
+  check(`(let ((cl-user::*soundness-load-input* 14) (*compiler-state* :failed)) ${graphCheck})`);
+  // Rebundling an already native file must retain the recipe even when
+  // its result in the build environment is an immediate value.
+  check(`(let ((cl-user::*soundness-load-input* 7))
+    (pathnamep (compile-native-bundle "/soundness.wasm" "/soundness.wasm" :load t)))`);
+  check(`(let ((*compiler-state* :failed)) ${graphCheck})`);
+  check(`(let ((*compile-fasl-initializers* nil))
+    (pathnamep (compile-file "/soundness.lisp" :verbose nil)))`);
+  check(`(let ((*compiler-state* :failed))
+    (and ${graphCheck} (null (compiler-primitive 26 #'cl-user::soundness-reader))))`);
   vm.mountFile('/soundness-instances.lisp',
     await fs.readFile(new URL('./soundness-fasl-instances.lisp', import.meta.url), 'utf8'));
   check('(load (compile-file "/soundness-instances.lisp" :verbose nil))');

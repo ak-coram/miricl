@@ -9,7 +9,8 @@
   price)
 
 ;;; compile
-(compile-file "/billing.lisp" :output-file "/billing.wasm" :verbose nil)
+(let ((miricl-compiler:*compile-fasl-initializers* nil))
+  (compile-file "/billing.lisp" :output-file "/billing.wasm" :verbose nil))
 
 ;;; check
 (let ((where (miricl-debugger:definition-source 'bill)))
