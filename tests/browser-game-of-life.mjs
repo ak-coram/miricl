@@ -36,14 +36,21 @@ let diagnostics = '';
 browser.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-8000); });
 let nextId = 0;
 let received = '';
+let targetId, failure;
 const pending = new Map();
 const requests = [];
 const exceptions = [];
 const browserLogs = [];
+function browserDetails() {
+  const recent = requests.filter(url => url.startsWith(origin + '/')).slice(-5);
+  return `Recent requests: ${recent.join(', ')}\n${diagnostics}`;
+}
 function failPending(error) {
+  // The target can disappear between commands while Chromium stays alive.
+  failure ??= error;
   for (const {reject, timer} of pending.values()) {
     clearTimeout(timer);
-    reject(error);
+    reject(failure);
   }
   pending.clear();
 }
@@ -58,33 +65,49 @@ browser.stdio[4].on('data', chunk => {
     const message = JSON.parse(received.slice(0, end));
     received = received.slice(end + 1);
     if (message.method === 'Network.requestWillBeSent') requests.push(message.params.request.url);
-    if (message.method === 'Runtime.exceptionThrown') exceptions.push(message.params.exceptionDetails);
+    if (message.method === 'Runtime.exceptionThrown') {
+      const {exceptionDetails} = message.params;
+      exceptions.push(exceptionDetails);
+      if (pending.has('lifeStarted'))
+        failPending(new Error(`${exceptionDetails.exception?.description ?? exceptionDetails.text}. ${browserDetails()}`));
+    }
     if (message.method === 'Log.entryAdded') browserLogs.push(message.params.entry);
     if (message.method === 'Runtime.consoleAPICalled') browserLogs.push(message.params);
-    const request = pending.get(message.id);
+    if (message.method === 'Target.targetCrashed' && message.params.targetId === targetId) {
+      const {status, errorCode} = message.params;
+      failPending(new Error(`Game of Life renderer crashed (${status}, ${errorCode}). ${browserDetails()}`));
+    }
+    const id = message.method === 'Runtime.bindingCalled' ? message.params.name : message.id;
+    const request = pending.get(id);
     if (!request) continue;
-    pending.delete(message.id);
+    pending.delete(id);
     clearTimeout(request.timer);
     if (message.error) request.reject(new Error(JSON.stringify(message.error)));
     else request.resolve(message.result);
   }
 });
-function send(method, params = {}, sessionId) {
+function waitForReply(id, description) {
   return new Promise((resolve, reject) => {
-    const id = ++nextId;
+    if (failure) return reject(failure);
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error(`Timed out: ${method}. ${diagnostics}`));
+      reject(new Error(`Timed out: ${description}. ${browserDetails()}`));
     }, 600000);
     pending.set(id, {resolve, reject, timer});
-    browser.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + '\0');
   });
+}
+function send(method, params = {}, sessionId) {
+  const id = ++nextId;
+  const reply = waitForReply(id, method);
+  if (!failure) browser.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + '\0');
+  return reply;
 }
 
 try {
   const version = await send('Browser.getVersion');
   console.log(`Chromium: ${version.product}`);
-  const {targetId} = await send('Target.createTarget', {url: 'about:blank'});
+  await send('Target.setDiscoverTargets', {discover: true});
+  ({targetId} = await send('Target.createTarget', {url: 'about:blank'}));
   const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
   const command = (method, params) => send(method, params, sessionId);
   async function js(expression) {
@@ -119,6 +142,15 @@ try {
   }
   const evaluate = code => js(`miriclInterpreter.evaluate(${JSON.stringify(code)}, {eof: true}).output`);
   await command('Page.enable'); await command('Runtime.enable'); await command('Network.enable');
+  // Wait in the new document so DevTools doesn't repeatedly enter the
+  // renderer during asynchronous Wasm startup and ASDF source compilation.
+  await command('Runtime.addBinding', {name: 'lifeStarted'});
+  await command('Page.addScriptToEvaluateOnNewDocument', {source: `
+    (function check() {
+      if (globalThis.lifeReady === true || document.querySelector('#status.error')) lifeStarted('');
+      else setTimeout(check, 40);
+    })();
+  `});
   // Optional V8 profiles keep the production application free of benchmark code.
   // MIRICL_LIFE_PROFILE=/tmp/life writes startup, simulation and rendering data.
   const profilePrefix = process.env.MIRICL_LIFE_PROFILE;
@@ -136,7 +168,13 @@ try {
   }
   if (profilePrefix) await command('Profiler.enable');
   const startupStarted = await startProfile();
-  await command('Page.navigate', {url: origin + '/' + path.basename(html) + (development ? `?ws=${testPorts.websocket}` : '')});
+  const url = origin + '/' + path.basename(html) + (development ? `?ws=${testPorts.websocket}` : '');
+  await Promise.all([
+    waitForReply('lifeStarted', 'Game of Life startup'),
+    command('Page.navigate', {url}).then(({errorText}) => {
+      if (errorText) throw new Error(`Navigation to ${url} failed: ${errorText}`);
+    }),
+  ]);
   await waitFor('globalThis.lifeReady === true && document.getElementById("population").textContent === "005"');
   await endProfile('startupMs', startupStarted);
   if (development) console.log(`Game of Life development startup: ${timings.startupMs} ms`);

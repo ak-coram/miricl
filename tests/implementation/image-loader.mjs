@@ -92,6 +92,9 @@ async function checkStructReferences(vm, original) {
   await reject(2, [...packed, 12, 8, ...slots], [[4], [], [0]], storage);
   for (const kind of [1, 2])
     await reject(2, [...packed, 14, 8, ...slots], [[4], [4 * kind], [], [0]], storage);
+  // A single incoming edge from an ordinary array cannot own private blocks.
+  await reject(2, [...slots, 0, ...word(vm.vm['core-blocks-type'].value)],
+    [[1], [1], [0], [1], [0]], storage);
 
   // Character dimensions are unsigned. The blocks length column stays empty.
   const string = (dimension, columns, error) =>
@@ -875,6 +878,9 @@ async function rejectAliasedHashImages(vm) {
   } finally {setSlot(fixtureData, 2, null);}
   const owner = read(fixtureData, 6);
   const ownerFields = fields(owner).values;
+  // Cursor references are exempt from incoming edge counts. Visit the packed
+  // vector in slot 5 first so it discovers its own blocks before this cursor.
+  const cursor = core[`core-new:${core['core-strong-hash-scan-type'].value}`](left, rawBlocks, null, 0n, null);
   const shape = ownerFields[7];
   const dimension = core[`core-read:${type(shape)}`](shape, 0);
   const rightFields = fields(right);
@@ -889,6 +895,8 @@ async function rejectAliasedHashImages(vm) {
     [() => setSlot(fixtureData, 2, leftPairs), () => setSlot(fixtureData, 2, null), /aliased private storage/u],
     [() => setSlot(fixtureData, 2, rawBlocks), () => setSlot(fixtureData, 2, null),
       /packed vector storage ownership/u],
+    [() => setSlot(fixtureData, 6, cursor), () => setSlot(fixtureData, 6, owner),
+      /foreign private storage/u],
     [() => setSlot(shape, 0, dimension + 128), () => setSlot(shape, 0, dimension), /Invalid array header/u],
     [() => setSlot(fixtureData, 2, ownerFields[4]), () => setSlot(fixtureData, 2, null),
       /packed vector storage ownership/u],

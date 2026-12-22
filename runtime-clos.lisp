@@ -447,7 +447,13 @@ Generate only source forms here; the compiler-free guest needs no contract table
                  (shadowing-import ',(remove-if-not
                    (lambda (symbol) (eq (symbol-package symbol) package)) symbols) package)
                  (export ',exports package))) forms)))
-        forms))) into library
+        ;; Wrap only the library's own top-level definitions after collecting
+        ;; the generated symbols and source metadata. Both macros still run
+        ;; their normal validation and install the guest's own functions.
+        (loop for form in forms collect
+          (if (and (consp form) (member (car form) '(define-condition defstruct)))
+              `(let ((%booting t)) ,form)
+              form))))) into library
     finally (setf library (nconc library
                       (list (lower-runtime-library
                               `(miricl-debugger::%install-extension-metadata ',extension-signatures)))))

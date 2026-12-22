@@ -153,7 +153,32 @@
           (setq plist (append (list :initform
             (if (and (consp form) (eq (car form) '%compiled-condition-init)) (cadr form) form)
             :initfunction (%%condition-init info form)) plist))))
-      (%make-slot class plist t))) (%%raw-slots info)))
+      (if %booting
+          (%%allocate (%%named-class 'standard-direct-slot-definition) (list* :owner class plist))
+          (%make-slot class plist t)))) (%%raw-slots info)))
+
+;; The image's conditions have standard instance slots and no metaclass
+;; extensions. A single declaration supplies all effective properties.
+;; Keep distinct slot objects and spines even for inherited declarations.
+(defun %boot-condition-slots (class)
+  (let ((cpl (%get class :cpl)) (seen nil) (slots nil) (index 0))
+    (%%while cpl
+      (let ((direct (%get (pop cpl) :direct-slots)))
+        (%%while direct
+          (let* ((slot (pop direct)) (name (%get slot :name)))
+            (when (%member name seen)
+              (let ((%booting nil))
+                (return-from %boot-condition-slots (finalize-inheritance class))))
+            (push name seen)
+            (let ((effective (%%allocate (%%named-class 'standard-effective-slot-definition)
+                               (list* :location index (%%copy-list (%%raw-slots slot))))))
+              (%%put effective :initargs (%unique (%get slot :initargs)))
+              (%%put effective :readers (%unique (%get slot :readers)))
+              (%%put effective :writers (%unique (%get slot :writers)))
+              (push effective slots)
+              (incf index))))))
+    (%%put class :slots (reverse slots))
+    (%%put class :empty-layout (make-symbol "EMPTY-LAYOUT"))))
 (defun find-class (name &optional (errorp t) environment)
   (let ((class (%%named-class name)))
     (unless class
@@ -164,7 +189,7 @@
             (find-class 'standard-class)))
           (setf (%get class :condition) t (%get class :native-condition-info) info)
           (setf (%get class :direct-slots) (%condition-slots class info))
-          (finalize-inheritance class))))
+          (if %booting (%boot-condition-slots class) (finalize-inheritance class)))))
     (if (or class (not errorp)) class
         (error 'error :diagnostic-rule (cons :missing-class name)))))
 (defun (setf find-class) (new name &optional errorp environment)
@@ -229,14 +254,32 @@
 (defun %cpl (class)
   (unless (%get class :finalized) (finalize-inheritance class)) (%get class :cpl))
 (defun %subclassp (class superclass) (%%class-subclass-p class superclass))
+(defun %boot-link (object key value)
+  ;; A fresh child or method cannot already occur except at the front
+  ;; when multiple argument positions have the same specializer.
+  (let ((old (%get object key)))
+    (unless (eq value (car old)) (%%put object key (cons value old)))))
 (defun %boot-class (name supers metaclass)
-  (let ((class (%%allocate metaclass (list :name name :class-metaobject t
-      :direct-superclasses supers :direct-subclasses nil :direct-slots nil :slots nil :finalized t))))
+  ;; %%ALLOCATE recognizes a class by the two leading properties. Structures
+  ;; also keep ENSURE-CLASS's order for the checked constructor path.
+  (let* ((structure (and metaclass (eq metaclass (%%named-class 'structure-class))))
+         (class (%%allocate metaclass
+                  (list* :name name :class-metaobject t :direct-superclasses supers
+                    (if structure
+                        (list :direct-slots nil :finalized t :prototype nil :direct-default-initargs nil)
+                        (list :direct-subclasses nil :direct-slots nil :slots nil :finalized t))))))
     (%%set-named-class name class)
     (push class %classes)
-    (setf (%get class :cpl) (compute-class-precedence-list class))
-    (let ((scan supers))
-      (%%while scan (add-direct-subclass (pop scan) class))) class))
+    (when structure (%%put class :finalizing nil))
+    ;; The initial graph's parents have already been linearized and
+    ;; no user precedence method can run.
+    (%%put class :cpl
+      (cond ((not %booting) (compute-class-precedence-list class))
+            ((and supers (not (cdr supers))) (cons class (%%copy-list (%get (car supers) :cpl))))
+            (t (%%standard-class-precedence-list class))))
+    (%%while supers
+      (if %booting (%boot-link (pop supers) :direct-subclasses class)
+          (add-direct-subclass (pop supers) class))) class))
 (defun add-direct-subclass (super sub)
   "Record SUB as an immediate subclass of SUPER."
   (unless (%member sub (%get super :direct-subclasses))
@@ -959,6 +1002,13 @@
   (let ((existing (if (fboundp name) (fdefinition name) nil)))
     (when (and existing (eq existing (%%generic-info existing))) (error 'program-error))
     (apply 'ensure-generic-function-using-class existing name initargs)))
+(defun %set-generic-definition (gf name ll method-class order combination)
+  (%%put gf :name name)
+  (%%put gf :lambda-list ll)
+  (%%put gf :method-class method-class)
+  (%%put gf :argument-precedence-order order)
+  (%%put gf :method-combination-name combination)
+  (%%put gf :method-combination (%%allocate (find-class 'method-combination) (list :name combination))))
 (defun ensure-generic-function-using-class (gf name &rest initargs)
   "Create the generic function named NAME when GF is NIL, or reinitialize the existing GF."
   (when gf (%invalidate-dispatch gf))
@@ -986,10 +1036,7 @@
       (let ((methods (generic-function-methods gf)))
         (%%while methods
           (unless (%congruent ll (method-lambda-list (pop methods))) (error 'program-error)))))
-    (setf (%get gf :name) name (%get gf :lambda-list) ll
-          (%get gf :method-class) method-class (%get gf :argument-precedence-order) order
-          (%get gf :method-combination-name) combination
-          (%get gf :method-combination) (%%allocate (find-class 'method-combination) (list :name combination)))
+    (%set-generic-definition gf name ll method-class order combination)
     (when (%cell initargs :documentation)
       (setf (%get gf :documentation) (car (%cell initargs :documentation))))
     (unless %booting (apply 'shared-initialize gf t initargs))
@@ -1054,17 +1101,19 @@
 (defun %ensure-method (name qualifiers ll specializers function canonical-ll &optional lexical-body)
   ;; Adding a method must not reinitialize an existing generic function.
   (let ((gf (if (fboundp name) (fdefinition name)
-                (ensure-generic-function name :lambda-list ll))))
+                (if %booting (%boot-generic name ll) (ensure-generic-function name :lambda-list ll)))))
     (when (eq gf (%%generic-info gf)) (error 'program-error))
-    (let ((method (%%allocate-method (generic-function-method-class gf)
+    (let ((method (%%allocate-method (if %booting (%get gf :method-class) (generic-function-method-class gf))
                     (list :qualifiers qualifiers :lambda-list ll :specializers specializers :function function)
                     canonical-ll)))
       ;; Allocation owns the plist. Finish its existing :FUNCTION slot before
       ;; SHARED-INITIALIZE or ADD-METHOD can observe the new method.
       (when lexical-body
         (setf (%get method :function) (%lexical-method-function gf method function)))
-      (shared-initialize method t)
-      (add-method gf method) method)))
+      (if %booting
+          (%%put gf :methods (%boot-method gf (%get gf :methods) method))
+          (progn (shared-initialize method t) (add-method gf method)))
+      method)))
 (defun %specializer-matches (specializer arg)
   (if (%classp specializer) (%instancep arg specializer)
       (progn
@@ -1570,9 +1619,15 @@
                           (if (cdr next) (%primary-effective #'identity gf (car next) (cdr next))
                               (%%structure-function #'identity gf (car next) 8)))))
       (apply body (list gf method next (copy-list arguments) continuation) arguments))))
+(define-closure-factory %default-discriminator (gf)
+  (%%generic-discriminator gf (lambda (args) (%invoke-effective gf args))))
 (defun compute-discriminating-function (gf)
   "Return a function that dispatches calls to GF on the supplied arguments."
-  (%%generic-discriminator gf (lambda (args) (%invoke-effective gf args))))
+  (%default-discriminator gf))
+(defun %current-discriminator (gf)
+  ;; Bootstrap generics use NIL for default dispatch. TRACE and DISASSEMBLE
+  ;; need a function even then, without invoking a new MOP computation.
+  (or (%get gf :discriminating-function) (%default-discriminator gf)))
 (defun %dispatch-generic (gf args)
   (let ((function (%get gf :discriminating-function)))
     (if function (funcall function args) (%invoke-effective gf args))))
@@ -1938,6 +1993,29 @@
       :markers (append (and include (%get include :markers)) (and named (list marker name)))
       :slots (reverse slots) :finalized t) t)))
 (defvar %structure-print-depth 0)
+;; In the initial library a fresh structure without :INCLUDE has a single
+;; declaration for each instance slot. Preserve distinct direct and effective
+;; slots and their initarg lists, sharing only the actual initializer.
+(defun %boot-structure (name specs)
+  (let ((class (%boot-class name (list (%%named-class 'structure-object)) (%%named-class 'structure-class)))
+        (direct nil) (slots nil) (index 0))
+    (%%while specs
+      (let ((spec (pop specs)))
+        (push (%%allocate (%%named-class 'standard-direct-slot-definition)
+                (list* :owner class spec)) direct)
+        (push (%%allocate (%%named-class 'standard-effective-slot-definition)
+                (list :location index :initform (car (%cell spec :initform))
+                      :initfunction (car (%cell spec :initfunction)) :writers nil :readers nil
+                      :initargs (%%copy-list (car (%cell spec :initargs))) :owner class
+                      :name (car (%cell spec :name)) :allocation :instance :type (car (%cell spec :type))))
+              slots)
+        (incf index)))
+    (%%put class :direct-slots (reverse direct))
+    (%%put class :slots (reverse slots))
+    (%%put class :default-initargs nil)
+    (%%put class :empty-layout (make-symbol "EMPTY-LAYOUT"))
+    (%%put class :documentation nil)
+    class))
 (defun %define-structure (name options specs documentation package)
   (let ((*gensym-counter* 0)) (%define-structure-1 name options specs documentation package)))
 ;; The interpreter captures the whole lexical environment. Keep the two
@@ -2059,11 +2137,13 @@
                 (push slot seen)
                 (push definition slots)))))
       (setq overrides (reverse modified)))
-    (let ((class (if representation
-                    (%typed-structure-descriptor name representation (reverse slots) include offset named overrides)
-                    (ensure-class name :metaclass 'structure-class
-                  :direct-superclasses (if include (list include) (list (find-class 'structure-object)))
-                  :direct-slots (append (reverse slots) overrides)))))
+    (let ((class (cond (representation
+                        (%typed-structure-descriptor name representation (reverse slots) include offset named overrides))
+                       ((and %booting (not include) (not (find-class name nil)))
+                        (%boot-structure name (reverse slots)))
+                       (t (ensure-class name :metaclass 'structure-class
+                            :direct-superclasses (list (or include (find-class 'structure-object)))
+                            :direct-slots (append (reverse slots) overrides))))))
       (when representation
         (setf (get name '%typed-structure) class))
       (setf (%get class :read-only-slots) readonly (%get class :struct-reader-constructor) nil)
@@ -2212,11 +2292,11 @@
   (%boot-class t nil nil)
   (let ((definitions
     '((standard-object t) (structure-object t) (function t)
-      (class standard-object) (standard-class class) (built-in-class class) (structure-class class)
+      (specializer standard-object) (class specializer) (standard-class class) (built-in-class class) (structure-class class)
       (forward-referenced-class class) (funcallable-standard-class standard-class)
       (funcallable-standard-object standard-object function) (generic-function function standard-object)
       (standard-generic-function generic-function) (method standard-object) (standard-method method)
-      (method-combination standard-object) (specializer standard-object) (eql-specializer specializer)
+      (method-combination standard-object) (eql-specializer specializer)
       (slot-definition standard-object) (direct-slot-definition slot-definition)
       (effective-slot-definition slot-definition) (standard-slot-definition slot-definition)
       (standard-direct-slot-definition standard-slot-definition direct-slot-definition)
@@ -2248,10 +2328,6 @@
   (%%set-raw-class (find-class 'generic-function) (find-class 'funcallable-standard-class))
   (%%set-raw-class (find-class 'funcallable-standard-object) (find-class 'funcallable-standard-class))
   (setf (%get (find-class 'condition) :condition) t)
-  ;; CLASS is a specializer; patching after bootstrap avoids ordering its cycle.
-  (setf (%get (find-class 'class) :direct-superclasses) (list (find-class 'specializer)))
-  (let ((scan %classes))
-    (%%while scan (let ((class (pop scan))) (setf (%get class :cpl) (compute-class-precedence-list class)))))
   nil)
 (%bootstrap-clos)
 ;; The two supported float formats also implement the short/long aliases.
@@ -2260,20 +2336,31 @@
 
 (defparameter %raw-find-method (fdefinition 'find-method))
 (defparameter %raw-add-direct-method (fdefinition 'add-direct-method))
-(defparameter %raw-add-method (fdefinition 'add-method))
-(defparameter %raw-ensure-generic (fdefinition 'ensure-generic-function-using-class))
+;; Initial protocol signatures are unique and congruent by construction.
+;; Link each fresh method once per specializer, even when several arguments
+;; specialize on the same class. The caller publishes the completed list.
+(defun %boot-method (gf methods method)
+  (let ((specializers (%get method :specializers)))
+    (%%put method :generic-function gf)
+    (%%while specializers
+      (%boot-link (pop specializers) :direct-methods method))
+    (cons method methods)))
+(defun %boot-protocol (gf methods ll specializers function)
+  (%boot-method gf methods (%%allocate (%%named-class 'standard-method)
+    (list :qualifiers nil :lambda-list ll :specializers specializers :function function))))
+(defun %boot-generic (name ll)
+  (let* ((gf (%%make-generic (%%allocate (%%named-class 'standard-generic-function) nil)))
+         (params (if (%member name '(allocate-instance initialize-instance make-instance reinitialize-instance
+                                    shared-initialize update-instance-for-different-class update-instance-for-redefined-class))
+                     (append ll (list '&key '&allow-other-keys)) (%%copy-list ll))))
+    (%set-generic-definition gf name params (%%named-class 'standard-method) (%required ll) (list 'standard))
+    (setf (fdefinition name) gf)))
 (define-closure-factory %promote (name ll specializers property)
   (let* ((original (fdefinition name))
-         (gf (funcall %raw-ensure-generic nil name :lambda-list
-               (if (%member name '(allocate-instance initialize-instance make-instance reinitialize-instance
-                                  shared-initialize update-instance-for-different-class update-instance-for-redefined-class))
-                   (append ll '(&key &allow-other-keys)) ll)))
-         (method (%%allocate (find-class 'standard-method)
-           (list :qualifiers nil :lambda-list ll :specializers (%map 'find-class specializers)
-             :function (%%structure-function (lambda (args next) (%%apply original args))
-                         nil original 10)))))
-    (when property (setf (%get method :function) (%%property-method (%get method :function) property)))
-    (funcall %raw-add-method gf method)))
+         (function (%%structure-function (lambda (args next) (%%apply original args)) nil original 10))
+         (gf (%boot-generic name ll)))
+    (%%put gf :methods (%boot-protocol gf nil ll (%map '%%named-class specializers)
+                        (if property (%%property-method function property) function)))))
 
 (let ((protocols
   '((print-object (object stream) (t t))
@@ -2391,10 +2478,9 @@
           (let ((gf (fdefinition name))) (list name gf (car (%get gf :methods)))))
     '(compute-applicable-methods compute-effective-method compute-discriminating-function)))
 
-(funcall %raw-add-method (fdefinition 'make-instances-obsolete)
-  (%%allocate (find-class 'standard-method)
-    (list :qualifiers nil :lambda-list '(class) :specializers (list (find-class 'symbol))
-      :function (lambda (args next) (make-instances-obsolete (find-class (car args)))))))
+(let ((gf #'make-instances-obsolete))
+  (%%put gf :methods (%boot-protocol gf (%get gf :methods) '(class) (list (find-class 'symbol))
+                      (lambda (args next) (make-instances-obsolete (find-class (car args)))))))
 
 ;; Both documentation generics dispatch on the documentation type first.
 ;; Share their implementation across the standard method signatures.
@@ -2416,16 +2502,7 @@
           (%%while scan
             (let ((specializers (pop scan)))
               (when writer (setq specializers (cons (find-class t) specializers)))
-              ;; These signatures are unique and known valid at bootstrap.
-              ;; Link them in one batch, avoiding repeated method rescans.
-              (let ((method (%%allocate (find-class 'standard-method)
-                      (list :qualifiers nil :lambda-list ll
-                            :specializers specializers :function function :generic-function gf))))
-                (push method methods)
-                (%%while specializers
-                  (let ((specializer (pop specializers)))
-                    (setf (%get specializer :direct-methods)
-                      (cons method (%get specializer :direct-methods)))))))))
+              (setq methods (%boot-protocol gf methods ll specializers function)))))
         (setf (%get gf :methods) methods))))
   (%invalidate-all-dispatch))
 (defun %initialize-method-meta (object &rest args)

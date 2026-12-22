@@ -149,6 +149,22 @@
 (assert (equal (miricl-debugger:definition-source 'bill)
                (miricl-debugger:definition-source *prior-bill*)))
 (untrace bill)
+;; The image's own condition readers use the initial generic dispatcher.
+(let ((condition (make-condition 'js:javascript-error :value 43))
+      (reader (fdefinition 'js:javascript-error-value)))
+  (assert (plusp (length (with-output-to-string (*standard-output*)
+                           (assert (null (disassemble reader)))))))
+  (assert (eq reader (fdefinition 'js:javascript-error-value)))
+  (flet ((read-trace ()
+           (with-output-to-string (*trace-output*)
+             (assert (= 43 (funcall (fdefinition 'js:javascript-error-value) condition))))))
+    (assert (zerop (length (read-trace))))
+    (unwind-protect
+         (progn
+           (trace js:javascript-error-value)
+           (assert (plusp (length (read-trace)))))
+      (untrace js:javascript-error-value))
+    (assert (zerop (length (read-trace))))))
 (setf (documentation 'bill 'function) nil)
 (assert (null (documentation #'bill 'function)))
 (assert (nth-value 1 (miricl-debugger:function-signature 'bill)))

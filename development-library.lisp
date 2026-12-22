@@ -1185,8 +1185,8 @@
             (push (list name original wrapper) %traced-functions))
           (progn
             (setf (%get original :trace-name) name
-                  (%get original :untraced-discriminator) (%get original :discriminating-function))
-            (%set-generic-discriminator original (%get original :discriminating-function))
+                  (%get original :discriminating-function)
+                  (%trace-generic-discriminator original (%current-discriminator original)))
             (push (list name original original t) %traced-functions)))))
   name)
 

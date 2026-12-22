@@ -18,6 +18,20 @@
        (>= (length object) minimum)
        (eq (svref (the simple-vector object) 0) tag)))
 
+;; The private field and predicate macros all take one operand. Share their
+;; expander instead of building a general macro lambda list for every slot.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun install-hir-record-macro (name index tag)
+    (setf (get name 'miricl::runtime-inline-macro) t
+          (macro-function name)
+          (lambda (form environment)
+            (declare (ignore environment))
+            (unless (and (consp form) (consp (cdr form)) (null (cddr form)))
+              (compiler-input-fail "record access" form "expected one argument"))
+            (if tag
+                (list 'hir-record-p (second form) (list 'quote tag) index)
+                (list 'svref (list 'the 'simple-vector (second form)) index))))))
+
 ;; Internal records have fixed, named vector layouts on both hosts. Keep the
 ;; ordinary constructor, copier and predicate functions available, while hot
 ;; field references (including SETF places) expand to a single indexed access.
@@ -25,13 +39,12 @@
   (let* ((package (symbol-package name))
          (predicate (intern (concatenate 'string (symbol-name name) "-P") package))
          (constructor (intern (concatenate 'string "MAKE-" (symbol-name name) "-RECORD") package))
-         (inline-macros (list constructor))
+         (installations nil)
          (forms (list (list* 'defstruct (list name '(:type vector) :named) slots))))
     ;; Hot compiler paths know their record layout. Expand positional creation
     ;; to VECTOR, avoiding interpreted DEFSTRUCT construction and keyword/slot
     ;; lookup for every SSA value and instruction. Ordinary constructors remain
     ;; available for callers using the named keyword interface.
-    (setf (get constructor 'miricl::runtime-inline-macro) t)
     (push (list 'defmacro constructor (cons '&optional slots)
             (list* 'list ''vector (list 'list ''quote (list 'quote name))
               (mapcar (lambda (slot) (if (consp slot) (car slot) slot)) slots))) forms)
@@ -39,21 +52,15 @@
     (loop for slot in slots for index from 1 do
       (let ((accessor (intern (concatenate 'string (symbol-name name) "-"
                                (symbol-name (if (consp slot) (car slot) slot))) package)))
-        (setf (get accessor 'miricl::runtime-inline-macro) t)
-        (push accessor inline-macros)
-        (push (list 'defmacro accessor '(object)
-                (list 'list ''svref (list 'list ''the ''simple-vector 'object) index)) forms)))
-    (push (intern (concatenate 'string "%" (symbol-name predicate)) package) inline-macros)
-    (setf (get (intern (concatenate 'string "%" (symbol-name predicate)) package)
-               'miricl::runtime-inline-macro) t)
-    (push (list 'defmacro (intern (concatenate 'string "%" (symbol-name predicate)) package) '(object)
-            (list 'list ''hir-record-p 'object
-              (list 'list ''quote (list 'quote name)) (1+ (length slots)))) forms)
-    ;; Macroexpansion side effects alone disappear when loading a cached host
-    ;; FASL. Register the same metadata when the generated definitions load.
-    (push (list 'eval-when '(:load-toplevel :execute)
-            (list 'dolist (list 'macro (list 'quote inline-macros))
-              (list 'setf (list 'get 'macro (list 'quote 'miricl::runtime-inline-macro)) t))) forms)
+        (push (list 'install-hir-record-macro (list 'quote accessor) index nil) installations)))
+    (let ((test (intern (concatenate 'string "%" (symbol-name predicate)) package)))
+      (push (list 'install-hir-record-macro (list 'quote test)
+              (1+ (length slots)) (list 'quote name)) installations))
+    ;; Make the definitions available both during compilation and when
+    ;; loading a cached host FASL.
+    (push (list* 'eval-when '(:compile-toplevel :load-toplevel :execute)
+            (list 'setf (list 'get (list 'quote constructor) (list 'quote 'miricl::runtime-inline-macro)) t)
+            (nreverse installations)) forms)
     (cons 'progn (nreverse forms))))
 
 (define-hir-record hir-unit functions)

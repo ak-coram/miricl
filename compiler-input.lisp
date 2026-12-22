@@ -215,7 +215,10 @@ Objects inside MEMBER and EQL remain literal data, including cyclic objects."
                  (compiler-input-fail context (car cell) "expected a parameter after this keyword" cell))
                (variable parameters allow-pattern)
                (pop parameters)))
-      (loop while (consp parameters) for cell = parameters for parameter = (pop parameters) do
+      ;; The source evaluator runs this for each macro definition during
+      ;; bootstrap. Keep the large body out of the LOOP syntax cache.
+      (do (cell parameter) ((atom parameters))
+        (setq cell parameters parameter (pop parameters))
         (when patterns
           (when (member cell path :test #'eq)
             (compiler-input-fail context first "circular destructuring syntax" cell))

@@ -1862,6 +1862,7 @@ function joinCoreOperands(bytes) {
   if (frame.position !== bytes.length) throw new Error('Invalid byte filter extent in Miricl image.');
   const size = lanes.reduce((total, lane) => total + lane.length, 0);
   const main = lanes[0], positions = new Uint32Array(coreOperandLanes);
+  const laneFor = Uint8Array.from({length: 256}, (_, byte) => coreOperandLane(byte));
   const previous = new Uint8Array(4 * 256);
   const output = new Uint8Array(size);
   // Every output byte consumes one bounded lane byte. Filling the output
@@ -1869,7 +1870,7 @@ function joinCoreOperands(bytes) {
   for (let index = 0, cursor = 0; index < size;) {
     if (cursor === main.length) throw new Error('Truncated Miricl image.');
     const byte = output[index++] = main[cursor++];
-    const lane = coreOperandLane(byte);
+    const lane = laneFor[byte];
     if (!lane) continue;
     const first = coreFirstLane(lane, output, index - 1, main, cursor);
     for (let digit = 0; digit < 3 && index < size; digit++) {
@@ -2282,20 +2283,19 @@ function unpackCoreBytes(frame, group) {
   // Validate exact coverage and each backward reference before allocating the output.
   const minimum = coreMatchMinimum(filtered);
   const [literals, tokens, extraData, ...distances] = columns;
-  function walk(bytes) {
+  if (tokens.length > size / minimum) fail();
+  // One validated triple per token, bounded by the minimum copy length.
+  const copies = new Uint32Array(tokens.length * 3);
+  function check() {
     const extras = new CoreReader(extraData);
     const positions = [0, 0, 0, 0, 0];
-    let out = 0, pos = 0, previous = 0;
+    let out = 0, pos = 0, previous = 0, cursor = 0;
     for (let index = 0; ; index++) {
       const last = index === tokens.length;
       const token = last ? 0 : tokens[index];
       let run = token & 7;
       if (last || run === 7) run += coreFrameWord(extras);
       if (run > size - out || run > literals.length - pos) fail();
-      if (bytes) {
-        if (run >= 64) bytes.set(literals.subarray(pos, pos + run), out);
-        else for (let j = 0; j < run; j++) bytes[out + j] = literals[pos + j];
-      }
       pos += run;
       out += run;
       if (last) break;
@@ -2312,18 +2312,28 @@ function unpackCoreBytes(frame, group) {
       const distance = code <= 32 ? previous + coreUnsigned(code) : code - 32;
       if (distance <= 0 || distance > out || count > coreMatchLimit || count > size - out) fail();
       previous = distance;
-      if (bytes) {
-        if (count >= 32 && count <= distance) bytes.copyWithin(out, out - distance, out - distance + count);
-        else for (let j = 0; j < count; j++) bytes[out + j] = bytes[out + j - distance];
-      }
+      copies[cursor++] = run;
+      copies[cursor++] = count;
+      copies[cursor++] = distance;
       out += count;
     }
     if (out !== size || pos !== literals.length || extras.position !== extraData.length ||
         distances.some((d, i) => positions[i] !== d.length)) fail();
   }
-  walk();
+  check();
   const bytes = new Uint8Array(size);
-  walk(bytes);
+  let position = 0, offset = 0;
+  for (let cursor = 0; cursor < copies.length;) {
+    const run = copies[cursor++], count = copies[cursor++], distance = copies[cursor++];
+    if (run >= 64) bytes.set(literals.subarray(position, position + run), offset);
+    else for (let j = 0; j < run; j++) bytes[offset + j] = literals[position + j];
+    position += run;
+    offset += run;
+    if (count >= 64 && count <= distance) bytes.copyWithin(offset, offset - distance, offset - distance + count);
+    else for (let j = 0; j < count; j++) bytes[offset + j] = bytes[offset + j - distance];
+    offset += count;
+  }
+  bytes.set(literals.subarray(position), offset);
   if (filtered === 2) return joinCoreModules(new CoreReader(bytes), fail);
   return filtered ? joinCoreOperands(bytes) : bytes;
 }
@@ -2497,7 +2507,10 @@ function readNarrowCoreArray(mode, columns, length, open, openBytes, preset) {
     const id = coreImageWord(coreColumn(columns, 7, open), 'bootstrap name'), name = preset?.().names[id];
     if (name === undefined || name.length !== count) throw new Error('Invalid bootstrap name reference.');
     for (let j = 0; j < count; j++) previous[j] = name.charCodeAt(j);
-  } else previous.set(data.take(count - prefix), prefix);
+  } else {
+    if (count - prefix > data.bytes.length - data.position) throw new Error('Truncated Miricl image.');
+    for (let j = prefix; j < count; j++) previous[j] = data.bytes[data.position++];
+  }
   data.previousLength = count;
   return previous.subarray(0, count);
 }
@@ -2799,7 +2812,16 @@ function nativeLayout(module, bytes, listed) {
 // only a factory. A private worker can hold every site of its otherwise
 // empty packet. Equal packets can have different attached workers.
 function nativeLocationBounds(bytes, imports, exports, compact) {
-  const names = imports.filter(row => row.kind === 'function').map(row => row.module === 'm' && row.name);
+  // Classify imports once. Most calls do not affect a source marker,
+  // closure constructor or worker attachment.
+  const names = imports.filter(row => row.kind === 'function').map(({module, name}) => {
+    if (module === 'm') {
+      if (['close','close-fixed','close-cached','close1','close2','close3'].includes(name)) return 'close';
+      if (['site','debug-close','same-entry','close-scalar','attach-direct','attach-direct-usage'].includes(name))
+        return name;
+    }
+    return null;
+  });
   const first = names.length, named = new Map(), children = [], entries = [], sites = [], boxed = new Map();
   const fail = () => { throw new Error('Invalid native source instruction or owner.'); };
   const closures = names.includes('debug-close');
@@ -2829,6 +2851,7 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
     } else fail();
   }
   function scan(reader, index) {
+    const size = reader.word(), end = reader.position + size;
     // The Wasm engine has already validated types, stacks and instruction
     // encodings. Consume immediates of the emitter's subset only. A byte
     // inside a constant, branch table or SIMD shuffle is never an opcode.
@@ -2837,11 +2860,14 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
       const type = reader.byte();
       if (type === 99 || type === 100) reader.word();
     }
-    const body = reader.bytes, refs = [];
+    const body = reader.bytes;
+    let refs = [];
     // Record instruction ordinals only for potential operands. Every
     // instruction advances n, so any intervening instruction breaks adjacency.
     let max = 0, prefix = 0, owner = -3, constant = -3, ref = -3, immediate = 0, child, after, reset;
-    for (let n = 0; reader.position < body.length; n++) {
+    // Keep the section reader across bodies. The engine validated their
+    // sizes and encodings. Check that the scanner consumes each one exactly.
+    for (let n = 0; reader.position < end; n++) {
       const op = body[reader.position++], shape = nativeOperand[op];
       if (shape === 1) continue;
       if (op === 65) {
@@ -2849,7 +2875,7 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
         let b, shift = 0;
         immediate = 0;
         do {
-          b = reader.byte();
+          b = body[reader.position++];
           immediate |= (b & 127) << shift;
           shift += 7;
         } while (b >= 128);
@@ -2861,7 +2887,7 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
         skip(reader, op);
         continue;
       }
-      const arg = reader.word();
+      const arg = body[reader.position] < 128 ? body[reader.position++] : reader.word();
       if (op === 32) {
         if (arg === n) prefix++;
         if (arg === 0) owner = n;
@@ -2879,6 +2905,7 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
         if (closures) refs.push(arg);
       } else if (op === 16 || op === 18) {
         const name = names[arg];
+        if (name === null) continue;
         if (name === 'site' || name === 'debug-close') {
           if (op !== 16 || owner !== n - 2 || constant !== n - 1 || immediate < 0) fail();
           if (name === 'site') max = Math.max(max, immediate);
@@ -2890,10 +2917,10 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
         } else if (closures && name === 'same-entry') {
           if (refs.length !== 1 || ref !== n - 1) fail();
           refs.pop();
-        } else if (closures && ['close','close-fixed','close-cached','close-scalar',
-                                'close1','close2','close3'].includes(name)) {
+        } else if (closures && (name === 'close' || name === 'close-scalar')) {
           if (child || refs.length !== (name === 'close-scalar' ? 2 : 1)) fail();
-          child = refs.splice(0);
+          child = refs;
+          refs = [];
           after = n;
           reset = false;
         } else if (closures && (name === 'attach-direct' || name === 'attach-direct-usage')) {
@@ -2909,7 +2936,7 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
         }
       }
     }
-    if (child || (closures && refs.length)) fail();
+    if (child || (closures && refs.length) || reader.position !== end) fail();
     sites[index] = max;
   }
   for (const {kind, payload} of wasmSections(bytes)) {
@@ -2933,19 +2960,18 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
         } else fail();
       }
     } else if (kind === 10) {
-      for (let j = first, end = first + reader.word(); j < end; j++) scan(new CoreReader(reader.take(reader.word())), j);
+      for (let j = first, end = first + reader.word(); j < end; j++) scan(reader, j);
     }
   }
   const single = named.has('entry');
   if (compact && !table) fail();
-  const unclaimed = new Set();
-  for (let i = first; i < sites.length; i++) if (sites[i]) unclaimed.add(i);
+  const claimed = new Uint8Array(sites.length);
   function role(packet, worker) {
     if (sites[packet] === undefined || worker !== undefined && sites[worker] === undefined) fail();
     const target = boxed.get(worker);
-    unclaimed.delete(packet);
-    unclaimed.delete(worker);
-    unclaimed.delete(target);
+    claimed[packet] = 1;
+    if (worker !== undefined) claimed[worker] = 1;
+    if (target !== undefined) claimed[target] = 1;
     return [packet, worker, Math.max(sites[packet], sites[worker] || 0, sites[target] || 0)];
   }
   for (const item of children) item[1] = role(item[1][0], item[1][1]);
@@ -2964,7 +2990,7 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
     entries.push(role(packet, worker));
     if (single) break;
   }
-  if (!entries.length || unclaimed.size) fail();
+  if (!entries.length || sites.some((max, index) => max && !claimed[index])) fail();
   return [first, sites.length, bytes.length, (indices, maps, ids, vectors, saved) => {
     if (indices === null) {
       if (sites.some(Boolean)) throw new Error('Missing native source descriptor.');
@@ -3164,7 +3190,7 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
         for (let groups = count(reader); groups--; ) {
           const n = count(reader);
           if (locals.length + n > 64 || reader.byte() !== 111) return 0;
-          locals.push(...Array(n).fill(1)); // externref locals initialize to NIL
+          for (let j = 0; j < n; j++) locals.push(1); // externref locals initialize to NIL
         }
         for (let steps = 0; steps < 256; steps++) {
           spend();
@@ -3266,16 +3292,16 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       }
       return local === 1 && checked();
     }
+    const prefix = [0,32,0,65,127,32,1,208,111,208,111,208,111,208,111,18];
     for (let worker = 0; worker < bodies.length && budget > 0; worker++) {
       const signature = arities[types[worker]];
       if (signature === 2) {
-        const permission = firstIngress(new CoreReader(bodies[worker]));
+        const body = new CoreReader(bodies[worker]), permission = firstIngress(body);
         if (permission) checkedPackets.set(functions.length + worker, permission);
         // The packet entry must forward its actual owner and packet to this
         // particular worker, with the sentinel count and all padding intact.
-        const body = new CoreReader(bodies[worker]), prefix = [0,32,0,65,127,32,1,208,111,208,111,208,111,208,111,18];
-        if (bodies[worker].length > prefix.length && prefix.every((b, j) => bodies[worker][j] === b)) {
-          body.take(prefix.length);
+        if (body.bytes.length > prefix.length && prefix.every((b, j) => body.bytes[j] === b)) {
+          body.position = prefix.length;
           const target = body.word();
           if (body.byte() === 11 && body.position === body.bytes.length && bodies[target - functions.length]) {
             const mask = scalarDiscardCounts(new CoreReader(bodies[target - functions.length]), functions);
@@ -3294,26 +3320,33 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
   }
 }
 
-function bindCompactNativeEntries(layout, instance, vm, proofs) {
+function bindCompactNativeEntries(layout, instance, vm, proofs, saved) {
   if (!layout) return null;
   const table = instance.exports.entries;
   if (!(table instanceof WebAssembly.Table) || table.length !== layout.size)
     throw new Error('Invalid native entry metadata: exported table does not match its layout.');
-  const functions = [], direct = [];
-  const signatures = layout.descriptors.filter(value => value).map(value => (value & 31) <= 5 ? 1 : 2);
-  for (let index = 0; index < table.length; index++) {
-    const entry = table.get(index), signature = index < layout.count ? 0 : signatures[index - layout.count];
+  function read(index, signature) {
+    const entry = table.get(index);
     if (typeof entry !== 'function' || !vm['native-entry-valid'](entry, signature))
       throw new Error(`Invalid native entry metadata: entry ${index} has the wrong function signature.`);
-    functions.push(entry);
+    return entry;
+  }
+  // Saved bindings select functions by index. Check every slot but only
+  // materialize attachment descriptors for an ordinary installation.
+  const functions = [], direct = [];
+  for (let index = 0; index < layout.count; index++) {
+    const entry = read(index, 0);
+    if (!saved) functions.push(entry);
   }
   let slot = layout.count;
-  for (const descriptor of layout.descriptors)
-    direct.push(descriptor ? {certified: proofs?.compact.has(slot) ?? false,
-      entry: functions[slot++], arity: (descriptor & 31) - 1,
-      usage: (descriptor >>> 5) ? (descriptor >>> 5) - 1 : undefined} : null);
-  // Keep the installed references independent of subsequent table writes.
-  return {functions: functions.slice(0, layout.count), direct};
+  for (const descriptor of layout.descriptors) {
+    const arity = (descriptor & 31) - 1;
+    const entry = descriptor && read(slot, arity <= 4 ? 1 : 2);
+    if (!saved) direct.push(descriptor ? {certified: proofs?.compact.has(slot) ?? false,
+      entry, arity, usage: (descriptor >>> 5) ? (descriptor >>> 5) - 1 : undefined} : null);
+    if (descriptor) slot++;
+  }
+  return saved ? null : {functions, direct};
 }
 
 const projectionAuthorities = new WeakMap();
@@ -3491,9 +3524,10 @@ function exposeNativeEntries(bytes, indices, aliases) {
     section.word(count + indices.size);
     section.append(payload.subarray(reader.position));
     for (const index of indices) {
-      const name = new TextEncoder().encode(aliases?.get(index) ?? `core-entry-${index}`);
+      // Aliases contain only ASCII digits and underscores.
+      const name = aliases.get(index);
       section.word(name.length);
-      section.append(name);
+      for (let i = 0; i < name.length; i++) section.byte(name.charCodeAt(i));
       section.word(0);
       section.word(index);
     }
@@ -3528,7 +3562,7 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed) {
     const used = new Set(exports.map(entry => entry.name));
     for (const index of targets) {
       if (names.has(index)) continue;
-      let alias = 'core-entry-' + index;
+      let alias = '_' + index;
       while (used.has(alias)) alias += '_';
       names.set(index, alias);
       missing.add(index);
@@ -3551,8 +3585,9 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed) {
     for (const [index, mask] of checked)
       packets.set(entry(index), {worker:null, mask:exact ? mask : 1});
   }
-  const entries = bindCompactNativeEntries(compact, instance, vm, requested ? null : proofs);
-  const bindings = requested && new Map([...requested].map(index => [index, entry(index)]));
+  const entries = bindCompactNativeEntries(compact, instance, vm, proofs, requested);
+  const bindings = requested && new Map();
+  if (bindings) for (const index of requested) bindings.set(index, entry(index));
   return {instance, entries, proofs, bindings, bounds};
 }
 
@@ -3562,6 +3597,7 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
   const hashTableType = vm["core-hash-table-type"]?.value;
   const scanType = vm["core-strong-hash-scan-type"]?.value;
   const {roots: rootLayout, types} = coreLayout(vm), wire = new CoreReader(imageBytes);
+  const vectorType = vm['core-vector-type'].value;
   const pairs = types[vm['core-cons-type'].value], makePair = vm['native-cons'];
   const [functionIndexType, functionSlotsType, functionPagesType, ...functionRoots] =
     vm["core-function-binding-layout"]();
@@ -3594,15 +3630,19 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       }
       if (field === field.toLowerCase()) immutable.push(slot);
       else mutable.push(slot);
-      if (field === "r") references.push(slot);
+      if (field === "r" && mask & 1 << slot) references.push(slot);
     }
     // The low seven wire bits suffice for the six-bit object tag. Physical
     // array and hash headers still require checks with corrupt or absent tags.
     const tag = signature.startsWith("iIlrRRR") ? coreUnsigned(prefix ?? 0) & 63 : 0;
-    const inspect = tag !== 0 || entry >= 0 || layout.type === packedType ||
+    const inspect = tag === 8 || tag === 9 || tag === 23 || tag === 29 || tag === 35 ||
+      entry >= 0 || layout.type === packedType ||
       layout.type === arrayType || layout.type === hashTableType;
-    return {...layout, prefix, fresh, tag, inspect, columns: columns(layout, mask, prefix),
-      slots, width, immutable, mutable, references,
+    const {type, array, read, create, set} = layout;
+    return {type, signature, array, read, create, set, entry, prefix, mask, fresh, tag, inspect,
+      columns: columns(layout, mask, prefix), slots, width, immutable, mutable, references,
+      checkStorage: array || signature === types[packedType].signature ||
+        signature === functionIndex.signature || type === scanType,
       typedStorage: layout.type === indexType || layout.type === functionIndexType || isPages(layout.type),
       rowWidth: !layout.array && /^IR+$/.test(signature) ? signature.length : 0,
       directPair: layout === pairs && signature === 'IRR' && mask !== 0 && !(mask & 1),
@@ -3651,15 +3691,17 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
   if (objectCount > maxCoreId || objectCount > headers.bytes.length) throw new Error("Invalid object count in Miricl image.");
   const rows = [];
   const highWord = coreHighWords();
-  let discovered = 0, head = 0;
-  const pending = [], deferred = [];
+  // Each object is discovered once. The depth-first stack and the queue
+  // of deferred array children grow from opposite ends of the same buffer.
+  let discovered = 0, top = 0, head = objectCount, tail = objectCount;
+  const pending = new Uint32Array(objectCount);
   rootFields.forEach((value, slot) => {
     if (!coreReference(rootLayout.signature[slot]) || !value || value & 1) return;
     const id = value / 2;
     if (id > discovered + 1 || id > objectCount) throw new Error('Invalid object reference in Miricl image roots.');
     if (id > discovered) {
       discovered = id;
-      pending.push(id);
+      pending[top++] = id;
     }
   });
   const incoming = new Uint8Array(objectCount + 1), overflow = new Map();
@@ -3686,25 +3728,39 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
     wordCount = end;
     return start;
   }
+  const carOrigin = coreFieldOrigin(pairs.type, 1), cdrOrigin = coreFieldOrigin(pairs.type, 2);
   function decodeMutableRow(id, layout) {
     const start = offsets[id] = reserveWords(layout.rowWidth);
-    for (const slot of layout.slots)
-      words[start + slot] = fieldWord(coreColumn(layout.columns, slot, open), layout, slot);
-    // Null reserves a mutable identity. Undefined still marks unfinished
-    // immutable dependencies. Keep saved hashes and all-default rows eager.
-    objects[id] = layout.directPair ? null : layout.create();
+    // Even fresh edges open their shared column in traversal order.
+    if (layout.directPair) {
+      if (layout.mask & 2) {
+        const car = coreColumn(layout.columns, 1, open);
+        words[start + 1] = layout.fresh & 2 ? discover(carOrigin) : reference(car, false);
+      }
+      if (layout.mask & 4) {
+        const cdr = coreColumn(layout.columns, 2, open);
+        words[start + 2] = layout.fresh & 4 ? discover(cdrOrigin) : reference(cdr, false);
+      }
+      // Null reserves a mutable identity. Undefined still marks unfinished
+      // immutable dependencies. Keep saved hashes and all-default rows eager.
+      objects[id] = null;
+    } else {
+      for (const slot of layout.slots)
+        words[start + slot] = fieldWord(coreColumn(layout.columns, slot, open), layout, slot);
+      objects[id] = layout.create();
+    }
   }
   const nativeBytes = new Map(), nativeBytesType = vm['core-native-bytes-type'].value;
   const listingBounds = new Map(), locationOwners = [];
-  let packedBytes = 0, blockWords;
+  let packedBytes = 0, blockWords, packedOwner, orphan;
   const digitsType = vm['core-digits-type'].value;
-  const scratch = vm['javascript-buffer'];
+  const scratch = vm['javascript-buffer'], memory = vm.memory, narrow = vm['core-blocks-from-narrow'];
   const packedType = vm['core-packed-type'].value, blocksType = vm['core-blocks-type'].value;
   const maxScratchBytes = 1024 * 1024;
   let scratchView;
   function stageBytes(bytes) {
     const address = scratch(bytes.length) >>> 0;
-    if (scratchView?.buffer !== vm.memory.buffer) scratchView = new Uint8Array(vm.memory.buffer);
+    if (scratchView?.buffer !== memory.buffer) scratchView = new Uint8Array(memory.buffer);
     scratchView.set(bytes, address);
     return address;
   }
@@ -3716,11 +3772,12 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
   function scalar(column) {
     return column.previousWord = ((column.previousWord ?? 0) + coreUnsigned(column.word())) >>> 0;
   }
-  function discover(origin) {
+  function discover(origin, defer) {
     const id = ++discovered;
     if (id > objectCount) throw new Error('Invalid object reference in Miricl image.');
     layoutIds[id] = origin;
-    pending.push(id);
+    if (defer) pending[--tail] = id;
+    else pending[top++] = id;
     return 2 * id;
   }
   function fieldWord(column, layout, slot) {
@@ -3732,12 +3789,12 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
     if (slot === 1 && layout.type === packedType) return coreSigned(corePackedDimension(column.word()));
     return scalar(column);
   }
-  function reference(column, array) {
+  function reference(column, array, defer) {
     const tag = column.byte();
     if (tag === 0) return 0;
     if (tag === 1) {
       if (!array) throw new Error('Invalid discovery mask in Miricl image.');
-      return discover(0);
+      return discover(0, defer);
     }
     if (tag === 2) {
       const immediate = (column.immediate ??= open()).word();
@@ -3815,8 +3872,8 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       const mode = coreColumn(cols, 5, open).byte();
       if (mode) {
         const data = readNarrowCoreArray(mode, cols, length, open, openBytes, preset);
-        if (layout.type === blocksType && scratch && data.length >= 8 && data.length <= maxScratchBytes)
-          return vm['core-blocks-from-narrow'](stageBytes(data), data.length);
+        if (layout.type === blocksType && scratch && data.length <= maxScratchBytes)
+          return narrow(stageBytes(data), data.length);
         const array = layout.create(length);
         for (let j = 0; j < data.length; j += 2) {
           const word = data[j] + (data[j + 1] ?? 0) * 0x100000000;
@@ -3843,112 +3900,144 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
     }
     return array;
   }
-  for (let index = 0; index < objectCount; index++) {
-    const id = pending.length ? pending.pop() : deferred[head++];
-    if (id === undefined) throw new Error('Unreachable object in Miricl image.');
-    let header = headers.word();
-    if (!header) {
-      const layout = types[headers.word()];
-      if (!layout) throw new Error("Invalid object type in Miricl image.");
-      const mask = layout.array ? 0 : headers.fieldMask(layout.signature.length);
-      const fresh = layout.array ? 0 : headers.fieldMask(layout.signature.length);
-      const prefix = mask & 1 && layout.signature[0].toLowerCase() === "i" ? headers.word() : undefined;
-      if (prefix > 127) throw new Error("Invalid scalar prefix in Miricl image.");
-      header = layouts.push(descriptor(layout, mask, fresh, prefix)) - 1;
+  function decodeLongReferences(id, payload, layout, length, origin) {
+    let column = coreColumn(payload, 4, open);
+    const row = coreReferenceRow(rows, column, layout.signature, length, origin);
+    let changed, count = length;
+    if (row?.aligned) {
+      const flags = column.flags ??= open(), mode = flags.byte();
+      if (mode > 1) throw new Error('Invalid reference row mode in Miricl image.');
+      if (mode) {
+        changed = flags.take(Math.ceil(length / 8));
+        if ((length & 7) && (changed[changed.length - 1] >>> (length & 7)))
+          throw new Error('Invalid reference row padding in Miricl image.');
+        count = 0;
+        for (let bits of changed) while (bits) { bits &= bits - 1; count++; }
+        if (count * 10 > length) throw new Error('Invalid reference row change count in Miricl image.');
+        if (count) column = column.patch ??= open();
+      }
     }
-    const layout = layouts[header];
-    if (!layout) throw new Error("Invalid object header in Miricl image.");
-    if ((blockWords !== undefined && layout.type !== blocksType) ||
-        (layout.type === packedType && !(layout.fresh & 8))) invalidPackedStorage(id);
-    const cols = layout.columns;
-    // Undecoded entries hold the first-discovery group (zero for roots).
-    const origin = layoutIds[id];
-    layoutIds[id] = header;
-    if (layout.typedStorage) typedObjects.push(id);
-    if (layout.array) {
-      const lengths = coreColumn(cols, 0, open);
-      const length = blockWords >= 0 ? blockWords : lengths.word();
-      blockWords = undefined;
-      if (length > 0x7fffffff || (layout.type === blocksType && (length & 1)))
-        throw new Error('Invalid array length in Miricl image.');
-      if (layout.type === blocksType) packedBytes += 8 * length;
-      const vector = layout.type === vm['core-vector-type'].value;
-      const meta = vector ? coreColumn(cols, 1, open).word() : 0;
-      if (!coreReference(layout.signature)) objects[id] = numericArray(id, layout, length);
-      else {
-        const positional = length <= coreShortReferenceLength;
-        const payload = coreArrayColumns(cols, origin, layout.signature, length);
-        let column = positional ? null : coreColumn(payload, 4, open);
-        const row = coreReferenceRow(rows, column, layout.signature, length, origin);
-        let changed, count = length;
-        if (row?.aligned) {
-          const flags = column.flags ??= open(), mode = flags.byte();
-          if (mode > 1) throw new Error('Invalid reference row mode in Miricl image.');
-          if (mode) {
-            changed = flags.take(Math.ceil(length / 8));
-            if ((length & 7) && (changed[changed.length - 1] >>> (length & 7)))
-              throw new Error('Invalid reference row padding in Miricl image.');
-            count = 0;
-            for (let bits of changed) while (bits) { bits &= bits - 1; count++; }
-            if (count * 10 > length) throw new Error('Invalid reference row change count in Miricl image.');
-            if (count) column = column.patch ??= open();
-          }
-        }
-        if (column && count > column.bytes.length - column.position) throw new Error('Invalid array length in Miricl image.');
-        const offset = offsets[id] = reserveWords(length + 1);
-        words[offset] = length;
-        const start = pending.length;
-        for (let j = 0; j < length; j++) {
-          let value;
-          if (changed && !(changed[j >>> 3] & 1 << (j & 7))) value = row.values[j];
-          else {
-            value = reference(column ?? coreColumn(payload, 5 + j, open), true);
-            if (row) row.values[j] = value;
-          }
-          words[offset + 1 + j] = value;
-        }
-        scheduleCoreChildren(pending, start, positional ? null : deferred);
-        objects[id] = layout.create(length);
-      }
-      if (meta) vm['core-set-vector-word'](objects[id], meta);
-    } else if (layout.rowWidth) {
-      decodeMutableRow(id, layout);
+    if (count > column.bytes.length - column.position) throw new Error('Invalid array length in Miricl image.');
+    const offset = offsets[id] = reserveWords(length + 1);
+    words[offset] = length;
+    if (!row) {
+      for (let j = 0; j < length; j++) words[offset + 1 + j] = reference(column, true, true);
     } else {
-      let pos = offsets[id] = reserveWords(layout.width);
-      for (const slot of layout.slots) {
-        const column = coreColumn(cols, slot, open), kind = layout.signature[slot];
-        if (wide(kind)) {
-          const mask = column.byte();
-          // Fresh words already contain zero for all omitted bytes.
-          if (mask) wideBytes(column, mask, byteView, pos * 4);
-          pos += 2;
-        } else {
-          words[pos++] = layout.values[slot] = fieldWord(column, layout, slot);
-        }
+      for (let j = 0; j < length; j++) {
+        if (!changed || (changed[j >>> 3] & 1 << (j & 7))) row.values[j] = reference(column, true, true);
+        words[offset + 1 + j] = row.values[j];
       }
-      if (layout.type === packedType) {
-        blockWords = coreBlockWords(coreUnsigned(layout.values[1]), coreUnsigned(layout.values[2]));
-      } else if (layout.entry >= 0) {
-        const entry = layout.entry, code = layout.values[entry - 1];
-        if (layout.values[3] || (code & 1)) throw new Error('Invalid native code reference in Miricl image.');
-        let module = modules.get(code);
-        if (!module) modules.set(code, module = {entries: new Set()});
-        module.entries.add(layout.values[entry]);
-        if (layout.signature.endsWith('ri')) module.debug = true;
-        // Native functions and debug wrappers have a size and direct-code field.
-        // Direct-code records share the module but carry no size.
-        if (layout.signature[entry + 2] === 'R') {
-          const size = coreUnsigned(layout.values[entry + 1]);
-          if (size < 0 || (!code && size) || (module.size !== undefined && module.size !== size))
-            throw new Error('Invalid native code size in Miricl image.');
-          module.size = size;
-        }
-      } else if (!layout.immutable.length) objects[id] = layout.create();
     }
   }
+  function decodeArray(id, layout, origin) {
+    const cols = layout.columns;
+    const lengths = coreColumn(cols, 0, open);
+    const length = blockWords >= 0 ? blockWords : lengths.word();
+    if (length > 0x7fffffff || (layout.type === blocksType && (length & 1)))
+      throw new Error('Invalid array length in Miricl image.');
+    if (layout.type === blocksType) packedBytes += 8 * length;
+    const vector = layout.type === vectorType;
+    const meta = vector ? coreColumn(cols, 1, open).word() : 0;
+    if (!coreReference(layout.signature)) objects[id] = numericArray(id, layout, length);
+    else {
+      const payload = coreArrayColumns(cols, origin, layout.signature, length);
+      if (length <= coreShortReferenceLength) {
+        const offset = offsets[id] = reserveWords(length + 1);
+        words[offset] = length;
+        const start = top;
+        for (let j = 0; j < length; j++)
+          words[offset + 1 + j] = reference(coreColumn(payload, 5 + j, open), true);
+        for (let left = start, right = top - 1; left < right; left++, right--) {
+          const child = pending[left];
+          pending[left] = pending[right];
+          pending[right] = child;
+        }
+      } else decodeLongReferences(id, payload, layout, length, origin);
+      objects[id] = layout.create(length);
+    }
+    if (meta) vm['core-set-vector-word'](objects[id], meta);
+    if (layout.type === blocksType) {
+      // The packed vector's only edge must have discovered this array
+      // immediately before it. Other incoming edges are checked after fill.
+      if (blockWords === undefined) orphan ??= id;
+      else {
+        const owner = layouts[layoutIds[packedOwner]], values = owner.values;
+        objects[packedOwner] = owner.create(coreUnsigned(values[1]), coreUnsigned(values[2]), objects[id]);
+        incoming[id] = 1;
+        blockWords = undefined;
+      }
+    }
+  }
+  function decodeRecord(id, layout) {
+    const cols = layout.columns;
+    let pos = offsets[id] = reserveWords(layout.width);
+    for (const slot of layout.slots) {
+      const column = coreColumn(cols, slot, open), kind = layout.signature[slot];
+      if (wide(kind)) {
+        const mask = column.byte();
+        // Fresh words already contain zero for all omitted bytes.
+        if (mask) wideBytes(column, mask, byteView, pos * 4);
+        pos += 2;
+      } else {
+        words[pos++] = layout.values[slot] = fieldWord(column, layout, slot);
+      }
+    }
+    if (layout.type === packedType) {
+      packedOwner = id;
+      blockWords = coreBlockWords(coreUnsigned(layout.values[1]), coreUnsigned(layout.values[2]));
+    } else if (layout.entry >= 0) {
+      const entry = layout.entry, code = layout.values[entry - 1];
+      if (layout.values[3] || (code & 1)) throw new Error('Invalid native code reference in Miricl image.');
+      let module = modules.get(code);
+      if (!module) modules.set(code, module = {entries: new Set()});
+      module.entries.add(layout.values[entry]);
+      if (layout.signature.endsWith('ri')) module.debug = true;
+      // Native functions and debug wrappers have a size and direct-code field.
+      // Direct-code records share the module but carry no size.
+      if (layout.signature[entry + 2] === 'R') {
+        const size = coreUnsigned(layout.values[entry + 1]);
+        if (size < 0 || (!code && size) || (module.size !== undefined && module.size !== size))
+          throw new Error('Invalid native code size in Miricl image.');
+        module.size = size;
+      }
+    } else if (!layout.immutable.length) objects[id] = layout.create();
+  }
+  function discoverObjects() {
+    for (let index = 0; index < objectCount; index++) {
+      const id = top ? pending[--top] : head > tail ? pending[--head] : 0;
+      if (!id) throw new Error('Unreachable object in Miricl image.');
+      let header = headers.word();
+      if (!header) {
+        const layout = types[headers.word()];
+        if (!layout) throw new Error("Invalid object type in Miricl image.");
+        const mask = layout.array ? 0 : headers.fieldMask(layout.signature.length);
+        const fresh = layout.array ? 0 : headers.fieldMask(layout.signature.length);
+        const prefix = mask & 1 && layout.signature[0].toLowerCase() === "i" ? headers.word() : undefined;
+        if (prefix > 127) throw new Error("Invalid scalar prefix in Miricl image.");
+        header = layouts.push(descriptor(layout, mask, fresh, prefix)) - 1;
+      }
+      const layout = layouts[header];
+      if (!layout) throw new Error("Invalid object header in Miricl image.");
+      if ((blockWords !== undefined && layout.type !== blocksType) ||
+          (layout.type === packedType && !(layout.fresh & 8))) invalidPackedStorage(id);
+      // Undecoded entries hold the first-discovery group (zero for roots).
+      const origin = layoutIds[id];
+      layoutIds[id] = header;
+      if (layout.typedStorage) typedObjects.push(id);
+      if (layout.array) {
+        decodeArray(id, layout, origin);
+      } else if (layout.rowWidth) {
+        decodeMutableRow(id, layout);
+      } else {
+        decodeRecord(id, layout);
+      }
+    }
+  }
+  discoverObjects();
   if (wire.position !== imageBytes.length || group.next !== group.bounds.length ||
       streams.some(column => column.position !== column.bytes.length))
     throw new Error("Unexpected data after Miricl image.");
+  if (orphan) invalidPackedStorage(orphan);
   const view = new DataView(words.buffer);
   function readArrayReferences(offset, visit) {
     const length = words[offset];
@@ -3992,21 +4081,23 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       modules.set(code, entries);
     }
   }
-  function decodeField(kind, word, layout, slot) {
-    if (coreReference(kind)) {
-      if (!word) return null;
-      if (word & 1) return coreUnsigned(word >>> 1);
-      const index = word >>> 1, value = objects[index];
-      if (value === undefined) throw new Error('Invalid object reference in Miricl image.');
-      if (incoming[index] === 255) {
-        if (slot !== layout?.entry - 1) throw new Error('Invalid native code reference in Miricl image.');
-      } else if (layout?.type !== scanType || (slot !== 1 && slot !== 2)) {
-        if (incoming[index] < 254) incoming[index]++;
-        else if (isSlots(layouts[layoutIds[index]].type)) overflow.set(index, (overflow.get(index) ?? 254) + 1);
-      }
-      // Earlier references, including self references, need a shared shell.
-      return value ?? (objects[index] = pairs.create());
+  function resolve(word, layout, slot) {
+    if (!word) return null;
+    if (word & 1) return coreUnsigned(word >>> 1);
+    const index = word >>> 1, value = objects[index];
+    if (value === undefined) throw new Error('Invalid object reference in Miricl image.');
+    const count = incoming[index];
+    if (count === 255) {
+      if (slot !== layout?.entry - 1) throw new Error('Invalid native code reference in Miricl image.');
+    } else if (layout?.type !== scanType || (slot !== 1 && slot !== 2)) {
+      if (count < 254) incoming[index] = count + 1;
+      else if (isSlots(layouts[layoutIds[index]].type)) overflow.set(index, (overflow.get(index) ?? 254) + 1);
     }
+    // Earlier references, including self references, need a shared shell.
+    return value ?? (objects[index] = pairs.create());
+  }
+  function decodeField(kind, word, layout, slot) {
+    if (coreReference(kind)) return resolve(word, layout, slot);
     if (kind === 'i' || kind === 'I') return coreUnsigned(word);
     if (kind === 'e') {
       const entry = modules.get(layout.values[slot - 1])?.get(word);
@@ -4015,92 +4106,103 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
     }
     return word;
   }
-  const visiting = new Uint8Array(objectCount + 1), stack = [], args = [];
-  for (let id = 1; id <= objectCount; id++) {
-    if (objects[id] !== undefined) continue;
-    stack.push(id);
-    while (stack.length) {
-      const owner = stack[stack.length - 1], layout = layouts[layoutIds[owner]];
-      visiting[owner] = 1;
-      const values = fields(layout, offsets[owner]);
-      let dependency = 0;
-      for (const slot of layout.references) {
-        const word = values[slot];
-        if (word && !(word & 1) && objects[word >>> 1] === undefined) {
-          dependency = word >>> 1;
-          if (dependency > objectCount || visiting[dependency]) throw new Error("Invalid immutable reference in Miricl image.");
-          break;
-        }
-      }
-      if (dependency) {
-        stack.push(dependency);
-        continue;
-      }
-      args.length = layout.immutable.length;
-      for (let j = 0; j < args.length; j++) {
-        const slot = layout.immutable[j];
-        args[j] = decodeField(layout.signature[slot], values[slot], layout, slot);
-      }
-      objects[owner] = layout.create(...args);
-      visiting[owner] = 0;
-      stack.pop();
+  // Discovery has exhausted both ends of PENDING. Reuse it for the
+  // immutable dependency stack, whose depth cannot exceed objectCount.
+  const visiting = new Uint8Array(objectCount + 1), argsBySize = [];
+  const argumentsFor = n => argsBySize[n] ??= new Array(n);
+  function construct(owner, layout, values) {
+    if (layout.signature === 'iIlrRRR') {
+      objects[owner] = layout.create(coreUnsigned(values[0]), values[2], resolve(values[3]));
+      return;
     }
+    const args = argumentsFor(layout.immutable.length);
+    for (let j = 0; j < args.length; j++) {
+      const slot = layout.immutable[j];
+      args[j] = decodeField(layout.signature[slot], values[slot], layout, slot);
+    }
+    objects[owner] = layout.create(...args);
+  }
+  function constructObjects() {
+    for (let id = 1; id <= objectCount; id++) {
+      if (objects[id] !== undefined) continue;
+      pending[top++] = id;
+      while (top) {
+        const owner = pending[top - 1], layout = layouts[layoutIds[owner]];
+        visiting[owner] = 1;
+        const values = fields(layout, offsets[owner]);
+        let dependency = 0;
+        for (const slot of layout.references) {
+          const word = values[slot];
+          if (word && !(word & 1) && objects[word >>> 1] === undefined) {
+            dependency = word >>> 1;
+            if (dependency > objectCount || visiting[dependency]) throw new Error("Invalid immutable reference in Miricl image.");
+            break;
+          }
+        }
+        if (dependency) {
+          pending[top++] = dependency;
+          continue;
+        }
+        construct(owner, layout, values);
+        visiting[owner] = 0;
+        top--;
+      }
+    }
+  }
+  constructObjects();
+  function fillArray(object, layout, start) {
+    const length = words[start];
+    // Every reference array is allocated with nullable elements.
+    for (let slot = 0; slot < length; slot++) {
+      const word = words[start + 1 + slot];
+      if (word) layout.set(object, slot, resolve(word));
+    }
+  }
+  function fillRecord(object, layout, pos) {
+    const values = fields(layout, pos);
+    if (layout.signature === 'iIlrRRR') {
+      layout.set(object, coreUnsigned(values[1]), resolve(values[4]), resolve(values[5]), resolve(values[6]));
+      return;
+    }
+    const args = argumentsFor(layout.mutable.length);
+    for (let j = 0; j < args.length; j++) {
+      const slot = layout.mutable[j];
+      args[j] = decodeField(layout.signature[slot], values[slot]);
+    }
+    layout.set(object, ...args);
   }
   // Fresh children have larger IDs. Fill them first so ordinary pairs
   // can be constructed once with the same nullable eq casts as CORE-SET.
-  for (let index = objectCount; index; index--) {
-    const layout = layouts[layoutIds[index]], object = objects[index];
-    if (layout.array) {
-      if (coreReference(layout.signature)) {
-        const start = offsets[index], length = words[start];
-        for (let slot = 0; slot < length; slot++)
-          layout.set(object, slot, decodeField(layout.signature, words[start + 1 + slot]));
-      }
-    } else if (layout.needsSet) {
-      if (layout.rowWidth) {
-        const pos = offsets[index];
-        const scalar = coreUnsigned(words[pos]);
+  function fillObjects() {
+    for (let index = objectCount; index; index--) {
+      const layout = layouts[layoutIds[index]], object = objects[index];
+      if (layout.array) {
+        if (coreReference(layout.signature)) fillArray(object, layout, offsets[index]);
+      } else if (layout.needsSet) {
         if (layout.rowWidth === 3) {
-          const car = decodeField("R", words[pos + 1]), cdr = decodeField("R", words[pos + 2]);
+          const pos = offsets[index];
+          const car = resolve(words[pos + 1]), cdr = resolve(words[pos + 2]);
           // Either edge may have requested this row's identity.
           if (objects[index] === null) objects[index] = makePair(car, cdr);
-          else layout.set(objects[index], scalar, car, cdr);
-        } else {
-          args.length = layout.rowWidth;
-          args[0] = scalar;
-          for (let j = 1; j < layout.rowWidth; j++) args[j] = decodeField("R", words[pos + j]);
-          layout.set(object, ...args);
-        }
+          else layout.set(objects[index], coreUnsigned(words[pos]), car, cdr);
+        } else fillRecord(object, layout, offsets[index]);
+        // Only skip subsequent all-default setters once the generated
+        // Wasm casts have accepted the default fields for this layout.
         layout.needsSet = layout.mutableData;
-        continue;
       }
-      const values = fields(layout, offsets[index]);
-      args.length = layout.mutable.length;
-      for (let j = 0; j < args.length; j++) {
-        const slot = layout.mutable[j];
-        args[j] = decodeField(layout.signature[slot], values[slot]);
-      }
-      layout.set(object, ...args);
-      // The generated setter checks each mutable field's Wasm type. If it
-      // accepts an all-default payload, every fresh object of this layout
-      // already has those numeric zero or nullable-reference defaults.
-      // A nonnullable array field rejects null on the first such record.
-      layout.needsSet = layout.mutableData;
     }
   }
+  fillObjects();
   const roots = rootFields.map((value, index) => decodeField(rootLayout.signature[index], value));
   const slotSymbols = vm["core-slot-symbol-roots"]().map(index => roots[index]);
   const instanceStorage = new Map();
-  const owners = new Set();
   const backing = new Set();
   const targets = new Map();
   const weakTables = [];
   const privateStorage = new Map();
   const validateHashTable = vm["hash-validate-restored"];
   const hashStorage = vm["hash-restored-storage"];
-  for (let index = 1; index <= objectCount; index++) {
-    const layout = layouts[layoutIds[index]];
-    if (!layout.inspect) continue;
+  function checkObject(index, layout) {
     if (layout.entry >= 0 && layout.signature[layout.entry + 2] === "R")
       vm["core-intern-restored-arity"](objects[index]);
     if (layout.entry >= 0 && layout.signature.endsWith('ri')) locationOwners.push(index);
@@ -4144,22 +4246,23 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
     if (layout.type === packedType) {
       try {
         if (!vm["core-check-packed"](objects[index])) throw new Error("Invalid vector layout.");
-        const blocks = layout.read(objects[index])[3];
-        if (owners.has(blocks)) throw new Error("Shared packed vector blocks.");
-        owners.add(blocks);
       } catch (cause) {
         throw new Error(`Invalid packed vector at object ${index} in Miricl image.`, {cause});
       }
     }
-    if (layout.type !== hashTableType && layout.tag !== 29) continue;
+    if (layout.type !== hashTableType && layout.tag !== 29) return;
     const table = objects[index];
     let refs;
     try {
-      if (validateHashTable(table) === 1) {
-        const fields = layout.read(table);
+      const fields = layout.read(table);
+      // HASH-RESTORED-STORAGE validates before exposing either descriptor.
+      // Its failure result (all nulls) is ambiguous only without storage.
+      if (fields[6] !== null) {
+        refs = hashStorage(table);
+        if (refs[0] !== fields[6] || refs[6] !== fields[17]) refs = undefined;
+      } else if (validateHashTable(table) === 1) {
         if (fields[1] < 0) weakTables.push({table, entries: fields[5]});
-        refs = fields[6] === null ? [] : hashStorage(table);
-        if (fields[6] !== null && (refs[0] !== fields[6] || refs[6] !== fields[17])) refs = undefined;
+        refs = [];
       }
     } catch (cause) {
       throw new Error(`Invalid hash table at object ${index} in Miricl image.`, {cause});
@@ -4172,6 +4275,14 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       else throw new Error(`Invalid hash table at object ${index} in Miricl image: shared private storage.`);
     }
   }
+  function checkObjects() {
+    for (let index = 1; index <= objectCount; index++) {
+      const layout = layouts[layoutIds[index]];
+      if (!layout.inspect) continue;
+      checkObject(index, layout);
+    }
+  }
+  checkObjects();
   // Validate diagnostic data before publishing roots. Only generated WasmGC
   // accessors are used here; even malformed tables cannot run a Lisp reader,
   // printer, condition handler, or source lookup. Never follow names as paths.
@@ -4198,13 +4309,15 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
     }
     // The packed site stream is shared by HIR, native code and detached
     // definition anchors. Check complete runs before publishing any roots.
+    const records = [];
+    let stream;
     function validateLocationData(data, pool, count, level, anchor = false) {
       const descriptions = anchor ? 1 : length(pool, 0, 4096);
       require(natural(count) && count > 0 && count <= 4096 && descriptions <= count,
         'Invalid source location count.');
       const size = text(data, count * 23);
       require(size >= count && (work -= size) >= 0, 'Invalid source location data size.');
-      const records = [];
+
       for (let i = 0; i < descriptions; i++) {
         const description = anchor ? pool : at(pool, i);
         const width = length(description, 3, 9);
@@ -4236,13 +4349,16 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
           require(!(flags & 4), 'Unexpected source request token.');
           operators(inline);
         }
-        records.push({source, base, span: excerpt === null ? 0 : text(excerpt, 240)});
+        const record = records[i] ??= {};
+        record.source = source;
+        record.base = base;
+        record.span = excerpt === null ? 0 : text(excerpt, 240);
       }
       const [address, lengthInWords] = vm['javascript-data'](data);
       require(size === lengthInWords, 'Invalid source storage.');
-      const stream = new DataView(vm.memory.buffer, address, size * 4);
+      if (stream?.buffer !== vm.memory.buffer) stream = new DataView(vm.memory.buffer);
       const octet = i => {
-        const b = i < size ? stream.getUint32(i * 4, true) : 256;
+        const b = i < size ? stream.getUint32(address + i * 4, true) : 256;
         require(b < 256, 'Invalid or truncated source data.');
         return b;
       };
@@ -4264,7 +4380,7 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
           start = line = column = 0;
         }
         const tag = word(), id = tag >> 2, mode = tag & 3;
-        require(id <= records.length && (!anchor || tag === 4), 'Invalid source description ID.');
+        require(id <= descriptions && (!anchor || tag === 4), 'Invalid source description ID.');
         require(!mode || line, 'Missing previous source position.');
         if (!id || records[id - 1].source === null) {
           require(!mode, 'Missing source coordinates.');
@@ -4413,18 +4529,19 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       }
       bindings(signature(parameters, 0), true);
     }
-    for (const index of locationOwners) {
+    function checkLocation(index) {
       const layout = layouts[layoutIds[index]], fields = layout.read(objects[index]), slot = layout.entry;
       try {
         if (slot < 0 && fields[1] === -1) {
           if (fields[5] !== null) definition(fields[5]);
         } else if (slot >= 0) {
           const module = fields[slot - 1], code = fields[slot + 3], id = fields[slot + 4];
-          const bounds = listingBounds.get(module), header = types[type(code)];
-          require(bounds && header?.signature === 'iIlrRRR', 'Invalid native listing descriptor.');
-          const [tag, size, , , indices, maps, extra] = header.read(code);
-          require((tag & 63) === 9 && size === bounds[2], 'Invalid native listing storage.');
-          if (!visited.has(code)) {
+          let record = visited.get(code);
+          if (!record) {
+            const bounds = listingBounds.get(module), header = types[type(code)];
+            require(bounds && header?.signature === 'iIlrRRR', 'Invalid native listing descriptor.');
+            const [tag, size, , , indices, maps, extra] = header.read(code);
+            require((tag & 63) === 9 && size === bounds[2], 'Invalid native listing storage.');
             const count = length(indices, 1, 1048576);
             if (maps !== null) length(maps, count);
             if (extra !== null) length(extra, 2, count * 2);
@@ -4435,10 +4552,9 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
               if (maps !== null) locationMap(at(maps, i), body, body === null ? 1 : 3, bounds);
             }
             require((work -= bounds[4]) >= 0, 'Excessive native source references.');
-            visited.set(code, {module, check: bounds[3](indices, maps, extra, vectors, true)});
+            visited.set(code, record = {module, count, check: bounds[3](indices, maps, extra, vectors, true)});
           }
-          const record = visited.get(code);
-          require(record?.module === module && natural(id) && id < vectors.length(indices),
+          require(record.module === module && natural(id) && id < record.count,
             'Invalid native listing generation.');
           const direct = fields[slot + 2];
           const worker = direct === null ? null : types[type(direct)].read(direct);
@@ -4452,7 +4568,7 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
           const id = number.getFloat64(0);
           require(natural(id) && type(functions) === vectors.type && id < vectors.length(functions),
             'Invalid HIR function ordinal.');
-          if (visited.has(payload)) continue;
+          if (visited.has(payload)) return;
           visited.set(payload, null);
           const count = length(functions, 1, 1048576);
           for (let i = 0; i < count; i++) {
@@ -4476,6 +4592,7 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
         throw new Error(`Invalid source locations at object ${index} in Miricl image: ${cause.message}`, {cause});
       }
     }
+    for (const index of locationOwners) checkLocation(index);
   }
   // Resolve each displacement edge once, including chains sharing a suffix.
   // A target can have shrunk since the view was made. Access checks its live extent.
@@ -4509,38 +4626,43 @@ function restoreCore(vm, imageBytes, runtimeImports, tables) {
       if (page !== null) claim(page);
     }
   }
-  for (let index = 1; index <= objectCount; index++) {
-    const layout = layouts[layoutIds[index]];
-    if ((layout.type === blocksType && (!owners.has(objects[index]) || incoming[index] !== 1)) ||
-        (incoming[index] !== 1 && backing.has(objects[index]))) {
-      invalidPackedStorage(index);
-    }
-    // Both slot descriptors and values are WasmGC arrays. Several layout
-    // IDs can describe the same physical array type.
-    const instance = layout.array && instanceStorage.get(objects[index]);
-    if (instance && (overflow.get(index) ?? incoming[index]) !== instance.edges)
-      throw new Error(`Aliased instance storage at object ${index} in Miricl image.`);
-    // Hash storage and bindings always claim one edge. Instance descriptors
-    // can claim several and must be checked even when only one edge arrived.
-    if (incoming[index] !== 1) {
-      const claim = privateStorage.get(objects[index]);
-      if (claim) throw new Error(`Invalid hash table at object ${claim.index} in Miricl image: aliased private storage.`);
-      const binding = bindingStorage.get(objects[index]);
-      if (binding) throw new Error(`Aliased ${binding} binding storage at object ${index} in Miricl image.`);
-    }
-    if (layout.type === scanType) {
-      // This immutable edge was skipped above. A live cursor may share its
-      // owner's descriptor. A stale cursor holds an unclaimed descriptor.
-      const [owner, storage, source] = layout.read(objects[index]);
-      for (const root of [storage, source]) {
-        const claim = privateStorage.get(root);
-        if (owners.has(root) || backing.has(root) || bindingStorage.has(root) || instanceStorage.has(root) ||
-            (claim && (!claim.descriptor || claim.table !== owner))) {
-          throw new Error(`Invalid hash table cursor at object ${index} in Miricl image: foreign private storage.`);
+  function checkStorage() {
+    for (let index = 1; index <= objectCount; index++) {
+      const layout = layouts[layoutIds[index]];
+      // Only arrays, packed vectors and binding indices can be private
+      // storage. A cursor additionally has two uncounted edges to check.
+      if (!layout.checkStorage) continue;
+      if (incoming[index] !== 1 && (layout.type === blocksType || backing.has(objects[index]))) {
+        invalidPackedStorage(index);
+      }
+      // Both slot descriptors and values are WasmGC arrays. Several layout
+      // IDs can describe the same physical array type.
+      const instance = layout.array && instanceStorage.get(objects[index]);
+      if (instance && (overflow.get(index) ?? incoming[index]) !== instance.edges)
+        throw new Error(`Aliased instance storage at object ${index} in Miricl image.`);
+      // Hash storage and bindings always claim one edge. Instance descriptors
+      // can claim several and must be checked even when only one edge arrived.
+      if (incoming[index] !== 1) {
+        const claim = privateStorage.get(objects[index]);
+        if (claim) throw new Error(`Invalid hash table at object ${claim.index} in Miricl image: aliased private storage.`);
+        const binding = bindingStorage.get(objects[index]);
+        if (binding) throw new Error(`Aliased ${binding} binding storage at object ${index} in Miricl image.`);
+      }
+      if (layout.type === scanType) {
+        // This immutable edge was skipped above. A live cursor may share its
+        // owner's descriptor. A stale cursor holds an unclaimed descriptor.
+        const [owner, storage, source] = layout.read(objects[index]);
+        for (const root of [storage, source]) {
+          const claim = privateStorage.get(root);
+          if (type(root) === blocksType || backing.has(root) || bindingStorage.has(root) || instanceStorage.has(root) ||
+              (claim && (!claim.descriptor || claim.table !== owner))) {
+            throw new Error(`Invalid hash table cursor at object ${index} in Miricl image: foreign private storage.`);
+          }
         }
       }
     }
   }
+  checkStorage();
   const invalidRoot = vm["core-set-roots"](...roots);
   if (invalidRoot) {
     const name = functionNames[functionRoots.indexOf(invalidRoot - 1)];

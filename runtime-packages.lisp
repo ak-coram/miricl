@@ -581,7 +581,11 @@
               (ref.eq (local.get $used) (global.get $keyword-package))) :invalid-package)
   #@(local.set $meta (struct.get $obj $c (ref.cast (ref $obj) (local.get $p))))
   #@(if (call $member-eq (local.get $used) (struct.get $obj $a (ref.cast (ref $obj) (local.get $meta)))) (then (return)))
-  #@(local.set $list (struct.get $obj $b (ref.cast (ref $obj) (local.get $used))))
+  ;; A package with neither present nor inherited symbols cannot conflict.
+  ;; Recheck on each USE, including the second package in a :USE option.
+  #@(if (i32.eqz (i32.and (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $p))))
+                           (ref.is_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $meta))))))
+    (then (local.set $list (struct.get $obj $b (ref.cast (ref $obj) (local.get $used))))))
   #@(block $done (loop $next (br_if $done (ref.is_null (local.get $list)))
     (local.set $entry (call $car (local.get $list)))
     (if (i32.eq (call $value-n (local.get $entry)) (i32.const 2))

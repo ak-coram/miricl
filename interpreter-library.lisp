@@ -93,7 +93,7 @@
                 (t (%%function-name-symbol fn) (fdefinition fn)))))
     (unless (eq function (%%generic-info function))
       (format t "~&; Generic function ~S~%" (generic-function-name function))
-      (setq function (%get function :discriminating-function)))
+      (setq function (%current-discriminator function)))
     ;; Compile a temporary copy, leaving the named definition untouched.
     (unless (compiled-function-p function) (setq function (compile nil function)))
     (let ((code (%%compile 44 function)))

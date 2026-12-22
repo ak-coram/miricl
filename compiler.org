@@ -2103,9 +2103,17 @@ serves static output and fresh string construction.
 
 Cold startup and restoration reconstruct required passive tables in
 private GC storage before creating packages. Per-instance decode caches
-stay outside the saved graph. Cold startup evaluates LOOP and CLOS.
-Keywords shared by the two libraries use a single LOOP symbol slot so
-that the dense startup IDs match those checked at image restoration.
+stay outside the saved graph. Each keyword common to LOOP and CLOS has
+one slot in the LOOP symbol table so that the dense startup IDs match
+those checked at image restoration.
+
+Cold startup evaluates the packed libraries in order. Before user methods
+exist, CLOS builds each class after its superclasses and links protocol
+methods directly to their generic functions and specializers. For the
+library's own conditions and structures, a single declaration can supply
+both direct and effective slot definitions. Each has its own storage.
+Application classes use the live metaobject protocol.
+
 For passive literal graphs from the validated local compiler bootstrap,
 startup reuses standard CL symbols, keywords and package imports whose
 bindings remain fixed during installation. References retain their graph
@@ -2275,12 +2283,13 @@ confers no [[*Executable permissions][execution permission]].
 3. The loader indexes records by ID and validates typed edges, including
    symbol indices and page directories. Arrays and structs without
    immutable dependencies can be allocated early. Numeric arrays fill
-   directly with bounded staging. Other constructors wait for immutable
-   dependencies. The loader fills mutable fields in reverse discovery
-   order so a cons without a saved hash can often be constructed with
-   both fields in place. An earlier reference reserves its identity
-   before filling, preserving shared tails and cycles. Omitted mutable
-   defaults require runtime validation.
+   directly with bounded staging. The loader constructs each packed vector
+   with its newly decoded blocks and rejects blocks without a unique owner.
+   Other constructors wait for immutable dependencies. The loader fills
+   mutable fields in reverse discovery order so a cons without a saved
+   hash can often be constructed with both fields in place. An earlier
+   reference reserves its identity before filling, preserving shared tails
+   and cycles. Omitted mutable defaults require runtime validation.
 4. Packed descriptors, character and float payloads, ownership, identity
    words and [[*Serialization][table storage]] must agree before root publication. Function
    indices and canonical builtin slots require checked storage and entries.
