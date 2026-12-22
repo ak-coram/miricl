@@ -916,12 +916,15 @@ captured cells, aliases, writes and exposure across construction sites.
 
 After relocation and outlining the compiler audits workers, wrappers,
 adapters and incoming references against final code. The loader separately
-checks actual executable permissions. A straight-line leaf that normalizes
-one value and cannot signal, trap, allocate, poll, call back or observe
-dynamic state can omit its own frame even at DEBUG 1. The entry checkpoint
-and retained ancestors still apply. A private runtime registry binds proof
-to immutable code identity and arity. Matching WasmGC layout, hints and
-metadata alone confer no permission. Eviction restores ordinary execution.
+checks actual executable permissions. A bounded leaf that normalizes one
+value and cannot signal, trap, allocate, poll, call back or observe dynamic
+state can omit its own frame even at DEBUG 1. The loader can verify local
+branches and identity tests in the final worker. Source markers can be
+inert only after checking their bounds against the current location map.
+The entry checkpoint and retained ancestors still apply. A private runtime
+registry binds proof to the instantiated worker and its actual imports.
+The runtime checks the live attachment, arity and operands before entry.
+Matching WasmGC layout, hints and metadata alone confer no permission.
 
 For direct methods, verified argument or NIL provenance and the actual
 normalization import can establish a projection for an instantiated
@@ -1784,12 +1787,14 @@ effective history. One constrained class can use EQ. Multiple classes
 or EQL tests use EQUAL with opaque identities. Short calls can probe
 the table directly with the current classes and EQL matches. A collision
 requires comparing the complete key, including negative matches.
-For short keys the runtime remembers a few recent rows by class and
-EQL match. It checks the current index before reuse and retains no
-call arguments. Different keys with the same ordered method list can
-share an effective function. Publication checks the observed token and
-copies the key and method spines. History replacement or semantic edits
-detach derived storage.
+For short keys the runtime remembers published rows by class and
+EQL match. Small working sets use a linear search. Larger single-class
+indices use a bounded table with an exact class check at the hashed
+position. A collision falls back to the full index. Ordinary calls
+and tail accessors can reuse these rows without retaining arguments.
+Different keys with the same ordered method list can share an effective
+function. Publication checks the observed token and copies the key and
+method spines. History replacement or semantic edits detach derived storage.
 
 A hit proposes a public unary effective function or a private plan.
 The runtime checks ownership, live history, table roots and mutation
@@ -1826,7 +1831,6 @@ packet to a worker that needs no new lexical context.
 Packet calls can supply up to fifteen arguments after the context.
 If the entry checkpoint can run Lisp, ordinary application takes a
 snapshot first. More complex lambda lists use ordinary binders.
-Context omission needs [[*Executable permissions][proof for the actual entry]].
 
 A generic tail call with up to four arguments in a private packet
 can pass the checked operands directly to method selection. The runtime
@@ -1839,8 +1843,11 @@ stage. DEFMETHOD can store a STANDARD-METHOD's function in a separate
 cell shared by dispatch and the MOP. Custom method classes keep the
 function on the property list. Exposing raw slots moves any separate
 value back onto that list. Saved images retain the function in either
-representation. Reusing a cached method worker requires checking both the
-current cell and its value.
+representation. A fixed primary can reuse a decoded target while the
+selected step, argument count, method cell, its value and the attached
+worker still match. A chain also checks its live method and continuation
+links. The [[*Executable permissions][worker permissions]] govern frame and context omission
+independently of target reuse.
 
 Effective method construction orders the methods once. In standard
 combination without before or after methods, around methods and
@@ -1861,10 +1868,11 @@ Lexical and escaped CALL-NEXT-METHOD retain their invocation's arguments
 and continuation. With no replacement arguments, a checked continuation
 can enter the next native body directly. The runtime verifies the live
 method function and packet and accounts for both checkpoints before
-sharing cleanup. Both backtrace entries remain visible. A serviceable
-checkpoint or a changed adapter takes the ordinary path. Replacement
-arguments must yield the same ordered set of applicable methods. A bounded
-check handles ordinary fixed cases and the live protocol handles the rest.
+sharing cleanup. Both backtrace entries remain visible whenever the
+body can observe them or signal. A serviceable checkpoint or a changed
+adapter takes the ordinary path. Replacement arguments must yield the
+same ordered set of applicable methods. A bounded check handles ordinary
+fixed cases and the live protocol handles the rest.
 
 A runtime-registered accessor can complete a bound read or proven write
 after checking the selected row, actual class, slot protocol, descriptor,

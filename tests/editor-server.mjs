@@ -58,6 +58,9 @@ export async function withEditorGuest(test) {
       browser = await openBrowser();
       page = await browser.open('http://127.0.0.1:' + testPorts.http + '/?dev');
       await page.wait('globalThis.ready && app.dev.state === "connected"');
+      // Capture the cause before the bridge retries or the renderer is lost.
+      await page.evaluate(`app.dev.socket.addEventListener('close', ({code, reason, wasClean}) =>
+        console.warn('Editor WebSocket closed', code, reason, 'clean', wasClean))`);
       terminal = await connectTerminal();
       await terminal.ready();
     }
@@ -69,6 +72,7 @@ export async function withEditorGuest(test) {
     await host.waitForExit();
   } catch (error) {
     console.error('Host output', host?.output.slice(-2200), 'diagnostics', host?.diagnostics.slice(-1600));
+    if (browser) console.error('Browser diagnostics', browser.diagnostics);
     throw error;
   } finally {
     terminal?.socket.destroy();

@@ -915,24 +915,12 @@
 ;; A scalar caller has already authenticated its separate count proof.
 (define-runtime-function $method-needs-context-p
     (($direct (ref null $native-function)) ($scalar (ref null $native-scalar-function)) ($count i32)) (i32)
-  (:locals ($code (ref $native-direct-code)) ($slot i32) ($discard i32))
   #@(if (i32.eqz (ref.is_null (local.get $scalar)))
     (then (return (i32.eqz (call $native-scalar-ignores-first-p
       (ref.as_non_null (local.get $scalar)) (i32.add (local.get $count) (i32.const 1)))))))
   #@(block $unknown
-    (local.set $code (br_on_null $unknown (struct.get $native-function $direct
-      (br_on_null $unknown (local.get $direct)))))
-    (local.set $slot (i32.and (i32.shr_u (struct.get $obj $tag (local.get $code)) (i32.const 6)) (i32.const 255)))
-    (if (ref.eq (local.get $code) (array.get $objects (global.get $method-discards) (local.get $slot)))
-      (then (return (i32.const 0))))
-    (br_if $unknown (ref.eq (local.get $code) (array.get $objects (global.get $method-discards)
-      (i32.add (local.get $slot) (i32.const 256)))))
-    (br_if $unknown (ref.is_null (table.get $projection-services (i32.const 0))))
-    (local.set $discard (call_indirect $projection-services (type $projection-service)
-      (struct.get $native-direct-code $entry (local.get $code)) (i32.const -1) (i32.const 0)))
-    (array.set $objects (global.get $method-discards)
-      (i32.add (local.get $slot) (select (i32.const 0) (i32.const 256) (local.get $discard))) (local.get $code))
-    (return (i32.eqz (local.get $discard))))
+    (return (i32.eqz (i32.and (i32.const 1) (call $native-direct-permissions
+      (br_on_null $unknown (struct.get $native-function $direct (br_on_null $unknown (local.get $direct)))))))))
   #@(i32.const 1))
 
 (define-runtime-function $method-worker-call
@@ -1430,11 +1418,11 @@
 ;; lexical context of its own.
 (define-runtime-function $method-short-body
     (($context (ref null $method-context)) ($entry (ref null $native-wide-entry)) ($name (ref $native-function))
-     ($count i32) ($a externref) ($b externref) ($c externref) ($d externref))
+     ($owner externref) ($count i32) ($a externref) ($b externref) ($c externref) ($d externref))
     (externref)
   #@(if (i32.eqz (ref.is_null (local.get $entry)))
     (then (return_call_ref $native-wide-entry
-      (extern.convert_any (local.get $name)) (extern.convert_any (local.get $context))
+      (local.get $owner) (extern.convert_any (local.get $context))
       (local.get $a) (local.get $b) (local.get $c) (local.get $d)
       ,@(make-list 11 :initial-element '(ref.null extern))
       (ref.as_non_null (local.get $entry)))))
@@ -1443,30 +1431,46 @@
       (i32.add (local.get $count) (i32.const 1)) (extern.convert_any (local.get $context))
       (local.get $a) (local.get $b) (local.get $c) (local.get $d)
       (struct.get $native-scalar-function $worker (ref.cast (ref $native-scalar-function) (local.get $name))))))
-  #@(return_call_ref $native-direct-entry (extern.convert_any (local.get $name))
+  #@(return_call_ref $native-direct-entry (local.get $owner)
     (extern.convert_any (local.get $context)) (local.get $a) (local.get $b) (local.get $c)
     (call $native-narrow-entry (local.get $name)
       (ref.as_non_null (struct.get $native-function $direct (local.get $name))))))
 
 (define-runtime-function $method-selected-body
     (($context (ref null $method-context)) ($entry (ref null $native-wide-entry)) ($name (ref $native-function))
-     ($packet (ref $objects)))
+     ($owner externref) ($packet (ref $objects)))
     (externref)
   #@(if (i32.le_u (array.len (local.get $packet)) (i32.const 4))
     (then (return_call $method-short-body (local.get $context) (local.get $entry) (local.get $name)
-      (array.len (local.get $packet)) ,@(method-packet-slots-wat 4))))
+      (local.get $owner) (array.len (local.get $packet)) ,@(method-packet-slots-wat 4))))
   ;; A packet with 5..15 actuals always uses a checked wide attachment.
   #@(return_call_ref $native-wide-entry
-    (extern.convert_any (local.get $name)) (extern.convert_any (local.get $context))
+    (local.get $owner) (extern.convert_any (local.get $context))
     ,@(loop for index below 5 collect
         `(extern.convert_any (array.get $objects (local.get $packet) (i32.const ,index))))
     ,@(loop for index from 5 below 15 collect
         `(extern.convert_any (call $native-packed-argument (local.get $packet) (i32.const ,index))))
     (ref.as_non_null (local.get $entry))))
 
-;; The private primitive made no dynamic bindings of its own. Share its
-;; snapshot and cleanup while retaining both backtrace entries, including
-;; during result admission and transfers. Match each caller's result ABI.
+;; The selector has admitted the entire packet or every positional slot,
+;; including padding, and paid all observations without service. Only an
+;; audited direct worker may take a NIL closure. Never change its lexical
+;; operand or the packet supplied to an escaped continuation.
+(defun method-worker-entry-wat (fixed leaf)
+  #@(call ,(if fixed '$method-short-body '$method-selected-body)
+    (local.get $context) (local.get $entry) (local.get $name)
+    ,(if leaf
+         '(block (result externref)
+            (br_if $framed (i32.eqz (call $native-leaf-p (local.get $name) (i32.eqz (ref.is_null (local.get $entry))))))
+            (ref.null extern))
+         '(extern.convert_any (local.get $name)))
+    ,@(if fixed
+          '((local.get $count) (local.get $a) (local.get $b) (local.get $c) (local.get $d))
+          '((local.get $packet)))))
+
+;; The private primitive makes no dynamic bindings. Unless the entire
+;; invocation is an unobservable leaf, paired workers share one cleanup
+;; and retain both backtrace entries through result admission and transfers.
 (defmacro define-method-worker (name demand &key paired fixed)
   `(define-runtime-function ,name
        (($context (ref null $method-context)) ($entry (ref null $native-wide-entry))
@@ -1482,13 +1486,8 @@
      (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
               ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object)
               ,@(when paired '(($inner-slot i32) ($inner-frame :nullable-object))))
-     (native-framed-worker-wat
-       ,(if fixed
-            '#@(call $method-short-body (local.get $context) (local.get $entry) (local.get $name)
-                (local.get $count) (local.get $a) (local.get $b) (local.get $c) (local.get $d))
-            '#@(call $method-selected-body (local.get $context) (local.get $entry) (local.get $name)
-                (local.get $packet)))
-       ,(not (eq demand :external)) ',(and paired '$outer))
+     (native-framed-worker-wat (method-worker-entry-wat ,fixed nil)
+       ,(not (eq demand :external)) ',(and paired '$outer) (method-worker-entry-wat ,fixed t))
      ,@(when (eq demand :capture) (list '#@(return_call $native-fixed-captured-result)))))
 
 (define-method-worker $method-next-worker :full :paired t)
@@ -1498,15 +1497,84 @@
 (define-method-worker $method-fixed :external :fixed t)
 (define-method-worker $method-captured :capture :fixed t)
 
+;; A target caches only the immutable part of decoding a particular
+;; executable step. Keep the actual setter-visible execution cell. A
+;; method exposed through a plist instead needs the ordinary live walk.
+;; The validated mode 9 spine can be checked by identity only while each
+;; operand's admission depends on its immutable representation.
+(define-runtime-function $remember-method-target
+    (($slot i32) ($step (ref $direct-function)) ($count i32) ($method :nullable-object)
+     ($rest :nullable-object) ($next :nullable-object) ($cell (ref $cons))
+     ($direct (ref $native-function)) ($code (ref $native-direct-code))
+     ($entry (ref null $native-wide-entry)) ($bits i32)) ()
+  (:locals ($head (ref null $cons)) ($second (ref null $cons)) ($last (ref null $cons))
+           ($owner (ref $executable-method)))
+  #@(block $miss
+    (br_if $miss (i32.eqz (ref.test (ref $executable-method) (local.get $method))))
+    (local.set $owner (ref.cast (ref $executable-method) (local.get $method)))
+    (br_if $miss (i32.eqz (ref.eq (local.get $cell) (struct.get $executable-method $execution (local.get $owner)))))
+    (if (i32.eq (struct.get $direct-function $mode (local.get $step)) (i32.const 9))
+      (then
+        ,@(loop for arg in '($rest $next) collect
+            `(br_if $miss (i32.eqz (i32.or (ref.test (ref null $cons) (local.get ,arg))
+              (ref.test (ref $obj) (local.get ,arg))))))
+        (local.set $head (ref.cast (ref $cons) (struct.get $direct-function $slot (local.get $step))))
+        (local.set $second (ref.cast (ref $cons) (struct.get $cons $cdr (ref.as_non_null (local.get $head)))))
+        (local.set $last (ref.cast (ref $cons) (struct.get $cons $cdr (ref.as_non_null (local.get $second)))))))
+    (array.set $objects (global.get $method-targets) (local.get $slot)
+      (struct.new $method-target (local.get $step) (local.get $count)
+        (local.get $owner) (local.get $cell) (struct.get $cons $car (local.get $cell))
+        (local.get $direct) (local.get $code) (local.get $entry) (local.get $bits)
+        (local.get $head) (local.get $second) (local.get $last) (local.get $rest) (local.get $next)))))
+
+;; The step fixes its mode, owner and slot. The adapter fixes the native
+;; body and that body fixes its width and debug class. All three CDRs and
+;; CARs in a primary chain remain mutable, even with no lexical reads.
+(define-runtime-function $current-method-target
+    (($slot i32) ($step (ref $direct-function)) ($count i32)) ((ref null $method-target))
+  (:locals ($target (ref $method-target)) ($cell (ref $cons)) ($head (ref $cons))
+           ($second (ref $cons)) ($last (ref $cons)))
+  #@(block $miss
+    (local.set $target (ref.cast (ref $method-target) (br_on_null $miss
+      (array.get $objects (global.get $method-targets) (local.get $slot)))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $step) (struct.get $method-target $step (local.get $target)))))
+    (br_if $miss (i32.ne (local.get $count) (struct.get $method-target $count (local.get $target))))
+    (local.set $cell (struct.get $method-target $cell (local.get $target)))
+    (br_if $miss (i32.eqz (ref.eq (local.get $cell)
+      (struct.get $executable-method $execution (struct.get $method-target $method (local.get $target))))))
+    (br_if $miss (i32.eqz (ref.eq (struct.get $cons $car (local.get $cell))
+      (struct.get $method-target $adapter (local.get $target)))))
+    (br_if $miss (i32.eqz (ref.eq (struct.get $native-function $direct (struct.get $method-target $direct (local.get $target)))
+      (struct.get $method-target $code (local.get $target)))))
+    (block $single
+      (local.set $head (br_on_null $single (struct.get $method-target $head (local.get $target))))
+      (local.set $second (ref.as_non_null (struct.get $method-target $second (local.get $target))))
+      (local.set $last (ref.as_non_null (struct.get $method-target $last (local.get $target))))
+      ,@(loop for position in '($head $second $last) for name in '($method $rest $next)
+              for tail in '((local.get $second) (local.get $last) (ref.null eq))
+              append
+              `((br_if $miss (i32.eqz (ref.eq (struct.get $cons $car (local.get ,position))
+                  (struct.get $method-target ,name (local.get $target)))))
+                (br_if $miss (i32.eqz (ref.eq (struct.get $cons $cdr (local.get ,position)) ,tail))))))
+    (return (local.get $target)))
+  #@(ref.null $method-target))
+
 ;; Both the public program and a continuation must supply the live method
 ;; and current attachment. Only a public row observed without service can
 ;; reuse the check of the executable header.
 (defun method-target-wat (published)
   (wat-fragment
-    #@(block
+    #@(block $ready
       ,@(unless published
           `((br_if $miss (i32.ne ,(wat-header-kind '(local.get $step)) (i32.const 8)))
             (br_if $miss (struct.get $obj $n (local.get $step)))))
+      (local.set $slot (i32.and (i32.shr_u (struct.get $obj $tag (local.get $step)) (i32.const 6)) (i32.const 255)))
+      (block $decode
+        (local.set $target (br_on_null $decode (call $current-method-target
+          (local.get $slot) (local.get $step) (local.get $count))))
+        ,@(loop for name in '($direct $code $entry $bits $method $rest $next) collect
+            `(local.set ,name (struct.get $method-target ,name (local.get $target))))
+        (br $ready))
       (br_if $miss (i32.gt_u (i32.sub (struct.get $direct-function $mode (local.get $step)) (i32.const 8)) (i32.const 1)))
       (local.set $data (struct.get $direct-function $slot (local.get $step)))
       (if (i32.eq (struct.get $direct-function $mode (local.get $step)) (i32.const 9))
@@ -1537,9 +1605,18 @@
           (local.set $scalar (br_on_cast_fail $not-object (ref null eq) (ref $native-scalar-function) (local.get $body)))
           (br_if $miss (i32.eqz (ref.is_null (struct.get $native-function $direct (local.get $scalar)))))
           (br_if $miss (i32.eqz ,(native-scalar-resident-p-wat)))
-          (local.set $direct (local.get $scalar)))
-        (else (if (i32.ge_u (local.get $count) (i32.const 4))
-          (then (local.set $entry ,(method-wide-entry-wat)))))))))
+          (local.set $direct (local.get $scalar))
+          (local.set $bits (call $native-scalar-ignores-first-p (ref.as_non_null (local.get $scalar))
+            (i32.add (local.get $count) (i32.const 1))))
+          (br $ready)))
+      (if (i32.ge_u (local.get $count) (i32.const 4))
+        (then (local.set $entry ,(method-wide-entry-wat))))
+      (local.set $bits (call $native-direct-permissions (ref.as_non_null (local.tee $code
+        (struct.get $native-function $direct (ref.as_non_null (local.get $direct)))))))
+      (call $remember-method-target (local.get $slot) (local.get $step) (local.get $count)
+        (local.get $method) (local.get $rest) (local.get $next) (local.get $cell)
+        (ref.as_non_null (local.get $direct)) (ref.as_non_null (local.get $code))
+        (local.get $entry) (local.get $bits)))))
 
 (defun method-activation-wat ()
   (wat-fragment
@@ -1556,6 +1633,7 @@
      ($c :nullable-object) ($d :nullable-object) ($packet (ref null $objects)))
     ((ref null $method-context) (ref null $native-wide-entry) (ref null $native-function))
   (:locals ($step (ref $direct-function))
+           ($slot i32) ($target (ref $method-target)) ($bits i32) ($code (ref null $native-direct-code))
            ($data :nullable-object) ($method :nullable-object) ($rest :nullable-object) ($next :nullable-object)
            ($cell (ref $cons)) ($adapter (ref $direct-function)) ($body :nullable-object)
            ($direct (ref null $native-function)) ($entry (ref null $native-wide-entry))
@@ -1582,7 +1660,7 @@
         (else
           (br_if $miss (i32.eqz (call $native-valid-packet-p (ref.as_non_null (local.get $packet)))))
           ,(native-bounded-work-debit-wat '(i32.const 2))))
-      (if (i32.eqz (call $method-needs-context-p (local.get $direct) (local.get $scalar) (local.get $count)))
+      (if (i32.and (local.get $bits) (i32.const 1))
         (then (return (ref.null $method-context) (local.get $entry) (local.get $direct))))
       (if (ref.is_null (local.get $packet))
         (then (local.set $packet (call $generic-recent-small-packet (local.get $count)
@@ -1667,6 +1745,7 @@
            ($adapter (ref $direct-function)) ($body :nullable-object)
            ($direct (ref null $native-function)) ($entry (ref null $native-wide-entry))
            ($scalar (ref null $native-scalar-function)) ($packet (ref $objects))
+           ($slot i32) ($target (ref $method-target)) ($code (ref null $native-direct-code)) ($bits i32)
            ($context (ref null $method-context)))
   #@(local.set $result (block $done (result (ref null eq))
     (block $public
@@ -1678,12 +1757,7 @@
               (call $generic-checked-metadata-cache (call $funcallable-state (local.get $name)))))
             (br_if $restart (i32.gt_u (local.get $count) (i32.const 4)))
             ,(generic-checked-history-wat '$restart)
-            (block $ordinary
-              (br_if $ordinary (ref.is_null (array.get $objects (local.get $recent) (i32.const ,*generic-bank-index*))))
-              (br_on_non_null $committed (call $generic-bank-program
-                (local.get $name) (local.get $recent) (local.get $history) (local.get $count)
-                (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
-            (br $selection (call $generic-history-lookup (local.get $name) (local.get $count)
+            (br $selection (call $generic-bank-lookup (local.get $name) (local.get $count)
               (local.get $a) (local.get $b) (local.get $c) (local.get $d)
               (i32.const 2) (i32.const 0) (local.get $recent) (local.get $history))))
           ;; A refresh cannot reuse entry validation after a callback.
@@ -1711,11 +1785,27 @@
         (block $not-object (result (ref null eq))
           ,(method-target-wat t)
           ,(native-bounded-work-debit-wat '(i32.const 1))
-          (if (call $method-needs-context-p (local.get $direct) (local.get $scalar) (local.get $count))
+          (if (i32.eqz (i32.and (local.get $bits) (i32.const 1)))
             (then
               (local.set $packet (call $generic-recent-small-packet (local.get $count)
                 (local.get $a) (local.get $b) (local.get $c) (local.get $d)))
               (local.set $context ,(method-activation-wat))))
+          ;; The audited worker observes its closure only in valid SITE
+          ;; markers. Pass NIL there to leave even a same-owner caller's
+          ;; location untouched. Its actual final RETURN1 consumes the group.
+          (block $framed
+            (br_if $framed (i32.lt_u (local.get $bits) (i32.const 4)))
+            (br_if $framed (i32.eqz (call $native-leaf-ready-p (ref.as_non_null (local.get $direct))
+              (ref.as_non_null (local.get $code)) (local.get $bits) (i32.eqz (ref.is_null (local.get $entry))))))
+            (if (ref.is_null (local.get $entry))
+              (then (return_call_ref $native-direct-entry (ref.null extern)
+                (extern.convert_any (local.get $context)) (extern.convert_any (local.get $a))
+                (extern.convert_any (local.get $b)) (extern.convert_any (local.get $c))
+                (ref.cast (ref $native-direct-entry) (struct.get $native-direct-code $entry (ref.as_non_null (local.get $code)))))))
+            (return_call_ref $native-wide-entry (ref.null extern)
+              (extern.convert_any (local.get $context)) (extern.convert_any (local.get $a)) (extern.convert_any (local.get $b))
+              (extern.convert_any (local.get $c)) (extern.convert_any (local.get $d))
+              ,@(make-list 11 :initial-element '(ref.null extern)) (ref.as_non_null (local.get $entry))))
           ;; The ordinary framed worker checks the narrow attachment
           ;; inside the frame. Pass every positional operand.
           (if (i32.and (ref.is_null (local.get $scalar)) (ref.is_null (local.get $entry)))
@@ -3210,6 +3300,25 @@
     (return (local.get $value) (i32.const 1)))
   #@(ref.null eq) #@(i32.const 0))
 
+;; The occupied row and fixed plan agree on this public reader or writer.
+;; Check the actual storage at every access. Leave unbound slots, lazy
+;; layout updates and calling type checks to the selected public entry.
+(define-runtime-function $generic-accessor-hit
+    (($gf :nullable-object) ($accessor (ref $direct-function)) ($count i32)
+     ($a :nullable-object) ($b :nullable-object) ($tail i32)) (:nullable-object i32)
+  (:locals ($value :nullable-object) ($writer i32))
+  #@(local.set $writer (i32.eq (local.get $count) (i32.const 2)))
+  #@(call $bound-specialized-access (local.get $accessor)
+    (select (result (ref null eq)) (local.get $b) (local.get $a) (local.get $writer))
+    (local.get $a) (local.get $writer))
+  #@(if (i32.eqz) (then (return (local.get $accessor) (i32.const 0))))
+  #@(local.set $value)
+  #@(if (i32.and (local.get $tail) (i32.ne (global.get $backtrace-depth) (i32.const 0)))
+    (then (call $replace-backtrace-frame ,(backtrace-slot-wat) (local.get $gf))))
+  #@(call $clear-values)
+  ;; Status 1 includes a successful NIL read or write.
+  #@(local.get $value) #@(i32.const 1))
+
 (defun generic-index-storage-wat (test)
   ;; Splice into the lookup's block so its non-nullable locals stay
   ;; definitely initialized for the following probe and row checks.
@@ -3258,22 +3367,34 @@
   #@(array.set $objects (local.get $recent) (i32.const ,*generic-bank-index*) (ref.null eq))
   #@(ref.null $generic-bank))
 
+;; Small projections use four linear triples. A larger EQ table keeps a
+;; bounded subset of (class, row) pairs. The hash only nominates a pair.
+(defparameter *generic-class-bank-size* 64)
+(defparameter *generic-bank-triples* 4)
+
+(defun generic-class-bank-slot-wat ()
+  `(i32.and (call $hash-avalanche32 (call $generic-class-word (local.get $lower)))
+     (i32.const ,(* 2 (1- *generic-class-bank-size*)))))
+
 ;; The caller observed the private key in the live standard table and
-;; checked publication, eligibility and the public program in one interval.
-;; Store up to four triples of (first constrained class, second class or
-;; EQL token, row). The private table key lists tokens in reverse order.
-;; Larger keys and working sets continue to use the standard index.
+;; checked publication, eligibility and the public program or fixed accessor
+;; in one interval. Every insertion reserves a new private row. Once published
+;; its epoch, layout, slot token and selected program never change. A count
+;; bit can be added, and a missing plan filled, but neither can be revoked
+;; without detaching the index or changing the table observation.
+;; A triple holds the first constrained class, second class or EQL token,
+;; and the row. The private table key lists tokens in reverse order.
 (define-runtime-function $generic-bank-record
     (($recent (ref $objects)) ($history :nullable-object) ($layout i32)
      ($key :nullable-object) ($row (ref $objects))) ()
   (:locals ($table (ref $hash-table)) ($bank (ref $generic-bank)) ($cell (ref $cons))
            ($higher :nullable-object) ($lower :nullable-object) ($classes i32) ($eqls i32)
-           ($n i32) ($slots (ref $objects)))
+           ($n i32) ($large i32) ($slots (ref $objects)))
   #@(drop (block $other (result (ref null eq))
     (block $miss
       (local.set $table (br_on_cast_fail $other (ref null eq) (ref $hash-table)
         (array.get $objects (local.get $recent) (i32.const ,*generic-plan-index*))))
-      (br_if $miss (i32.gt_u (struct.get $obj $n (local.get $table)) (i32.const 4)))
+      (local.set $large (i32.gt_u (struct.get $obj $n (local.get $table)) (i32.const ,*generic-bank-triples*)))
       (local.set $classes (i32.and (local.get $layout) (i32.const 240)))
       (local.set $eqls (i32.and (local.get $layout) (i32.const 3840)))
       (br_if $miss (i32.eqz (local.get $classes)))
@@ -3283,6 +3404,7 @@
       (if (i32.eq (i32.popcnt (i32.or (local.get $classes) (local.get $eqls))) (i32.const 1))
         (then (local.set $lower (local.get $key)))
         (else
+          (br_if $miss (local.get $large))
           (br_if $miss (i32.ne (i32.popcnt (i32.or (local.get $classes) (local.get $eqls))) (i32.const 2)))
           (if (local.get $eqls)
             (then (br_if $miss (i32.ne (local.get $eqls) (i32.shl (local.get $classes) (i32.const 4))))))
@@ -3300,13 +3422,22 @@
           (struct.get $hash-table $hash-version (local.get $table)) (local.get $layout)
           (i32.and (local.get $classes) (i32.sub (i32.const 0) (local.get $classes)))
           (i32.and (local.get $classes) (i32.sub (local.get $classes) (i32.const 1)))
-          (i32.const 0) (array.new_default $objects (i32.const 12))))
+          (i32.const 0) (array.new_default $objects
+            (select (i32.const ,(* 2 *generic-class-bank-size*)) (i32.const ,(* 3 *generic-bank-triples*))
+              (local.get $large)))))
         (array.set $objects (local.get $recent) (i32.const ,*generic-bank-index*) (local.get $bank))
         (local.get $bank)))
       (br_if $miss (i32.ne (local.get $layout) (struct.get $generic-bank $layout (local.get $bank))))
-      (local.set $n (struct.get $generic-bank $size (local.get $bank)))
-      (br_if $miss (i32.ge_u (local.get $n) (i32.const 12)))
       (local.set $slots (struct.get $generic-bank $slots (local.get $bank)))
+      (if (i32.eq (array.len (local.get $slots)) (i32.const ,(* 2 *generic-class-bank-size*)))
+        (then
+          ;; Replace in place, including when unrelated classes collide.
+          (local.set $n ,(generic-class-bank-slot-wat))
+          (array.set $objects (local.get $slots) (local.get $n) (local.get $lower))
+          (array.set $objects (local.get $slots) (i32.add (local.get $n) (i32.const 1)) (local.get $row))
+          (return)))
+      (local.set $n (struct.get $generic-bank $size (local.get $bank)))
+      (br_if $miss (i32.ge_u (local.get $n) (array.len (local.get $slots))))
       (array.set $objects (local.get $slots) (local.get $n) (local.get $lower))
       (array.set $objects (local.get $slots) (i32.add (local.get $n) (i32.const 1)) (local.get $higher))
       (array.set $objects (local.get $slots) (i32.add (local.get $n) (i32.const 2)) (local.get $row))
@@ -3317,21 +3448,25 @@
 ;; requires checking every live specializer. Preserve profile length and
 ;; inactive-slot validation. Reuse the nonservicing specializer walk and
 ;; the standard lookup debit. A due checkpoint returns to ordinary dispatch.
-(define-runtime-function $generic-bank-program
-    (($gf :nullable-object) ($recent (ref $objects)) ($history :nullable-object) ($count i32)
-     ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object))
-    ((ref null $direct-function))
+(define-runtime-function $generic-bank-lookup
+    (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
+     ($c :nullable-object) ($d :nullable-object) ($validate i32) ($tail i32)
+     ($recent (ref $objects)) ($history :nullable-object))
+    (:nullable-object i32)
   (:locals ($bank (ref $generic-bank)) ($slots (ref $objects))
            ($layout i32) ($bit i32) ($axis i32) ($required i32) ($arg :nullable-object)
            ($profile :nullable-object) ($item :nullable-object) ($cell (ref $cons)) ($ok i32)
            ($lower :nullable-object) ($higher :nullable-object) ($index i32) ($row (ref $objects))
-           ($program (ref $direct-function)))
+           ($program (ref $direct-function)) ($accessor i32))
   #@(drop (block $other (result (ref null eq))
     (block $miss
+      (br_if $miss (ref.is_null (array.get $objects (local.get $recent) (i32.const ,*generic-bank-index*))))
       (local.set $bank (br_on_null $miss (call $generic-bank-current (local.get $recent) (local.get $history))))
       (local.set $layout (struct.get $generic-bank $layout (local.get $bank)))
-      (br_if $miss (i32.eqz (ref.eq (ref.i31 (local.get $layout))
-        (array.get $objects (local.get $recent) (i32.const ,*generic-layout-index*)))))
+      ;; Only a reader or writer can complete a tail call here. A method
+      ;; needs the ordinary selector's independently checked worker plan.
+      (if (local.get $tail)
+        (then (br_if $miss (i32.ne (local.get $layout) (i32.mul (local.get $count) (i32.const 17))))))
       (local.set $required (i32.and (local.get $layout) (i32.const 7)))
       (br_if $miss (i32.lt_u (local.get $count) (local.get $required)))
       (local.set $bit (struct.get $generic-bank $low (local.get $bank)))
@@ -3359,24 +3494,50 @@
           (if (local.tee $bit (struct.get $generic-bank $high (local.get $bank)))
             (then (local.set $higher (br_on_null $miss (call $generic-argument-class ,(generic-axis-argument-wat))))))))
       (local.set $slots (struct.get $generic-bank $slots (local.get $bank)))
-      (block $found
-        (loop $test
-          (br_if $found (i32.and (ref.eq (local.get $lower) (array.get $objects (local.get $slots) (local.get $index)))
-            (ref.eq (local.get $higher) (array.get $objects (local.get $slots) (i32.add (local.get $index) (i32.const 1))))))
-          (local.set $index (i32.add (local.get $index) (i32.const 3)))
-          (br_if $test (i32.lt_u (local.get $index) (struct.get $generic-bank $size (local.get $bank)))))
-        (br $miss))
-      (local.set $row (ref.cast (ref $objects)
-        (array.get $objects (local.get $slots) (i32.add (local.get $index) (i32.const 2)))))
-      (br_if $miss (ref.is_null (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-entry-index*))))
+      (local.set $row (ref.cast (ref $objects) (block $matched (result (ref null eq))
+        (if (i32.eq (array.len (local.get $slots)) (i32.const ,(* 2 *generic-class-bank-size*)))
+          (then
+            (local.set $index ,(generic-class-bank-slot-wat))
+            (br_if $miss (i32.eqz (ref.eq (local.get $lower) (array.get $objects (local.get $slots) (local.get $index)))))
+            (br $matched (array.get $objects (local.get $slots) (i32.add (local.get $index) (i32.const 1))))))
+        (block $found
+          (loop $test
+            (br_if $found (i32.and (ref.eq (local.get $lower) (array.get $objects (local.get $slots) (local.get $index)))
+              (ref.eq (local.get $higher) (array.get $objects (local.get $slots) (i32.add (local.get $index) (i32.const 1))))))
+            (local.set $index (i32.add (local.get $index) (i32.const 3)))
+            (br_if $test (i32.lt_u (local.get $index) (struct.get $generic-bank $size (local.get $bank)))))
+          (br $miss))
+        (array.get $objects (local.get $slots) (i32.add (local.get $index) (i32.const 2))))))
+      (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $row) (i32.const 0))
+        (global.get $generic-dispatch-version))))
       (br_if $miss (i32.eqz (call $generic-index-eligible-p (local.get $gf) (local.get $recent)
         (global.get $generic-dispatch-version))))
-      (local.set $program (br_on_null $miss (call $generic-row-program
-        (local.get $recent) (local.get $row) (local.get $layout) (local.get $count))))
+      ;; The exact published program's type, tag, owner and mode are
+      ;; immutable. Its function header N and all operands remain live.
+      (local.set $program (ref.cast (ref $direct-function) (array.get $objects (local.get $row) (i32.const 2))))
+      (br_if $miss (struct.get $obj $n (local.get $program)))
+      (local.set $accessor (i32.and (i31.get_u (ref.cast (ref i31)
+        (array.get $objects (local.get $row) (i32.const 3)))) (i32.const 4096)))
+      (if (local.get $accessor)
+        (then
+          (br_if $miss (i32.ne (local.get $count) (local.get $required)))
+          (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $row) (i32.const 5))
+            (global.get $slot-access-token)))))
+        (else
+          (br_if $miss (local.get $tail))
+          (br_if $miss (i32.ge_u (local.get $count) (i32.const 31)))
+          (br_if $miss (i32.eqz (i32.and (i32.shl (i32.const 1) (local.get $count))
+            (i31.get_u (ref.cast (ref i31)
+              (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-counts-index*)))))))))
       ,(native-bounded-work-debit-wat '(i32.const 1))
-      (return (local.get $program)))
+      (if (local.get $accessor)
+        (then (return_call $generic-accessor-hit (local.get $gf) (local.get $program)
+          (local.get $count) (local.get $a) (local.get $b) (local.get $tail))))
+      (return (local.get $program) (local.get $validate)))
     (ref.null eq)))
-  #@(ref.null $direct-function))
+  #@(return_call $generic-history-lookup (local.get $gf) (local.get $count)
+    (local.get $a) (local.get $b) (local.get $c) (local.get $d)
+    (local.get $validate) (local.get $tail) (local.get $recent) (local.get $history)))
 
 ;; The projected key is already resolved. Inspect the live EQ table directly.
 ;; Its tiny form uses key identity and the occupancy bitmap alone. Only a
@@ -3541,9 +3702,20 @@
 ;; Matching an authenticated plan key needs identity only. Hashing a class
 ;; needs its actual object header, so check the representation at extraction.
 (define-runtime-function $generic-argument-class (($object :nullable-object)) (:nullable-object)
+  ;; These physical representations determine the class name directly.
+  ;; Resolve its current binding on each observation, even on a bank hit.
+  #@(if (ref.test (ref i31) (local.get $object))
+    (then (return_call $symbol-index-get (global.get $class-bindings) (i32.const ,(runtime-symbol-id 'fixnum)))))
   #@(if (ref.test (ref $obj) (local.get $object))
-    (then (if (i32.eq (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $object))) (i32.const 63)) (i32.const 23))
-      (then (return (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))))))))
+    (then
+      (if (i32.eq ,(wat-header-kind '(ref.cast (ref $obj) (local.get $object))) (i32.const 23))
+        (then (return (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))))))
+      (if (i32.eq ,(wat-header-kind '(ref.cast (ref $obj) (local.get $object))) (i32.const 6))
+        (then (return_call $symbol-index-get (global.get $class-bindings) (i32.const ,(runtime-symbol-id 'symbol)))))))
+  #@(if (ref.test (ref $cons) (local.get $object))
+    (then (return_call $symbol-index-get (global.get $class-bindings) (i32.const ,(runtime-symbol-id 'cons)))))
+  #@(if (ref.is_null (local.get $object))
+    (then (return_call $symbol-index-get (global.get $class-bindings) (i32.const ,(runtime-symbol-id 'null)))))
   #@(return_call $dispatch-class-known (local.get $object)))
 
 (define-runtime-function $generic-class-word (($class :nullable-object)) (i32)
@@ -4159,7 +4331,7 @@
     (($gf :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($validate i32) ($packet i32) ($tail i32))
     (:nullable-object i32)
-  (:locals ($recent (ref $objects)) ($history :nullable-object) ($program (ref $direct-function)))
+  (:locals ($recent (ref $objects)) ($history :nullable-object))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (local.set $recent (block $prepared (result (ref $objects))
@@ -4180,14 +4352,7 @@
     (br_if $miss (i32.and (i32.eqz (local.get $packet))
       (i32.gt_u (local.get $count) (i32.const 4))))
     ,(generic-checked-history-wat '$miss)
-    (block $ordinary
-      (br_if $ordinary (local.get $tail))
-      (br_if $ordinary (ref.is_null (array.get $objects (local.get $recent) (i32.const ,*generic-bank-index*))))
-      (local.set $program (br_on_null $ordinary (call $generic-bank-program
-        (local.get $gf) (local.get $recent) (local.get $history) (local.get $count)
-        (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
-      (return (local.get $program) (i32.const 0)))
-    (return_call $generic-history-lookup (local.get $gf) (local.get $count)
+    (return_call $generic-bank-lookup (local.get $gf) (local.get $count)
       (local.get $a) (local.get $b) (local.get $c) (local.get $d)
       (i32.const 0) (local.get $tail) (local.get $recent) (local.get $history)))
   #@(ref.null eq) #@(i32.const 0))
@@ -4200,7 +4365,7 @@
      ($recent (ref $objects)) ($history :nullable-object))
     (:nullable-object i32)
   (:locals ($plan (ref $generic-fixed-plan)) ($plan-object :nullable-object)
-           ($row (ref null $objects)) ($accessor (ref $direct-function)) ($value :nullable-object) ($receiver :nullable-object) ($ok i32)
+           ($row (ref null $objects)) ($accessor (ref $direct-function)) ($value :nullable-object) ($receiver :nullable-object)
            ($version :nullable-object) ($program (ref $direct-function))
            ($method (ref null $obj)) ($body (ref null $native-function))
            ($expected :nullable-object) ($observed-class :nullable-object) ($specializer (ref null $obj))
@@ -4366,22 +4531,14 @@
               (br_if $ordinary (struct.get $obj $n (local.get $accessor)))
               (br_if $ordinary (i32.ne (struct.get $direct-function $mode (local.get $accessor))
                 (i32.add (i32.const 14) (local.get $count))))
-              ;; A bound operation may return NIL. The extra result signals
-              ;; commitment to each caller, including the tail entry.
-              (block $selected-accessor
-                (br_if $selected-accessor (i32.ne (i32.and (struct.get $obj $tag (local.get $accessor))
-                  (i32.const 63)) (i32.const 8)))
-                (call $bound-specialized-access (local.get $accessor)
-                  (select (result (ref null eq)) (local.get $a) (local.get $b) (i32.eq (local.get $count) (i32.const 1)))
-                  (local.get $a) (i32.eq (local.get $count) (i32.const 2)))
-                (local.set $ok) (local.set $value)
-                (br_if $selected-accessor (i32.eqz (local.get $ok)))
-                (if (i32.and (local.get $tail) (i32.ne (global.get $backtrace-depth) (i32.const 0)))
-                  (then (call $replace-backtrace-frame
-                    ,(backtrace-slot-wat) (local.get $gf))))
-                (call $clear-values)
-                (return (local.get $value) (i32.const 1)))
-              (return (local.get $accessor) (i32.const 0)))))
+              (if (i32.ne ,(wat-header-kind '(local.get $accessor)) (i32.const 8))
+                (then (return (local.get $accessor) (i32.const 0))))
+              ;; Only a nonservicing EQ lookup supplies this exact layout
+              ;; and observation. Record the row before a possible store.
+              (call $generic-bank-record (local.get $recent) (local.get $history)
+                (local.get $layout) (local.get $observation) (ref.as_non_null (local.get $row)))
+              (return_call $generic-accessor-hit (local.get $gf) (local.get $accessor)
+                (local.get $count) (local.get $a) (local.get $b) (local.get $tail)))))
         ,@(loop for (operand axis class-field eql-field)
                   in '(($c $cc $class-c $eql-c) ($b $cb $class-b $eql-b) ($a $ca $class-a $eql-a))
                 collect
@@ -4487,7 +4644,7 @@
   #@(return_call $native-direct-full (ref.as_non_null (local.get $body)) (local.get $context)
       (local.get $a) (local.get $b) (local.get $c)))
 
-;; Both the framed and tail callers enter the live positional worker.
+;; Both the ordinary and tail callers enter the live positional worker.
 ;; The separate shared packet entry interprets its own argument usage mask.
 (define-runtime-function $generic-recent-context
     (($gf :nullable-object) ($plan (ref $generic-fixed-plan))
@@ -5277,6 +5434,12 @@
   #@(type $method-worker (struct (field $entry (ref $direct-function)) (field $method (ref $obj))
     (field $root (ref null eq)) (field $cell (ref $cons)) (field $adapter (ref null eq))
     (field $body (ref $obj))))
+  #@(type $method-target (struct (field $step (ref $direct-function)) (field $count i32)
+    (field $method (ref $executable-method)) (field $cell (ref $cons)) (field $adapter (ref null eq))
+    (field $direct (ref $native-function)) (field $code (ref $native-direct-code))
+    (field $entry (ref null $native-wide-entry)) (field $bits i32)
+    (field $head (ref null $cons)) (field $second (ref null $cons)) (field $last (ref null $cons))
+    (field $rest (ref null eq)) (field $next (ref null eq))))
   ;; Values of this type are constructed and retained only in the checked
   ;; owner's derived cache. The image codec strips the entire derived cache.
   #@(type $generic-variable-plan (struct
@@ -5298,12 +5461,13 @@
 
 (define-runtime-section generic-functions-runtime-wat ()
   ($method-execution-cell) ($method-property-cell) ($method-plan-cell) ($method-active-cell)
-  #@(global $method-discards (ref $objects) (array.new_default $objects (i32.const 512)))
   ($method-needs-context-p)
   ($generic-row-program) ($generic-class-invoke)
   #@(global $method-programs (ref $objects) (array.new_default $objects (i32.const 256)))
   #@(global $method-program-owners (ref $objects) (array.new_default $objects (i32.const 256)))
   #@(global $method-workers (ref $objects) (array.new_default $objects (i32.const 256)))
+  #@(global $method-targets (ref $objects) (array.new_default $objects (i32.const 256)))
+  ($remember-method-target) ($current-method-target)
   #@(global $generic-dispatch-metadata-function (mut (ref null eq)) (ref.null eq))
   #@(global $generic-variable-owners (ref $objects) (array.new_default $objects (i32.const 64)))
   #@(global $generic-variable-last (mut (ref null $generic-variable-plan)) (ref.null $generic-variable-plan))
@@ -5357,4 +5521,4 @@
     (field $storage (ref null eq)) (field $epoch (ref null eq)) (field $version i64)
     (field $layout i32) (field $low i32) (field $high i32)
     (field $size (mut i32)) (field $slots (ref $objects))))
-  ($generic-bank-current) ($generic-bank-record) ($generic-bank-program))
+  ($generic-bank-current) ($generic-bank-record) ($generic-bank-lookup) ($generic-accessor-hit))

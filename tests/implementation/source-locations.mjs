@@ -71,24 +71,51 @@ function capturedFunction(vm, capture) {
   return fn;
 }
 
-function locationTable(vm, capture = 'capture') {
-  const fn = capturedFunction(vm, capture);
+function locationTable(vm, capture = 'capture', method = false) {
+  const entry = capturedFunction(vm, capture);
   const core = vm.vm;
   const fields = object => {
     const prefix = 'core-read:' + core['core-object-type'](object) + ':';
     return core[Object.keys(core).find(key => key.startsWith(prefix))](object);
   };
   const id = core['core-vector-type'].value, at = core['core-read:' + id];
+  // The method adapter holds the compiled body that owns its source map.
+  const fn = method ? fields(entry)[8] : entry;
   const header = fields(fn);
   const info = header.length === 7 && at(at(at(header[4], 1), 0), 6);
   const [, , , , indices, maps] = info ? [] : fields(header[11]);
   const ordinal = header[12];
   const table = info ? at(info, 3) : at(maps, ordinal);
+  const view = {fn, table, info, maps, indices, ordinal, at, set: core['core-set:' + id],
+    make: core['core-new:' + id], length: core['core-array:' + id + ':r']};
+  if (method) return view;
   const marker = fields(header[6])[1];
   const metadata = fields(marker)[5];
   const [, data, anchor] = fields(fields(metadata)[2]);
-  return {fn, table, info, anchor, data, maps, indices, ordinal, at, set: core['core-set:' + id],
-    make: core['core-new:' + id], length: core['core-array:' + id + ':r']};
+  return {...view, anchor, data};
+}
+
+// A cached method can skip its own frame only while its markers remain
+// valid. Change both the live count and the map after warming dispatch.
+function checkMethodMarkers(vm) {
+  submit(vm, 'marked-method', 'method.lisp');
+  const {table, maps, ordinal, at, set, make} = locationTable(vm, 'capture-price-method', true);
+  const run = () => submit(vm, 'choose-price');
+  const count = at(table, 3), other = make(4);
+  for (let i = 0; i < 4; i++) set(other, i, at(table, i));
+  try {
+    for (let i = 0; i < 8; i++) assert.equal(run(), 'T\n');
+    set(table, 3, 0);
+    assert.equal(run(), ':REJECTED\n');
+    set(maps, ordinal, other);
+    assert.equal(run(), 'T\n');
+    set(other, 3, 0);
+    assert.equal(run(), ':REJECTED\n');
+  } finally {
+    set(table, 3, count);
+    set(maps, ordinal, table);
+  }
+  assert.equal(run(), 'T\n');
 }
 
 // A later marker must consult the live owner even in a previously
@@ -406,6 +433,7 @@ async function checkSession(image, native) {
       await checkUnopenedChild(vm);
       assert.equal(submit(vm, 'loop-closures').trim().split('\n').at(-1), '(2 NIL 4)');
       checkLoopMarkers(vm);
+      checkMethodMarkers(vm);
       checkCallbackMarkers(vm);
     }
   } finally {vm.close();}

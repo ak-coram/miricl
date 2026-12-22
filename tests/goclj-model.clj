@@ -1,6 +1,6 @@
 ;; JS test transport only. The model itself has no host dependencies.
 (ns goclj.test
-  (:require [goclj.model :as m] [clojure.string :as text]))
+  (:require [goclj.model :as m] [goclj.sgf :as sgf] [clojure.string :as text]))
 
 (def study (atom (m/new-study)))
 
@@ -11,19 +11,24 @@
         children #js []]
     (doseq [id (:children node)] (.push children id))
     #js {:size (:size tree) :id (:id node) :parent (:parent node)
+         :blackName (:black-name tree) :whiteName (:white-name tree) :komi (:komi tree)
          :depth (:depth node) :move (:move node) :turn (letters (:turn node))
          :black (:black (:captures node)) :white (:white (:captures node))
          :review (m/review? node) :count (count (:nodes tree))
          :children children :board (text/join (map letters (:board node)))
-         :error (when problem (name problem))}))
+         :error (if (keyword? problem) (name problem) problem)}))
 
 (defn act! [action arg]
-  (let [before @study
-        after (if (= action "reset") (m/new-study) (m/step before [(keyword action) arg]))
-        problem (when (and (= action "play") (identical? before after))
-                  (m/placement (m/tree before) arg))]
-    (reset! study after)
-    (view after problem)))
+  (let [before @study]
+    (case action
+      "export" (sgf/export-sgf (m/tree before))
+      "import" (try (view (reset! study (first (sgf/import-sgf before arg))) nil)
+                    (catch ExceptionInfo e (view before (ex-message e))))
+      (let [after (if (= action "reset") (m/new-study) (m/step before [(keyword action) arg]))
+            problem (when (and (= action "play") (identical? before after))
+                      (m/placement (m/tree before) arg))]
+        (reset! study after)
+        (view after problem)))))
 
 (defn check-persistence! []
   (let [root (m/new-study)

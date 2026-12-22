@@ -67,7 +67,7 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; pos
 .commands { gap: 6px; }
 #pass { background: #eeeecc; }
 header [data-selected="true"] { background: var(--ink); color: var(--paper); }
-header button:enabled:hover, #pass:hover { background: #cccc88; color: var(--ink); }
+header button:enabled:hover, .files button:hover, #pass:hover { background: #cccc88; color: var(--ink); }
 #turn { margin-left: auto; font-weight: bold; white-space: nowrap; }
 [data-color]::before {
   content: "";
@@ -102,6 +102,14 @@ svg text { text-anchor: middle; dominant-baseline: central; font-size: 31px; fil
 }
 aside { min-height: 0; border-left: var(--rule); display: flex; flex-direction: column; }
 h2 { padding-block: 9px; }
+.files {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid #cccc99;
+  font-size: 13px;
+}
+.files button { flex: 1; padding-inline: 5px; }
 .tree {
   --step: 40px;
   --half: calc(var(--step) / 2);
@@ -166,7 +174,11 @@ h2 { padding-block: 9px; }
 .tree button:focus-visible { outline-offset: -3px; }
 .keys { padding: 10px; text-align: center; font-size: 12px; color: #505041; border-top: 1px solid #cccc99; }
 footer { border-top: var(--rule); font-size: 14px; flex-wrap: wrap; column-gap: 26px; row-gap: 6px; }
-.captures { display: flex; gap: 13px; }
+.captures { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 13px; max-width: 100%; }
+.player { display: flex; align-items: center; min-width: 0; }
+.player::before { flex: none; }
+.player bdi { max-width: 24ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.player b { margin-left: .5em; }
 #notice { margin-left: auto; color: #8e2613; }
 #notice:empty { display: none; }
 @media (max-width: 850px) {

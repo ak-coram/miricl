@@ -18,7 +18,7 @@
           (when (= move (coordinate size point)) point))))))
 
 (defn empty-tree [size]
-  {:size size :cursor 0 :preferred {}
+  {:size size :cursor 0 :preferred {} :black-name nil :white-name nil :komi nil
    :nodes [{:id 0 :parent nil :depth 0 :move "Start" :point nil :children []
             :turn :black :captures {:black 0 :white 0} :passes 0
             :board (vec (repeat (* size size) nil))}]})

@@ -5,6 +5,7 @@
   :serial t
   :npm-depends-on (("react" "^19") ("react-dom/client" "^19"))
   :components ((:file "model")
+               (:file "sgf")
                (:file "react")
                (:file "dom")
                (:file "app")))

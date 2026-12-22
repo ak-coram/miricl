@@ -31,6 +31,8 @@ function position() {
     count: document.querySelectorAll('.tree [data-id]').length,
     size: +find('[data-size][data-selected="true"]').dataset.size,
     turn: find('#turn').dataset.color,
+    blackName: find('#black-player').textContent, whiteName: find('#white-player').textContent,
+    komi: find('#komi').textContent,
     depth: number('move'), black: number('black'), white: number('white'),
     move: current.dataset.pass === 'true' ? 'Pass' : find('.last')?.closest('[data-point]').dataset.point ?? 'Start',
     stones: Object.fromEntries([...document.querySelectorAll('[data-point]')].map(p => [p.dataset.point, p.dataset.stone])),
@@ -421,6 +423,71 @@ async function wideFork(page, touch) {
   await checkHistory(page);
 }
 
+async function sgfFiles(page, touch) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), app + '-sgf-'));
+  try {
+    const branch = await inPage(page, position);
+    checkPosition(branch, {blackName: 'Black', whiteName: 'White', komi: '—'});
+    await page.command('Browser.setDownloadBehavior', {behavior: 'allow', downloadPath: directory});
+    await click(page, '#export-sgf', touch);
+    let download;
+    await waitFor(async () => {
+      download = (await fs.readdir(directory)).find(name => name.endsWith('.sgf'));
+      return download;
+    }, 'SGF download');
+    const saved = path.join(directory, download);
+    const text = await fs.readFile(saved, 'utf8');
+    for (const token of ['SZ[9]', 'B[bi]', 'W[ai]', 'B[ah]', 'B[cg]'])
+      assert.ok(text.includes(token), text);
+
+    // Intercept the picker click, then supply real files through Chromium.
+    await inPage(page, () => {
+      document.querySelector('#sgf-file').addEventListener('click', event => {
+        event.preventDefault();
+        event.target.dataset.opened = 'yes';
+      }, {once: true});
+    });
+    await click(page, '#load-sgf', touch);
+    const {result: input} = await page.command('Runtime.evaluate',
+      {expression: 'document.querySelector("#sgf-file[data-opened]")'});
+    assert.ok(input.objectId, 'Load SGF should open the file picker.');
+    const load = file => page.command('DOM.setFileInputFiles', {objectId: input.objectId, files: [file]});
+    const bad = path.join(directory, 'broken.sgf');
+    await fs.writeFile(bad, '(;SZ[9];B[aa](;W[bb])(;W[aa]))');
+    await load(bad);
+    await page.wait('/cannot load sgf/i.test(document.querySelector("#notice").textContent)');
+    assert.deepEqual(await inPage(page, position), {...branch, error: 'occupied'});
+
+    const other = path.join(directory, 'study.sgf');
+    const pairs = 100;
+    const whiteName = 'VeryLongName'.repeat(12);
+    await fs.writeFile(other, '(;SZ[9]AB[aa][ii]PL[W]C[example]PB[石 \\] 黒]PW[' +
+      whiteName + ']KM[6.5];W[ia]' +
+      ';B[];W[tt]'.repeat(pairs) + ')');
+    await load(other);
+    await expectPosition(page, {depth: 1 + 2 * pairs, review: true, turn: 'B',
+      blackName: '石 ] 黒', whiteName, komi: '6.5',
+      move: 'Pass', stones: {A9: 'B', J1: 'B', J9: 'W'}});
+    assert.ok(await page.evaluate('document.documentElement.scrollWidth <= innerWidth'));
+    assert.ok((await page.evaluate('document.querySelector("#white-player").title')).includes(whiteName));
+    assert.match(await page.evaluate('document.querySelector("#notice").textContent'), /omitted/i);
+    await checkScrolledCursor(page, 'scrollTop');
+    const zero = path.join(directory, 'zero.sgf');
+    await fs.writeFile(zero, '(;SZ[9]PB[Lee]KM[0];B[aa])');
+    await load(zero);
+    await expectPosition(page, {depth: 1, move: 'A9', blackName: 'Lee', whiteName: 'White', komi: '0'});
+    await load(saved);
+    await expectPosition(page, branch);
+    await act(page, navigation[0], touch);
+    await load(saved);
+    await expectPosition(page, branch);
+    await checkHistory(page);
+  } finally {
+    await page.command('Browser.setDownloadBehavior', {behavior: 'default'});
+    await fs.rm(directory, {force: true, recursive: true});
+  }
+}
+
 async function production(browser, url, touch) {
   const page = await browser.open('about:blank');
   try {
@@ -438,6 +505,7 @@ async function production(browser, url, touch) {
       await fs.writeFile(path.join(process.env.MIRICL_GO_SCREENSHOTS, name), data, 'base64');
     }
 
+    await sgfFiles(page, touch);
     // Both mounts must handle new commits. The subsequent image save
     // rejects any retained JavaScript callback, including stale watches.
     await remount(page, touch);
@@ -498,5 +566,5 @@ try {
   await development(browser);
   await published(browser);
   assert.deepEqual(browser.errors, []);
-  console.log(app, 'terminal redraw, desktop, offline touch, variations and restoration passed.');
+  console.log(app, 'terminal redraw, desktop, offline touch, SGF, variations and restoration passed.');
 } finally {await browser.close();}

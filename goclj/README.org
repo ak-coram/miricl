@@ -33,7 +33,7 @@ game. Reload the page to start over.
 * Build for production
 
 #+begin_src sh
-miriclj --bundle model.clj dom.clj app.clj --native --output study.wasm
+miriclj --bundle model.clj sgf.clj dom.clj app.clj --native --output study.wasm
 node package.mjs
 #+end_src
 
@@ -57,6 +57,31 @@ Use Tab to reach the board, the arrow keys to move between intersections
 and Enter or Space to play. Hover over a history node to see the move.
 Up selects its parent and Down follows the preferred child. Left and
 Right switch variations.
+
+* Load or export an SGF game
+
+In History, choose *Load SGF* and select a local =.sgf= file. Games
+without a saved cursor open at the end of the main line. Loading
+replaces the history for that board size only. If any variation fails,
+your game stays intact.
+
+The footer shows the players' names (=PB= and =PW=) beside their
+capture counts and the komi (=KM=). Missing names appear as Black or
+White. A dash means no komi was given. Zero appears as =0=.
+
+Choose *Export SGF* to download =game.sgf= with the names and komi
+from the file, the starting position, moves, passes and all variations
+in their original order. Both gocl and goclj remember the selected move
+and Redo choices using the private =XC= and =XP= properties. Other SGF
+readers may ignore them.
+
+Use one UTF-8 Go record per file on a 9×9, 13×13 or 19×19 board.
+Put names, komi and setup stones (=AB=, =AW=, =AE=) in the root node.
+=PL= sets the first player. Otherwise Black starts, or White for a
+handicap of at least two stones (=HA=). Moves must alternate and follow
+the app's rules. Keep the original file for comments, markup and other
+game information. Files are limited to 1 MiB, 4096 nodes and 512 moves
+per line.
 
 * Edit the running game
 

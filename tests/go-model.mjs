@@ -6,6 +6,7 @@ import {loadMiricl} from '../scripts/miricl-loader.mjs';
 import {checkPosition, fork, navigation, rules} from './go-study.mjs';
 
 const start = {id: 0, parent: null, depth: 0, size: 9, children: [], count: 1,
+  blackName: null, whiteName: null, komi: null,
   move: 'Start', turn: 'B', black: 0, white: 0, review: false, board: '.'.repeat(81), error: null};
 
 function through(act, steps) {
@@ -54,10 +55,73 @@ function variations(act) {
   checkPosition(step('undo'), {id: 16, children: [17, 33], board: start.board, review: true});
 }
 
+function sgf(act) {
+  const step = (action, arg = null) => act(action, arg);
+  const load = text => step('import', text);
+  const save = () => step('export');
+  step('reset');
+  assert.doesNotMatch(save(), /(?:PB|PW|KM)\[/u);
+  assert.deepEqual(load(save()), start);
+  checkPosition(load('(;SZ[13]HA[2]AB[aa][mm]AW[ff:gg]PB[Lee \\] \\\\ Kim]PW[黒\\\r\n石\tA]KM[0];W[im])'),
+    {size: 13, turn: 'B', move: 'J1', blackName: 'Lee ] \\ Kim', whiteName: '黒石 A', komi: '0',
+      stones: {A13: 'B', N1: 'B', F8: 'W', G7: 'W', J1: 'W'}});
+  const setup = step('undo');
+  checkPosition(setup, {depth: 0, turn: 'W', white: 0, black: 0, stones: {J1: '.'}});
+  const handicap = save();
+  assert.match(handicap, /PL\[W\]/u);
+  for (const token of ['PB[Lee \\] \\\\ Kim]', 'PW[黒石 A]', 'KM[0]'])
+    assert.ok(handicap.includes(token), handicap);
+  assert.deepEqual(load(handicap), setup);
+  checkPosition(step('redo'), {move: 'J1'});
+  const large = load('(;GM[1]PL[W]PB[ ]PW[Wei]KM[-0.5];W[sa];B[as])');
+  checkPosition(large, {size: 19, turn: 'W', move: 'A1', blackName: null, whiteName: 'Wei',
+    komi: '-0.5', stones: {A1: 'B', T19: 'W'}});
+  assert.deepEqual(load(save()), large);
+
+  // Whitespace, escaped delimiters and annotation-only nodes cannot
+  // change moves. The first variation is the default main line.
+  const record = '\ufeff (; FF[4] SZ [9] KM[6.5] C[look \\] (;W[zz\\] ) \\\\] ;B[bi]; C[x];W[ai]\n' +
+    '(;B[ah]) (;B[cg](;W[dd])(;W[tt];B[])))';
+  checkPosition(load(record), {depth: 3, move: 'A2', black: 1, komi: '6.5', stones: {A1: '.', B1: 'B'}});
+  assert.deepEqual(step('size', 19), large);
+  step('size', 9);
+  checkPosition(step('next'), {move: 'C3', black: 0, stones: {A1: 'W'}});
+  checkPosition(step('redo'), {move: 'D6'});
+  checkPosition(step('next'), {move: 'Pass', review: false});
+  checkPosition(step('redo'), {move: 'Pass', review: true});
+  step('undo');
+  const middle = step('undo');
+  const saved = save();
+  for (const token of ['FF[4]', 'GM[1]', 'SZ[9]', 'B[bi]', 'W[ai]', 'B[ah]', 'B[cg]', 'W[]', 'B[]'])
+    assert.ok(saved.includes(token), saved);
+  step('reset');
+  assert.deepEqual(load(saved), middle);
+  checkPosition(step('redo'), {move: 'Pass', review: false});
+  checkPosition(step('redo'), {move: 'Pass', review: true});
+  step('undo');
+  step('undo');
+  checkPosition(step('previous'), {move: 'A2', black: 1});
+  const before = step('inspect');
+  const retained = save();
+  for (const text of ['', '()', '(;GM[2])', '(;SZ[10])', '(;SZ[9];B[jj])', '(;B[aaaa])',
+    '(;KM[NaN])', '(;KM[6.5pts])', '(;KM[.])', '(;KM[1.2.3])', '(;PB[one][two])',
+    '(;B[aa]W[bb])', '(;W[bb])', '(;B[aa][bb])', '(;B[aa]B[bb])', '(;C[broken\\])',
+    '(;SZ[9];B[aa]', '(;)(;)', '(;);', '(;SZ[9]AB[aa:bb]AW[bb])', '(;AB[ba:aa])',
+    '(;SZ[9];B[aa](;W[bb]);W[cc])', '(;SZ[9];B[aa](;W[bb])(;W[aa]))',
+    '(;SZ[9];B[bi];W[hh];B[ah];W[ai])', '(;' + ';'.repeat(4096) + ')']) {
+    const rejected = load(text);
+    assert.ok(rejected.error, 'Expected SGF rejection of ' + text.slice(0, 60));
+    assert.deepEqual(rejected, {...before, error: rejected.error});
+    assert.equal(save(), retained);
+  }
+  checkPosition(load('(;SZ[9];B[ii])'), {size: 9, move: 'J1', count: 2});
+  checkPosition(step('play', 'D5'), {turn: 'B', stones: {D5: 'W', J1: 'B'}});
+}
+
 async function connect(app, vm, mode, fresh, callback) {
   if (app === 'goclj') {
     if (fresh) {
-      for (const file of ['goclj/model.clj', 'tests/goclj-model.clj']) {
+      for (const file of ['goclj/model.clj', 'goclj/sgf.clj', 'tests/goclj-model.clj']) {
         const result = await vm.evaluateClojure(await readFile(file, 'utf8'), {file, mode});
         assert.ok(!result.aborted, result.output);
       }
@@ -67,9 +131,10 @@ async function connect(app, vm, mode, fresh, callback) {
   }
   if (fresh) {
     vm.mountFile('/model.lisp', await readFile('gocl/model.lisp'));
+    vm.mountFile('/sgf.lisp', await readFile('gocl/sgf.lisp'));
     vm.mountFile('/gocl-model.lisp', await readFile('tests/gocl-model.lisp'));
     await vm.evaluateAsync(`(setq miricl-compiler:*compile-evaluations* ${mode === 'native' ? 't' : ':interpreted'})
-      (load "/model.lisp") (load "/gocl-model.lisp")`, {eof: true});
+      (load "/model.lisp") (load "/sgf.lisp") (load "/gocl-model.lisp")`, {eof: true});
   }
   await vm.evaluateAsync('(gocl-test:connect)', {eof: true});
   assert.equal(typeof callback.act, 'function');
@@ -98,11 +163,12 @@ async function test(app, mode, directory) {
     assert.deepEqual(act('inspect', null), branch);
     assert.deepEqual(through(act, navigation), branch);
     variations(act);
+    sgf(act);
     for (const steps of rules) {
       assert.deepEqual(act('reset', null), start);
       through(act, steps);
     }
-    console.log(`${app} ${mode} passed Go rules, branching, navigation and image restoration.`);
+    console.log(`${app} ${mode} passed Go rules, branching, SGF, navigation and image restoration.`);
   } finally {restored.close();}
 }
 

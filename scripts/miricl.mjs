@@ -3277,6 +3277,55 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       }
       return true;
     }
+    // A leaf still executes its actual entry. With admitted arguments it
+    // can neither call out nor fail, and its sole exit clears the value
+    // group. Only SITE may see the owner. Its live bounds are checked at
+    // each call. Wasm validation supplies the stack and branch typing.
+    let leafBudget = 65536;
+    function leafSites(body) {
+      if (body.length > 512 || (leafBudget -= body.length) < 0) return 0;
+      const reader = new CoreReader(body);
+      let depth = 0, highest = 0, locals = 0;
+      for (let groups = reader.word(); groups--; ) {
+        if ((locals += reader.word()) > 64 || reader.byte() !== 111) return 0;
+      }
+      for (let steps = 0; steps < 128; steps++) {
+        const op = reader.byte();
+        if (op === 32) {
+          if (reader.word()) continue;
+          if (reader.byte() !== 65) return 0;
+          // Positive signed i32 constants through 4096 fit two groups.
+          const start = reader.position, site = reader.word();
+          if (reader.position - start > 2 || (body[reader.position - 1] & 64) ||
+              !site || site > 4096 || reader.byte() !== 16) return 0;
+          const marker = functions[reader.word()];
+          if (marker?.module !== 'm' || marker.name !== 'site') return 0;
+          highest = Math.max(highest, site);
+        } else if (op === 33 || op === 34) {
+          if (!reader.word()) return 0;
+        } else if (op === 208) {
+          if (reader.byte() !== 111) return 0;
+        } else if (op === 65) {
+          // I32.CONST, REF.I31, EXTERN.CONVERT_ANY.
+          while (reader.byte() >= 128) {}
+          if (reader.byte() !== 251 || reader.word() !== 28 ||
+              reader.byte() !== 251 || reader.word() !== 27) return 0;
+        } else if (op === 2 || op === 4) {
+          if (reader.byte() !== 64 || ++depth > 16) return 0;
+        } else if (op === 11) {
+          if (!depth--) return 0;
+        } else if (op === 12 || op === 13) {
+          if (reader.word() >= depth) return 0;
+        } else if (op === 16 || op === 18) {
+          const target = functions[reader.word()];
+          if (target?.module !== 'm') return 0;
+          if (op === 16 && target.name === 'eq-test') continue;
+          return target.name === 'return1' && !depth && reader.byte() === 11 &&
+            reader.position === body.length ? highest + 1 : 0;
+        } else if (op !== 5 && op !== 26 && op !== 69) return 0; // ELSE, DROP, I32.EQZ
+      }
+      return 0;
+    }
     const projections = new Map();
     const scalarPackets = new Map(), checkedPackets = new Map();
     function firstIngress(reader) {
@@ -3352,7 +3401,8 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       if (!width) continue;
       const index = functions.length + worker, origin = projection(index, width);
       const discard = ignoresFirst(bodies[worker]);
-      if (origin || discard) projections.set(index, {width, origin, discard});
+      const leaf = leafSites(bodies[worker]);
+      if (origin || discard || leaf) projections.set(index, {width, origin, discard, leaf});
     }
     return {named, compact: certified, projections, scalarPackets, checkedPackets, functionExports};
   } catch {
@@ -3474,7 +3524,9 @@ function bindProjectionAuthority(vm) {
   projectionAuthorities.set(vm, entries);
   table.set(0, new WebAssembly.Instance(projectionBridge, {host:{service(entry, arity) {
     const p = entries.get(entry);
-    if (arity === -1) return p?.discard ? 1 : 0;
+    // Independent permissions for context discard (bit 0) and execution
+    // without a frame (bit 1 selects wide, bits 2+ give one plus max SITE).
+    if (arity === -1) return (p?.discard ? 1 : 0) | (p?.leaf ? (p.leaf << 2) | (p.width === 16 ? 2 : 0) : 0);
     return p && p.width === (arity <= 4 ? 4 : 16) && p.origin <= arity + 1 ? p.origin : 0;
   }}}).exports.service);
 }
@@ -3630,17 +3682,20 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed, prepa
   }
   const instance = instantiateNative(module, bytes, vm, imports, descriptors);
   const entry = index => instance.exports[expanded ? '_' + index : names.get(index)];
-  if (candidates) for (const [index, proof] of candidates)
-    known.set(entry(index), imports.m.return1 === vm['native-return1'] ? proof : {discard:proof.discard});
+  const exact = name => typeof imports.m[name] === 'function' && imports.m[name] === vm['native-' + name];
+  if (candidates) {
+    const returns = exact('return1'), leaf = returns && exact('site') && exact('eq-test');
+    for (const [index, proof] of candidates)
+      known.set(entry(index), leaf ? proof : returns ? {...proof, leaf:0} : {discard:proof.discard});
+  }
   if (scalars) for (const [packet, {target, mask}] of scalars)
     packets.set(entry(packet), {worker:entry(target), mask});
   // A null worker selects the distinct immediate-ingress query. These
   // entries cannot also begin with the scalar packet forwarding sequence.
   if (checked) {
-    const exact = ['environment', 'site', 'check-arguments'].every(name =>
-      typeof imports.m[name] === 'function' && imports.m[name] === vm['native-' + name]);
+    const checkedImports = ['environment', 'site', 'check-arguments'].every(exact);
     for (const [index, mask] of checked)
-      packets.set(entry(index), {worker:null, mask:exact ? mask : 1});
+      packets.set(entry(index), {worker:null, mask:checkedImports ? mask : 1});
   }
   const entries = bindCompactNativeEntries(compact, instance, vm, proofs, requested);
   const bindings = requested && new Map();

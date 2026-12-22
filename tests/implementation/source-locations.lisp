@@ -501,6 +501,22 @@
 ;;; swap-float
 (swapped-prefix 6.0d0)
 
+;;; marked-method
+(defgeneric choose-price (a b))
+(defmethod choose-price ((a null) b)
+  (declare (optimize (debug 1)))
+  (if (eq a b) a b))
+
+;;; capture-price-method
+(progn
+  (js:callback (miricl-mop:method-function
+                (first (compute-applicable-methods #'choose-price '(nil t)))))
+  (values))
+
+;;; choose-price
+(handler-case (choose-price nil t)
+  (error () :rejected))
+
 ;;; visit-charges
 (defun visit-charges (limit x callback)
   (dotimes (i limit)

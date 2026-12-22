@@ -152,6 +152,11 @@
 (defmethod react:render ((view history-view))
   (el "aside" ("onClick" (listener view :click) "onKeyDown" (listener view :key))
     (el "h2" () "History")
+    (el "div" ("className" "files")
+      (el "input" ("id" "sgf-file" "type" "file" "accept" ".sgf,application/x-go-sgf"
+                   "hidden" t "onChange" (listener view :file)))
+      (el "button" ("id" "load-sgf") "Load SGF")
+      (el "button" ("id" "export-sgf") "Export SGF"))
     (el "div" ("className" "tree") (history-tree (current-study *book*)))
     (el "div" ("className" "keys") "↑ ↓ moves · ← → variations")))
 
@@ -256,10 +261,59 @@
            (let ((selector (format nil "[data-point='~A']" (coordinate size next))))
              (js:invoke (query (js:property event "currentTarget") selector) "focus"))))))))
 
+(defun file-notice (message)
+  (setf (problem *view*) message)
+  (react:force-update *view*))
+
+(defun read-sgf-file (input file)
+  (let ((reader (js:new (js:global "FileReader"))))
+    (setf (js:property reader "onloadend")
+          (js:callback
+           (lambda (event)
+             (declare (ignore event))
+             (when (property input "isConnected")
+               (setf (js:property input "disabled") nil)
+               (if (js:strict-equal (js:property reader "error") js:+null+)
+                   (handler-case
+                       (multiple-value-bind (study omitted)
+                           (import-sgf *book* (property reader "result"))
+                         (declare (ignore study))
+                         (file-notice (when omitted "SGF loaded · annotations omitted")))
+                     (simple-error (e) (file-notice (format nil "Cannot load SGF · ~A" e))))
+                   (file-notice "Cannot read SGF file.")))
+             js:+undefined+)))
+    (js:invoke reader "readAsText" file)
+    (setf (js:property input "disabled") t)))
+
+(defmethod handle-event ((view history-view) (type (eql :file)) event)
+  (let* ((input (js:property event "target"))
+         (file (js:invoke (js:property input "files") "item" 0)))
+    ;; Reset the input so the user can load the same file again.
+    (setf (js:property input "value") "")
+    (unless (js:strict-equal file js:+null+)
+      (if (> (property file "size") *sgf-file-limit*)
+          (file-notice "SGF files must be at most 1 MiB.")
+          (read-sgf-file input file)))))
+
+(defun download-sgf ()
+  (handler-case
+      (let* ((link (js:invoke (js:global "document") "createElement" "a"))
+             (record (export-sgf (current-study *book*))))
+        (setf (js:property link "download") "game.sgf"
+              (js:property link "href")
+              (format nil "data:application/x-go-sgf;charset=utf-8,~A"
+                      (js:from-js (js:call (js:global "encodeURIComponent") record))))
+        (js:invoke link "click"))
+    (simple-error (e) (file-notice (format nil "Cannot export SGF · ~A" e)))))
+
 (defmethod handle-event ((view history-view) (type (eql :click)) event)
-  (let ((button (closest event "[data-id]")))
+  (let ((button (closest event "button")))
     (when button
-      (setf (focus-requested view) (dispatch :select (parse-integer (attribute button "data-id")))))))
+      (let ((id (attribute button "id")) (node (attribute button "data-id")))
+        (cond
+          ((equal id "load-sgf") (js:invoke (query *container* "#sgf-file") "click"))
+          ((equal id "export-sgf") (download-sgf))
+          ((stringp node) (setf (focus-requested view) (dispatch :select (parse-integer node)))))))))
 
 (defmethod handle-event ((view history-view) (type (eql :key)) event)
   (let ((arrow (arrow-direction (property event "key"))))
@@ -288,13 +342,25 @@
       (el "span" ("id" "turn" "data-color" turn)
         (format nil "~A to move" (color-name (char turn 0)))))))
 
+(defun player-captures (color id name captures)
+  (let ((label (color-name color)))
+    (el "span" ("className" "player" "data-color" (string color)
+                "role" "group" "aria-label" (format nil "~A captures" label))
+      (el "bdi" ("id" (concatenate 'string id "-player")
+                 "title" (if name (format nil "~A · ~A" label name) label))
+        (or name label))
+      (el "b" ("id" id) captures))))
+
 (defmethod react:render ((view status-line))
   (el "footer" ()
     (el "span" () "Move " (el "b" ("id" "move") (react:prop view "move")))
     (el "span" ("className" "captures") "Captures "
-      (el "span" ("data-color" "B") "Black " (el "b" ("id" "black") (react:prop view "black")))
-      (el "span" ("data-color" "W") "White " (el "b" ("id" "white") (react:prop view "white"))))
-    (el "span" ("id" "notice") (react:prop view "notice"))))
+      (player-captures #\B "black" (react:prop view "blackName") (react:prop view "black"))
+      (player-captures #\W "white" (react:prop view "whiteName") (react:prop view "white")))
+    (el "span" () "Komi "
+      (let ((komi (react:prop view "komi")))
+        (el "b" ("id" "komi" "title" (or komi "Unspecified komi")) (or komi "—"))))
+    (el "span" ("id" "notice" "role" "status") (react:prop view "notice"))))
 
 (defun notice (problem node)
   (case problem
@@ -302,7 +368,10 @@
     (:suicide "Suicide is illegal")
     (:ko "Ko · play elsewhere first")
     (:outside "Outside the board")
-    (otherwise (if (review-p node) "Review · Two passes" ""))))
+    (otherwise (cond ((and problem (review-p node)) (format nil "Review · Two passes · ~A" problem))
+                     (problem problem)
+                     ((review-p node) "Review · Two passes")
+                     (t "")))))
 
 (defmethod react:render ((view study-view))
   (let* ((study (current-study *book*))
@@ -319,6 +388,8 @@
                          "revision" (revision view)))
         (el 'history-view ()))
       (el 'status-line ("move" (depth node) "notice" (notice (problem view) node)
+                        "blackName" (black-name study) "whiteName" (white-name study)
+                        "komi" (komi study)
                         "black" (black-captures node) "white" (white-captures node))))))
 
 (defmethod react:component-did-mount ((view study-view))

@@ -3,10 +3,12 @@
 (defpackage #:gocl
   (:use #:cl)
   (:export #:study #:board-position #:notebook #:current-study #:switch-size
-           #:board-size #:positions #:cursor #:node-id #:parent #:children
+           #:board-size #:black-name #:white-name #:komi
+           #:positions #:cursor #:node-id #:parent #:children
            #:move #:depth #:board #:turn #:black-captures #:white-captures
            #:review-p #:coordinate #:move-label
            #:play #:select-node #:undo #:redo #:sibling
+           #:import-sgf #:export-sgf
            #:mount #:unmount #:redraw))
 (in-package #:gocl)
 
@@ -28,14 +30,17 @@
 
 (defclass study ()
   ((size :initarg :size :reader board-size)
+   (black-name :initarg :black-name :initform nil :reader black-name)
+   (white-name :initarg :white-name :initform nil :reader white-name)
+   (komi :initarg :komi :initform nil :reader komi)
    (positions :initform (make-array 16 :adjustable t :fill-pointer 0)
               :reader positions)
    (cursor :accessor cursor)))
 
-(defmethod initialize-instance :after ((study study) &key)
+(defmethod initialize-instance :after ((study study) &key initial-board (first-turn #\B))
   (let* ((size (board-size study))
-         (board (make-string (* size size) :initial-element #\.))
-         (start (make-instance 'board-position :id 0 :board board)))
+         (board (or initial-board (make-string (* size size) :initial-element #\.)))
+         (start (make-instance 'board-position :id 0 :board board :turn first-turn)))
     (vector-push-extend start (positions study))
     (setf (cursor study) start)))
 

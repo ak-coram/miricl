@@ -475,7 +475,7 @@
       (br_on_null $done (array.get $vector (local.get ,data) ,length)))) (i32.const 1))
       (i32.const 67108863)))))
 
-;; Fast publication and the read-only loop predicate follow the same live links.
+;; Publication, loop guards and leaf guards follow the same live links.
 ;; Each extent guards its own reads. No call or write can intervene
 ;; before both live identity words have been checked.
 (define-runtime-section native-site-map-wat ()
@@ -557,44 +557,34 @@
     (return_call $native-site-slow (local.get $function) (local.get $index) (local.get $slot)
       (call $materialize-backtrace-frame (local.get $slot))))))
 
-;; A nonservicing loop group may pass markers only if the next ordinary
-;; iteration restores the site before any observation. Recheck the live
-;; owner on each attempt. A miss must leave even a malformed map to its
-;; original marker, including the slow, possibly servicing count decoder.
-(define-runtime-function $native-sites-valid (($owner externref) ($highest i32)) (i32)
+;; A nonservicing group or a leaf can pass only valid markers. Recheck
+;; the actual owner's map, including both vector identity words. Leave a
+;; malformed map to the original marker and its servicing count decoder.
+(define-runtime-function $native-sites-valid (($owner externref) ($index i32)) (i32)
   (:export-raw "native-sites-valid")
-  (:locals ($function (ref $native-located-function)) ($code :nullable-object)
-           ($maps :nullable-object) ($frame :nullable-object) ($id i32) ($count i32))
-  #@(if (i32.eqz (ref.test (ref $native-located-function) (any.convert_extern (local.get $owner))))
-    (then (return (i32.const 1))))
-  #@(block $miss
-    (local.set $function (ref.cast (ref $native-located-function) (any.convert_extern (local.get $owner))))
-    (local.set $code (struct.get $native-located-function $debug-code (local.get $function)))
-    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $code))))
-    ;; A restored frame can alias the code object. Only genuine wrapper
-    ;; tags exclude its mutable N field from checked numeric or character
-    ;; operands, including fixed axes of a ranked access.
-    (if (global.get $backtrace-depth)
-      (then
-        (local.set $frame (array.get $objects (global.get $backtrace-frames)
-          ,(backtrace-slot-wat)))
-        (br_if $miss (ref.eq (local.get $code) (local.get $frame)))
-        (if (call $located-frame-p (local.get $frame))
-          (then (br_if $miss (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $frame)))
-            (i32.const 9)))))))
-    (local.set $maps (struct.get $obj $b (ref.cast (ref $obj) (local.get $code))))
-    (br_if $miss (i32.eqz (call $vector-shape-p (local.get $maps))))
-    (local.set $id (struct.get $native-located-function $debug-id (local.get $function)))
-    (br_if $miss (i32.ge_u (local.get $id) (call $vector-length (ref.cast (ref $vector) (local.get $maps)))))
-    (local.set $maps (array.get $vector (ref.cast (ref $vector) (local.get $maps)) (local.get $id)))
-    (br_if $miss (i32.eqz (call $vector-shape-p (local.get $maps))))
-    (br_if $miss (i32.ne (array.len (ref.cast (ref $vector) (local.get $maps))) (i32.const 5)))
-    (local.set $maps (array.get $vector (ref.cast (ref $vector) (local.get $maps)) (i32.const 3)))
-    (br_if $miss (i32.eqz (ref.test (ref i31) (local.get $maps))))
-    (local.set $count (i31.get_u (ref.cast (ref i31) (local.get $maps))))
-    (return (i32.and (i32.le_u (local.get $count) (i32.const 4096))
-                     (i32.le_u (local.get $highest) (local.get $count)))))
-  #@(i32.const 0))
+  (:locals ($function (ref $native-located-function)) ($frame :nullable-object)
+           ($table (ref $vector)) ($map (ref $vector)) ($length i32) ($id i32) ($count i32))
+  #@(drop (block $unlocated (result (ref null any))
+    (local.set $function (br_on_cast_fail $unlocated (ref null any) (ref $native-located-function)
+      (any.convert_extern (local.get $owner))))
+    (drop (block $ordinary (result (ref null eq))
+      (block $miss
+        ,(native-site-map-wat)
+        ;; A restored frame can alias the code object. Only genuine wrapper
+        ;; tags exclude its mutable N field from checked numeric or character
+        ;; operands, including fixed axes of a ranked access.
+        (if (global.get $backtrace-depth)
+          (then
+            (local.set $frame (array.get $objects (global.get $backtrace-frames) ,(backtrace-slot-wat)))
+            (br_if $miss (ref.eq (struct.get $native-located-function $debug-code (local.get $function))
+                                 (local.get $frame)))
+            (if (call $located-frame-p (local.get $frame))
+              (then (br_if $miss (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $frame)))
+                (i32.const 9)))))))
+        (return (i32.const 1)))
+      (ref.null eq)))
+    (return (i32.const 0))))
+  #@(i32.const 1))
 
 (define-runtime-function $native-debug-info (($function :nullable-object)) (:nullable-object)
   (:locals ($code (ref null $obj)) ($index :nullable-object) ($bytes (ref $vector)) ($map :nullable-object)
@@ -3444,18 +3434,24 @@
       ,@(loop for name in '($a $b $c $d $e $f $g $h) collect `(local.get ,name)))
     (i32.const 0) ,@(unless captured '((i32.shr_u (local.get $flags) (i32.const 5))))))
 
-;; Keep just one activation for application and result handling. The
-;; checked operands are already masked. No service or callout separates
-;; selection and invocation. Admit results inside the ordinary Lisp frame.
-(define-runtime-section native-compact-worker-wat ()
-  #@(drop ,(wat-apply-frame #@(call $native-checked-value
-    (if (result externref) (ref.is_null (local.get $entry))
-      (then (call_ref $native-scalar-entry (extern.convert_any (local.get $name)) (i32.const 5)
-        ,@(loop for name in '($a $b $c $d $e) collect `(local.get ,name))
-        (struct.get $native-scalar-function $worker (ref.cast (ref $native-scalar-function) (local.get $name)))))
-      (else (call_ref $native-wide-entry (extern.convert_any (local.get $name))
-        ,@(loop for name in '($a $b $c $d $e $f $g $h) collect `(local.get ,name))
-        ,@(make-list 8 :initial-element '(ref.null extern)) (ref.as_non_null (local.get $entry)))))))))
+;; The checked operands are already masked. No service or callout
+;; separates selection and invocation. Scalar entries keep their frame.
+(defun native-compact-worker-wat ()
+  (let ((slots (append (loop for name in '($a $b $c $d $e $f $g $h) collect `(local.get ,name))
+                 (make-list 8 :initial-element '(ref.null extern)) '((ref.as_non_null (local.get $entry))))))
+    (runtime-wat-sequence
+      (native-framed-worker-wat
+        #@(if (result externref) (ref.is_null (local.get $entry))
+          (then (call_ref $native-scalar-entry (extern.convert_any (local.get $name)) (i32.const 5)
+            ,@(subseq slots 0 5)
+            (struct.get $native-scalar-function $worker (ref.cast (ref $native-scalar-function) (local.get $name)))))
+          (else (call_ref $native-wide-entry (extern.convert_any (local.get $name)) ,@slots)))
+        t nil
+        #@(block (result externref)
+          (br_if $framed (ref.is_null (local.get $entry)))
+          (br_if $framed (i32.eqz (call $native-leaf-p (ref.cast (ref $native-function) (local.get $name)) (i32.const 1))))
+          (call_ref $native-wide-entry (ref.null extern) ,@slots)))
+      #@(drop))))
 
 (define-runtime-section finish-compact-result-wat ()
   #@(if (i32.eqz (local.get $primary))
@@ -5427,6 +5423,11 @@
               (local.get $a) (local.get $b) (local.get $c) (local.get $d))) (i32.const 1)))))
     ,(fixed-structure-call-wat '(local.get $name) '(local.get $count) 1 :tail)
     (local.set $id (call $native-builtin-id (local.get $name)))
+    ;; The live generic header excludes every builtin family below.
+    (if (i32.and (i32.le_u (local.get $count) (i32.const 4))
+          (i32.eq (local.get $id) (i32.const 2147483644)))
+      (then (return_call $native-generic-fixed-tail-call (local.get $name) (ref.null eq) (local.get $count)
+        (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
     ,(fixed-object-query-wat '$name 1 :external t)
     ,(bounded-item-call-wat :tail)
     ,(native-fixed-list-map-wat :tail)
@@ -5438,11 +5439,7 @@
     ,(wat-symbol-branch '(local.get $id) (numeric-packet-functions)
       (wat-fragment #@(return (extern.convert_any (call $apply (local.get $name)
         (call $generic-recent-small-packet (local.get $count)
-          (local.get $a) (local.get $b) (local.get $c) (local.get $d)))))))
-    (if (i32.and (i32.le_u (local.get $count) (i32.const 4))
-          (i32.eq (local.get $id) (i32.const 2147483644)))
-      (then (return_call $native-generic-fixed-tail-call (local.get $name) (ref.null eq) (local.get $count)
-        (local.get $a) (local.get $b) (local.get $c) (local.get $d)))))
+          (local.get $a) (local.get $b) (local.get $c) (local.get $d))))))))
   #@(return_call $native-tail-dispatch (extern.convert_any (local.get $name))
     (extern.convert_any (call $native-tail-arguments (local.get $count)
       (local.get $a) (local.get $b) (local.get $c) (local.get $d))) (i32.const 1)))
@@ -5963,7 +5960,7 @@
   (assert (= 4 (length slots)))
   (if (equal (cddr slots) '((ref.null eq) (ref.null eq)))
       `(return_call $native-ordinary-primary2 (local.get ,owner) ,@(subseq slots 0 2))
-      `(return_call $native-ordinary-primary (local.get ,owner) ,@slots)))
+      `(return_call $native-admitted-primary (local.get ,owner) ,@slots)))
 
 (defun native-held-call-wat (arguments &key early-entry capture (target '(any.convert_extern (local.get $function))))
   (when capture (assert (= 1 (length arguments))))
@@ -5992,7 +5989,7 @@
                 collect `(local.set ,val (call $native-checked-value (local.get ,arg))))
         ,@(unless early-entry (list (native-bounded-work-debit-wat '(i32.const 1))))
         ;; Base descriptors carry an untrusted hint. The ready adapter checks
-        ;; the runtime-owned certificate and falls back to the framed worker.
+        ;; the runtime-owned certificate before ordinary entry selection.
         ,@(if capture
               `((if (i32.or (ref.test (ref $native-arity-code) (local.get $direct))
                             (i32.eqz (struct.get $native-direct-code $call-proof (local.get $direct))))
@@ -6013,11 +6010,20 @@
     #@(call $clear-values)
     #@(extern.convert_any (local.get $result))))
 
-(defun native-framed-worker-wat (invoke &optional internal-result outer)
-  (runtime-wat-sequence
-    ;; Admit the worker result before releasing the frame and dynamic roots.
-    #@(drop ,(wat-apply-frame #@(call $native-checked-value ,(wat-fragment invoke)) '$name outer))
-    (if internal-result #@(local.get $result) (native-ieee-result-wat))))
+(defun native-framed-worker-wat (invoke &optional internal-result outer leaf)
+  ;; A leaf expression branches to FRAMED on a failed proof. Otherwise
+  ;; its only exit calls RETURN1 on an admitted value. Both paths use
+  ;; exactly the same group conversion, including a one-value NIL.
+  (let ((protected #@(drop ,(wat-apply-frame #@(call $native-checked-value ,(wat-fragment invoke)) '$name outer))))
+    (runtime-wat-sequence
+      (if leaf
+          #@(block $complete
+            (block $framed
+              (local.set $result (ref.cast (ref null eq) (any.convert_extern ,(wat-fragment leaf))))
+              (br $complete))
+            ,(wat-fragment protected))
+          protected)
+      (if internal-result #@(local.get $result) (native-ieee-result-wat)))))
 
 ;; The caller owns the checkpoint and has not called Lisp or polled since
 ;; checking the selected entry. A leaf must have a runtime-owned certificate.
@@ -6076,22 +6082,31 @@
     ,@(loop for i below 5 collect `(extern.convert_any (array.get $objects (local.get $packet) (i32.const ,i))))
     (struct.get $native-scalar-function $worker (ref.cast (ref $native-scalar-function) (local.get $name)))))
 
-;; Frame setup and root capture cannot poll or call out. The same activation
-;; admits the primary inside the protected frame, restores the dynamic roots
-;; and consumes the group in the caller's requested representation.
-(defun native-packet-worker-wat (internal)
+;; Selection, leaf admission and slot extraction share one interval.
+;; Otherwise the frame protects both execution and result validation.
+(defun native-packet-worker-wat (internal &optional admitted)
   (native-framed-worker-wat
     #@(if (result externref) (ref.is_null (local.get $entry))
       (then (call $native-short-packet (local.get $name) (local.get $packet) (local.get $usage)))
       (else (call $native-shared-wide-packet (local.get $packet) (extern.convert_any (local.get $name))
         (local.get $usage) (ref.as_non_null (local.get $entry)))))
-    internal))
+    internal nil
+    (when admitted #@(block (result externref)
+      (br_if $framed (i32.eqz (call $native-leaf-p (local.get $name) (i32.eqz (ref.is_null (local.get $entry))))))
+      (if (result externref) (ref.is_null (local.get $entry))
+        (then (call_ref $native-direct-entry (ref.null extern) ,@(native-packet-slots-wat 4)
+          (call $native-narrow-entry (local.get $name)
+            (ref.as_non_null (struct.get $native-function $direct (local.get $name))))))
+        (else (call $native-shared-wide-packet (local.get $packet) (ref.null extern)
+          (local.get $usage) (ref.as_non_null (local.get $entry)))))))))
 
 (define-runtime-function $native-packet-worker
     (($name (ref $native-function)) ($packet (ref $objects)) ($entry (ref null $native-wide-entry))
      ($usage i32)) (:nullable-object)
   (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
            ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
+  ;; Binding and service can intervene between slot checks for a bound
+  ;; method, so this packet still needs its ordinary frame.
   (native-packet-worker-wat t))
 
 (define-runtime-function $native-packet-worker-value
@@ -6099,14 +6114,14 @@
      ($usage i32) ($flags i32)) (externref)
   (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
            ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
-  (native-packet-worker-wat nil))
+  (native-packet-worker-wat nil t))
 
 (define-runtime-function $native-packet-worker-captured
     (($name (ref $native-function)) ($packet (ref $objects)) ($entry (ref null $native-wide-entry))
      ($usage i32)) (externref externref externref externref i32)
   (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
            ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
-  (native-packet-worker-wat t)
+  (native-packet-worker-wat t t)
   #@(return_call $native-compact-captured-result))
 
 (defmacro define-native-workers (full captured paired parameters invoke &key external spread-check)
@@ -6138,20 +6153,30 @@
 ;; The worker can return any number of values. Admit the result in the
 ;; protected frame and consume the group after cleanup. Keep only the
 ;; supplied slots in the owner frame when padding is statically NIL.
-(defmacro define-native-ordinary-result (name width &key list-result)
+(defmacro define-native-ordinary-result (name width &key list-result admitted)
   `(define-runtime-function ,name
        (($name (ref $native-function))
         ,@(loop for slot in '($a $b $c $d) repeat width collect `(,slot :nullable-object)))
        (externref)
      (:locals ($scope-snapshot (ref $objects)) ($thrown i32) ($backtrace-depth i32)
               ($backtrace-slot i32) ($backtrace-frame :nullable-object) ($result :nullable-object))
+     ,@(when admitted
+         `(#@(if (call $native-leaf-p (local.get $name) (i32.const 0))
+             (then (return_call_ref $native-direct-entry (ref.null extern)
+               ,@',(loop for arg in '($a $b $c $d) for index from 0
+                        collect (if (< index width) `(extern.convert_any (local.get ,arg)) '(ref.null extern)))
+               (ref.cast (ref $native-direct-entry) (struct.get $native-direct-code $entry
+                 (ref.as_non_null (struct.get $native-function $direct (local.get $name))))))))))
      (native-framed-worker-wat (native-ordinary-worker-wat ,width) t)
      ,@(when list-result (list #@(call $value-list)))
      #@(call $clear-values)
      #@(extern.convert_any)))
 
 (define-native-ordinary-result $native-ordinary-primary 4)
-(define-native-ordinary-result $native-ordinary-primary2 2)
+;; Held and exact IEEE entries have checked every slot with no intervening
+;; service. The ordinary post-service adapters keep their original frames.
+(define-native-ordinary-result $native-ordinary-primary2 2 :admitted t)
+(define-native-ordinary-result $native-admitted-primary 4 :admitted t)
 (define-native-ordinary-result $native-ordinary-list 4 :list-result t)
 
 (define-native-workers $native-ordinary-full $native-ordinary-captured $native-ordinary-spread
@@ -7063,7 +7088,12 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         (struct.get $native-scalar-function $worker (ref.cast (ref $native-scalar-function) (local.get $name)))))
       (else (call_ref $native-direct-entry (extern.convert_any (local.get $name))
         (extern.convert_any (local.get $value)) (ref.null extern) (ref.null extern) (ref.null extern)
-        (call $native-narrow-entry (local.get $name) (ref.as_non_null (local.get $direct)))))) t)
+        (call $native-narrow-entry (local.get $name) (ref.as_non_null (local.get $direct)))))) t nil
+    #@(block (result externref)
+      (br_if $framed (i32.eqz (call $native-leaf-p (local.get $name) (i32.const 0))))
+      (call_ref $native-direct-entry (ref.null extern) (extern.convert_any (local.get $value))
+        (ref.null extern) (ref.null extern) (ref.null extern)
+        (ref.cast (ref $native-direct-entry) (struct.get $native-direct-code $entry (ref.as_non_null (local.get $direct)))))))
   #@(return_call $native-capture-result (local.get $compact)))
 
 (define-runtime-function $native-call-values1-miss
@@ -7282,6 +7312,50 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         (return (extern.convert_any (call $native-small-binary (local.get $id)
           (i31.get_s (local.get $small-left)) (i31.get_s (local.get $small-right))))))))
     (ref.null any))))
+
+;; The private loader service recognizes final bodies, keyed by their
+;; instantiated worker. Cache positive and negative answers against the
+;; immutable descriptor of that entry. A serial collision only costs a
+;; new query. No hint on a closure, packet or arity copy grants a proof.
+(define-runtime-function $native-direct-permissions (($code (ref $native-direct-code))) (i32)
+  (:locals ($slot i32) ($bits i32))
+  #@(local.set $slot (i32.and (i32.shr_u (struct.get $obj $tag (local.get $code)) (i32.const 6)) (i32.const 255)))
+  #@(if (ref.eq (local.get $code) (array.get $objects (global.get $native-permission-owners) (local.get $slot)))
+    (then (return (array.get $digits (global.get $native-permissions) (local.get $slot)))))
+  #@(if (ref.is_null (table.get $projection-services (i32.const 0))) (then (return (i32.const 0))))
+  #@(local.set $bits (call_indirect $projection-services (type $projection-service)
+    (struct.get $native-direct-code $entry (local.get $code)) (i32.const -1) (i32.const 0)))
+  #@(array.set $digits (global.get $native-permissions) (local.get $slot) (local.get $bits))
+  #@(array.set $objects (global.get $native-permission-owners) (local.get $slot) (local.get $code))
+  #@(local.get $bits))
+
+;; The caller owns entry, debug, attachment, arity and argument admission
+;; in this interval. Bit zero is independent context discard. A leaf has
+;; the worker width in bit one and one plus the highest SITE above it.
+;; Keep malformed attachments and source maps on the original framed path.
+(define-runtime-function $native-leaf-ready-p
+    (($name (ref $native-function)) ($code (ref $native-direct-code)) ($bits i32) ($wide i32)) (i32)
+  #@(if (i32.ne (i32.and (local.get $bits) (i32.const 2)) (i32.shl (local.get $wide) (i32.const 1)))
+    (then (return (i32.const 0))))
+  #@(if (i32.and (ref.test (ref $native-arity-code) (local.get $code))
+         (f64.ne (struct.get $obj $f (local.get $code)) (struct.get $obj $f (local.get $name))))
+    (then (return (i32.const 0))))
+  #@(local.set $bits (i32.shr_u (local.get $bits) (i32.const 2)))
+  #@(if (i32.le_u (local.get $bits) (i32.const 1)) (then (return (local.get $bits))))
+  #@(return_call $native-sites-valid (extern.convert_any (local.get $name)) (i32.sub (local.get $bits) (i32.const 1))))
+
+;; Query the current entry only. A null attachment may instead select a
+;; scalar worker with a different ABI. A caller supplies the width chosen
+;; by its checked arity and must still admit every operand in this interval.
+(define-runtime-function $native-leaf-p (($name (ref $native-function)) ($wide i32)) (i32)
+  (:locals ($code (ref $native-direct-code)) ($bits i32))
+  #@(block $miss
+    (local.set $code (br_on_null $miss (struct.get $native-function $direct (local.get $name))))
+    (local.set $bits (call $native-direct-permissions (local.get $code)))
+    (br_if $miss (i32.lt_u (local.get $bits) (i32.const 4)))
+    (br_if $miss (i32.or (global.get $debug-evaluating) (ref.test (ref $native-debug-function) (local.get $name))))
+    (return_call $native-leaf-ready-p (local.get $name) (local.get $code) (local.get $bits) (local.get $wide)))
+  #@(i32.const 0))
 
 (define-runtime-function $native-direct-projection
     (($name (ref $native-function)) ($direct (ref $native-direct-code)) ($arity i32)) (i32)
@@ -9882,7 +9956,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       ,@(unless (member result '(:full :capture)) '((local.get $flags))))))
 
 ;; Primary callers know their exact width. Complete and projected groups
-;; each use one worker for all widths. All enter the ordinary frame.
+;; each use one worker for all widths and the same direct entry checks.
 (defun native-ieee-worker-wat (width &optional captured)
   (let* ((count (or width 4))
          (slots (append (subseq (native-masked-local-slots-wat) 0 count)
@@ -9895,10 +9969,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         ,(if width `(i32.const ,width) '(local.get $count)))))
       (local.set $code (ref.as_non_null (struct.get $native-function $direct (local.get $body))))
       ;; Usage zero includes every argument. Unused padding is already NIL.
-      ;; NATIVE-NARROW-ENTRY checks the actual descriptor inside the frame.
+      ;; A mismatched attachment stays with NATIVE-NARROW-ENTRY inside its frame.
       (local.set $usage (i32.sub (call $native-code-usage (local.get $code)) (i32.const 1)))
-      ;; Commit only when neither checkpoint can service work. The ordinary
-      ;; frame still checks the worker result before cleanup.
+      ;; Commit only when neither checkpoint can service work.
       ,(native-bounded-work-debit-wat '(i32.const 2))
       ,(cond (captured `(return_call $native-ordinary-captured (local.get $body) ,@slots))
              (width (native-ordinary-primary-call-wat '$body slots))
@@ -11129,13 +11202,16 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(table $native-services (export "native-services") 2 funcref)
   #@(type $projection-service (func (param funcref i32) (result i32)))
   #@(table $projection-services (export "projection-services") 1 funcref)
+  #@(global $native-permission-owners (ref $objects) (array.new_default $objects (i32.const 256)))
+  #@(global $native-permissions (ref $digits) (array.new_default $digits (i32.const 256)))
+  ($native-direct-permissions) ($native-leaf-ready-p) ($native-leaf-p)
   ($native-direct-projection)
   ($compiler-image-function)
   ($native-literal-slot) ($native-capture-slot)
   ($native-install) ($native-function) ($native-function-with-code) ($native-capture-count) ($native-close-with-arity) ($native-close) ($native-close-fixed) ($native-close-cached) ($native-close-cached-entries) ($native-close-scalar) ($native-close-static) ($native-with-arity) ($native-code-size) ($native-capture-cell) ($native-capture) ($native-code-storage) ($native-code-entry) ($native-code-bytes) ($native-literal)
   ($native-attach-scalar-root) ($native-scalar-owner) ($runtime-owner-remember) ($runtime-owner-p) ($native-scalar-owner-p) ($native-scalar-ignores-first-p)
   ($native-scalar-apply-ready) ($native-scalar-full) ($native-direct-full) ($native-ordinary-full) ($native-ordinary-spread) ($native-scalar-spread) ($native-check-scalar-inputs) ($native-scalar-ingress)
-  ($native-ordinary-primary) ($native-ordinary-primary2)
+  ($native-ordinary-primary) ($native-ordinary-primary2) ($native-admitted-primary)
   #@(global $native-debug-descriptor (mut (ref null eq)) (ref.null eq))
   #@(global $native-debug-code (mut (ref null $obj)) (ref.null $obj))
   #@(global $native-debug-data (mut (ref null $native-bytes)) (ref.null $native-bytes))

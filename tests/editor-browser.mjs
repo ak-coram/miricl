@@ -16,7 +16,8 @@ export async function openBrowser() {
   ], {stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe']});
   let id = 0, input = '', diagnostics = '', failed;
   const requests = new Map(), errors = [], decoder = new StringDecoder('utf8');
-  child.stderr.on('data', data => {diagnostics = (diagnostics + data).slice(-2000);});
+  const note = data => { diagnostics = (diagnostics + data).slice(-2000); };
+  child.stderr.on('data', note);
   function stop(error) {
     failed = error;
     for (const {reject, timer} of requests.values()) {
@@ -38,6 +39,13 @@ export async function openBrowser() {
       const packet = JSON.parse(input.slice(0, at));
       input = input.slice(at + 1);
       if (packet.method === 'Runtime.exceptionThrown') errors.push(packet.params.exceptionDetails);
+      if (packet.method === 'Runtime.consoleAPICalled' && packet.params.type === 'warning' &&
+          packet.params.args[0]?.value === 'Editor WebSocket closed')
+        note(packet.params.args.map(arg => arg.value).join(' ') + '\n');
+      if (packet.method === 'Target.targetCrashed') {
+        const {status, errorCode} = packet.params;
+        note(`Chromium renderer crashed (${status}, ${errorCode})\n`);
+      }
       const request = requests.get(packet.id);
       if (!request) continue;
       requests.delete(packet.id);
@@ -57,7 +65,9 @@ export async function openBrowser() {
     child.stdio[3].write(JSON.stringify({id: token, method, params, sessionId}) + '\0');
   });
   return {errors,
+    get diagnostics() { return diagnostics; },
     async open(url) {
+      await send('Target.setDiscoverTargets', {discover: true});
       const {targetId} = await send('Target.createTarget', {url: 'about:blank'});
       const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
       const command = (method, params) => send(method, params, sessionId);

@@ -40,7 +40,7 @@ export async function connectEditor(port) {
           i = messages.findIndex(text => pattern.test(text));
           if (i >= 0) return true;
           if (problem) throw problem;
-          if (closed) throw new Error('Editor socket closed');
+          if (closed) throw new Error(`Editor socket on port ${port} closed while waiting for ${pattern}`);
         }, String(pattern), timeout);
       } catch (error) {
         error.message += '\nMessages: ' + JSON.stringify(messages).slice(-1800);

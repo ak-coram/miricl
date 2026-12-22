@@ -265,7 +265,7 @@ build-gocl: setup-gocl
     cd gocl && {{ quote(node) }} package.mjs ../build/gocl
 
 build-goclj: setup-goclj
-    cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle model.clj dom.clj app.clj --native --output study.wasm
+    cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle model.clj sgf.clj dom.clj app.clj --native --output study.wasm
     cd goclj && {{ quote(node) }} package.mjs ../build/goclj
 
 test-gocl: build-gocl
