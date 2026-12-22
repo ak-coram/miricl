@@ -335,6 +335,20 @@
                (nth s 2147483647 :missing) (nth (conj s :front) 1)
                (try (nth s 3) (catch IndexOutOfBoundsException e :bounds))])"
            "[nil false :missing :missing :head :bounds]")
+    (check "(let [a (object-array [0 1 2 3 4])
+                  v (subvec (subvec (vec a) 1 5) 1 3)
+                  before (nth v 0)
+                  x (nth v 0 (do (aset a 2 nil) 79))
+                  y (get v 0 (do (aset a 2 false) 81))
+                  [p q r] v]
+              [before x y p q r (count v) (get v 2 :miss)])"
+           "[2 nil false false 3 nil 2 :miss]")
+    (check "(let [v [nil false 63] held nth]
+              [(get v 1.0 :miss) (nth v 1.0) (get v 4294967298 :miss) (v 4294967298N)
+               (contains? v 0) (= [4294967296 nil] (find v 4294967296))
+               (held v 0 :miss) (apply held [v 3 :miss])
+               (try (nth v 4294967298 :miss) (catch ArithmeticException e :overflow))])"
+           "[:miss false 63 63 true true nil :miss :overflow]")
     (check "(let [box (atom nil) seen (atom nil)
                   f (fn ([k ref old value] (reset! seen [k (identical? ref box) old value]))
                         ([a b c d & more] more))]

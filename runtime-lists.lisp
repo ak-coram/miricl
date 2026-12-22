@@ -133,54 +133,73 @@
     (then (return (i32.add (i32.const 16) (i32.add (local.get $id) (i32.div_u (local.get $id) (i32.const 7)))))))
   #@(i32.const 0))
 
-(defun $read-list-path ()
-  (runtime-function-definition '$read-list-path
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$read-list-path 'miricl-runtime:read-list-path))))
-
-(defun $write-list-path ()
-  (runtime-function-definition '$write-list-path
-    (wat-fragment (miricl-cross:runtime-kernel-wat '$write-list-path 'miricl-runtime:write-list-path))))
-
+;; Builtin IDs give at most ten steps. The checked raw entry admits at
+;; most thirty. A reader consumes all selectors down to the terminator 1.
+;; A writer leaves one selector (2 or 3) for the checked terminal store.
 (define-runtime-function $list-accessor
     (($x :nullable-object) ($code i32) ($write i32) ($value :nullable-object)) (:nullable-object)
-  #@(if (result (ref null eq)) (local.get $write)
-    (then (call $write-list-path (local.get $x) (call $int (local.get $code)) (local.get $value)))
-    (else (call $read-list-path (local.get $x) (call $int (local.get $code))))))
+  (:locals ($cell (ref $cons)) ($limit i32))
+  #@(local.set $limit (select (i32.const 3) (i32.const 1) (local.get $write)))
+  #@(block $done
+    (block $atom (result (ref null eq))
+      (loop $step
+        (br_if $done (i32.le_u (local.get $code) (local.get $limit)))
+        (local.set $cell (br_on_cast_fail $atom (ref null eq) (ref $cons) (local.get $x)))
+        (local.set $x (if (result (ref null eq)) (i32.and (local.get $code) (i32.const 1))
+          (then (struct.get $cons $cdr (local.get $cell)))
+          (else (struct.get $cons $car (local.get $cell)))))
+        (local.set $code (i32.shr_u (local.get $code) (i32.const 1)))
+        (br $step))
+      (unreachable))
+    ;; CAR and CDR both reject invalid input and leave NIL unchanged.
+    (local.set $x (call $car)))
+  #@(if (i32.eqz (local.get $write)) (then (return (local.get $x))))
+  ;; Only an existing cons has a writable component. Reject private
+  ;; values before constructing the same TYPE-ERROR as ERROR would.
+  #@(block $invalid (result (ref null eq))
+    (local.set $cell (br_on_cast_fail $invalid (ref null eq) (ref $cons) (local.get $x)))
+    (if (i32.eq (local.get $code) (i32.const 2))
+      (then (struct.set $cons $car (local.get $cell) (local.get $value)))
+      (else (struct.set $cons $cdr (local.get $cell) (local.get $value))))
+    (return (local.get $value)))
+  #@(call $type-fail (call $checked-vector-value)
+    (call $symbol (i32.const ,(runtime-symbol-id 'cons))) (i32.const ,(runtime-error-code :condition)))
+  #@(unreachable))
 
-(define-runtime-function $checked-list-path-code (($code i32)) (:object)
-  ;; The high terminator bit requires a positive path of at least one step.
-  ;; Check the raw import boundary before entering the SAFETY 0 Lisp worker.
+(define-runtime-function $checked-list-path-root (($object externref) ($code i32)) (:nullable-object)
+  (:locals ($x :nullable-object))
+  ;; A physical cons or NIL is already a Lisp value. Other inputs require
+  ;; full admission before the code check. Read no fields before service.
+  #@(local.set $x (block $valid (result (ref null eq))
+    (br_on_cast $valid (ref null any) (ref null $cons) (any.convert_extern (local.get $object)))
+    (call $checked-vector-value)))
   #@(if (i32.lt_s (local.get $code) (i32.const 2))
     (then (call $type-fail (call $int (local.get $code))
       (call $cons2 (call $symbol (i32.const ,(runtime-symbol-id 'integer)))
         (call $int (i32.const 2))
         (call $cons (call $int (i32.const 2147483647)) (ref.null eq)))
       (i32.const ,(runtime-error-code :expected-designator)))))
-  #@(call $int (local.get $code)))
+  #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+  #@(local.get $x))
 
 (define-runtime-function $native-list-path (($object externref) ($code i32)) (externref)
   (:export-raw "native-list-path")
-  (:locals ($checked :nullable-object) ($path :object) ($result :nullable-object))
-  #@(local.set $checked (call $native-checked-value (local.get $object)))
-  #@(local.set $path (call $checked-list-path-code (local.get $code)))
-  #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
-  #@(local.set $result (call $read-list-path (local.get $checked) (local.get $path)))
+  #@(call $list-accessor (call $checked-list-path-root (local.get $object) (local.get $code))
+    (local.get $code) (i32.const 0) (ref.null eq))
   #@(call $clear-values)
-  #@(extern.convert_any (local.get $result)))
+  #@(extern.convert_any))
 
 (define-runtime-function $native-set-list-path
     (($value externref) ($object externref) ($code i32)) (externref)
   (:export-raw "native-set-list-path")
-  (:locals ($checked :nullable-object) ($new :nullable-object) ($path :object) ($result :nullable-object))
+  (:locals ($new :nullable-object))
   ;; The value-first ABI matches a SETF writer. HIR evaluates place operands
   ;; and the new value before loading these already computed operands.
   #@(local.set $new (call $native-checked-value (local.get $value)))
-  #@(local.set $checked (call $native-checked-value (local.get $object)))
-  #@(local.set $path (call $checked-list-path-code (local.get $code)))
-  #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
-  #@(local.set $result (call $write-list-path (local.get $checked) (local.get $path) (local.get $new)))
+  #@(call $list-accessor (call $checked-list-path-root (local.get $object) (local.get $code))
+    (local.get $code) (i32.const 1) (local.get $new))
   #@(call $clear-values)
-  #@(extern.convert_any (local.get $result)))
+  #@(extern.convert_any))
 
 (define-runtime-section list-runtime-wat ()
   ($cons) ($cons2)
@@ -189,8 +208,8 @@
   ($proper-tail-cdr)
   ($length)
   ($arity) ($arity-count) ($arity-error) ($native-arity-count) ($arity0) ($arity1) ($arity2) ($arity3)
-  ($list-accessor-code) ($read-list-path) ($write-list-path) ($list-accessor)
-  ($checked-list-path-code) ($native-list-path) ($native-set-list-path))
+  ($list-accessor-code) ($list-accessor)
+  ($checked-list-path-root) ($native-list-path) ($native-set-list-path))
 
 (defun $member-eq ()
   (runtime-function-definition '$member-eq

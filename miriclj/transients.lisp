@@ -307,19 +307,12 @@
            (%subvector (collection-storage v) (+ (subvector-start v) lo) (+ (subvector-start v) hi)))
           (t (%subvector v lo hi)))))
 
-(defun vector-base-storage (v)
-  (when (subvector-p v)
-    (setf v (collection-storage v))
-    (unless (kindp v :vector) (raise-clj :bounds "Invalid subvector parent")))
-  (if (map-entry-p v) (entry-part v nil) (collection-storage v)))
-
 (defun vector-sequence (v reverse-p)
-  (let ((storage (vector-base-storage v)) (step (if reverse-p -1 1))
-        (chunked (not (or reverse-p (subvector-p v))))
-        (start (if (subvector-p v) (subvector-start v) 0)) (size (value-count v)))
+  (multiple-value-bind (storage size offset) (vector-base-storage v)
     (when (plusp size)
-      (indexed-position (if reverse-p (1- (+ start size)) start)
-                        size (sequence-vector step storage chunked) nil))))
+      (let ((start (or offset 0)) (step (if reverse-p -1 1)))
+        (indexed-position (if reverse-p (1- (+ start size)) start)
+                          size (sequence-vector step storage (not (or reverse-p offset))) nil)))))
 
 (defun subvector-assoc (v index item size)
   (let ((start (subvector-start v)) (end (subvector-end v)))

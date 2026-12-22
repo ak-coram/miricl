@@ -132,6 +132,47 @@
     (if pending (member count (cdr (assoc method (cdr pending) :test #'equal)))
         (protocol-signature-p owner method count))))
 
+(defun prune-method-projections (entry projections)
+  ;; Only the compiler's implicit class and immutable field initializers
+  ;; are candidates. Inspect the cells after all macroexpansion, shadowing
+  ;; and closure creation. A debug scope marks all visible cells assigned.
+  ;; The final RETURN is still pending, but returning a local has already
+  ;; emitted a read of its cell. An incomplete scan leaves all bindings.
+  (let ((fn miriclj.hir::*hir-function*) (budget 16384)
+        (used (make-hash-table :test 'eq)) (dead (make-hash-table :test 'eq)))
+    (when (> (miricl-compiler::hir-function-value-count fn) 4096)
+      (return-from prune-method-projections))
+    (dolist (block (miriclj.hir::hir-function-blocks fn))
+      (dolist (instruction (cons (miriclj.hir::hir-block-terminator block)
+                                 (miriclj.hir::hir-block-instructions block)))
+        (when (minusp (decf budget)) (return-from prune-method-projections))
+        (when instruction
+          (dolist (input (miricl-compiler::hir-instruction-inputs instruction))
+            (when (minusp (decf budget)) (return-from prune-method-projections))
+            (setf (gethash input used) t)))))
+    (loop for (binding start stop) in projections
+          unless (or (miricl-compiler::hir-binding-special-p binding)
+                     (miricl-compiler::hir-binding-assigned-p binding)
+                     (miricl-compiler::hir-binding-captured-p binding)
+                     (gethash (miricl-compiler::hir-binding-cell binding) used)) do
+      (setf (gethash binding dead) t)
+      (loop for tail on start for op = (car tail) until (eq tail stop) do
+        (setf (gethash op dead) t (gethash (miricl-compiler::hir-instruction-output op) dead) t)))
+    (when (plusp (hash-table-count dead))
+      (flet ((prune (list) (delete-if (lambda (item) (gethash item dead)) list)))
+        (setf (miriclj.hir::hir-block-instructions entry)
+              (prune (miriclj.hir::hir-block-instructions entry))
+              (miricl-compiler::hir-function-bindings fn)
+              (prune (miricl-compiler::hir-function-bindings fn))
+              (miriclj.hir::hir-function-values fn)
+              (prune (miriclj.hir::hir-function-values fn))))
+      ;; FUNCTION-BODY still holds instructions and values in reverse
+      ;; emission order. Number surviving values from the end.
+      (let ((id (length (miriclj.hir::hir-function-values fn))))
+        (setf (miricl-compiler::hir-function-value-count fn) id)
+        (dolist (value (miriclj.hir::hir-function-values fn))
+          (setf (miricl-compiler::hir-value-id value) (decf id)))))))
+
 (defun lower-type-method (clause owner fields mutable type-name outer)
   (let ((parts (form-value clause)))
     (unless (and (eq (form-kind clause) :list) (consp parts) (cdr parts))
@@ -151,27 +192,41 @@
           (miriclj.hir::closure (make-symbol *diagnostic-name*) parameters
             (lambda ()
               (let* ((receiver (miriclj.hir::argument 0))
-                     ;; The enclosing class remains this method's class when
-                     ;; a subsequent submission reuses its Clojure name.
                      (self (gensym "RECEIVER"))
                      (*mutable-field-bindings* *mutable-field-bindings*)
-                     (environment (if type-name
-                                     (miriclj.hir::bind-value (symbol-key type-name) (named-hir 'class-of receiver) nil)
-                                     outer)))
-                (when mutable (setf environment (miriclj.hir::bind-value self receiver environment)))
-                ;; Type methods close over no enclosing locals. Bind the fields
-                ;; first so arguments and inner lets can shadow them.
-                (dolist (field fields)
-                  (setq environment (miriclj.hir::bind-value (symbol-key field)
-                    (if (member field mutable :test #'equal) (constant-hir nil)
-                        (named-hir 'type-field receiver (constant-hir field))) environment))
-                  (when (member field mutable :test #'equal)
-                    (push (cons (cdar environment) self) *mutable-field-bindings*)))
+                     (entry miriclj.hir::*hir-block*) (projections nil)
+                     (environment (unless type-name outer)))
+                ;; Each named type has a fresh class whose constructor fills
+                ;; every declared slot. Only the binding escapes each of these
+                ;; straight-line initializers. Keep explicit reads outside the
+                ;; ranges, since they can signal or invoke a getter.
+                (flet ((project (name field-p)
+                         (let* ((stop (miriclj.hir::hir-block-instructions entry))
+                                (key (symbol-key name))
+                                (value (if field-p
+                                           (named-hir 'type-field receiver (constant-hir name))
+                                           (named-hir 'class-of receiver))))
+                           (setq environment (miriclj.hir::bind-value key value environment))
+                           (push (list (cdar environment) (miriclj.hir::hir-block-instructions entry) stop)
+                                 projections))))
+                  ;; A prior generation keeps its own enclosing class.
+                  (when type-name (project type-name nil))
+                  (when mutable (setf environment (miriclj.hir::bind-value self receiver environment)))
+                  ;; Establish every field before argument shadowing and
+                  ;; macroexpansion. Mutable reads use the receiver directly.
+                  (dolist (field fields)
+                    (if (member field mutable :test #'equal)
+                        (progn
+                          (setq environment
+                                (miriclj.hir::bind-value (symbol-key field) (constant-hir nil) environment))
+                          (push (cons (cdar environment) self) *mutable-field-bindings*))
+                        (project field t))))
                 (setq environment (bind-pattern (first patterns) receiver environment))
                 ;; The receiver is invariant across method recur edges.
-                (recurrent-body (cdr patterns)
-                  (loop for index from 1 below count collect (miriclj.hir::argument index))
-                  environment (lambda (env) (lower-body (cddr parts) env t))))))))))))
+                (prog1 (recurrent-body (cdr patterns)
+                         (loop for index from 1 below count collect (miriclj.hir::argument index))
+                         environment (lambda (env) (lower-body (cddr parts) env t)))
+                  (when projections (prune-method-projections entry projections))))))))))))
 
 (defun lower-method-specs (args fields mutable name environment)
   (let ((owner nil) (owners nil) (signatures nil) (functions nil))

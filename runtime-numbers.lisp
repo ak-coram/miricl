@@ -1249,27 +1249,34 @@
   #@(if (call $integer-one-p (local.get $b)) (then (return (local.get $a))))
   #@(call $node (i32.const 2) (i32.const 0) (local.get $a) (local.get $b) (ref.null eq)))
 
+;; Signed scalars with Y nonzero. A known nonzero truncation remainder
+;; supplies the first Euclidean step. Zero asks for complete cancellation.
+(define-runtime-function $scalar-ratio (($x i64) ($y i64) ($r i64)) (:object)
+  (:locals ($negative i32) ($g i64) ($a :object))
+  #@(local.set $negative (i64.lt_s (i64.xor (local.get $x) (local.get $y)) (i64.const 0)))
+  #@(local.set $x ,(unsigned-scalar-magnitude-wat '$x))
+  #@(local.set $y ,(unsigned-scalar-magnitude-wat '$y))
+  #@(local.set $g (if (result i64) (i64.eqz (local.get $r))
+    (then (call $scalar-gcd (local.get $x) (local.get $y)))
+    (else (call $scalar-gcd (local.get $y) ,(unsigned-scalar-magnitude-wat '$r)))))
+  ;; Unsigned division admits both signs of 2^63 after reduction. An
+  ;; unsigned quotient of 2^63 becomes MIN-I64 only on the negative arm.
+  #@(local.set $x (i64.div_u (local.get $x) (local.get $g)))
+  #@(local.set $a (if (result (ref eq)) (local.get $negative)
+    (then (call $int64 (i64.sub (i64.const 0) (local.get $x))))
+    (else (call $uint64 (local.get $x)))))
+  #@(if (i64.eq (local.get $g) (local.get $y)) (then (return (local.get $a))))
+  #@(return_call $reduced-ratio (local.get $a) (call $uint64 (i64.div_u (local.get $y) (local.get $g)))))
+
 (define-runtime-function $ratio
     (($a :object) ($b :object))
     (:object)
-  (:locals ($negative i32) ($x i64) ($y i64) ($g i64))
+  (:locals ($negative i32) ($x i64) ($y i64))
   (wat-fail-when #@(i32.eqz (call $value-n (local.get $b))) :division-by-zero)
-  ;; Keep both exact and fractional results unboxed through cancellation.
-  ;; Unsigned division admits both signs of 2^63 after reduction. An
-  ;; unsigned quotient of 2^63 becomes MIN-I64 only on the negative arm.
   #@(block $miss
     ,(wat-decode-scalar-integer '$a '$x '$miss)
     ,(wat-decode-scalar-integer '$b '$y '$miss)
-    (local.set $negative (i64.lt_s (i64.xor (local.get $x) (local.get $y)) (i64.const 0)))
-    (local.set $x ,(unsigned-scalar-magnitude-wat '$x))
-    (local.set $y ,(unsigned-scalar-magnitude-wat '$y))
-    (local.set $g (call $scalar-gcd (local.get $x) (local.get $y)))
-    (local.set $x (i64.div_u (local.get $x) (local.get $g)))
-    (local.set $a (if (result (ref eq)) (local.get $negative)
-      (then (call $int64 (i64.sub (i64.const 0) (local.get $x))))
-      (else (call $uint64 (local.get $x)))))
-    (if (i64.eq (local.get $g) (local.get $y)) (then (return (local.get $a))))
-    (return_call $reduced-ratio (local.get $a) (call $uint64 (i64.div_u (local.get $y) (local.get $g)))))
+    (return_call $scalar-ratio (local.get $x) (local.get $y) (i64.const 0)))
   #@(if (i32.eqz (call $value-n (local.get $a))) (then (return (local.get $a))))
   #@(local.set $negative (i32.lt_s (i32.mul (call $value-n (local.get $a))
                                                        (call $value-n (local.get $b))) (i32.const 0)))
@@ -1292,7 +1299,7 @@
 
 (define-runtime-section rational-runtime-wat ()
   ($integer-one-p) ($cancel-factors) ($factor-product) ($reduced-ratio)
-  ($ratio)
+  ($scalar-ratio) ($ratio)
   ($numerator)
   ($denominator))
 

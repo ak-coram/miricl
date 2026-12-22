@@ -1228,6 +1228,12 @@ after alias writes. Reusing the contents of a field across other effects
 requires the [[*Private objects and field reads][private object proof]]. RPLACA and RPLACD validate the evaluated replacement,
 retain it across service and return the original cons.
 
+Ordinary calls to composed CAR/CDR accessors and ordinal names share a
+bounded walk encoded in one machine word. They read live fields after
+entry service. Each step accepts a cons or NIL, so dotted and circular
+lists need no scan beyond the requested path. A writer must reach an
+existing cons and returns the stored value.
+
 LIST and LIST* build fresh spines with the supplied LIST* tail preserved.
 Literal-lambda APPLY still checks properness at SAFETY 0. Short literal
 MEMBER and CASE groups can become ordered EQL tests.

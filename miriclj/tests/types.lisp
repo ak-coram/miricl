@@ -110,6 +110,16 @@
             (deftype Amount [x y] Measure (measure [_] y))
             [(measure held-amount) (measure (old-factory 8)) (measure (->Amount 1 9))]"
            "[7 8 9]")
+    ;; Exercise lexical capture without the debugger retaining every field.
+    (check "(defmacro measured-field [] (if (contains? &env 'unused) 'amount :missing))
+            ^{:miriclj/debug false}
+            (deftype Reading [unused factor amount] Measure
+              (measure [_ factor] (fn [] [Reading (measured-field) factor])))
+            (def old-reading (->Reading nil :field 17))
+            (deftype Reading [])
+            (let [[kind value arg] ((measure old-reading :argument))]
+              [(identical? kind (class old-reading)) (identical? kind Reading) value arg])"
+           "[true false 17 :argument]")
     (check "(deftype Packed [] clojure.lang.IFn
               (invoke [this a b c d e f g h i j k l m n o p q r s t tail]
                 [(first tail) (count tail)]))

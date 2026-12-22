@@ -3857,7 +3857,7 @@
 ;; neither polls nor calls user code. Only owned packets reach comparisons.
 (define-runtime-function $native-short-integer-aux
     (($code i32) ($count i32) ($units i32) ($bit-units i32) ($packet (ref $objects))) (:nullable-object i32)
-  (:locals ($id i32) ($bit i32) ($op i32) ($value i64) ($term i64) ($i i32))
+  (:locals ($id i32) ($bit i32) ($op i32) ($value i64) ($term i64) ($i i32) ($remainder i64))
   #@(local.set $id (i32.sub (local.get $code) (i32.const 1)))
   #@(block $miss
     ,(wat-symbol-branch '(local.get $id) '(= < > <= >= /= min max)
@@ -3887,7 +3887,14 @@
           (else
             ;; A nonzero integer divisor cannot grow the numerator's magnitude.
             (br_if $miss (i64.eqz (local.get $term)))
-            (br_if $miss (i64.ne (i64.rem_s (local.get $value) (local.get $term)) (i64.const 0)))
+            (block $exact
+              (br_if $exact (i64.eqz (local.tee $remainder (i64.rem_s (local.get $value) (local.get $term)))))
+              ;; Only a final fraction completes all packet reads. Commit its
+              ;; entry before allocating and keep the integer exit independent.
+              (br_if $miss (i32.ne (i32.add (local.get $i) (i32.const 1)) (local.get $count)))
+              ,(native-bounded-work-debit-wat '(local.get $units))
+              (return (call $scalar-ratio (local.get $value) (local.get $term) (local.get $remainder))
+                (i32.const 1)))
             (local.set $value (i64.div_s (local.get $value) (local.get $term)))))))
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br_if $next (i32.lt_u (local.get $i) (local.get $count))))
@@ -7973,6 +7980,27 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
            (ref.cast (ref i31) ,right)))))
       (native-bit-predicates-wat id left right function))))
 
+;; Division can signal on zero and resets secondary values on success, so
+;; it stays separate from the unconditional small callback operations.
+;; NIL leaves both the entry checkpoint and arithmetic to ordinary dispatch.
+(define-runtime-function $native-small-division
+    (($a (ref i31)) ($b (ref i31))) (:nullable-object)
+  (:locals ($q i32) ($r i32))
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.eqz (i31.get_s (local.get $b))))
+    ,(native-bounded-work-debit-wat '(i32.const 1))
+    (call $clear-values)
+    ;; TRUNCATE fits i32. INT handles the positive 2^30 result of -2^30 / -1.
+    (call $rounding-i31 (i31.get_s (local.get $a)) (i31.get_s (local.get $b)) (i32.const 2))
+    (local.set $r) (local.set $q)
+    (if (i32.eqz (local.get $r)) (then (return (call $int (local.get $q)))))
+    (return (call $scalar-ratio
+      (i64.extend_i32_s (i31.get_s (local.get $a)))
+      (i64.extend_i32_s (i31.get_s (local.get $b)))
+      (i64.extend_i32_s (local.get $r)))))
+  #@(ref.null eq))
+
 ;; The inline arithmetic probe needs the ID before polling. Refresh the
 ;; selected callable and operand shapes if a checkpoint intervenes.
 (define-runtime-function $native-call2-checked
@@ -7980,21 +8008,15 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (:locals ($id i32) ($small-left (ref i31)) ($small-right (ref i31)))
   #@(local.set $id (call $native-builtin-id (local.get $function-object)))
   (native-small-number-call-wat)
-  ;; Named and captured binary division share the checked callable here.
-  ;; Only commit after proving a nonzero immediate denominator. The ordinary
-  ;; entry still owns service, debugger evaluation and arithmetic errors.
+  ;; A held operator also needs the current canonical callable.
   (wat-symbol-branch '(local.get $id) '(/)
     (wat-fragment #@(block $miss
-      (br_if $miss (global.get $debug-evaluating))
       (br_if $miss (i32.eqz (ref.eq (local.get $function-object)
         (array.get $objects (global.get $canonical-builtin-functions)
           (i32.const ,(* 2 (runtime-symbol-id '/)))))))
       (br_if $miss (i32.eqz ,(wat-i31-pair-p '$a '$b)))
-      (br_if $miss (i32.eqz (i31.get_s (ref.cast (ref i31) (local.get $b)))))
-      ,(native-bounded-work-debit-wat '(i32.const 1))
-      (call $clear-values)
-      (return (extern.convert_any (call $ratio
-        (ref.as_non_null (local.get $a)) (ref.as_non_null (local.get $b))))))))
+      (return (extern.convert_any (br_on_null $miss (call $native-small-division
+        (ref.cast (ref i31) (local.get $a)) (ref.cast (ref i31) (local.get $b)))))))))
   (native-prepaid-integer-bits-wat '(local.get $id) '(local.get $a) '(local.get $b)
                                    '(local.get $function-object))
   (wat-symbol-branch '(local.get $id) '(rplaca rplacd)
@@ -8654,14 +8676,18 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (defun native-standard-small-binary-wat ()
   ;; Both entry points have checked a pair of physical immediates. None of
   ;; these fixed operations can enter APPLY or change dispatch after CALL2.
-  (wat-integer-branch '(local.get $code)
-    (loop for (name) in *native-small-binary-operations* collect (1+ (runtime-symbol-id name)))
+  (let ((a '(ref.cast (ref i31) (any.convert_extern (local.get $left))))
+        (b '(ref.cast (ref i31) (any.convert_extern (local.get $right)))))
     (runtime-wat-sequence
-      #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
-      #@(return (extern.convert_any (call $native-small-binary
-        (i32.sub (local.get $code) (i32.const 1))
-        (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $left))))
-        (i31.get_s (ref.cast (ref i31) (any.convert_extern (local.get $right))))))))))
+      (wat-integer-branch '(local.get $code)
+        (loop for (name) in *native-small-binary-operations* collect (1+ (runtime-symbol-id name)))
+        (runtime-wat-sequence
+          #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+          #@(return (extern.convert_any (call $native-small-binary
+            (i32.sub (local.get $code) (i32.const 1)) (i31.get_s ,a) (i31.get_s ,b))))))
+      (wat-integer-branch '(local.get $code) (list (1+ (runtime-symbol-id '/)))
+        (wat-fragment #@(block $miss
+          (return (extern.convert_any (br_on_null $miss (call $native-small-division ,a ,b))))))))))
 
 (define-runtime-function $native-standard-call2
     (($code i32) ($left externref) ($right externref)) (externref)
@@ -11184,7 +11210,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($bound-structure-sequence) ($bound-structure-unary) ($native-direct-unary)
   ($fixed-structure-values) ($fixed-structure-apply) ($fixed-symbol-query) ($fixed-class-query)
   ($native-call1-leaf) ($native-call1-other) ($native-call1-fallback) ($fixed-input-character) ($fixed-character)
-  ($native-small-binary) ($native-cons-store) ($fixed-cons-mutation) ($fixed-deposit-apply)
+  ($native-small-binary) ($native-small-division) ($native-cons-store) ($fixed-cons-mutation) ($fixed-deposit-apply)
   ($native-call0) ($native-named0) ($native-call0-dispatch)
   ($native-call1) ($native-named1) ($native-call1-dispatch) ($native-call1-ordinary) ($native-literal-call1-int64)
   ($native-call2) ($native-named2) ($native-call2-dispatch) ($native-call2-checked) ($native-call2-ready)

@@ -743,12 +743,18 @@
                 (i64.eq (local.get $term) (i64.extend_i32_s (i32.wrap_i64 (local.get $term)))))))
               (local.set $next (i64.mul (local.get $word) (local.get $term))))
             (else
-              ;; MIN-I64 needs an unsigned magnitude in the general quotient
-              ;; and may enter its limb worker, even for an exact division.
-              (br_if $scalar-miss (i32.or (i64.eqz (local.get $term))
-                (i32.or (i64.eq (local.get $word) (i64.const -9223372036854775808))
-                        (i64.eq (local.get $term) (i64.const -9223372036854775808)))))
-              (br_if $scalar-miss (i64.ne (i64.rem_s (local.get $word) (local.get $term)) (i64.const 0)))
+              (br_if $scalar-miss (i64.eqz (local.get $term)))
+              (block $exact
+                ;; Use unsigned reduction for MIN-I64, including MIN-I64 / -1.
+                ;; Otherwise keep the remainder for the first fractional step.
+                (local.set $next (i64.const 0))
+                (if (i32.and (i64.ne (local.get $word) (i64.const -9223372036854775808))
+                             (i64.ne (local.get $term) (i64.const -9223372036854775808)))
+                  (then (br_if $exact (i64.eqz (local.tee $next (i64.rem_s (local.get $word) (local.get $term)))))))
+                (local.set $result (call $scalar-ratio (local.get $word) (local.get $term) (local.get $next)))
+                (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                (br_if $general (i32.lt_u (local.get $index) (local.get $count)))
+                (return (ref.as_non_null (local.get $result))))
               (local.set $next (i64.div_s (local.get $word) (local.get $term)))))))
         (local.set $word (local.get $next))
         (local.set $index (i32.add (local.get $index) (i32.const 1)))

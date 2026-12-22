@@ -1375,13 +1375,29 @@ try {
     () => vm.vm['native-set-list-path'](foreign, pair, 2),
     () => vm.vm['native-set-list-path'](null, null, 2),
   ]) rejectPacketOperation(operation);
+  {
+    // A malformed intermediate or replacement must leave every alias intact.
+    const read = vm.vm['native-list-path'], write = vm.vm['native-set-list-path'];
+    const packet = packets.empty(), malformed = vm.vm['native-cons'](packet, null);
+    rejectPacketOperation(() => read(malformed, 4));
+    rejectPacketOperation(() => write(null, malformed, 4));
+    rejectPacketOperation(() => write(null, malformed, 8));
+    const tail = vm.vm['native-cons'](elements[0], null), root = vm.vm['native-cons'](null, tail);
+    write(root, tail, 3);
+    const path = 0x5fffffff; // 29 CDRs around the cycle, then CAR.
+    rejectPacketOperation(() => write(packet, root, path));
+    assert.equal(read(root, path), elements[0]);
+    assert.equal(write(pair, root, path), pair);
+    assert.equal(read(tail, 2), pair);
+    assert.equal(read(root, 2), null);
+  }
   const integerOne = vm.vm['native-int64'](1n);
   for (const name of ['1+', '1-', 'fboundp', 'boundp', 'special-operator-p']) {
     const code = canonicalCode(name);
     for (const invalid of [foreign, packets.empty()])
       rejectPacketOperation(() => vm.vm['native-standard-call1'](code, invalid));
   }
-  for (const name of ['+', '-', '*']) {
+  for (const name of ['+', '-', '*', '/']) {
     const code = canonicalCode(name);
     for (const invalid of [foreign, packets.empty()]) {
       rejectPacketOperation(() => vm.vm['native-standard-call2'](code, invalid, integerOne));
@@ -3488,7 +3504,17 @@ try {
     const factors = packetOf([120, 2, 3, 4, 0]);
     const quotient = () => ieee(null, factors, divide, 1);
     rejectPacketOperation(quotient);
-    packets.set(factors, 4, 5);
+    // A final fraction uses the original divisor even when entry service
+    // replaces it. The next call observes the replacement.
+    packets.set(factors, 4, -6);
+    const fraction = rank1Value('-5/6');
+    const divideAll = () => ieee(null, factors, divide, 0);
+    vm.vm['native-return2'](originalFirst, changedFirst);
+    for (const result of [divideAll(), acrossEntryInterrupt(() => packets.set(factors, 4, 5), divideAll)]) {
+      const values = vm.javascript.list(result, value => value);
+      assert.equal(values.length, 1);
+      rank1Equal(values[0], fraction);
+    }
     assert.equal(quotient(), 1);
     assert.equal(ieee(null, packetOf([1, 2, 3, 4, 5, 6, 7, 8, 9]), plus, 1), 45);
     const five = packetFunction('*soundness-packet-values*');

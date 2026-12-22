@@ -11,7 +11,7 @@
            #:pair-lists-onto #:sequence-key #:reduce-pair #:ordering-predicate #:merge-list-runs
            #:require-list-value #:callable-value #:put-property-box #:remove-property-box
            #:natural-count-value
-           #:read-list-path #:write-list-path #:pop-argument-box #:bounded-index-value
+           #:pop-argument-box #:bounded-index-value
            #:check-keyword-pairs #:list-cursor-buffer
            #:property-value #:nthcdr-general #:public-nth-value #:check-generic-arguments
            #:integer-gcd #:integer-lcm-list #:integer-square-root #:integer-all-ones-p #:integer-power-of-two-p #:deposit-integer-field #:text-equal-p #:text-fold-equal-p #:text-designator #:ascii-white-p #:ascii-upper-code #:ascii-digit-value #:integer-power #:calendar-part-value #:calendar-days-before-year #:calendar-days-before-month
@@ -129,34 +129,6 @@ result in bit 4. Bounds and callable definitions are validated before entry."
 (defun checked-path-cdr (object)
   (declare (optimize (safety 3)) (inline cdr))
   (cdr object))
-
-;; Path codes are private, positive bit strings supplied by the accessor
-;; dispatcher. The low bit selects CAR/CDR; the high bit terminates the path.
-(defun read-list-path (object code)
-  (declare (type (integer 2 #x7fffffff) code)
-           (optimize (safety 0) (debug 0)) (inline checked-path-car checked-path-cdr <= ash logand zerop))
-  (values (block done
-    (tagbody next
-      (if (<= code 3)
-          (return-from done (if (zerop (logand code 1)) (checked-path-car object) (checked-path-cdr object))))
-      (setq object (if (zerop (logand code 1)) (checked-path-car object) (checked-path-cdr object))
-            code (ash code -1))
-      (go next)))))
-
-(defun write-list-path (object code value)
-  (declare (type (integer 2 #x7fffffff) code)
-           (optimize (safety 0) (debug 0))
-           (inline checked-path-car checked-path-cdr consp rplaca rplacd <= ash logand zerop))
-  (values (block done
-    (tagbody next
-      (if (<= code 3) (go store))
-      (setq object (if (zerop (logand code 1)) (checked-path-car object) (checked-path-cdr object))
-            code (ash code -1))
-      (go next)
-     store
-      (if (consp object) nil (error 'type-error :datum object :expected-type 'cons))
-      (if (zerop (logand code 1)) (rplaca (the cons object) value) (rplacd (the cons object) value))
-      (return-from done value)))))
 
 (defun pop-argument-box (box required)
   "Pop the caller-owned argument head only after validating the next spine."

@@ -6799,8 +6799,8 @@ local transfers alone. Visit all observers, including recursive edges."
                 (wasm-local *wasm-scalar-locals*) (wasm-integer 0) (wasm-byte #x4e)
                 (wasm-byte #x04) (wasm-type :object)
                 (when (eq kind :list-path)
-                  ;; NIL takes all the same checked accessor steps. Retain the
-                  ;; entry checkpoint, traversal polls and values cleanup.
+                  ;; Calling the accessor on NIL retains its entry checkpoint
+                  ;; and clears secondary values before the scalar observation.
                   (wasm-null) (wasm-integer (native-list-path-code (native-standard-operation (second inputs))))
                   (wasm-call "native-list-path") (wasm-byte #x1a))
                 (emit-native-scalar-observation element)
