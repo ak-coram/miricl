@@ -1788,10 +1788,11 @@ or EQL tests use EQUAL with opaque identities. Short calls can probe
 the table directly with the current classes and EQL matches. A collision
 requires comparing the complete key, including negative matches.
 For short keys the runtime remembers published rows by class and
-EQL match. Small working sets use a linear search. Larger single-class
-indices use a bounded table with an exact class check at the hashed
-position. A collision falls back to the full index. Ordinary calls
-and tail accessors can reuse these rows without retaining arguments.
+EQL match. A bounded owner index locates this storage and checks its
+connection to the live history. Small working sets use a linear search.
+Larger sets hash one or two identities and compare both the class and
+any second class or EQL match. A collision falls back to the full index.
+Ordinary calls and tail accessors can reuse rows without retaining arguments.
 Different keys with the same ordered method list can share an effective
 function. Publication checks the observed token and copies the key and
 method spines. History replacement or semantic edits detach derived storage.
@@ -1843,11 +1844,11 @@ stage. DEFMETHOD can store a STANDARD-METHOD's function in a separate
 cell shared by dispatch and the MOP. Custom method classes keep the
 function on the property list. Exposing raw slots moves any separate
 value back onto that list. Saved images retain the function in either
-representation. A fixed primary can reuse a decoded target while the
-selected step, argument count, method cell, its value and the attached
-worker still match. A chain also checks its live method and continuation
-links. The [[*Executable permissions][worker permissions]] govern frame and context omission
-independently of target reuse.
+representation. Each step in a chain or sequence can reuse a decoded
+direct or scalar target while the step, argument count, method cell,
+its value and the attached worker still match. A chain also checks
+its live method and continuation links. The [[*Executable permissions][worker permissions]]
+govern frame and context omission independently of target reuse.
 
 Effective method construction orders the methods once. In standard
 combination without before or after methods, around methods and

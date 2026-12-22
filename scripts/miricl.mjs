@@ -3259,8 +3259,9 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       if (body.length > 2048 || (contextBudget -= body.length) < 0) return false;
       for (let i = 0; i + 1 < body.length; i++) {
         if (body[i] !== 32 || (body[i + 1] & 127) !== 1) continue;
-        // Register allocation can reuse an unused parameter. Recognize
-        // an unconditional overwrite in a straight-line prefix only.
+        // Register allocation can reuse an unused parameter. Stop at
+        // control flow that could bypass the store. A call can observe
+        // this activation's local only after an explicit LOCAL.GET.
         const reader = new CoreReader(body);
         for (let n = reader.word(); n--; ) {
           reader.word();
@@ -3268,11 +3269,19 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
         }
         for (;;) {
           const op = reader.byte();
-          if (op === 2) {
-            if (reader.byte() !== 64) return false;
+          if (op === 2 || op === 208) {
+            if (reader.byte() !== (op === 2 ? 64 : 111)) return false; // BLOCK, REF.NULL EXTERN
           } else if (op === 32 || op === 33 || op === 34) {
             if (reader.word() === 1) return op !== 32;
-          } else return false;
+          } else if ([16,35,65,66,210].includes(op)) {
+            // CALL, GLOBAL.GET, integer constants and REF.FUNC each
+            // carry one validated LEB, possibly signed or padded.
+            while (reader.byte() >= 128) {}
+          } else if (op === 251) {
+            if (![15,26,27,28,29].includes(reader.word())) return false;
+          // Only DROP, numeric operations, REF.IS_NULL and REF.EQ
+          // remain among the no-immediate instructions.
+          } else if (op < 26 || nativeOperand[op] !== 1) return false;
         }
       }
       return true;

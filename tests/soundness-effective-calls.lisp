@@ -8,9 +8,11 @@
 (defvar *effective* nil)
 (defvar *base* nil)
 (defvar *bad-next* nil)
+(defvar *auxiliary-next* nil)
 
 (defmethod dispatch :before ((object integer) &key (aux nil supplied))
   (push (list :before aux supplied) *events*)
+  (when (functionp *action*) (funcall *action*))
   (when (eq *action* :before-next) (call-next-method)))
 
 (defmethod dispatch :before ((object (eql 23)) &rest arguments)
@@ -38,11 +40,23 @@
   (push :after *events*)
   (case *action*
     (:after-next (call-next-method))
+    (:hold-next (setq *auxiliary-next* #'call-next-method))
     (:replace
      (miricl-mop:set-funcallable-instance-function
        #'dispatch (lambda (&rest args) (push :replacement *events*) (values :new args)))
      (assert (equal (multiple-value-list (funcall #'dispatch object :aux :nested))
                     (list :new (list object :aux :nested)))))))
+
+;; One branch exits without a context read. The other paths need the
+;; original argument even after changing the local and leaving the method.
+(defvar *saved-next* nil)
+(defgeneric conditional-next (n))
+(defmethod conditional-next ((n t)) (values n :base))
+(defmethod conditional-next ((n integer))
+  (when (minusp n) (return-from conditional-next :skipped))
+  (let ((available (next-method-p)))
+    (when (zerop (decf n)) (return-from conditional-next #'call-next-method))
+    (and available (call-next-method))))
 
 ;; Retain the short combination's continuation across image restoration.
 ;; Its last primary contributes the keyword even when skipped at runtime.
@@ -66,6 +80,27 @@
   (push value *events*)
   (values nil value))
 
+(defun check-stage-change ()
+  ;; Warm the sequence, then change the later method's function during
+  ;; BEFORE. The same effective method must observe the change exactly once.
+  (let* ((after (find-method #'dispatch '(:after) (list (find-class 'integer))))
+         (before (find-method #'dispatch '(:before) (list (miricl-mop:intern-eql-specializer 23))))
+         (original (miricl-mop:method-function after))
+         (replacement (miricl-mop:method-function before))
+         (put (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%PUT")))
+         (*events* nil))
+    (dotimes (i 3) (dispatch 23))
+    (let ((*events* nil) (*action* (lambda ()
+                                     (funcall put after :function replacement)
+                                     (push :changed *events*))))
+      (unwind-protect
+           (assert (equal (multiple-value-list (dispatch 23)) '(23 nil nil 3 4 5 6 7 :last)))
+        (funcall put after :function original))
+      (assert (equal (reverse *events*) '(:eql-before (:before nil nil) :changed :integer :base :eql-before))))
+    (let ((*events* nil) (*action* :hold-next))
+      (dispatch 23 :aux t)
+      (assert (equal (reverse *events*) '(:eql-before (:before t t) :integer :base :after))))))
+
 (defun prepare ()
   ;; Retain the actual callable installed by generic dispatch. Its public
   ;; unary entry accepts a fresh proper argument list, including after restore.
@@ -79,6 +114,9 @@
     (assert row)
     (setq *effective* (third row)
           *base* (find-method generic nil (list (find-class t)))))
+  (check-stage-change)
+  (assert (eq (conditional-next -1) :skipped))
+  (setq *saved-next* (conditional-next 1))
   (setq *resume* (gate 12 :marker :original))
   ;; Reject non-symbol operators before they can become executable forms.
   (let ((invalid '(lambda (&rest args) args)))
@@ -88,7 +126,13 @@
   t)
 
 (defun check-held ()
+  (assert (equal (multiple-value-list (conditional-next 2)) '(2 :base)))
+  (assert (equal (multiple-value-list (funcall *saved-next*)) '(1 :base)))
   (let ((*events* nil))
+    ;; An escaped auxiliary call remains forbidden after image restoration.
+    (assert (functionp *auxiliary-next*))
+    (assert (handler-case (progn (funcall *auxiliary-next*) nil) (error () t)))
+    (assert (null *events*))
     (assert (equal (multiple-value-list (funcall *resume* 0 :marker t)) '(nil)))
     (assert (null (multiple-value-list (funcall *resume* 5))))
     (assert (equal (multiple-value-list (funcall *resume*)) '(12 nil :original :last)))
