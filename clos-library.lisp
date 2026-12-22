@@ -1271,30 +1271,54 @@
     (let ((results (multiple-value-list (%primary gf primary args))))
       (%auxiliary gf (reverse after) args)
       (apply 'values results))))
+(defun %combination-body (gf methods options definition)
+  ;; Classify once in precedence order. A standard primary receives its
+  ;; remaining chain. Short combinations supply independent CALL-METHOD
+  ;; forms to an operator, which may control whether each operand runs.
+  (let* ((name (car options)) (standard (eq name 'standard))
+         (operator (if definition (car definition) name))
+         (primary nil) (before nil) (after nil) (around nil))
+    (unless (if standard (not (cdr options))
+                (and (or definition (%member name '(+ and append list max min nconc or progn)))
+                     (not (cadddr definition)) (symbolp operator)
+                     (or (not (cdr options))
+                         (and (not (cddr options)) (%member (cadr options) '(:most-specific-first :most-specific-last))))))
+      (error "Invalid method combination or order ~S." options))
+    (%%while methods
+      (let* ((method (pop methods)) (qualifiers (%get method :qualifiers))
+             (single (and qualifiers (not (cdr qualifiers)) (car qualifiers))))
+        (cond ((and standard (not qualifiers)) (push method primary))
+              ((eq single :around) (push method around))
+              ((and standard (eq single :before)) (push (list 'call-method method) before))
+              ((and standard (eq single :after)) (push (list 'call-method method) after))
+              ((and (not standard) single (eq single name)) (push (list 'call-method method) primary))
+              (t (error 'program-error :diagnostic-rule (list :method-qualifiers name qualifiers))))))
+    (unless primary
+      (error 'error :diagnostic-rule (cons :no-primary-method (%get gf :name))))
+    (setq around (nreverse around))
+    (when (or standard (not (eq (cadr options) :most-specific-last))) (setq primary (nreverse primary)))
+    (if standard
+        (progn
+          ;; With no auxiliary work at the boundary, the least specific
+          ;; around method continues directly into the primary chain.
+          (when (and around (not (or before after)))
+            (setq primary (append around primary) around nil))
+          (let ((body (list 'call-method (car primary) (cdr primary))))
+            (when after (setq body (list* 'multiple-value-prog1 body after)))
+            (when before (setq body (cons 'progn (append (nreverse before) (list body)))))
+            (values body around)))
+        (values (if (and (cadr definition) (not around) (not (cdr primary)))
+                    (car primary) (cons operator primary))
+                around))))
 (defun %short-combination (gf methods args)
-  (let* ((combination (%get gf :method-combination-name)) (name (car combination))
-         (primary (%qualified methods name)) (result nil) (first t) (finished nil)
-         (custom (get name '%combination)) (collected nil))
-    (when (eq (cadr combination) :most-specific-last) (setq primary (reverse primary)))
-    (unless primary (apply 'no-applicable-method gf (%context-rest args 0)))
-    (%%while (and primary (not finished))
-      (let ((value (%context-invoke-without-next gf (pop primary) args)))
-        (cond (custom (push value collected))
-              ((eq name 'list) (push value result))
-              ((eq name 'progn) (setq result value))
-              ((eq name 'and) (setq result value finished (not value)))
-              ((eq name 'or) (when value (setq result value finished t)))
-              ((eq name '+) (setq result (+ (if first 0 result) value)))
-              ((eq name 'append) (setq result (append result value)))
-              ((eq name 'nconc) (setq result (nconc result value)))
-              ((eq name 'max) (when (or first (> value result)) (setq result value)))
-              ((eq name 'min) (when (or first (< value result)) (setq result value)))
-              (t (error 'program-error)))
-        (setq first nil)))
-    (if custom
-        (if (and (cadr custom) (not (cdr collected))) (car collected)
-            (apply (car custom) (reverse collected)))
-        (if (eq name 'list) (reverse result) result))))
+  ;; Only the dispatch protocol's recursion boundary enters %AROUND
+  ;; directly. Its around methods have already run.
+  (unless methods (return-from %short-combination (apply 'no-applicable-method gf (%context-rest args 0))))
+  (let* ((options (%get gf :method-combination-name))
+         (body (%combination-body gf methods options (get (car options) '%combination))))
+    (funcall (%interpret-generated-function
+               (list 'lambda '(%effective-context) (%expand-effective-form gf body)))
+             (%make-argument-context args))))
 (defun %around (gf around methods args)
   (if around
       (let ((rest (cdr around)))
@@ -1304,45 +1328,23 @@
           (%execute-standard gf methods args) (%short-combination gf methods args))))
 (defun compute-effective-method (gf combination methods)
   "Build the effective method form for GF by combining the applicable METHODS."
-  (let* ((options (%get gf :method-combination-name))
-         (long (cadddr (get (car options) '%combination))))
+  ;; A public MOP call may supply its own list, independently of dispatch.
+  (let* ((methods (%copy-checked-spine methods "applicable method list"))
+         (options (%get gf :method-combination-name))
+         (definition (get (car options) '%combination)) (long (cadddr definition)))
     (when long (return-from compute-effective-method
-      (%compute-long-combination gf methods options long))))
-  (let ((scan methods) (name (car (%get gf :method-combination-name))))
-    (%%while scan
-      (let ((qualifiers (%get (pop scan) :qualifiers)))
-        (unless (if (eq name 'standard)
-                    (or (not qualifiers) (and (not (cdr qualifiers)) (%member (car qualifiers) '(:before :after :around))))
-                    (and (not (cdr qualifiers)) (%member (car qualifiers) (list name :around))))
-          (error 'program-error :diagnostic-rule (list :method-qualifiers name qualifiers))))))
-  (unless (%qualified methods (if (eq (car (%get gf :method-combination-name)) 'standard)
-                                 nil (car (%get gf :method-combination-name))))
-    (error 'error :diagnostic-rule (cons :no-primary-method (%get gf :name))))
-  (let ((primary (%qualified methods nil)))
-    (if (and (eq (car (%get gf :method-combination-name)) 'standard) primary)
-        (let* ((before (%qualified methods :before)) (after (reverse (%qualified methods :after)))
-               (around (%qualified methods :around))
-               (body (list 'call-method (car primary) (cdr primary))))
-          ;; Determine ordering once, when building the effective method.
-          (when after
-            (setq body (cons 'multiple-value-prog1 (cons body
-              (%map (lambda (method) (list 'call-method method)) after)))))
-          (when before
-            (setq body (cons 'progn (append
-              (%map (lambda (method) (list 'call-method method)) before) (list body)))))
-          (cond ((null around) body)
-                ;; Without auxiliary work at the boundary, the least specific
-                ;; around method's next method is exactly the first primary.
-                ;; Share CALL-METHOD's lexical continuations, including when
-                ;; a method calls the next one repeatedly or after returning.
-                ((not (or before after))
-                 (list 'call-method (car around) (append (cdr around) primary)))
-                (t
-                 (list '%around-plan (%quote gf) (%quote around)
-                   (%quote (%compile-effective-function gf
-                             (list 'lambda '(%effective-context) (%expand-effective-form gf body))))
-                   '%effective-context))))
-        (list '%around (%quote gf) (%quote (%qualified methods :around)) (%quote methods) '%effective-context))))
+      (%compute-long-combination gf methods options long)))
+    (multiple-value-bind (body around) (%combination-body gf methods options definition)
+      (unless around (return-from compute-effective-method body))
+      ;; The outer effective checks the complete keyword contract. Reuse
+      ;; the same checked sequence machinery inside the around continuation.
+      (let* ((adapters (list nil))
+             (expanded (%expand-effective-form gf body nil adapters))
+             (sequence (unless %booting (%effective-sequence expanded (car adapters))))
+             (entry (if sequence
+                        (%%structure-function #'identity nil sequence 25)
+                        (%compile-effective-function gf (list 'lambda '(%effective-context) expanded)))))
+        (list '%around-plan (%quote gf) (%quote around) (%quote entry) '%effective-context)))))
 (defun %around-plan (gf methods primary args)
   (if methods
       (%context-invoke-method gf (car methods) (cdr methods) args
@@ -1454,20 +1456,22 @@
 (defun %compile-effective-function (gf form)
   (if (%dispatch-cache-permitted-p gf) (%compile-generated-function form) (%interpret-generated-function form)))
 (defun %effective-sequence (body adapters)
-  ;; The expanded calls already contain the actual callable for each
-  ;; CALL-METHOD, including its lexical continuation. Lower only this small
-  ;; straight-line language. Arbitrary effective forms keep their compiler.
-  (let ((before nil) (after nil) (entries nil) (primary 0))
-    (when (and (consp body) (eq (car body) 'progn) (cdr body))
-      (let ((forms (cdr body)))
-        (%%while (cdr forms) (push (pop forms) before))
-        (setq body (car forms))))
-    (when (and (consp body) (eq (car body) 'multiple-value-prog1) (cdr body))
-      (setq after (cddr body) body (cadr body)))
-    (unless (and (or before after) (< (+ (length before) (length after)) 64))
-      (return-from %effective-sequence nil))
-    (setq primary (length before))
-    (dolist (form (append (reverse before) (cons body after)))
+  ;; Use only the actual expanded CALL-METHOD adapters. Header 0..63
+  ;; selects the call supplying all values. AND and OR use 64 and 65,
+  ;; respectively, and pass all values only from their final operand.
+  (let ((forms nil) (entries nil) (primary 0))
+    (if (and (consp body) (%member (car body) '(and or)))
+        (setq forms (cdr body) primary (if (eq (car body) 'and) 64 65))
+        (let ((before nil) (after nil))
+          (when (and (consp body) (eq (car body) 'progn) (cdr body))
+            (setq forms (cdr body))
+            (%%while (cdr forms) (push (pop forms) before))
+            (setq body (car forms)))
+          (when (and (consp body) (eq (car body) 'multiple-value-prog1) (cdr body))
+            (setq after (cddr body) body (cadr body)))
+          (setq primary (length before) forms (append (nreverse before) (cons body after)))))
+    (unless (and forms (<= (length forms) 64)) (return-from %effective-sequence nil))
+    (dolist (form forms)
       (unless (and (consp form) (eq (car form) 'funcall)
                    (consp (cdr form)) (consp (cddr form)) (null (cdddr form))
                    (eq (caddr form) '%effective-context) (consp (cadr form))
@@ -2234,10 +2238,22 @@
       (cons 'list (%map '%expand-struct-spec specs)) documentation (%quote *package*))))
 (defun %define-short-combination (name options)
   (unless (symbolp name) (error 'program-error))
-  (when (and options (not (keywordp (car options)))) (error 'program-error))
-  (setf (get name '%combination)
-    (list (or (car (%cell options :operator)) name)
-          (car (%cell options :identity-with-one-argument)) (car (%cell options :documentation))))
+  (let ((scan (%copy-checked-spine options "method combination options"))
+        (operator name) (identity nil) (documentation nil))
+    ;; Validate before publishing. The operator occupies executable
+    ;; position in the effective form and must be a symbol.
+    (%%while scan
+      (let ((key (pop scan)))
+        (unless scan (error 'program-error :diagnostic-rule (cons :odd-keywords options)))
+        (let ((value (pop scan)))
+          (case key
+            (:operator (unless (symbolp value) (error 'type-error :datum value :expected-type 'symbol))
+                       (setq operator value))
+            (:identity-with-one-argument (setq identity value))
+            (:documentation (unless (stringp value) (error 'type-error :datum value :expected-type 'string))
+                            (setq documentation value))
+            (otherwise (error 'program-error :diagnostic-rule (cons :unknown-keyword key)))))))
+    (setf (get name '%combination) (list operator identity documentation)))
   (%invalidate-all-dispatch) name)
 (defun %expand-object-form (operator args)
   (let* ((*gensym-counter* 0) (form (%expand-object-form-1 operator args)))

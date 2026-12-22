@@ -48,6 +48,14 @@ try {
     const reader = Object.keys(runtime.vm).find(name => name.startsWith(`core-read:${type}:`));
     return {type, signature: reader.split(':')[2], values: runtime.vm[reader](object)};
   };
+  const directSlotOf = fields => fields.signature.indexOf('e') + 2;
+  const replaceDirect = (runtime, target, direct) => {
+    const fields = coreFields(target, runtime), slot = directSlotOf(fields);
+    runtime.vm[`core-set:${fields.type}`](target,
+      ...fields.values.map((value, index) => index === slot ? direct : value)
+        .filter((_, index) => fields.signature[index] !== fields.signature[index].toLowerCase()));
+    return fields.values[slot];
+  };
   {
     const warm = '(soundness-constructor-callback::warm-constant-slot)';
     const initfunction = lispFunction(vm, "#'soundness-constructor-callback::constant-slot-function");
@@ -162,20 +170,36 @@ try {
       {
         const fixture = lispFunction(generated, "#'soundness-dispatch-working-set::deferred-read-fixture");
         const values = list => generated.javascript.list(list, value => value);
-        // Change just the packet-adapter hint on this method's lexical body.
         // Both positional widths must supply the context and original arguments.
         for (const wide of [null, generated.javascript.true]) {
-          const [generic, methodFunction, ...args] = values(generated.vm['native-call1'](fixture, wide));
-          const body = coreFields(methodFunction, generated).values[8];
+          const [generic, methodFunction, base, ...args] = values(generated.vm['native-call1'](fixture, wide));
+          const methodBody = fn => coreFields(fn, generated).values[8];
+          const body = methodBody(methodFunction);
+          const fixed = [generic, ...args, ...Array(4 - args.length).fill(null), args.length];
+          const checkArgs = result => {
+            assert.equal(result.length, args.length);
+            args.forEach((value, i) => assert.equal(result[i], value));
+          };
           const checkNext = () => {
-            for (const invoke of ['native-call', 'native-tail-call']) {
-              const next = generated.vm[invoke + args.length](generic, ...args);
-              const result = values(generated.vm['native-call'](null, next, null));
-              assert.equal(result.length, args.length);
-              args.forEach((value, i) => assert.equal(result[i], value));
-            }
+            const [next, , , , count] = generated.vm['native-fixed-call-captured'](...fixed);
+            assert.equal(count, 1);
+            for (const fn of [next, generated.vm['native-call' + args.length](generic, ...args),
+              generated.vm['native-tail-call' + args.length](generic, ...args)])
+              checkArgs(values(generated.vm['native-call'](null, fn, null)));
           };
           checkNext();
+          // Warm the same method and receiver pair with the base worker,
+          // which ignores the context. Its permission must expire when
+          // the escaping worker is attached again.
+          const plain = coreFields(methodBody(base), generated);
+          const original = replaceDirect(generated, body, plain.values[directSlotOf(plain)]);
+          try {
+            assert.equal(generated.vm['native-call' + args.length](generic, ...args), args[0]);
+            checkArgs(values(generated.vm['native-fixed-call'](...fixed)));
+            assert.equal(generated.vm['native-tail-call' + args.length](generic, ...args), args[0]);
+          } finally {replaceDirect(generated, body, original);}
+          checkNext();
+          // Change just the packet-adapter hint on the lexical body.
           try {
             generated.vm['native-set-argument-usage'](body, 0);
             checkNext();
@@ -2730,7 +2754,7 @@ try {
   const checkedRoot = packetFunction(`(compile-native '(lambda (x)
     (declare (inline car) (optimize (debug 1) (safety 1))) (car x)))`);
   const provedFields = coreFields(provedRoot), checkedFields = coreFields(checkedRoot);
-  const directSlot = provedFields.signature.indexOf('e') + 2;
+  const directSlot = directSlotOf(provedFields);
   const provedCode = provedFields.values[directSlot];
   const codeFields = coreFields(provedCode);
   const codeEntry = codeFields.signature.indexOf('e'), proofSlot = codeEntry + 1;
@@ -2741,12 +2765,7 @@ try {
     codeFields.signature[index] === codeFields.signature[index].toLowerCase()));
   assert.equal(coreFields(provedCode).values[proofSlot], 0, 'Saving strips the process-local proof hint.');
   assert.equal(coreFields(clonedCode).values[proofSlot], 0, 'Restoring ignores a supplied proof hint.');
-  const setDirect = (direct, target = provedRoot) => {
-    const {type, signature, values} = coreFields(target);
-    vm.vm[`core-set:${type}`](target,
-      ...values.map((value, index) => index === directSlot ? direct : value)
-        .filter((_, index) => signature[index] !== signature[index].toLowerCase()));
-  };
+  const setDirect = (direct, target = provedRoot) => replaceDirect(vm, target, direct);
   // A queued interrupt replaces an audited identity worker with CAR on
   // the same held function. Use the live attachment after service returns.
   const heldPair = vm.vm['native-cons'](elements[0], null);

@@ -925,10 +925,12 @@ metadata alone confer no permission. Eviction restores ordinary execution.
 
 For direct methods, verified argument or NIL provenance and the actual
 normalization import can establish a projection for an instantiated
-worker. Omitting a private lexical context additionally needs a count
-certified for the installed scalar and packet entries, including checked
-ingress and exact packet forwarding. [[*Image restoration][Restoration]] must establish new
-permissions for the restored instances.
+worker. Independently, a positional worker can omit its lexical context
+when the final body cannot read that incoming argument before replacing
+it. This proof covers every arity and follows the current direct entry.
+Scalar workers need a count certified for the installed scalar and
+packet entries, including checked ingress and exact packet forwarding.
+[[*Image restoration][Restoration]] must establish new permissions for the restored instances.
 
 *** Scheduling and resumption
 
@@ -1818,11 +1820,13 @@ the public list. Positional bodies can share literal defaults and bindings
 between public and selected calls. Fixed native methods take the lexical
 context in the first slot. After the live method lookup, fixed calls
 can forward up to four checked operands directly. The runtime builds
-the lexical packet on commitment and pads unused positions with NIL.
+the lexical packet on commitment only when needed and pads unused
+positions with NIL. A continuation can still supply its argument
+packet to a worker that needs no new lexical context.
 Packet calls can supply up to fifteen arguments after the context.
 If the entry checkpoint can run Lisp, ordinary application takes a
 snapshot first. More complex lambda lists use ordinary binders.
-Context omission needs [[*Executable permissions][proof for the actual entry and count]].
+Context omission needs [[*Executable permissions][proof for the actual entry]].
 
 A generic tail call with up to four arguments in a private packet
 can pass the checked operands directly to method selection. The runtime
@@ -1838,11 +1842,17 @@ value back onto that list. Saved images retain the function in either
 representation. Reusing a cached method worker requires checking both the
 current cell and its value.
 
-In standard combination without before or after methods, around
-methods and primaries share one next-method chain. Otherwise the innermost
-around method continues into the complete before, primary and after
-sequence. The primary's complete results survive the after methods.
-Other effective forms use the general compiler.
+Effective method construction orders the methods once. In standard
+combination without before or after methods, around methods and
+primaries share one next-method chain. With auxiliary methods the
+innermost around method continues into the complete before, primary
+and after sequence. Short combinations give the operator independent
+method calls in the requested order, inside any around methods.
+
+Up to 64 checked calls can use a runtime sequence. The primary's
+complete results survive the after methods. AND and OR stop on the
+first decisive primary value and pass all values from the final call
+if reached. Other effective forms use the general compiler.
 MAKE-METHOD bodies receive the arguments supplied to the synthesized
 method. An omitted next-method list forbids CALL-NEXT-METHOD. An explicit
 empty list invokes NO-NEXT-METHOD on exhaustion.

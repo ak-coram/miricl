@@ -44,6 +44,28 @@
      (assert (equal (multiple-value-list (funcall #'dispatch object :aux :nested))
                     (list :new (list object :aux :nested)))))))
 
+;; Retain the short combination's continuation across image restoration.
+;; Its last primary contributes the keyword even when skipped at runtime.
+(defvar *resume* nil)
+(defgeneric gate (value &key) (:method-combination and :most-specific-last))
+(defmethod gate :around ((value integer) &rest arguments)
+  (declare (ignore arguments))
+  #'call-next-method)
+(defmethod gate and ((value t) &rest arguments)
+  (declare (ignore arguments))
+  (values (plusp value) :discard))
+(defmethod gate and ((value integer) &key marker)
+  (push value *events*)
+  (if marker (values value nil marker :last) (values)))
+
+(define-method-combination choose :operator or)
+(defgeneric pick (value) (:method-combination choose))
+(defmethod pick choose ((value integer))
+  (if (plusp value) (values value :discard) (values)))
+(defmethod pick choose ((value t))
+  (push value *events*)
+  (values nil value))
+
 (defun prepare ()
   ;; Retain the actual callable installed by generic dispatch. Its public
   ;; unary entry accepts a fresh proper argument list, including after restore.
@@ -57,9 +79,22 @@
     (assert row)
     (setq *effective* (third row)
           *base* (find-method generic nil (list (find-class t)))))
+  (setq *resume* (gate 12 :marker :original))
+  ;; Reject non-symbol operators before they can become executable forms.
+  (let ((invalid '(lambda (&rest args) args)))
+    (assert (handler-case
+                (progn (eval (list 'define-method-combination 'choose :operator invalid)) nil)
+              (type-error (condition) (equal (type-error-datum condition) invalid)))))
   t)
 
 (defun check-held ()
+  (let ((*events* nil))
+    (assert (equal (multiple-value-list (funcall *resume* 0 :marker t)) '(nil)))
+    (assert (null (multiple-value-list (funcall *resume* 5))))
+    (assert (equal (multiple-value-list (funcall *resume*)) '(12 nil :original :last)))
+    (assert (equal (multiple-value-list (pick 7)) '(7)))
+    (assert (equal (multiple-value-list (pick -1)) '(nil -1)))
+    (assert (equal (reverse *events*) '(5 12 -1))))
   (let* ((*events* nil) (*action* :primary-next) (args (list 42 :aux nil))
          (result (multiple-value-list (funcall *effective* args))))
     (assert (eq *base* (find-method #'dispatch nil (list (find-class t)))))

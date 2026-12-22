@@ -5930,9 +5930,9 @@
     (struct.get $native-scalar-function $slot (local.get $name)) (local.get $name)))
 
 (define-runtime-function $native-scalar-ignores-first-p (($name (ref $native-scalar-function)) ($count i32)) (i32)
-  ;; The caller holds a runtime-authenticated method plan. Its constructor
-  ;; authenticated this exact body. The worker, entry and count bits on it
-  ;; are immutable, and plan admission checks the mutable direct override.
+  ;; The caller authenticates the scalar body directly or through a
+  ;; runtime-owned method plan and checks the mutable direct override.
+  ;; The worker, entry and count bits on the scalar body are immutable.
   #@(i32.and (i32.le_u (local.get $count) (i32.const 5))
     (i32.and (i32.const 1) (i32.shr_u (struct.get $native-scalar-function $slot (local.get $name))
       (i32.add (local.get $count) (i32.const 6))))))

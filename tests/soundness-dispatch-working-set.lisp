@@ -59,10 +59,11 @@
   (let* ((left (first *evicted-receivers*)) (right (second *evicted-receivers*))
          (generic (if wide #'deferred-wide #'deferred-read))
          (args (if wide (list left nil (list :marker) right) (list left right)))
-         (method (first (compute-applicable-methods generic args))))
+         (methods (compute-applicable-methods generic args)))
     (dotimes (i 8)
       (assert (equal (multiple-value-list (funcall (apply generic args))) args)))
-    (list* generic (miricl-mop:method-function method) args)))
+    (list* generic (miricl-mop:method-function (first methods))
+           (miricl-mop:method-function (second methods)) args)))
 
 (defgeneric paired-key (left right &key marker))
 (defmethod paired-key ((left evicted-base) (right evicted-base) &key marker)

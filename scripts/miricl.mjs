@@ -3249,6 +3249,34 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
         if (match && projection(index, Number(match[1]))) named.add(name);
       }
     }
+    // At direct method entry local 0 is the closure and local 1 is the
+    // lexical context. This proof depends on neither arity nor imports.
+    // The module has passed Wasm validation. Every LOCAL.GET 1 starts
+    // with 20 01 or 20 81 hex, even for an overlong unsigned LEB. An
+    // accidental match inside another instruction only costs a proof.
+    let contextBudget = 65536;
+    function ignoresFirst(body) {
+      if (body.length > 2048 || (contextBudget -= body.length) < 0) return false;
+      for (let i = 0; i + 1 < body.length; i++) {
+        if (body[i] !== 32 || (body[i + 1] & 127) !== 1) continue;
+        // Register allocation can reuse an unused parameter. Recognize
+        // an unconditional overwrite in a straight-line prefix only.
+        const reader = new CoreReader(body);
+        for (let n = reader.word(); n--; ) {
+          reader.word();
+          if (![127,126,125,124,123,111,109,108,112].includes(reader.byte())) return false;
+        }
+        for (;;) {
+          const op = reader.byte();
+          if (op === 2) {
+            if (reader.byte() !== 64) return false;
+          } else if (op === 32 || op === 33 || op === 34) {
+            if (reader.word() === 1) return op !== 32;
+          } else return false;
+        }
+      }
+      return true;
+    }
     const projections = new Map();
     const scalarPackets = new Map(), checkedPackets = new Map();
     function firstIngress(reader) {
@@ -3323,7 +3351,8 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       const width = signature === 5 ? 4 : signature === 17 ? 16 : 0;
       if (!width) continue;
       const index = functions.length + worker, origin = projection(index, width);
-      if (origin) projections.set(index, {width, origin});
+      const discard = ignoresFirst(bodies[worker]);
+      if (origin || discard) projections.set(index, {width, origin, discard});
     }
     return {named, compact: certified, projections, scalarPackets, checkedPackets, functionExports};
   } catch {
@@ -3445,6 +3474,7 @@ function bindProjectionAuthority(vm) {
   projectionAuthorities.set(vm, entries);
   table.set(0, new WebAssembly.Instance(projectionBridge, {host:{service(entry, arity) {
     const p = entries.get(entry);
+    if (arity === -1) return p?.discard ? 1 : 0;
     return p && p.width === (arity <= 4 ? 4 : 16) && p.origin <= arity + 1 ? p.origin : 0;
   }}}).exports.service);
 }
@@ -3567,7 +3597,7 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed, prepa
   if (prepared && listed) bounds[3] = nativeLocationChecker(bounds[3]);
   const proofs = prepared ? prepared.proofs : nativeDirectProofs(bytes, compact, descriptors, layout.exports, requested);
   const known = projectionAuthorities.get(vm);
-  const candidates = known && imports.m.return1 === vm['native-return1'] && proofs?.projections;
+  const candidates = known && proofs?.projections;
   const packets = scalarPacketAuthorities.get(vm);
   const scalars = packets && imports.m['scalar-ingress'] === vm['native-scalar-ingress'] && proofs?.scalarPackets;
   const checked = packets && imports.m['ingress-arguments'] === vm['native-ingress-arguments'] && proofs?.checkedPackets;
@@ -3600,7 +3630,8 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed, prepa
   }
   const instance = instantiateNative(module, bytes, vm, imports, descriptors);
   const entry = index => instance.exports[expanded ? '_' + index : names.get(index)];
-  if (candidates) for (const [index, proof] of candidates) known.set(entry(index), proof);
+  if (candidates) for (const [index, proof] of candidates)
+    known.set(entry(index), imports.m.return1 === vm['native-return1'] ? proof : {discard:proof.discard});
   if (scalars) for (const [packet, {target, mask}] of scalars)
     packets.set(entry(packet), {worker:entry(target), mask});
   // A null worker selects the distinct immediate-ingress query. These
