@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="theme-color" content="#9999cc">
+<meta name="description" content="Edit Quil programs and run them locally in your browser with QVM, quilc and miricl.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./style.css">
+<title>quil / miricl</title>
+</head>
+<body>
+<main class="desktop">
+  <header>
+    <h1>quil <span>Quantum virtual machine</span></h1>
+    <nav aria-label="Resources">
+      <a href="../">miricl</a>
+      <a href="https://github.com/quil-lang/qvm" target="_blank" rel="noopener">QVM ↗</a>
+      <a href="https://github.com/quil-lang/quilc" target="_blank" rel="noopener">quilc ↗</a>
+    </nav>
+  </header>
+  <div class="workspace">
+    <form class="window" id="program">
+      <div class="titlebar">
+        <label for="source">Quil source</label>
+        <label for="example">Example <select id="example"></select></label>
+      </div>
+      <textarea id="source" rows="8" wrap="off" spellcheck="false" autocapitalize="off"
+                autocorrect="off" autocomplete="off" required></textarea>
+      <div class="actions">
+        <button id="run" type="submit" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>Run <kbd aria-hidden="true">⌘ / Ctrl ↵</kbd></button>
+        <label id="sampling">Shots <input id="shots" type="number" inputmode="numeric" min="1" max="4096" value="64" required></label>
+        <button id="state" type="button" disabled>Amplitudes</button>
+      </div>
+      <div class="actions">
+        <label for="target">Target
+          <select id="target" title="Linear uses the qubits from 0 through the highest index in your program.">
+            <option value="linear">Linear</option>
+            <option value="8q">8-qubit ring</option>
+          </select>
+        </label>
+        <button id="compile" type="button" disabled>Compile</button>
+      </div>
+    </form>
+    <section class="window" aria-labelledby="heading">
+      <div class="titlebar">
+        <h2 id="heading">Output</h2>
+        <span id="status" role="status">Loading…</span>
+        <button id="stop" type="button" hidden>Stop</button>
+      </div>
+      <div class="report" id="report" tabindex="0" aria-labelledby="heading">
+        <p id="hint">You can edit the program while QVM loads.</p>
+        <pre id="error" role="alert" hidden></pre>
+        <button id="retry" type="button" hidden>Restart worker</button>
+        <table id="counts" aria-label="Measurement counts" hidden>
+          <thead><tr><th>Bits</th><th colspan="2">Frequency</th><th>Count</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <table id="amplitudes" aria-label="State amplitudes" hidden>
+          <thead><tr><th>State</th><th>Real</th><th>Imaginary</th><th id="probability">Probability</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <pre id="compiled" hidden></pre>
+      </div>
+    </section>
+  </div>
+  <footer>
+    <span>Common Lisp · miricl / Wasm · <a href="./NOTICES.txt">Source &amp; licenses</a></span>
+    <span>Programs run in this browser.</span>
+  </footer>
+  <noscript>Running Quil requires JavaScript and WebAssembly.</noscript>
+</main>
+<script type="module" src="./ui.mjs"></script>
+</body>
+</html>

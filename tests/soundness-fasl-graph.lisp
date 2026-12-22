@@ -1,6 +1,50 @@
 (in-package :cl-user)
 
+;; At high DEBUG the file scanner also sees the original backquote. A
+;; binding name in the generated code can be an arbitrary unquoted form.
+(defun soundness-template (name value body)
+  (declare (optimize (debug 3)))
+  `(let ((,name ,value)) ,@body))
+(let* ((seen nil)
+       (miricl-debugger:*step-hook*
+         (lambda (frame)
+           (when (assoc 'body (miricl-debugger:frame-locals frame)) (setq seen t)))))
+  (assert (equal (soundness-template 'x 41 '((1+ x))) '(let ((x 41)) (1+ x))))
+  (assert seen))
+
 (defparameter *soundness-graph* '#1=("λ𝄞" #2=(:shared) #2# . #1#))
+
+;; Each LOAD must construct the graph before the recipe captures it.
+(defparameter *soundness-recipes* 0)
+(defun soundness-reader ()
+  (load-time-value
+    (let ((graph *soundness-graph*))
+      (incf *soundness-recipes*)
+      (lambda () graph))))
+(let ((reader (soundness-reader)))
+  (assert (and (eq (funcall reader) *soundness-graph*)
+               (eq reader (soundness-reader))
+               (= *soundness-recipes* 1)))
+  (when miricl-compiler:*compile-fasl-initializers*
+    (assert (and (miricl-compiler::compiler-primitive 26 #'soundness-reader)
+                 (miricl-compiler::compiler-primitive 26 reader)))))
+
+;; Only the active elements of a literal vector belong in the file. The
+;; displaced view shares a string with the outer graph and points to itself.
+(let* ((graph '#.(let* ((word (make-array 8 :element-type 'character
+                                          :initial-contents "example!" :fill-pointer 7 :adjustable t))
+                        (storage (vector nil word nil :unused))
+                        (view (make-array 3 :displaced-to storage :displaced-index-offset 1
+                                          :fill-pointer 2)))
+                   (setf (aref view 1) view)
+                   (list word view (make-array 5 :fill-pointer 0 :element-type 'bit))))
+       (view (second graph)))
+  (assert (and (string= (first graph) "example")
+               (= (length view) 2)
+               (eq (first graph) (aref view 0))
+               (eq view (aref view 1))
+               (typep (third graph) 'bit-vector)
+               (zerop (length (third graph))))))
 
 ;; The first element is also an interior tail. Following the CDRs must
 ;; preserve that pending reference, the back edge and the dotted end.

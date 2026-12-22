@@ -104,7 +104,9 @@
            (#x80 . "i64.div_u") (#x82 . "i64.rem_u")
            (#x83 . "i64.and") (#x84 . "i64.or") (#x85 . "i64.xor")
            (#x86 . "i64.shl") (#x87 . "i64.shr_s")
-           (#x95 . "f32.div")
+           (#x8b . "f32.abs") (#x8c . "f32.neg")
+           (#x92 . "f32.add") (#x93 . "f32.sub") (#x94 . "f32.mul") (#x95 . "f32.div")
+           (#x99 . "f64.abs") (#x9a . "f64.neg")
            (#xa0 . "f64.add") (#xa1 . "f64.sub") (#xa2 . "f64.mul") (#xa3 . "f64.div")
            (#xb2 . "f32.convert_i32_s") (#xb6 . "f32.demote_f64")
            (#xb7 . "f64.convert_i32_s") (#xbb . "f64.promote_f32")
@@ -172,12 +174,14 @@
           ((= code #xfd)
            (let* ((name (cdr (assoc argument '((#x0d . "i8x16.shuffle") (#x0e . "i8x16.swizzle") (#x11 . "i32x4.splat")
                                                (#x1b . "i32x4.extract_lane") (#x1c . "i32x4.replace_lane")
+                                               (#x1f . "f32x4.extract_lane") (#x20 . "f32x4.replace_lane")
+                                               (#x21 . "f64x2.extract_lane") (#x22 . "f64x2.replace_lane")
                                                (#x50 . "v128.or") (#x51 . "v128.xor")
                                                (#xab . "i32x4.shl") (#xad . "i32x4.shr_u") (#xae . "i32x4.add")))))
-                  (lanes (case argument (#x0d 16) ((#x1b #x1c) 1) (otherwise 0))))
+                  (start (nth-value 1 (native-read-uleb bytes (1+ (native-op-start op))))))
              (unless name (error "Unexpected native SIMD instruction ~D." argument))
              (format nil "~A~{ ~D~}" name
-               (loop for position from (- (native-op-end op) lanes) below (native-op-end op)
+               (loop for position from start below (native-op-end op)
                      collect (aref bytes position)))))
           (t (error "Unexpected native instruction ~D." code)))))
 
@@ -202,7 +206,8 @@
           (when (plusp count)
             (format t "  ;; locals ~D..~D: ~D x ~A~%" local (+ local count -1) count
               (case type
-                (#x7f "i32") (#x7e "i64") (#x7b "v128") (#x6c "i31ref") (#x6d "eqref") (#x6f "externref")
+                (#x7f "i32") (#x7e "i64") (#x7d "f32") (#x7c "f64")
+                (#x7b "v128") (#x6c "i31ref") (#x6d "eqref") (#x6f "externref")
                 ((#x63 #x64) (format nil "(ref ~A~D)" (if (= type #x63) "null " "")
                                      (native-read-heap-type body (1+ position)))))))
           (setq position (native-local-type-end body position))

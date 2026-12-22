@@ -162,6 +162,11 @@ try {
   for (const file of ['index.html', 'app.mjs', 'miricl-loader.mjs'])
     fs.writeFileSync(path.join(directory, 'build/lem/site', file), 'LEM fixture λ🙂');
   fs.writeFileSync(path.join(directory, 'build/lem/site/miricl-lem.wasm'), repeatedSections);
+  const quilSite = path.join(directory, 'build/quil/site');
+  fs.mkdirSync(quilSite, {recursive: true});
+  for (const file of ['index.html', 'style.css', 'ui.mjs', 'worker.mjs', 'miricl-loader.mjs', 'NOTICES.txt'])
+    fs.writeFileSync(path.join(quilSite, file), 'Quil fixture ' + file);
+  fs.writeFileSync(path.join(quilSite, 'quil.wasm.gz'), gzipSync(repeatedSections));
   fs.mkdirSync(path.join(directory, 'build/clysm/site'), {recursive: true});
   fs.writeFileSync(path.join(directory, 'build/clysm/site/index.html'), '<p>Clysm bootstrap λ🙂</p>');
   fs.writeFileSync(path.join(directory, 'build/clysm/site/filesystem.bin.gz'), gzipSync('Clysm Lisp sources'));
@@ -252,6 +257,10 @@ try {
     assert.equal(report.artifacts.find(artifact => artifact.file === 'build/lem/site/' + file).rawBytes,
       fs.statSync(path.join(directory, 'build/lem/site', file)).size);
   assert.match(renderImageSizes(report), /href="lem\/"/);
+  const quil = report.artifacts.find(artifact => artifact.file === 'quil/');
+  for (const file of fs.readdirSync(quilSite))
+    assert.ok(quil.files.some(row => row.file === 'build/quil/site/' + file), file);
+  assert.match(renderImageSizes(report), /href="quil\/"/);
   assert.doesNotThrow(() => renderImageSizes({...report,
     artifacts: report.artifacts.filter(artifact => artifact.file !== 'lem/' && !artifact.file.startsWith('build/lem/'))}));
   const selectedRoot = path.join(directory, 'lem-only');
@@ -292,12 +301,13 @@ try {
   }
   const publishedOptions = {publishedPayloads: true, generatedAt: restoredCoalton.generatedAt};
   assert.deepEqual(collectImageSizes(directory, publishedOptions), restoredCoalton);
-  for (const file of [...editorLibraries, ...launchers]) {
+  const downloads = [...editorLibraries, ...launchers, 'build/quil/site/quil.wasm.gz'];
+  for (const file of downloads) {
     const missing = path.join(directory, file);
     fs.renameSync(missing, missing + '.saved');
     assert.throws(() => collectImageSizes(directory, publishedOptions), error => error.message.includes(file));
     const partial = collectImageSizes(directory);
-    for (const name of [...editorLibraries, ...launchers])
+    for (const name of downloads)
       assert.equal(partial.artifacts.some(row => row.file === name), name !== file, name);
     fs.renameSync(missing + '.saved', missing);
   }
@@ -392,7 +402,8 @@ try {
     for (const file of ['offline.html', 'study.wasm', 'study.wasm.gz', 'study.wasm.br'])
       assert.ok(siteHtml.includes(`href="./${app}/${file}" download`), file);
   for (const target of ['miricl.wasm', 'miricl.wasm.gz', 'miricl.wasm.br', 'game-of-life/game-of-life.wasm.gz',
-    'miriclj/miriclj-image.wasm.gz', 'miriclj/miriclj-image.wasm.br', 'maxima/maxima.core.gz'])
+    'miriclj/miriclj-image.wasm.gz', 'miriclj/miriclj-image.wasm.br', 'maxima/maxima.core.gz',
+    'quil/quil.wasm.gz', 'quil/quil.wasm.br'])
     assert.ok(siteHtml.includes(`href="./${target}" download`), target);
   for (const [, href] of siteHtml.matchAll(/href="([^"]+)" download/g))
     assert.ok(fs.statSync(path.resolve(publicDir, href)).isFile(), href);

@@ -10227,18 +10227,22 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     ,@(native-packet-slots-wat 16)
     (local.get $entry)))
 
-;; Check the live active length before narrowing an index. A forged header
-;; may have a rank-one shape with an invalid dimension or fill pointer.
-(define-runtime-function $native-walk-length (($x :nullable-object)) (i64)
-  (:locals ($length i32))
+;; Sources use the active length, destinations the entire dimension. A
+;; forged rank-one header may have an invalid dimension or fill pointer.
+(define-runtime-function $native-walk-length (($x :nullable-object) ($capacity i32)) (i64)
+  (:locals ($length i32) ($dimension i32))
   #@(local.set $length (call $array-sequence-length (call $checked-vector-value (local.get $x))))
   #@(if (ref.test (ref $array) (local.get $x))
-    (then ,(wat-fail-when #@(i32.lt_s (call $array-rank1-header-dimension
-      (ref.cast (ref $array) (local.get $x))) (i32.const 0)) :malformed-form)))
+    (then
+      (local.set $dimension (call $array-rank1-header-dimension (ref.cast (ref $array) (local.get $x))))
+      ,(wat-fail-when #@(i32.or (i32.lt_s (local.get $dimension) (i32.const 0))
+        (i32.gt_u (call $array-flags-kind (struct.get $obj $n (ref.cast (ref $array) (local.get $x))))
+          (i32.const 38))) :malformed-form)
+      (if (local.get $capacity) (then (local.set $length (local.get $dimension))))))
   #@(i64.extend_i32_u (local.get $length)))
 
 (defun native-walk-invalid-wat ()
-  (wat-fragment #@(i32.or (i32.gt_u (struct.get $walk $mode (local.get $walk)) (i32.const 3))
+  (wat-fragment #@(i32.or (i32.gt_u (struct.get $walk $mode (local.get $walk)) (i32.const 4))
     (i32.or (i64.lt_s (struct.get $walk $limit (local.get $walk)) (i64.const 0))
       (i64.gt_u (struct.get $walk $index (local.get $walk))
         (struct.get $walk $limit (local.get $walk)))))))
@@ -10250,6 +10254,25 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   (wat-fail-when (native-walk-invalid-wat) :malformed-form)
   #@(local.get $walk))
 
+;; Validate every source before allocating MAP's result. The ordinary
+;; constructor owns sized and specialized types and any type expansion.
+(define-runtime-function $native-walk-result
+    (($type :nullable-object) ($limit i64)) ((ref $walk-output))
+  (:locals ($result :nullable-object))
+  #@(if (i32.eqz (ref.is_null (local.get $type)))
+    (then
+      (if (i32.or (ref.eq (local.get $type) (call $symbol (i32.const ,(runtime-symbol-id 'vector))))
+                  (ref.eq (local.get $type) (call $symbol (i32.const ,(runtime-symbol-id 'simple-vector)))))
+        (then
+          ,(wat-fail-when #@(i64.gt_u (local.get $limit) (i64.const 536870910)) :allocation)
+          (local.set $result (call $vector-allocate (i32.wrap_i64 (local.get $limit)))))
+        (else
+          (call $check-type-control-structure (local.get $type))
+          (local.set $result (call $apply (call $symbol (i32.const ,(runtime-symbol-id 'make-sequence)))
+            (call $cons2 (local.get $type) (call $int64 (local.get $limit)) (ref.null eq))))
+          (call $clear-values)))))
+  #@(struct.new $walk-output (local.get $result) (local.get $result) (i64.const 0)))
+
 ;; A cursor is not a Lisp value. No callback receives it. An opening call
 ;; validates the input even when a previous cursor has zero remaining items.
 ;; The final cursor owns the shortest length and advances first. Every step
@@ -10257,15 +10280,46 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 (define-runtime-function $native-walk-open
     (($source externref) ($mode i32) ($other externref)) (externref)
   (:export-raw "native-walk-open")
-  (:locals ($x :nullable-object) ($size :nullable-object) ($limit i64) ($n i64))
+  (:locals ($x :nullable-object) ($size :nullable-object) ($limit i64) ($n i64)
+           ($previous (ref $walk)) ($output (ref null $walk-output)))
   #@(local.set $x (call $native-checked-value (local.get $source)))
+  #@(if (i32.eqz (ref.is_null (local.get $other)))
+    (then
+      (local.set $previous (call $native-walk-state (local.get $other)))
+      ,(wat-fail-when #@(i64.ne (struct.get $walk $index (local.get $previous)) (i64.const 0)) :malformed-form)
+      (local.set $n (struct.get $walk $limit (local.get $previous)))
+      (local.set $output (struct.get $walk $output (local.get $previous)))
+      ;; MAP attaches a fresh output to its last input, preserving its
+      ;; projection and the arithmetic loop's single advancing cursor.
+      (if (i32.eq (local.get $mode) (i32.const 5))
+        (then
+          ,(wat-fail-when #@(i32.or (i32.eqz (ref.is_null (local.get $output)))
+            (i32.and (i32.ne (struct.get $walk $mode (local.get $previous)) (i32.const 0))
+                     (i32.ne (struct.get $walk $mode (local.get $previous)) (i32.const 2)))) :malformed-form)
+          (struct.set $walk $output (local.get $previous)
+            (call $native-walk-result (local.get $x) (local.get $n)))
+          (return (local.get $other))))
+      ;; MAP-INTO opens the destination first. Without inputs it supplies
+      ;; visits itself. A NIL destination ends the operation immediately.
+      (if (i32.eqz (ref.is_null (local.get $output)))
+        (then
+          ,(wat-fail-when #@(i32.or (i32.ne (local.get $mode) (i32.const 2))
+            (i64.ne (struct.get $walk-output $count (local.get $output)) (i64.const 0))) :malformed-form)
+          (if (ref.is_null (struct.get $walk-output $target (local.get $output)))
+            (then
+              ,(wat-fail-when #@(i64.ne (local.get $n) (i64.const 0)) :malformed-form)
+              (return (local.get $other))))))))
+  #@(if (i32.eq (local.get $mode) (i32.const 4))
+    (then
+      ,(wat-fail-when #@(i32.eqz (ref.is_null (local.get $other))) :malformed-form)
+      (local.set $output (struct.new $walk-output (local.get $x) (local.get $x) (i64.const 0)))))
   #@(if (i32.eq (local.get $mode) (i32.const 3))
     (then (drop (call $require-hash-table (local.get $x)))
           ,(wat-fail-when #@(i32.or (i32.eqz (ref.is_null (local.get $other)))
               (i32.lt_s (call $value-n (local.get $x)) (i32.const -2))) :malformed-form)
           (local.set $x (call $hash-snapshot (local.get $x))))
     (else
-      ,(wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 2)) :malformed-form)
+      ,(wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 4)) :malformed-form)
       (if (ref.test (ref null $cons) (local.get $x))
         (then
           (local.set $size (call $public-list-length (local.get $x)))
@@ -10275,16 +10329,15 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
           (local.set $limit (call $scalar-integer-value (local.get $size)))
           (if (i32.eq (local.get $mode) (i32.const 2)) (then (local.set $mode (i32.const 0)))))
         (else
-          (if (i32.ne (local.get $mode) (i32.const 2))
+          (if (i32.lt_u (local.get $mode) (i32.const 2))
             (then (call $list-type-error (local.get $x) (i32.const ,(runtime-symbol-id 'list)))))
-          (local.set $limit (call $native-walk-length (local.get $x)))))
-      (if (i32.eqz (ref.is_null (local.get $other)))
-        (then
-          (local.set $n (struct.get $walk $limit (call $native-walk-state (local.get $other))))
-          (if (i64.lt_u (local.get $n) (local.get $limit)) (then (local.set $limit (local.get $n))))))))
+          (local.set $limit (call $native-walk-length (local.get $x)
+            (i32.eq (local.get $mode) (i32.const 4))))))
+      (if (i32.and (i32.eqz (ref.is_null (local.get $other))) (i64.lt_u (local.get $n) (local.get $limit)))
+        (then (local.set $limit (local.get $n))))))
   #@(extern.convert_any (struct.new $walk (local.get $x) (local.get $mode)
       (local.get $limit) (i64.const 0) (ref.null eq) (ref.null eq)
-      (ref.null $cons) (ref.null $cons))))
+      (ref.null $cons) (ref.null $cons) (local.get $output))))
 
 ;; Return a non-NIL reference on success, never the element itself. NIL is
 ;; a valid element and the argument snapshots precede the callback poll.
@@ -10311,6 +10364,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (local.set $index (struct.get $walk $index (local.get $walk)))
       (if (i64.ge_u (local.get $index) (struct.get $walk $limit (local.get $walk)))
         (then (return (ref.null extern))))
+      (if (i32.eq (local.get $mode) (i32.const 4))
+        (then
+          (struct.set $walk $index (local.get $walk) (i64.add (local.get $index) (i64.const 1)))
+          (return (local.get $state))))
       (if (i32.eq (local.get $mode) (i32.const 2))
         (then
           ;; Even a matching foreign cursor cannot authorize truncated access.
@@ -10319,7 +10376,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
             (then
               (local.set $first (call $vector-ref-constant (local.get $x) (i32.wrap_i64 (local.get $index)))))
             (else
-              (if (i64.ge_u (local.get $index) (call $native-walk-length (local.get $x)))
+              (if (i64.ge_u (local.get $index) (call $native-walk-length (local.get $x) (i32.const 0)))
                 (then (return (ref.null extern))))
               (local.set $first (call $array-element (local.get $x) (call $int (i32.wrap_i64 (local.get $index)))
                 (ref.null eq) (i32.const 0))))))
@@ -10362,12 +10419,67 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (struct.set $cons $cdr (ref.as_non_null (local.get $last)) (local.get $new))))
   #@(struct.set $walk $last (local.get $walk) (local.get $new)))
 
+;; Count completed stores separately from advances. Another input can
+;; stop a visit, and the callback can observe or alias the destination.
+(define-runtime-function $native-walk-store
+    (($output (ref $walk-output)) ($index i64) ($value :nullable-object)) ()
+  (:locals ($target :nullable-object) ($tail :nullable-object) ($n i64))
+  #@(local.set $n (struct.get $walk-output $count (local.get $output)))
+  (wat-fail-when #@(i32.or (i64.eqz (local.get $index))
+    (i64.ne (local.get $n) (i64.sub (local.get $index) (i64.const 1)))) :malformed-form)
+  #@(local.set $target (struct.get $walk-output $target (local.get $output)))
+  #@(block $done
+    (br_if $done (ref.is_null (local.get $target)))
+    (if (ref.test (ref $cons) (local.get $target))
+      (then
+        (local.set $tail (struct.get $walk-output $tail (local.get $output)))
+        ,(wat-fail-when #@(i32.eqz (ref.test (ref $cons) (local.get $tail))) :malformed-form)
+        (struct.set $cons $car (ref.cast (ref $cons) (local.get $tail)) (local.get $value))
+        (struct.set $walk-output $tail (local.get $output)
+          (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $tail))))
+        (br $done)))
+    ,(wat-fail-when #@(i64.gt_u (local.get $n) (i64.const 536870910)) :malformed-form)
+    (if (ref.test (ref $vector) (local.get $target))
+      (then (drop (call $vector-set-constant (local.get $target) (i32.wrap_i64 (local.get $n)) (local.get $value))))
+      (else
+        ;; Check the live vector header, then use full storage bounds.
+        (drop (call $native-walk-length (local.get $target) (i32.const 1)))
+        (drop (call $array-element (local.get $target) (call $int (i32.wrap_i64 (local.get $n)))
+          (local.get $value) (i32.const 1))))))
+  #@(struct.set $walk-output $count (local.get $output) (local.get $index)))
+
 (define-runtime-function $native-walk-push (($state externref) ($value externref)) (externref)
   (:export-raw "native-walk-push")
-  (:locals ($walk (ref $walk)))
+  (:locals ($walk (ref $walk)) ($output (ref null $walk-output)))
   #@(local.set $walk (call $native-walk-state (local.get $state)))
-  #@(call $native-walk-append (local.get $walk) (call $native-checked-value (local.get $value)))
+  #@(local.set $output (struct.get $walk $output (local.get $walk)))
+  #@(if (ref.is_null (local.get $output))
+    (then (call $native-walk-append (local.get $walk) (call $native-checked-value (local.get $value))))
+    (else (call $native-walk-store (ref.as_non_null (local.get $output))
+      (struct.get $walk $index (local.get $walk)) (call $native-checked-value (local.get $value)))))
   #@(extern.convert_any (struct.get $walk $result (local.get $walk))))
+
+;; Only normal completion changes a fill pointer, including after zero
+;; visits. A foreign cursor cannot authorize an unchecked fill or result.
+(define-runtime-function $native-walk-finish (($state externref)) (externref)
+  (:export-raw "native-walk-finish")
+  (:locals ($walk (ref $walk)) ($output (ref null $walk-output)) ($target :nullable-object) ($count i64))
+  #@(local.set $walk (call $native-walk-state (local.get $state)))
+  #@(local.set $output (struct.get $walk $output (local.get $walk)))
+  (wat-fail-when #@(ref.is_null (local.get $output)) :malformed-form)
+  #@(local.set $target (struct.get $walk-output $target (local.get $output)))
+  #@(local.set $count (struct.get $walk-output $count (local.get $output)))
+  (wat-fail-when #@(i64.gt_u (local.get $count) (struct.get $walk $index (local.get $walk))) :malformed-form)
+  #@(if (i32.eqz (ref.test (ref null $cons) (local.get $target)))
+    (then ,(wat-fail-when #@(i64.gt_u (local.get $count)
+      (call $native-walk-length (local.get $target) (i32.const 1))) :malformed-form)))
+  #@(if (ref.test (ref $array) (local.get $target))
+    (then
+      (if (i32.ge_s (struct.get $array $fill (ref.cast (ref $array) (local.get $target))) (i32.const 0))
+        (then (struct.set $array $fill (ref.cast (ref $array) (local.get $target)) (i32.wrap_i64 (local.get $count)))))))
+  ;; No cursor sharing this output can store or publish it again.
+  #@(struct.set $walk-output $count (local.get $output) (i64.const -1))
+  #@(extern.convert_any (local.get $target)))
 
 ;; Resolve the actual bank and live private operation. A matching name,
 ;; numeric code or canonical Wasm layout alone does not grant this path.
@@ -10560,6 +10672,23 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (return (local.get $seed) (i32.const 0)))
   #@(local.get $seed) #@(i32.const 1))
 
+;; Acquire a checked general-vector backing for this grant alone. Active
+;; length bounds an input, physical capacity bounds MAP-INTO. In either
+;; direction the original logical cursor survives a miss or a callback.
+(define-runtime-function $native-walk-region
+    (($array :nullable-object) ($extent i64) ($active i32)) ((ref null $vector) i32)
+  (:locals ($data :nullable-object) ($start i32))
+  #@(block $miss
+    (br_if $miss (i64.gt_u (local.get $extent) (i64.const 536870910)))
+    (if (ref.test (ref $array) (local.get $array))
+      (then (br_if $miss (i32.ne (i32.const 1)
+        (array.len (struct.get $array $shape (ref.cast (ref $array) (local.get $array))))))))
+    (call $array-region (local.get $array) (i32.const 0) (i32.wrap_i64 (local.get $extent)) (local.get $active))
+    (br_if $miss)
+    (local.set $start) (local.set $data)
+    (return (ref.cast (ref null $vector) (local.get $data)) (local.get $start)))
+  #@(ref.null $vector) #@(i32.const 0))
+
 ;; A negative LITERAL designates a stream or a walk with one (-1) or two (-2) projections.
 ;; Otherwise it is a live function slot. Modes 32..55 collect the arithmetic
 ;; result with a fixed operand. Modes 64..127 select a predicate route with
@@ -10577,7 +10706,9 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
            ($live i32) ($lane i32) ($offset i32) ($empty i32) ($first :nullable-object)
            ($second :nullable-object) ($term :nullable-object) ($sum i64) ($value i64)
            ($result i64) ($op i32) ($highest i32) ($limit i32) ($spent i32) ($base i32) ($fee i32)
-           ($collect i32) ($fixed i64))
+           ($collect i32) ($fixed i64) ($output (ref null $walk-output)) ($target :nullable-object)
+           ($input (ref null $vector)) ($destination (ref null $vector)) ($from i32) ($to i32)
+           ($list-output i32) ($last-source :nullable-object) ($last-first :nullable-object))
   #@(block $miss
     (br_if $miss (i32.or (i32.gt_u (local.get $mode) (i32.const 127))
       (i32.lt_s (local.get $literal) (i32.const -4))))
@@ -10603,6 +10734,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
           (local.set $walk (ref.cast (ref $walk) (any.convert_extern (local.get $state))))
           (br_if $miss ,(native-walk-invalid-wat))
           (local.set $kind (struct.get $walk $mode (local.get $walk)))
+          (br_if $miss (i32.eq (local.get $kind) (i32.const 4)))
           (br_if $miss (i32.ne (i32.eq (local.get $kind) (i32.const 3))
                                (i32.eq (local.get $literal) (i32.const -2))))
           (local.set $source (struct.get $walk $source (local.get $walk)))
@@ -10685,17 +10817,32 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
             (i32.ne (i32.and (local.get $mode) (i32.const 4)) (i32.const 0))))
           (local.set $index (struct.get $walk $index (local.get $walk)))
           (local.set $extent (struct.get $walk $limit (local.get $walk)))
+          ;; Resolve both live regions before writing. Aliasing requires
+          ;; reading and committing one element at a time, in source order.
+          (if (local.get $collect)
+            (then
+              (local.set $output (struct.get $walk $output (local.get $walk)))
+              (if (i32.eqz (ref.is_null (local.get $output)))
+                (then
+                  (br_if $miss (i64.ne (local.get $index) (struct.get $walk-output $count (local.get $output))))
+                  (local.set $target (struct.get $walk-output $target (local.get $output)))
+                  (if (ref.test (ref null $cons) (local.get $target))
+                    (then (local.set $list-output (i32.eqz (ref.is_null (local.get $target)))))
+                    (else
+                      (call $native-walk-region (local.get $target) (local.get $extent) (i32.const 0))
+                      (local.set $to) (local.set $destination)
+                      (br_if $miss (ref.is_null (local.get $destination)))))))))
           (if (i32.eq (local.get $kind) (i32.const 2))
             (then
-              ,(cursor-vector-wat '$pairs '(local.get $source))
-              (br_if $miss (i64.gt_u (local.get $extent)
-                (i64.extend_i32_u (call $vector-length (local.get $pairs)))))))
+              (call $native-walk-region (local.get $source) (local.get $extent) (i32.const 1))
+              (local.set $from) (local.set $input)
+              (br_if $miss (ref.is_null (local.get $input)))))
           (loop $element
             (br_if $invalid (i64.ge_u (local.get $index) (local.get $extent)))
             (br_if $invalid (i32.gt_u (i32.add (local.get $spent) (local.get $fee)) (local.get $limit)))
             (if (i32.eq (local.get $kind) (i32.const 2))
-              (then (local.set $first (array.get $vector (ref.cast (ref $vector) (local.get $source))
-                (i32.wrap_i64 (local.get $index)))))
+              (then (local.set $first (array.get $vector (local.get $input)
+                (i32.add (local.get $from) (i32.wrap_i64 (local.get $index))))))
               (else
                 (if (i64.ne (local.get $index) (i64.const 0))
                   (then
@@ -10708,17 +10855,40 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
             (if (i32.and (i32.ge_u (local.get $mode) (i32.const 24))
                          (i32.eqz (ref.test (ref null i31) (local.get $first))))
               (then (br_if $invalid (i32.eqz (call $lisp-value-p (local.get $first))))))
+            ;; Validate the next write before spending this visit. A failed
+            ;; check resumes at the ordinary advance, with no pending result.
+            (if (local.get $list-output)
+              (then (br_if $invalid (i32.eqz (ref.test (ref $cons)
+                (struct.get $walk-output $tail (local.get $output)))))))
             ,(native-cursor-combine-wat)
             (if (local.get $collect)
               (then
-                (call $native-walk-append (ref.as_non_null (local.get $walk)) (ref.i31 (i32.wrap_i64 (local.get $sum))))
+                (if (ref.is_null (local.get $destination))
+                  (then
+                    (if (ref.is_null (local.get $output))
+                      (then (call $native-walk-append (ref.as_non_null (local.get $walk)) (ref.i31 (i32.wrap_i64 (local.get $sum)))))
+                      (else (call $native-walk-store (ref.as_non_null (local.get $output))
+                        (i64.add (local.get $index) (i64.const 1)) (ref.i31 (i32.wrap_i64 (local.get $sum)))))))
+                  (else (array.set $vector (local.get $destination)
+                    (i32.add (local.get $to) (i32.wrap_i64 (local.get $index)))
+                    (ref.i31 (i32.wrap_i64 (local.get $sum))))))
                 (local.set $sum (local.get $fixed))))
             (local.set $index (i64.add (local.get $index) (i64.const 1)))
-            (struct.set $walk $index (local.get $walk) (local.get $index))
-            (struct.set $walk $source (local.get $walk) (local.get $source))
-            (struct.set $walk $first (local.get $walk) (local.get $first))
+            ;; Reading a failing visit can advance SOURCE or replace FIRST.
+            ;; Save the last committed pair, including a possible NIL item.
+            (local.set $last-source (local.get $source))
+            (local.set $last-first (local.get $first))
             (br $element)))))
     (br_if $miss (i32.eqz (local.get $spent)))
+    ;; No callback or service can inspect the cursor within the grant.
+    ;; A completed list or vector visit always has a non-NIL source.
+    (if (i32.eqz (ref.is_null (local.get $last-source)))
+      (then
+        (struct.set $walk $index (local.get $walk) (local.get $index))
+        (struct.set $walk $source (local.get $walk) (local.get $last-source))
+        (struct.set $walk $first (local.get $walk) (local.get $last-first))
+        (if (i32.eqz (ref.is_null (local.get $destination)))
+          (then (struct.set $walk-output $count (local.get $output) (local.get $index))))))
     (call $native-work-complete (local.get $spent))
     (if (ref.is_null (local.get $walk)) (then (call $clear-values)))
     ;; A rotated loop may have no site at its resume point. Publish its
@@ -10733,13 +10903,16 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 (define-runtime-section native-walk-wat ()
   ($native-loop-length) ($native-loop-read)
+  #@(type $walk-output (struct (field $target (ref null eq)) (field $tail (mut (ref null eq)))
+      (field $count (mut i64))))
   #@(type $walk (struct (field $source (mut (ref null eq))) (field $mode i32)
       (field $limit i64) (field $index (mut i64)) (field $first (mut (ref null eq)))
       (field $second (mut (ref null eq))) (field $result (mut (ref null $cons)))
-      (field $last (mut (ref null $cons)))))
+      (field $last (mut (ref null $cons))) (field $output (mut (ref null $walk-output)))))
   ($native-walk-length) ($native-walk-state) ($native-hash-next-p) ($native-cursor-predicate)
-  ($native-input-fold) ($native-cursor-fold)
-  ($native-walk-open) ($native-walk-next) ($native-walk-item) ($native-walk-append) ($native-walk-push))
+  ($native-walk-region) ($native-input-fold) ($native-cursor-fold)
+  ($native-walk-result) ($native-walk-open) ($native-walk-next) ($native-walk-item) ($native-walk-append)
+  ($native-walk-store) ($native-walk-push) ($native-walk-finish))
 
 (define-runtime-section native-code-runtime-wat ()
   ;; A non-final sibling of final $vector distinguishes these reference

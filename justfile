@@ -219,6 +219,18 @@ build-ironclad:
 serve-ironclad port='8000':
     {{ quote(node) }} ironclad/serve.mjs build/ironclad/site {{ quote(port) }}
 
+# Package QVM and quilc with existing matching runtime and ASDF images.
+build-quil:
+    {{ quote(node) }} scripts/build-quil.mjs {{ quote(precompiled) }} {{ quote(asdf_image) }} build/quil/site
+
+# Exercise the built Quil page under its GitHub Pages path in Chromium.
+test-quil:
+    {{ quote(node) }} tests/browser-quil.mjs build/quil/site/index.html
+
+# Preview the static Quil files over loopback.
+serve-quil port='8000':
+    {{ quote(node) }} ironclad/serve.mjs build/quil/site {{ quote(port) }}
+
 # Check the packaged page offline, including its browser-time compiler bootstrap.
 test-clysm:
     {{ quote(node) }} tests/clysm-packaging.mjs

@@ -945,21 +945,22 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
          (ref (hir-value-producer (second inputs)))
          (name (and (%hir-instruction-p ref) (eq :function-reference (hir-instruction-opcode ref))
                     (first (hir-instruction-attributes ref)))))
-    (when (and (member name '(mapc mapl mapcar maplist mapcan mapcon map some every notany notevery maphash))
+    (when (and (member name '(mapc mapl mapcar maplist mapcan mapcon map map-into some every notany notevery maphash))
                (standard-function-name-p name) (not (nthcdr 8 inputs))
                (< *hir-debug-level* 2) (not (eq (hir-reference-policy name) 'notinline))
                (not (eq (second (hir-instruction-attributes ref)) 'notinline)))
       (let* ((op (if (eq name 'map)
                      (let ((type (and (third inputs) (hir-value-producer (third inputs)))))
-                       (when (and (%hir-instruction-p type) (eq :constant (hir-instruction-opcode type)))
-                         (case (car (hir-instruction-attributes type)) ((nil) :discard) (list :list))))
+                       (if (and (%hir-instruction-p type) (eq :constant (hir-instruction-opcode type)))
+                           (case (car (hir-instruction-attributes type)) ((nil) :discard) (list :list) (t name))
+                           name))
                      name))
-             (args (if (eq name 'map) (cdddr inputs) (cddr inputs)))
+             (args (if (member name '(map map-into)) (cdddr inputs) (cddr inputs)))
              (closure (and (first args) (hir-value-producer (first args))))
              (child (and (%hir-instruction-p closure) (eq :closure (hir-instruction-opcode closure))
                          (first (hir-instruction-attributes closure))))
              (count (length (cdr args))) (arity (if (eq name 'maphash) 2 count)))
-        (when (and op child (<= 1 count 4) (or (not (eq name 'maphash)) (= 1 count))
+        (when (and child (<= (if (eq name 'map-into) 0 1) count 4) (or (not (eq name 'maphash)) (= 1 count))
                    (eq (hir-function-parent child) *hir-function*) (null (hir-function-name child))
                    (< (hir-function-debug-level child) 2) (<= (hir-function-block-count child) 12)
                    (< (hir-function-value-count child) 64)
@@ -1053,7 +1054,8 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
           (destructuring-bind (call op ref closure child sources mode budget limit) site
             (declare (ignore sources limit))
             (let* ((arity (length (hir-function-parameters child)))
-                   (map-p (member op '(:list :discard))) (name (if map-p 'map op))
+                   (name (if (member op '(:list :discard)) 'map op))
+                   (output (member op '(map map-into)))
                    (inputs (hir-instruction-inputs call))
                    (before (car remaining))
                    (flow (and (eq closure (gethash child owners))
@@ -1062,7 +1064,8 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
                               (eql (standard-function-result-count name (length (cddr inputs))) 1)
                               (= (length (hir-instruction-inputs closure)) (length (hir-function-captures child)))
                               (hir-only-use-p index (hir-instruction-output ref) call 1)
-                              (hir-only-use-p index (hir-instruction-output closure) call (if map-p 3 2))
+                              (hir-only-use-p index (hir-instruction-output closure) call
+                                              (if (member name '(map map-into)) 3 2))
                               (hir-walk-flow child (member op '(mapcan mapcon)) barriers remaining))))
               (decf (car fuel) (- before (car remaining)))
               (when (minusp (car remaining)) (return-from hir-native-walk-plan nil))
@@ -1074,8 +1077,10 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
                                     ((member op '(mapcar maplist :list)) 1) (t 0))))
                   ;; Charge imports, control, polls and extra arguments.
                   ;; Additional pushes each replace a constructor link.
-                  (incf growth (+ 96 (* 24 (1- arity))
-                                  (cond ((plusp pushes) (+ 24 (* 4 pushes)))
+                  ;; A preallocated destination shares OPEN and PUSH, with
+                  ;; no loop-carried accumulator. FINISH also handles zero trips.
+                  (incf growth (+ 96 (* 24 (max 0 (1- arity)))
+                                  (cond (output 32) ((plusp pushes) (+ 24 (* 4 pushes)))
                                         ((member op '(some every notany notevery)) 16) (t 0))
                                   (if (eq mode :next) 192 0)))
                   (setq allowance (min allowance budget))
@@ -1348,7 +1353,9 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
            (entry (ldiff (hir-block-instructions block) after)) (end (hir-block-terminator block))
            (hash (eq op 'maphash))
            (predicate (member op '(some every notany notevery)))
-           (mode (cond (hash 3) ((or predicate (member op '(:list :discard))) 2)
+           (output (and (member op '(map map-into)) (third (hir-instruction-inputs call))))
+           (destination nil)
+           (mode (cond (hash 3) ((or output predicate (member op '(:list :discard))) 2)
                        ((member op '(mapl maplist mapcon)) 1) (t 0)))
            (captures (hir-instruction-inputs closure)) (cursors nil) (header nil) (finish nil) (actuals nil) (result nil) (binding nil))
       (labels ((walk (cursor mode &optional value)
@@ -1379,7 +1386,12 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
         ;; Check every input, including those after an empty sequence.
         ;; The final cursor owns the minimum bound and advances first.
         (hir-emit :poll nil nil nil :control)
-        (dolist (source sources) (push (walk source mode (first cursors)) cursors))
+        ;; MAP-INTO uses the destination capacity even without any sources.
+        ;; MAP creates its result only after establishing the minimum length.
+        (when (eq op 'map-into) (setq destination (walk output 4)))
+        (dolist (source sources) (push (walk source mode (or (first cursors) destination)) cursors))
+        (when destination (unless cursors (push destination cursors)))
+        (when (eq op 'map) (setf (first cursors) (walk output 5 (first cursors))))
         (when (or collect predicate)
           (setq binding (make-hir-binding-record (gensym "WALK") *hir-function* nil nil nil t))
           (push binding (hir-function-bindings *hir-function*))
@@ -1397,10 +1409,12 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
               (push (hir-terminate :branch (list (walk cursor step)) (list next nil)) steps)
               (seal) (setq *hir-block* next)))
           ;; Restore source order before polling or entering the callback.
-          (dolist (cursor cursors) (push (walk cursor :first) actuals))
+          (when sources (dolist (cursor cursors) (push (walk cursor :first) actuals)))
           (when hash (setq actuals (list (first actuals) (walk (first cursors) :second))))
           (let* ((group (hir-walk-callback child captures actuals flow #'project))
-                 (primary (and (or collect predicate) (hir-single group))))
+                 (primary (and (or output collect predicate) (hir-single group))))
+            ;; Stores, element checks and callback effects survive dead results.
+            (when output (walk (first cursors) :push primary))
             (when collect
               (hir-emit :cell-write
                         (list result (if (cdr flow) primary (walk (first cursors) :push primary)))
@@ -1418,7 +1432,8 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
         (setf (hir-instruction-opcode call) :values (hir-instruction-attributes call) nil
               (hir-instruction-effect call) :pure
               (hir-instruction-inputs call)
-                (list (cond (result (hir-emit :cell-read (list result) :single nil :read))
+                (list (cond (output (walk (first cursors) :finish))
+                            (result (hir-emit :cell-read (list result) :single nil :read))
                             ((member op '(mapc mapl)) (first sources)) (t (hir-constant nil)))))
         (seal)
         (setf (hir-block-instructions finish) (nconc (hir-block-instructions finish) after)

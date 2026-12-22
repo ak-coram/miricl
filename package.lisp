@@ -93,7 +93,7 @@
   (:use #:cl)
   (:export #:analyze-file #:shake-file #:optimize-system
            #:*block-compile-default* #:start-block #:end-block
-           #:*compile-evaluations*
+           #:*compile-evaluations* #:*compile-fasl-initializers*
            #:with-compilation-statistics #:compilation-statistics-report
            #:compile-to-hir #:verify-hir #:infer-hir-types #:hir-unit #:hir-unit-functions
            #:emit-native-module #:compile-native #:compile-native-bundle

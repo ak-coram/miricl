@@ -2824,7 +2824,7 @@ function nativeLocationBounds(bytes, imports, exports, compact) {
     } else if (op === 253) {
       const sub = reader.word();
       if (sub === 13) reader.take(16);
-      else if (sub === 27 || sub === 28) reader.byte();
+      else if ([27,28,31,32,33,34].includes(sub)) reader.byte();
       else if (![14,17,80,81,171,173,174].includes(sub)) fail();
     } else fail();
   }

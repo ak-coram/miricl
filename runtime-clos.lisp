@@ -1641,6 +1641,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(if (i32.eqz (ref.is_null (local.get $cache)))
     (then
       (array.set $objects (local.get $cache) (i32.const ,*generic-plan-index*) (ref.null eq))
+      (array.set $objects (local.get $cache) (i32.const ,*generic-bank-index*) (ref.null eq))
       (array.set $objects (local.get $cache) (i32.const ,*generic-history-index*) (ref.null eq)))))
 
 (define-runtime-function $clear-funcallable-history (($state (ref $generic-state))) ()

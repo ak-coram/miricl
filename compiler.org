@@ -566,8 +566,9 @@ after a store. The runtime checks held setters and arithmetic headroom
 before writing. Overlapping windows advance in loop order. Independent
 windows can share a block operation.
 
-Floating-point groups preserve evaluation order and round each
-[[*Floating point][operation]] to the selected precision. Private recurrences can test a
+Floating-point groups use locals and packed lanes at the selected
+precision. They preserve evaluation order and round each
+[[*Floating point][operation]] at that precision. Private recurrences can test a
 conditional exit before any observable store. Repeated uses of a held
 operand can share a conversion only at the same precision. Comparisons
 widen the operands exactly, even when arithmetic uses single precision.
@@ -1109,9 +1110,10 @@ the original boxed value, which a later operation can check again.
 Unary negation and binary addition, subtraction and multiplication
 use these snapshots at every safety level. Short IEEE calls can also
 carry them through ABS and the four basic arithmetic operations.
-Binary32 values promote exactly to binary64 for transport. Each step
-rounds to its result precision and follows IEEE signed-zero rules. SAFETY 3
-classifies nonfinite results and tiny products with the original operands.
+When a binary32 value travels through a binary64 slot, the conversion
+is exact. Each step rounds to its result precision and follows IEEE
+signed-zero rules. SAFETY 3 classifies nonfinite results and tiny
+products with the original operands.
 
 Each operation retains its checkpoints. After operand evaluation, a
 float fold needs an actual float in its first pair or sole argument.
@@ -1347,8 +1349,11 @@ displacement and storage on each read. List cursors advance after
 callbacks, collection and aliased output writes.
 
 [[*Inlining][Inlined callbacks]] use private cursors for the six list mappers,
-MAP to NIL or LIST, the four quantifiers and [[*Growth and traversal][MAPHASH]]. Sequence
+MAP, MAP-INTO, the four quantifiers and [[*Growth and traversal][MAPHASH]]. Sequence
 cursors retain the shortest bound without narrowing list lengths.
+MAP can allocate its result at that bound. MAP-INTO uses the destination
+capacity and publishes the completed count to its fill pointer on normal
+return. Each store precedes the next read, including for overlapping views.
 After the operation checkpoint, each iteration snapshots the callback
 arguments before its entry checkpoint. Ordinary list collectors append
 one primary value per visit. MAPCAN and MAPCON can append the elements
@@ -1359,7 +1364,7 @@ stop at the decisive predicate and SOME preserves its successful value.
 The loop pass groups complete visits whose checkpoints cannot run Lisp.
 One list, simple vector or strong hash table can feed an immediate
 integer sum, difference or product. Explicit hash iterators need a
-verified success test. A list collector can append each arithmetic
+verified success test. A mapper can append or store each arithmetic
 result with the other operand held fixed. A [[*Stream transfers][flat string input stream]]
 can supply character codes or advance a counter per successful read.
 The accumulator and stream position advance together, even when a
@@ -1752,10 +1757,12 @@ effective history. One constrained class can use EQ. Multiple classes
 or EQL tests use EQUAL with opaque identities. Short calls can probe
 the table directly with the current classes and EQL matches. A collision
 requires comparing the complete key, including negative matches.
-Different keys with the same ordered method list can share an effective
-function. Publication checks the observed token and copies the key and
-method spines. History replacement or semantic edits detach derived
-storage.
+For short keys the runtime remembers a few recent rows by class and
+EQL match. It checks the current index before reuse and retains no
+call arguments. Different keys with the same ordered method list can
+share an effective function. Publication checks the observed token and
+copies the key and method spines. History replacement or semantic edits
+detach derived storage.
 
 A hit proposes a public unary effective function or a private plan.
 The runtime checks ownership, live history, table roots and mutation
@@ -2028,8 +2035,9 @@ CDR chain. It stops before an assigned reference, a pending CAR or a
 load-time recipe and schedules the CARs in order before the final CDR.
 Compact units place NIL first when live and arrange their own runs.
 Compact ranges and repeated descriptions must stay in bounds. Explicit
-elements bound copied elements. Repeated vector descriptions create
-distinct arrays with the same element type and edges.
+elements bound copied elements. Literal vectors retain only their active
+elements. Repeated vector descriptions create distinct arrays with the
+same element type and edges.
 
 The loader walks creation and initialization dependencies depth first.
 Each pending recipe holds its index and remaining references, so chains
@@ -2037,6 +2045,15 @@ of saved instances do not retain a Lisp call per link. Creation publishes
 the instance before initialization follows its slot values. Back edges
 can share that identity. An initialization waiting for an unfinished
 creation or a partially filled literal graph is retried after construction.
+
+Image builders can bind =miricl-compiler:*compile-fasl-initializers*= to
+T around LOAD or ASDF:LOAD-SYSTEM. The loader compiles each validated
+portable initializer to native Wasm after resolving its literals and
+before executing it. This preserves load order, including recipes that
+call functions defined earlier in the file. DEBUG 3 bodies retain their
+interactive HIR. The file stays portable and later loads use their own
+policy. Native installation requires the compiler and a dynamic module
+loader.
 
 =compile-native-bundle= emits initializer closures. Creation and
 initializer entries can share a module with separate function instances

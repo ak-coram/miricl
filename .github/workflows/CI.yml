@@ -413,8 +413,13 @@ jobs:
             game-of-life) ;;
             maxima|fricas|ironclad) checkout_sources --recursive -- "vendor/$APPLICATION" ;;
             mcclim) checkout_sources --recursive -- mcclim/deps ;;
-            lem)
-              checkout_sources --recursive -- vendor/lem lem/deps mcclim/deps/alexandria
+            lem|quil)
+              if [[ "$APPLICATION" == lem ]]; then
+                checkout_sources --recursive -- vendor/lem lem/deps mcclim/deps/alexandria
+              else
+                checkout_sources -- vendor/qvm vendor/quilc quil/deps mcclim/deps/alexandria \
+                  lem/deps/{babel,global-vars,yason,queues,trivial-gray-streams,flexi-streams,trivial-features,bordeaux-threads,split-sequence}
+              fi
               checkout_sources -- vendor/asdf
               git -C vendor/asdf submodule update --init --depth 1 -- ext/cl-ppcre
               ;;
@@ -426,7 +431,7 @@ jobs:
         with:
           path: mcclim/upstream
       - name: Check out Closer MOP from Codeberg
-        if: matrix.app == 'lem'
+        if: matrix.app == 'lem' || matrix.app == 'quil'
         uses: ./.github/actions/checkout-codeberg
         with:
           parent: vendor/asdf
@@ -505,6 +510,11 @@ jobs:
       - name: Build the Ironclad browser benchmarks
         if: matrix.app == 'ironclad'
         run: node scripts/build-ironclad.mjs miricl.wasm build/ironclad/site
+      - name: Build Quil and exercise QVM and quilc in Chromium
+        if: matrix.app == 'quil'
+        env:
+          MIRICL_QUIL_SCREENSHOTS: build/quil/browser
+        run: just build-quil test-quil
       - name: Cache upstream FriCAS bootstrap
         if: matrix.app == 'fricas'
         uses: actions/cache@v6
@@ -563,7 +573,7 @@ jobs:
             fricas)
               node scripts/wasm-size.mjs --write-compressed build/fricas/site/filesystem.bin.gz
               ;;
-            mcclim|lem)
+            mcclim|lem|quil)
               node scripts/wasm-size.mjs --write-compressed "build/$APPLICATION/site/"*.wasm.gz
               ;;
           esac
@@ -623,7 +633,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [mcclim, lem, ironclad]
+        app: [mcclim, lem, ironclad, quil]
     env: *application-env
     steps: *application-steps
 
@@ -1481,7 +1491,7 @@ jobs:
           cp todo.html public/todo.html
           mv build/applications/application-game-of-life game-of-life/build
           cp -R game-of-life/build public/game-of-life
-          for app in maxima fricas acl2 coalton clysm miriclj mcclim lem ironclad; do
+          for app in maxima fricas acl2 coalton clysm miriclj mcclim lem ironclad quil; do
             mkdir -p "build/$app"
             mv "build/applications/application-$app" "build/$app/site"
             cp -R "build/$app/site" "public/$app"

@@ -1,0 +1,98 @@
+* Quil in the browser
+
+[[https://ak-coram.github.io/miricl/quil/][Open Quil]] to edit a quantum program and run it locally.
+The editor sends the source to a Web Worker running Common Lisp in miricl.
+The =cl-quil= library from [[https://github.com/quil-lang/quilc][quilc]] parses the program and [[https://github.com/quil-lang/qvm][QVM]] simulates it.
+GitHub Pages serves static files. Your program stays in the browser.
+
+The editor opens with *Quantum teleportation*, adapted from the
+[[https://en.wikipedia.org/wiki/Quil_(instruction_set_architecture)#Example][example in Wikipedia's Quil article]]. It transfers the state of qubit 2
+to qubit 1 using a Bell pair, two measurements and conditional gates.
+
+The first run starts automatically. Read each result from left to right
+as qubits 2, 1 and 0. The outer bits vary with the two measurements.
+The middle bit is always =0= because qubit 2 starts in state =0=.
+Remove the comment marker from =# X 2= and press *Run* (=Ctrl+Enter=
+or =Cmd+Enter=). Now every result has a =1= in the middle.
+
+*Run* samples the final state of all qubits, with qubit 0 on the right.
+Select *Bell pair* in the example menu and press *Run* to see the
+entangled pair alone. Each shot gives either =00= or =11= with equal
+probability. The counts vary from run to run.
+
+Try *Measure bit* to see how measurements affect a program. It writes a
+one to =ro[0]=, resets both qubits, then uses that bit to flip qubit 1.
+The histogram shows =10= on every shot because it reports the final
+qubits. Programs with =MEASURE= or a single-qubit reset run afresh for
+each shot. *Amplitudes* shows the complex amplitudes and probabilities
+after a single execution, including the effect of any measurements.
+
+Choose a *Target* and press *Compile* to translate the program with quilc.
+The default *Linear* target connects qubits in a line from 0 through
+the highest index in your program. The *8-qubit ring* connects qubits
+0 through 7 in a loop. Both use =CZ= links between neighbors. Each
+compilation builds a fresh target. The temporal scheduler uses native
+instruction durations. The browser skips optional cost estimates from
+random gates and limits final compression to single-qubit sequences.
+Both multi-qubit compression and those estimates can require LAPACK.
+The compiler still routes multi-qubit gates and translates them to
+native instructions.
+
+Copy the compiled Quil into the editor to run it on QVM. The compiler
+can assign different physical qubit numbers. Look at the rewiring
+comment on =HALT= to read the result. If it shows =#(1 0 2)=, logical
+qubit 1 is at physical position 0, the rightmost bit. Changing the
+target clears the previous compilation and leaves simulation results alone.
+Use *Your program* in the example menu to recover your last edit after
+trying an example.
+
+** Browser limits
+
+*Stop* cancels a request and restarts the worker, keeping your source
+and shot count. QVM checks a 15-second deadline between instructions
+and during sampling. You can run again after a QVM timeout. If a
+request takes over 60 seconds, including parsing and compilation, the
+page stops the worker. Choose *Restart worker* to load a fresh copy.
+
+The browser accepts qubits 0 through 7, 1 to 4,096 shots, up to 16,384
+characters of source and 4,096 expanded instructions. Circuit and gate
+expansion also have work limits. QVM allows 64 KiB of classical memory.
+=INCLUDE= is disabled. The noiseless simulator rejects =ADD-KRAUS= and
+=READOUT-POVM= pragmas. The port uses Lisp arrays for classical memory
+and MAGICL's Lisp backend. Some custom gates require a matrix
+decomposition that is unavailable without native LAPACK.
+
+** Build and preview
+
+Start in the miricl repository root. A recursive checkout already
+contains the sources. For a smaller checkout, initialize just the
+submodules used by the runtime and this application.
+
+#+begin_src sh
+git -c core.autocrlf=false submodule update --init -- vendor/qvm vendor/quilc quil/deps vendor/asdf vendor/quicklisp-client mcclim/deps/alexandria
+git -c core.autocrlf=false submodule update --init -- lem/deps/babel lem/deps/global-vars lem/deps/yason lem/deps/queues lem/deps/trivial-gray-streams lem/deps/flexi-streams lem/deps/trivial-features lem/deps/bordeaux-threads lem/deps/split-sequence
+git -C vendor/asdf -c core.autocrlf=false submodule update --init -- ext/cl-ppcre ext/closer-closer-mop
+#+end_src
+
+Follow the [[file:../README.org::*Build miricl from source][miricl build instructions]] through =just build-asdf= if you
+need matching =miricl.wasm= and =miricl-asdf.wasm= images. The following
+commands reuse those images.
+
+#+begin_src sh
+just build-quil
+just test-quil
+just serve-quil
+#+end_src
+
+=just test-quil= opens the built page at the GitHub Pages subpath on
+loopback. Set =CHROMIUM= if your Chromium executable has another name.
+=just serve-quil= previews the files at [[http://127.0.0.1:8000/]].
+
+[[file:files.mjs][The source map]] and [[file:ports.mjs][browser adaptations]] prepare copies of the pinned
+systems for miricl without changing the submodules. Guest ASDF compiles
+the systems and miricl installs native Wasm functions as each file loads.
+Code requesting full lexical debugging retains its interactive form.
+The build saves the initialized Lisp image as =quil.wasm.gz= and checks
+the restored parser, compiler and simulator entries. To host the app elsewhere,
+serve the entire =build/quil/site/= directory, including =NOTICES.txt=
+with the source revision, rebuild instructions and licenses.

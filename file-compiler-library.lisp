@@ -22,6 +22,8 @@
 (defvar %file-collect-object-references t)
 (defvar miricl-compiler:*block-compile-default* nil
   "Default value of the :BLOCK-COMPILE option to COMPILE-FILE.")
+(defvar miricl-compiler:*compile-fasl-initializers* nil
+  "When true, LOAD compiles portable initializers to native Wasm in load order.")
 (defvar %file-block-mode nil)
 (defvar %file-block-active nil)
 (defvar %file-block-entries nil)
@@ -218,8 +220,19 @@
       (error "Invalid compiled initializer."))
     (case (svref initializer 0)
       (:hir
-       (%check-file-hir-initializer initializer)
-       (let ((function (miricl-compiler:load-hir-code (svref initializer 1))))
+       ;; Only compile a root once the loader has resolved its literals.
+       ;; An earlier root can install a function used by a later recipe.
+       (let ((function
+               (if miricl-compiler:*compile-fasl-initializers*
+                   (progn
+                     (unless (fboundp 'miricl-compiler::native-initializer-function)
+                       (error "Native FASL loading requires the whole-program compiler."))
+                     (miricl-compiler::ensure-compiler)
+                     (miricl-compiler::native-initializer-function
+                       (miricl-compiler::initializer-hir-unit initializer) t))
+                   (progn
+                     (%check-file-hir-initializer initializer)
+                     (miricl-compiler:load-hir-code (svref initializer 1))))))
          (setq miricl-debugger::*phase* :initialize)
          (funcall function)))
       (:native
@@ -303,14 +316,18 @@
             ((numberp object) (let ((*read-default-float-format* 'single-float))
                                (list 1 (write-to-string object :readably t :base 10 :radix nil))))
             ((characterp object) (list 2 (char-code object)))
-            ((typep object 'simple-string) (list 3 (copy-seq object)))
+            ;; CLHS 3.2.4.2.2 compares only active elements of vectors. We
+            ;; reconstruct them without fill pointers, so encode their length
+            ;; instead of their storage capacity, including for strings.
+            ((stringp object) (list 3 (copy-seq object)))
             ((symbolp object) (list 4 (symbol-name object)
                               (and (symbol-package object) (package-name (symbol-package object)))
                               (if (symbol-package object) 0 (%%compile 9 object))))
             ((arrayp object)
-             (let ((dimensions (array-dimensions object))
-                   (type (%fasl-reference (array-element-type object))) (elements nil))
-               (dotimes (i (array-total-size object))
+             (let* ((length (and (vectorp object) (length object)))
+                    (dimensions (if length (list length) (array-dimensions object)))
+                    (type (%fasl-reference (array-element-type object))) (elements nil))
+               (dotimes (i (or length (array-total-size object)))
                  (push (%fasl-reference (row-major-aref object i)) elements))
                (list 6 dimensions type (nreverse elements))))
             ((pathnamep object)

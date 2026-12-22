@@ -251,7 +251,8 @@
 (defparameter *generic-validation-index* (1+ *generic-history-index*))
 (defparameter *generic-plan-index* (1+ *generic-validation-index*))
 (defparameter *generic-layout-index* (1+ *generic-plan-index*))
-(defparameter *generic-property-cache-size* (1+ *generic-layout-index*))
+(defparameter *generic-bank-index* (1+ *generic-layout-index*))
+(defparameter *generic-property-cache-size* (1+ *generic-bank-index*))
 
 (defparameter *generic-cache-row-entry-index* 4)
 (defparameter *generic-cache-row-plan-index* 6)
@@ -2916,6 +2917,13 @@
     (return (local.get $specializer) (i32.const 1)))
   #@(ref.null eq) #@(i32.const 0))
 
+;; BIT names one constrained position in a fixed dispatch layout.
+(defun generic-axis-argument-wat ()
+  '(select (result (ref null eq))
+     (select (result (ref null eq)) (local.get $a) (local.get $b) (i32.eq (local.get $bit) (i32.const 16)))
+     (select (result (ref null eq)) (local.get $c) (local.get $d) (i32.eq (local.get $bit) (i32.const 64)))
+     (i32.lt_u (local.get $bit) (i32.const 64))))
+
 (define-runtime-function $generic-index-key
     (($mode i32) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($profile :nullable-object))
@@ -2929,19 +2937,11 @@
       (then
         (local.set $bit (i32.and (local.get $mode) (i32.const 240)))
         (if (i32.eqz (local.get $bit)) (then (return (ref.null eq) (i32.const 1))))
-        (local.set $argument (select (result (ref null eq))
-          (select (result (ref null eq)) (local.get $a) (local.get $b) (i32.eq (local.get $bit) (i32.const 16)))
-          (select (result (ref null eq)) (local.get $c) (local.get $d) (i32.eq (local.get $bit) (i32.const 64)))
-          (i32.lt_u (local.get $bit) (i32.const 64))))
+        (local.set $argument ,(generic-axis-argument-wat))
         ;; Both the direct instance field and successful built-in class
         ;; resolution are nonpolling. Status two retains that observation
         ;; only if the following EQ lookup also completes without service.
-        (local.set $class (block $known (result (ref null eq))
-          (if (ref.test (ref $obj) (local.get $argument))
-            (then
-              (if (i32.eq (i32.and (struct.get $obj $tag (ref.cast (ref $obj) (local.get $argument))) (i32.const 63)) (i32.const 23))
-                (then (br $known (struct.get $obj $a (ref.cast (ref $obj) (local.get $argument))))))))
-          (call $dispatch-class-known (local.get $argument))))
+        (local.set $class (call $generic-argument-class (local.get $argument)))
         (br_if $miss (ref.is_null (local.get $class)))
         (return (local.get $class) (i32.const 2))))
     (if (i32.and (local.get $mode) (i32.const 3840))
@@ -2959,9 +2959,7 @@
       (local.set $bit (i32.shl (i32.const 16) (local.get $position)))
       (if (i32.and (local.get $mode) (local.get $bit))
         (then
-          (local.set $argument (select (result (ref null eq)) (select (result (ref null eq)) (local.get $a) (local.get $b) (i32.eqz (local.get $position)))
-            (select (result (ref null eq)) (local.get $c) (local.get $d) (i32.eq (local.get $position) (i32.const 2)))
-            (i32.lt_u (local.get $position) (i32.const 2))))
+          (local.set $argument ,(generic-axis-argument-wat))
           (local.set $class (call $dispatch-class-known (local.get $argument)))
           (br_if $miss (ref.is_null (local.get $class)))
           (local.set $key (call $cons (local.get $class) (local.get $key)))
@@ -3165,6 +3163,147 @@
     (local.set $row (ref.cast (ref $objects) (local.get $object)))
     (br_if $miss (i32.ne (array.len (local.get $row)) (i32.const ,*generic-cache-row-size*)))
     (br_if $miss (ref.is_null (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-entry-index*))))))
+
+;; One short lookup cache belongs to the validated private metadata.
+;; Validate the current history, table, storage, epoch and mutation count
+;; before trusting the retained projection. No actual argument is retained.
+(define-runtime-function $generic-bank-current
+    (($recent (ref $objects)) ($history :nullable-object))
+    ((ref null $generic-bank))
+  (:locals ($bank (ref $generic-bank)) ($table (ref $hash-table)))
+  #@(block $miss
+    (local.set $bank (ref.cast (ref $generic-bank) (br_on_null $miss
+      (array.get $objects (local.get $recent) (i32.const ,*generic-bank-index*)))))
+    (local.set $table (struct.get $generic-bank $table (local.get $bank)))
+    (br_if $miss (i32.eqz (ref.eq (local.get $table)
+      (array.get $objects (local.get $recent) (i32.const ,*generic-plan-index*)))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $history) (struct.get $generic-bank $history (local.get $bank)))))
+    (br_if $miss (i32.eqz (call $strong-hash-current-p (local.get $table)
+      (struct.get $generic-bank $storage (local.get $bank)) (ref.null eq)
+      (struct.get $generic-bank $epoch (local.get $bank)) (struct.get $generic-bank $version (local.get $bank)))))
+    (return (local.get $bank)))
+  #@(array.set $objects (local.get $recent) (i32.const ,*generic-bank-index*) (ref.null eq))
+  #@(ref.null $generic-bank))
+
+;; The caller observed the private key in the live standard table and
+;; checked publication, eligibility and the public program in one interval.
+;; Store up to four triples of (first constrained class, second class or
+;; EQL token, row). The private table key lists tokens in reverse order.
+;; Larger keys and working sets continue to use the standard index.
+(define-runtime-function $generic-bank-record
+    (($recent (ref $objects)) ($history :nullable-object) ($layout i32)
+     ($key :nullable-object) ($row (ref $objects))) ()
+  (:locals ($table (ref $hash-table)) ($bank (ref $generic-bank)) ($cell (ref $cons))
+           ($higher :nullable-object) ($lower :nullable-object) ($classes i32) ($eqls i32)
+           ($n i32) ($slots (ref $objects)))
+  #@(drop (block $other (result (ref null eq))
+    (block $miss
+      (local.set $table (br_on_cast_fail $other (ref null eq) (ref $hash-table)
+        (array.get $objects (local.get $recent) (i32.const ,*generic-plan-index*))))
+      (br_if $miss (i32.gt_u (struct.get $obj $n (local.get $table)) (i32.const 4)))
+      (local.set $classes (i32.and (local.get $layout) (i32.const 240)))
+      (local.set $eqls (i32.and (local.get $layout) (i32.const 3840)))
+      (br_if $miss (i32.eqz (local.get $classes)))
+      (br_if $miss (i32.gt_u (i32.and (local.get $layout) (i32.const 7)) (i32.const 4)))
+      (br_if $miss (i32.ge_u (local.get $classes)
+        (i32.shl (i32.const 16) (i32.and (local.get $layout) (i32.const 7)))))
+      (if (i32.eq (i32.popcnt (i32.or (local.get $classes) (local.get $eqls))) (i32.const 1))
+        (then (local.set $lower (local.get $key)))
+        (else
+          (br_if $miss (i32.ne (i32.popcnt (i32.or (local.get $classes) (local.get $eqls))) (i32.const 2)))
+          (if (local.get $eqls)
+            (then (br_if $miss (i32.ne (local.get $eqls) (i32.shl (local.get $classes) (i32.const 4))))))
+          (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons) (local.get $key)))
+          (local.set $higher (struct.get $cons $car (local.get $cell)))
+          (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons) (struct.get $cons $cdr (local.get $cell))))
+          (br_if $miss (i32.eqz (ref.is_null (struct.get $cons $cdr (local.get $cell)))))
+          (local.set $lower (struct.get $cons $car (local.get $cell)))))
+      (br_if $miss (ref.is_null (local.get $lower)))
+      (local.set $bank (block $ready (result (ref $generic-bank))
+        (br_on_non_null $ready (call $generic-bank-current (local.get $recent) (local.get $history)))
+        (local.set $bank (struct.new $generic-bank (local.get $history)
+          (local.get $table) (struct.get $obj $c (local.get $table))
+          (struct.get $hash-table $hash-epoch (local.get $table))
+          (struct.get $hash-table $hash-version (local.get $table)) (local.get $layout)
+          (i32.and (local.get $classes) (i32.sub (i32.const 0) (local.get $classes)))
+          (i32.and (local.get $classes) (i32.sub (local.get $classes) (i32.const 1)))
+          (i32.const 0) (array.new_default $objects (i32.const 12))))
+        (array.set $objects (local.get $recent) (i32.const ,*generic-bank-index*) (local.get $bank))
+        (local.get $bank)))
+      (br_if $miss (i32.ne (local.get $layout) (struct.get $generic-bank $layout (local.get $bank))))
+      (local.set $n (struct.get $generic-bank $size (local.get $bank)))
+      (br_if $miss (i32.ge_u (local.get $n) (i32.const 12)))
+      (local.set $slots (struct.get $generic-bank $slots (local.get $bank)))
+      (array.set $objects (local.get $slots) (local.get $n) (local.get $lower))
+      (array.set $objects (local.get $slots) (i32.add (local.get $n) (i32.const 1)) (local.get $higher))
+      (array.set $objects (local.get $slots) (i32.add (local.get $n) (i32.const 2)) (local.get $row))
+      (struct.set $generic-bank $size (local.get $bank) (i32.add (local.get $n) (i32.const 3))))
+    (ref.null eq))))
+
+;; Resolve exactly the current class and specializer. A negative EQL
+;; requires checking every live specializer. Preserve profile length and
+;; inactive-slot validation. Reuse the nonservicing specializer walk and
+;; the standard lookup debit. A due checkpoint returns to ordinary dispatch.
+(define-runtime-function $generic-bank-program
+    (($gf :nullable-object) ($recent (ref $objects)) ($history :nullable-object) ($count i32)
+     ($a :nullable-object) ($b :nullable-object) ($c :nullable-object) ($d :nullable-object))
+    ((ref null $direct-function))
+  (:locals ($bank (ref $generic-bank)) ($slots (ref $objects))
+           ($layout i32) ($bit i32) ($axis i32) ($required i32) ($arg :nullable-object)
+           ($profile :nullable-object) ($item :nullable-object) ($cell (ref $cons)) ($ok i32)
+           ($lower :nullable-object) ($higher :nullable-object) ($index i32) ($row (ref $objects))
+           ($program (ref $direct-function)))
+  #@(drop (block $other (result (ref null eq))
+    (block $miss
+      (local.set $bank (br_on_null $miss (call $generic-bank-current (local.get $recent) (local.get $history))))
+      (local.set $layout (struct.get $generic-bank $layout (local.get $bank)))
+      (br_if $miss (i32.eqz (ref.eq (ref.i31 (local.get $layout))
+        (array.get $objects (local.get $recent) (i32.const ,*generic-layout-index*)))))
+      (local.set $required (i32.and (local.get $layout) (i32.const 7)))
+      (br_if $miss (i32.lt_u (local.get $count) (local.get $required)))
+      (local.set $bit (struct.get $generic-bank $low (local.get $bank)))
+      (local.set $arg ,(generic-axis-argument-wat))
+      (local.set $lower (br_on_null $miss (call $generic-argument-class (local.get $arg))))
+      (if (i32.and (local.get $layout) (i32.const 3840))
+        (then
+          (local.set $profile (call $car (array.get $objects (local.get $recent)
+            (i32.const ,(1+ (position :eql-dispatch-profile *generic-property-cache-keys*))))))
+          (local.set $axis (i32.const 16))
+          (loop $profiles
+            (local.set $cell (br_on_cast_fail $other (ref null eq) (ref $cons) (local.get $profile)))
+            (local.set $item (struct.get $cons $car (local.get $cell)))
+            (br_if $miss (i32.eqz (call $lisp-value-p (local.get $item))))
+            (if (i32.eq (local.get $axis) (local.get $bit))
+              (then
+                (call $generic-project-specializer (local.get $item) (local.get $arg))
+                (local.set $ok) (local.set $higher)
+                (br_if $miss (i32.eqz (local.get $ok)))))
+            (local.set $profile (struct.get $cons $cdr (local.get $cell)))
+            (local.set $axis (i32.shl (local.get $axis) (i32.const 1)))
+            (br_if $profiles (local.tee $required (i32.sub (local.get $required) (i32.const 1)))))
+          (br_if $miss (i32.eqz (ref.is_null (local.get $profile)))))
+        (else
+          (if (local.tee $bit (struct.get $generic-bank $high (local.get $bank)))
+            (then (local.set $higher (br_on_null $miss (call $generic-argument-class ,(generic-axis-argument-wat))))))))
+      (local.set $slots (struct.get $generic-bank $slots (local.get $bank)))
+      (block $found
+        (loop $test
+          (br_if $found (i32.and (ref.eq (local.get $lower) (array.get $objects (local.get $slots) (local.get $index)))
+            (ref.eq (local.get $higher) (array.get $objects (local.get $slots) (i32.add (local.get $index) (i32.const 1))))))
+          (local.set $index (i32.add (local.get $index) (i32.const 3)))
+          (br_if $test (i32.lt_u (local.get $index) (struct.get $generic-bank $size (local.get $bank)))))
+        (br $miss))
+      (local.set $row (ref.cast (ref $objects)
+        (array.get $objects (local.get $slots) (i32.add (local.get $index) (i32.const 2)))))
+      (br_if $miss (ref.is_null (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-entry-index*))))
+      (br_if $miss (i32.eqz (call $generic-index-eligible-p (local.get $gf) (local.get $recent)
+        (global.get $generic-dispatch-version))))
+      (local.set $program (br_on_null $miss (call $generic-row-program
+        (local.get $recent) (local.get $row) (local.get $layout) (local.get $count))))
+      ,(native-bounded-work-debit-wat '(i32.const 1))
+      (return (local.get $program)))
+    (ref.null eq)))
+  #@(ref.null $direct-function))
 
 ;; The projected key is already resolved. Inspect the live EQ table directly.
 ;; Its tiny form uses key identity and the occupancy bitmap alone. Only a
@@ -3950,7 +4089,7 @@
     (:nullable-object i32)
   (:locals ($recent (ref $objects)) ($plan (ref $generic-fixed-plan)) ($plan-object :nullable-object)
            ($row (ref null $objects)) ($accessor (ref $direct-function)) ($value :nullable-object) ($receiver :nullable-object) ($ok i32)
-           ($version :nullable-object) ($history :nullable-object)
+           ($version :nullable-object) ($history :nullable-object) ($program (ref $direct-function))
            ($method (ref null $obj)) ($body (ref null $native-function))
            ($expected :nullable-object) ($observed-class :nullable-object) ($specializer (ref null $obj))
            ($required i32) ($layout i32) ($tuple-layout i32) ($full-lookup i32) ($observation :nullable-object) ($poll i64) ($hint (ref $generic-variable-plan))
@@ -3979,6 +4118,14 @@
     (br_if $miss (ref.is_null (local.get $history)))
     (br_if $miss (i32.eqz (ref.eq (local.get $history)
       (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*)))))
+    (block $ordinary
+      (br_if $ordinary (local.get $tail))
+      (br_if $ordinary (ref.is_null (array.get $objects (local.get $recent) (i32.const ,*generic-bank-index*))))
+      (local.set $program (br_on_null $ordinary (call $generic-bank-program
+        (local.get $gf) (local.get $recent) (local.get $history) (local.get $count)
+        (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
+      (return (local.get $program) (select (i32.const 2) (i32.const 0)
+        (i32.eq (local.get $validate) (i32.const 2)))))
     (block $looked-up
       (block $full
         ;; Reader and writer layouts constrain just their receiver. Reuse its
@@ -4094,9 +4241,13 @@
       (br_if $general (ref.eq (array.get $objects (local.get $row) (i32.const 3))
         (ref.i31 (i32.or (local.get $layout) (i32.const 4096)))))
       (br_if $general (i32.eqz (i32.or (local.get $layout) (local.get $tuple-layout))))
-      (return (br_on_null $general (call $generic-row-program (local.get $recent)
+      (local.set $program (br_on_null $general (call $generic-row-program (local.get $recent)
         (ref.as_non_null (local.get $row)) (i32.or (local.get $layout) (local.get $tuple-layout))
-        (local.get $count))) (select (i32.const 2) (i32.const 0)
+        (local.get $count))))
+      (if (i32.eqz (local.get $full-lookup))
+        (then (call $generic-bank-record (local.get $recent) (local.get $history)
+          (i32.or (local.get $layout) (local.get $tuple-layout)) (local.get $observation) (ref.as_non_null (local.get $row)))))
+      (return (local.get $program) (select (i32.const 2) (i32.const 0)
           (i32.and (i32.eq (local.get $validate) (i32.const 2)) (i32.eqz (local.get $full-lookup))))))
     (block $row-miss
         (local.set $plan-object (array.get $objects (local.get $row) (i32.const ,*generic-cache-row-plan-index*)))
@@ -4649,6 +4800,7 @@
                   (array.get $objects (local.get $recent) (i32.const ,*generic-history-index*))))
               (then
                 (array.set $objects (local.get $recent) (i32.const ,*generic-plan-index*) (ref.null eq))
+                (array.set $objects (local.get $recent) (i32.const ,*generic-bank-index*) (ref.null eq))
                 (array.set $objects (local.get $recent) (i32.const ,*generic-history-index*) (local.get $cache)))))
           (block $miss
             (if (i32.and (i32.eqz (ref.is_null (local.get $recent))) (ref.test (ref $objects) (local.get $args)))
@@ -5113,4 +5265,10 @@
   ($clear-constructor-plans) ($clos-protocol-binding-changed) ($clos-protocol-owner-changed) ($copy-instance-storage) ($generic-protocol-pristine)
   ($generic-default-discriminator-p) ($change-funcallable-storage) ($snapshot-instance)
   ($dispatch-eql-key) ($generic-discriminator) ($generic-property) ($invoke-method) ($method-context-element) ($dispatch-class-known) ($dispatch-class) ($generic-key-match) ($generic-fixed-arity-p) ($generic-variable-arity-ready-p) ($generic-recent-call) ($generic-recent-key-ready-p) ($generic-recent-plan-ready) ($generic-recent-context) ($generic-recent-call-ready) ($generic-cache-permitted-p) ($generic-apply)
-  ($standard-property-generic-p) ($find-instance-slot) ($instance-slot-operation-general) ($restore-saved-slots) ($property-effective) ($ensure-instance-layout))
+  ($standard-property-generic-p) ($find-instance-slot) ($instance-slot-operation-general) ($restore-saved-slots) ($property-effective) ($ensure-instance-layout)
+  #@(type $generic-bank (struct
+    (field $history (ref null eq)) (field $table (ref $hash-table))
+    (field $storage (ref null eq)) (field $epoch (ref null eq)) (field $version i64)
+    (field $layout i32) (field $low i32) (field $high i32)
+    (field $size (mut i32)) (field $slots (ref $objects))))
+  ($generic-bank-current) ($generic-bank-record) ($generic-bank-program))

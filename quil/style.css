@@ -1,0 +1,104 @@
+:root {
+  --paper: #ffffea; --tag: #eaffff; --ink: #171721; --muted: #52525f; --select: #eeee9e;
+  color-scheme: light; color: var(--ink); background: #9999cc;
+  font: 14px/1.5 "Lucida Console", "Courier New", monospace;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+::selection { background: var(--select); }
+body { margin: 0; padding: 18px 20px; }
+.desktop { max-width: 1140px; margin: auto; }
+header, h1, nav, .titlebar, .actions, footer { display: flex; align-items: center; gap: 10px; }
+header, footer { flex-wrap: wrap; justify-content: space-between; color: #111125; }
+header { margin-bottom: 12px; }
+h1 { margin: 0; align-items: baseline; gap: 14px; font-size: 23px; }
+h1 span { font-size: 15px; font-weight: normal; }
+nav { gap: 18px; font-size: 13px; }
+a { color: inherit; text-underline-offset: 3px; }
+footer { margin-top: 12px; font-size: 12px; }
+.workspace {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: clamp(26rem, calc(100dvh - 9rem), 48rem); gap: 14px;
+}
+.window {
+  display: flex; flex-direction: column; min-height: 0;
+  background: var(--paper); border: 1px solid black; box-shadow: 3px 3px #555588;
+}
+.titlebar {
+  min-height: 40px; padding: 5px 9px; font-size: 13px;
+  background: var(--tag); border-bottom: 1px solid #222;
+}
+.titlebar::before {
+  content: ""; width: 12px; height: 12px; flex: none;
+  border: 1px solid black; background: #8888cc;
+}
+.window:focus-within .titlebar::before { background: #005580; }
+#program .titlebar { flex-wrap: wrap; }
+.titlebar label[for="example"] { display: flex; align-items: center; gap: 6px; max-width: 100%; }
+#example { min-width: 0; }
+.titlebar label:first-child, h2 { margin: 0 auto 0 0; font: inherit; }
+h2 { white-space: nowrap; }
+#status { font-size: 12px; color: var(--muted); text-align: right; overflow-wrap: anywhere; }
+button, select, input, textarea, kbd, pre { font: inherit; color: inherit; }
+button, select, input {
+  padding: 3px 8px; background: var(--paper); border: 1px solid #222; border-radius: 0;
+}
+button, select { cursor: pointer; touch-action: manipulation; }
+button:hover:enabled, select:hover { background: var(--select); }
+button:active:enabled { box-shadow: inset 1px 1px #555; }
+:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid #005580; outline-offset: 2px; }
+textarea, .report {
+  flex: 1; overflow: auto; min-height: 0; padding: 14px 16px;
+  scrollbar-color: #9999cc var(--paper); outline-offset: -2px;
+}
+textarea {
+  width: 100%; resize: none; border: 0; border-radius: 0; background: var(--paper);
+  font-size: 16px; line-height: 1.3; tab-size: 2;
+}
+.actions {
+  flex-wrap: wrap; padding: 7px 10px; border-top: 1px solid #aaa97b;
+  background: #eeeecc; font-size: 13px;
+}
+.actions + .actions { border-top: 0; padding-top: 0; }
+.actions label { margin-right: auto; white-space: nowrap; }
+.actions label[for="target"] { display: flex; align-items: center; gap: 6px; min-width: 0; }
+#target { min-width: 0; }
+#state, #compile { min-width: 13ch; }
+#run { background: #ccffff; padding-inline: 16px; }
+#run:hover:enabled { background: #9eeeee; }
+kbd { margin-left: 6px; color: #24565d; font-size: 11px; }
+#shots { width: 8ch; padding-inline: 4px; }
+#hint, pre { margin: 0; }
+#hint { color: var(--muted); }
+#error { color: #a02020; white-space: pre-wrap; overflow-wrap: anywhere; }
+#retry { margin-top: 10px; }
+table { width: 100%; border-collapse: collapse; text-align: right; }
+td, th { padding: 7px; white-space: nowrap; font-weight: normal; }
+thead { color: var(--muted); border-bottom: 1px solid #aaa97b; font-size: 12px; }
+tbody tr + tr { border-top: 1px solid #dddda8; }
+th:first-child, th[colspan] { text-align: left; }
+.scale { width: 100%; min-width: 4rem; }
+.track { background: #eeeecc; }
+.bar { height: 1rem; background: #88cccc; box-shadow: inset -1px 0 #365050; }
+@media (max-width: 1020px) {
+  kbd { display: none; }
+}
+@media (max-width: 850px) {
+  body { padding: 10px; }
+  .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; gap: 10px; }
+  textarea { flex: auto; height: clamp(9rem, 28dvh, 18rem); resize: vertical; }
+  .report { flex: auto; min-height: 10rem; max-height: 60dvh; }
+  footer { row-gap: 2px; }
+}
+@media (max-width: 480px) {
+  h1 { font-size: 20px; gap: 8px; }
+  header { gap: 4px; margin-bottom: 8px; }
+  .titlebar, .actions { padding: 6px; gap: 6px; font-size: 12px; }
+  section .titlebar { flex-wrap: wrap; row-gap: 0; }
+  #status { margin-left: auto; }
+  button, select, input, #run { min-height: 36px; padding: 5px 6px; }
+  textarea, .report { padding: 10px; }
+  table { font-size: 13px; }
+  td, th { padding: 5px 4px; }
+}

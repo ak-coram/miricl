@@ -169,3 +169,54 @@
 [submodule "tests/lspdev"]
 	path = tests/lspdev
 	url = https://github.com/phillarmonic/lspdev.git
+[submodule "vendor/qvm"]
+	path = vendor/qvm
+	url = https://github.com/quil-lang/qvm
+[submodule "vendor/quilc"]
+	path = vendor/quilc
+	url = https://github.com/quil-lang/quilc
+[submodule "quil/deps/magicl"]
+	path = quil/deps/magicl
+	url = https://github.com/quil-lang/magicl
+[submodule "quil/deps/interface"]
+	path = quil/deps/interface
+	url = https://github.com/stylewarning/interface
+[submodule "quil/deps/policy-cond"]
+	path = quil/deps/policy-cond
+	url = https://github.com/stylewarning/policy-cond
+[submodule "quil/deps/alexa"]
+	path = quil/deps/alexa
+	url = https://github.com/rigetti/alexa
+[submodule "quil/deps/cl-yacc"]
+	path = quil/deps/cl-yacc
+	url = https://github.com/jech/cl-yacc
+[submodule "quil/deps/parse-float"]
+	path = quil/deps/parse-float
+	url = https://github.com/soemraws/parse-float
+[submodule "quil/deps/clos-encounters"]
+	path = quil/deps/clos-encounters
+	url = https://github.com/quil-lang/clos-encounters
+[submodule "quil/deps/cl-algebraic-data-type"]
+	path = quil/deps/cl-algebraic-data-type
+	url = https://github.com/stylewarning/cl-algebraic-data-type
+[submodule "quil/deps/cl-permutation"]
+	path = quil/deps/cl-permutation
+	url = https://github.com/stylewarning/cl-permutation
+[submodule "quil/deps/salza2"]
+	path = quil/deps/salza2
+	url = https://github.com/xach/salza2
+[submodule "quil/deps/ieee-floats"]
+	path = quil/deps/ieee-floats
+	url = https://github.com/marijnh/ieee-floats
+[submodule "quil/deps/mt19937"]
+	path = quil/deps/mt19937
+	url = https://github.com/DruidGreeneyes/MT19937
+[submodule "quil/deps/lparallel"]
+	path = quil/deps/lparallel
+	url = https://github.com/lmj/lparallel
+[submodule "quil/deps/cl-grnm"]
+	path = quil/deps/cl-grnm
+	url = https://github.com/rigetticomputing/cl-grnm
+[submodule "quil/deps/cl-heap"]
+	path = quil/deps/cl-heap
+	url = https://github.com/TheRiver/CL-HEAP

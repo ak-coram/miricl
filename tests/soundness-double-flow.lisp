@@ -110,6 +110,20 @@
   (assert (equal (multiple-value-list (funcall advance 4099 2d0)) '(4099 4101d0 4100d0)))
   (values))
 
+;; The same invariant participates in both a comparison and the update.
+;; Compare before rounding to single precision, and keep a double operand
+;; at its own precision if the single-float path cannot continue.
+(let ((step (miricl-compiler:compile-native
+              '(lambda (seed bound n)
+                 (declare (single-float seed))
+                 (do ((i 0 (1+ i)) (x seed (- bound x)) (old -0f0 x))
+                     ((or (>= i n) (>= x bound)) (values i x old)))))))
+  (assert (equal (multiple-value-list (funcall step 16777216f0 16777217 5))
+                 '(5 0f0 16777216f0)))
+  (assert (equal (multiple-value-list (funcall step 16777216f0 16777216.5d0 1))
+                 '(1 0.5d0 16777216f0)))
+  (values))
+
 ;; Compare the single to the exact bound before rounding the next update.
 (let ((advance
         (miricl-compiler:compile-native

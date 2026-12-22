@@ -237,12 +237,12 @@
                  (dolist (child (cdr clause)) (push child work)))))
             (otherwise
              (cond
-               ((or (member (car value) '(macrolet symbol-macrolet))
+               ((or (member (car value) '(macrolet symbol-macrolet miricl::quasiquote))
                     (and (symbolp (car value)) (not (eq (car value) 'lambda))
                          (macro-function (car value))))
-                ;; Macro operands are syntax, not executable subforms. LOOP
-                ;; and destructuring macros can contain dotted patterns or
-                ;; arbitrary data. Their writes are unknown without expansion.
+                ;; Raw debug source can still contain templates such as
+                ;; `(let ((,name ...)) ...). Their unquotes can write, while
+                ;; the template's bindings are data, like macro operands.
                 (setq unknown t))
                (t
                 (when (consp (car value)) (push (car value) work))
@@ -298,7 +298,8 @@
             ((and (arrayp value) (not (stringp value)))
              (unless (gethash value seen-data)
                (setf (gethash value seen-data) t)
-               (dotimes (i (array-total-size value)) (literal (row-major-aref value i)))))
+               (dotimes (i (if (vectorp value) (length value) (array-total-size value)))
+                 (literal (row-major-aref value i)))))
             ((consp value)
              ;; A cyclic binder can create fresh environments forever, even
              ;; though SEEN-CODE bounds revisits in each individual environment.
@@ -461,13 +462,12 @@
                               (body args)))
                          (otherwise
                           (cond
-                           ((or (member operator '(macrolet symbol-macrolet))
+                           ((or (member operator '(macrolet symbol-macrolet miricl::quasiquote))
                                 (and (symbolp operator) (global-function-p operator)
                                      (macro-function operator)))
-                            ;; Unexpanded macros can introduce arbitrary calls
-                            ;; and writes. Retain the closed world, and inspect
-                            ;; their operands as data rather than guessing at
-                            ;; executable syntax or invoking user expanders.
+                            ;; Unexpanded macros and backquotes can introduce
+                            ;; arbitrary calls and writes. Keep a barrier, and
+                            ;; scan the syntax as data without expanding it.
                             (pushnew "UNEXPANDED-MACRO" barriers :test #'equal)
                             (reference :macro operator)
                             (literal args))
@@ -1182,6 +1182,20 @@ With STRIP NIL, retain every definition and compact only the representation."
                     (constantly (first (hir-instruction-attributes producer)))))
                 #'values)))))))
 
+(defun native-initializer-function (hir &optional retained)
+  ;; A bundle's eager installation still needs HIR for the final module.
+  ;; A standalone LOAD owns the reconstructed unit and keeps the code it
+  ;; installs, so use the same loop planning as COMPILE-NATIVE-HIR.
+  (unless (compiler-primitive 21 nil)
+    (error "This host cannot execute native initializers."))
+  (or (constant-initializer-function hir)
+      (multiple-value-bind (bytes literals debug)
+          (emit-native-module-checked hir nil t nil nil retained retained)
+        (let ((miricl-debugger::*phase* :link))
+          (multiple-value-bind (function native) (compiler-primitive 17 bytes literals nil)
+            (unless native (error "This host cannot execute native initializers."))
+            (if debug (compiler-primitive 34 function debug 0) function))))))
+
 (defun prepare-native-unit (unit count progress load)
   (declare (type ir-unit unit) (type (unsigned-byte 32) count))
   (let ((functions nil) (entries nil) (recipes nil) (initializer-count 0)
@@ -1208,14 +1222,7 @@ With STRIP NIL, retain every definition and compact only the representation."
               (file-reference-targets hir form installed targets))
             (push (first (hir-unit-functions hir)) entries)
             (push (hir-unit-functions hir) functions)
-            (when load
-              (funcall
-                (or (and (eq :hir (svref form 0)) (compiler-primitive 21 nil)
-                         (constant-initializer-function hir))
-                    (multiple-value-bind (bytes literals debug) (emit-native-module-checked hir nil)
-                      (multiple-value-bind (function native) (compiler-primitive 17 bytes literals nil)
-                        (unless native (error "This host cannot execute native bundle initializers."))
-                        (if debug (compiler-primitive 34 function debug 0) function)))))))))
+            (when load (funcall (native-initializer-function hir))))))
       ;; A LOAD-TIME-VALUE can create objects that cannot be dumped,
       ;; including closures or instances containing functions. Retain its
       ;; creation recipe instead of imposing MAKE-LOAD-FORM on the result.

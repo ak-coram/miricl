@@ -5387,6 +5387,7 @@ try {
       (delete-package package)))`);
 
   check(await fs.readFile(new URL('./soundness-integer-flow.lisp', import.meta.url), 'utf8'));
+  check(await fs.readFile(new URL('./soundness-map-output.lisp', import.meta.url), 'utf8'));
   check(await fs.readFile(new URL('./soundness-bit-measures.lisp', import.meta.url), 'utf8'));
   check(await fs.readFile(new URL('./soundness-predicates.lisp', import.meta.url), 'utf8'));
   check(await fs.readFile(new URL('./soundness-escape.lisp', import.meta.url), 'utf8'));
@@ -7781,6 +7782,7 @@ check(`(let ((saved-policy (compiler-primitive 52 nil))
            (= (funcall (svref graph 2) 2) 42)
            (= (funcall (svref graph 0) 0) 42)
            (eq (svref graph 3) (funcall (svref graph 4) :arguments)))))`;
+  check(`(let ((*compile-fasl-initializers* t)) ${graphCheck})`);
   check(graphCheck);
   vm.mountFile('/soundness-instances.lisp',
     await fs.readFile(new URL('./soundness-fasl-instances.lisp', import.meta.url), 'utf8'));

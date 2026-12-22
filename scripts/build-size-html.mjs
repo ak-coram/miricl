@@ -102,6 +102,12 @@ const lemArtifacts = [
   {file: 'build/lem/site/app.mjs', description: 'LEM — application JavaScript (included in total above)', kind: 'javascript'},
   {file: 'build/lem/site/miricl-loader.mjs', description: 'LEM — JavaScript image loader (included in total above)', kind: 'javascript'},
 ];
+const quilImage = {file: 'build/quil/site/quil.wasm.gz', kind: 'wasm',
+  description: 'Quil — initialized QVM, quilc and miricl runtime (included in total above)'};
+const quilSite = {file: 'quil/', kind: 'application',
+  description: 'Quil — editor, worker, loader, notices and simulator image',
+  files: ['index.html', 'style.css', 'ui.mjs', 'worker.mjs', 'miricl-loader.mjs', 'NOTICES.txt']
+    .map(file => `build/quil/site/${file}`).concat(quilImage.file)};
 const clysmArtifacts = [
   {file: 'clysm/', description: 'Clysm — minimal REPL, MIRICL bootstrap image and compressed Common Lisp sources',
     kind: 'application', files: ['index.html', 'filesystem.bin.gz'].map(file => `build/clysm/site/${file}`)},
@@ -109,7 +115,7 @@ const clysmArtifacts = [
 ];
 const artifactDefinitions = [...runtime, ...clEditorLibraries, ...applications, ...acl2Preview, ...acl2Image, booksArtifact,
   ...coaltonArtifacts, ...coaltonImage, miricljImage, miricljWasi, ...cljEditorLibraries, ...goStudies.flat(),
-  ...mcclimArtifacts, ...lemArtifacts, ...clysmArtifacts];
+  ...mcclimArtifacts, ...lemArtifacts, quilSite, quilImage, ...clysmArtifacts];
 const escape = value => String(value ?? '').replace(/[&<>"']/g,
   char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
 const number = value => value.toLocaleString('en-US');
@@ -187,7 +193,7 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       description: 'miriclj — Clojure REPL, compiler, persistent collections, examples and debugger',
       files: [...assets, 'build.json'].map(name => 'build/miriclj/site/' + name)}, miricljImage, miricljWasi];
   }
-  // Local builds can produce each launcher and editor library independently.
+  // Local builds can produce these downloads independently.
   const includeDownload = ({file}) => publishedPayloads || fs.existsSync(path.join(directory, file));
   const selected = selection === 'lem' ? [runtime.find(artifact => artifact.file === 'miricl.wasm'), ...lemArtifacts] : [
       ...runtime, ...launchers.filter(includeDownload), ...clEditorLibraries.filter(includeDownload), ...applications,
@@ -195,6 +201,7 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       ...acl2Artifacts,
       ...(fs.existsSync(path.join(acl2BooksDirectory, 'manifest.json')) ? [booksArtifact] : []),
       ...selectedCoalton, ...miricljArtifacts, ...cljEditorLibraries.filter(includeDownload),
+      ...(includeDownload(quilImage) ? [quilSite, quilImage] : []),
       ...(fs.existsSync(path.join(clysmDirectory, 'index.html')) ? clysmArtifacts : []),
       ...(fs.existsSync(path.join(mcclimDirectory, 'miricl-mcclim.wasm.gz')) ? mcclimArtifacts : []),
       ...(fs.existsSync(path.join(lemDirectory, 'miricl-lem.wasm.gz')) ? lemArtifacts : [])];
@@ -284,6 +291,7 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
     ['Clysm', artifact => artifact.file === 'clysm/' || artifact.file.startsWith('build/clysm/')],
     ['LEM', artifact => artifact.file === 'lem/' || artifact.file.startsWith('build/lem/')],
     ['McCLIM', artifact => artifact.file === 'mcclim/' || artifact.file.startsWith('build/mcclim/')],
+    ['Quil', artifact => artifact.file === 'quil/' || artifact.file.startsWith('build/quil/')],
   ].filter(([, matches]) => report.artifacts.some(matches)).map(([title, matches]) => `<tbody><tr class="group"><th colspan="5" scope="rowgroup">${title}</th></tr>\n` +
     report.artifacts.filter(matches).map(row).join('\n') + '</tbody>').join('\n');
   const sections = report.artifacts.filter(artifact => artifact.kind === 'wasm').map(artifact => {
@@ -313,6 +321,7 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
       ? `<a href="${site.file}">${site.file.slice(0, -1)}</a>` : '').join(''),
     '@@LEM@@': report.artifacts.some(artifact => artifact.file === 'lem/') ? '<a href="lem/">LEM Lisp editor</a>' : '',
     '@@MCCLIM@@': report.artifacts.some(artifact => artifact.file === 'mcclim/') ? '<a href="mcclim/">McCLIM</a>' : '',
+    '@@QUIL@@': report.artifacts.some(artifact => artifact.file === 'quil/') ? '<a href="quil/">Quil</a>' : '',
     '@@REPL@@': escape(replPage), '@@JSON@@': escape(jsonPage)};
   const template = fs.readFileSync(new URL('./image-sizes.html', import.meta.url), 'utf8');
   return template.replace(/@@[A-Z0-9]+@@/g, marker => {
