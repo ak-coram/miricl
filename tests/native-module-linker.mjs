@@ -1113,6 +1113,217 @@ if (mode === 'prepare') {
       }
     }
   }
+} else if (mode === 'prepare-linked-copies') {
+  const loop = (name, update) => `(func (export "${name}") (param i32 i32) (result i32 i32 i32)
+    (local $saved i32) (local $sum i32)
+    local.get 1 local.get 0 local.set $saved
+    loop $again
+      local.get $sum local.get $saved i32.add local.set $sum
+      ${update}
+      local.get 1 i32.const 1 i32.sub local.tee 1 br_if $again
+    end
+    i32.const -3 local.set 0 local.get $sum local.get 0)`;
+  await fs.writeFile(pathname, `(module
+    (type $box (struct (field (mut i32))))
+    (tag $stop)
+    (func $maybe (param i32) local.get 0 if throw $stop end)
+    ;; Only a write inside the loop can reach the next iteration's read.
+    ${loop('stable', '')}
+    ${loop('clobber', 'i32.const 91 local.set 0')}
+    (func (export "nullable") (param externref externref) (result externref) (local externref)
+      local.get 0 local.tee 2 ref.is_null
+      if (result externref) local.get 1 else local.get 2 end)
+    (func (export "alias") (param i32 i32) (result i32 i32) (local (ref null $box) (ref null $box))
+      local.get 0 struct.new $box local.tee 2 local.set 3
+      local.get 3 struct.get $box 0
+      local.get 2 local.get 1 struct.set $box 0
+      local.get 3 struct.get $box 0)
+    ;; The unreachable END after BR supplies no second entry to the handler.
+    (func (export "pair") (param i64 i32) (result i64 i64 i64) (local i64)
+      local.get 0 i64.const 1 i64.add local.tee 0 local.tee 2
+      block $done (result i64)
+        block $caught
+          try_table (catch $stop $caught) local.get 1 call $maybe end
+          local.get 2 br $done
+        end
+        local.get 2 i64.const 1 i64.add
+      end local.get 0)
+    (func (export "side") (param i32 i32 i32) (result i32)
+      block $done block $copy local.get 0 br_table $done $copy end
+        local.get 1 local.set 2
+      end local.get 2)
+    (func (export "overwrite") (param i32 i32 i32) (result i32)
+      local.get 1 local.set 2 local.get 0 if i32.const -1 local.set 2 end local.get 2)
+    (func (export "bypass") (param i32 i32 i32) (result i32)
+      block $caught
+        try_table (catch $stop $caught)
+          local.get 0 call $maybe local.get 1 local.set 2
+        end
+      end local.get 2)
+    (func (export "handler") (param i32 i32 i32) (result i32)
+      local.get 1 local.set 2
+      block $caught
+        try_table (catch $stop $caught)
+          local.get 0 if i32.const 91 local.set 1 i32.const 1 call $maybe unreachable end
+          local.get 2 return
+        end unreachable
+      end local.get 2)
+    ;; A -> B -> C cannot redirect C to A after A changes. Then swap A and C.
+    (func (export "chain") (param i32 i32 i32) (result i32 i32 i32 i32)
+      local.get 0 local.set 1 local.get 1 local.set 2
+      i32.const 91 local.set 0 local.get 0 local.get 2
+      local.get 0 local.set 1 local.get 2 local.set 0 local.get 1 local.set 2
+      local.get 0 local.get 2)
+    (func (export "initialized") (param i32) (result i32 i32) (local (ref $box) (ref $box) anyref)
+      local.get 0 struct.new $box local.tee 1 local.set 2
+      local.get 2 local.set 3 local.get 2 struct.get $box 0
+      local.get 3 ref.cast (ref $box) struct.get $box 0)
+    (func (export "clear") (param externref externref externref) (result externref externref externref)
+      ref.null extern local.tee 0 local.tee 1 local.set 2 local.get 0 local.get 1 local.get 2)
+    ;; A search ending after the first read has only a partial proof.
+    (func (export "distant") (param i32 i32) (result i32 i32)
+      local.get 0 local.set 1 local.get 1 ${'nop '.repeat(1024)}
+      i32.const -1 local.set 0 local.get 1))`);
+} else if (mode === 'verify-linked-copies') {
+  for (const path of [pathname, optimizedPath]) {
+    const entries = new WebAssembly.Instance(new WebAssembly.Module(await fs.readFile(path))).exports;
+    for (const name of ['stable', 'clobber']) {
+      for (const n of [1, 4]) assert.deepEqual(entries[name](7, n), [n, 7 * n, -3]);
+    }
+    const a = {}, b = {};
+    for (const value of [null, a, false, 0]) assert.equal(entries.nullable(value, b), value ?? b);
+    assert.deepEqual(entries.alias(11, -7), [11, -7]);
+    for (const flag of [0, 1]) {
+      assert.deepEqual(entries.pair(8n, flag), [9n, flag ? 10n : 9n, 9n]);
+      assert.equal(entries.side(flag, 17, 29), flag ? 17 : 29);
+      assert.equal(entries.overwrite(flag, 17, 29), flag ? -1 : 17);
+      assert.equal(entries.bypass(flag, 17, 29), flag ? 29 : 17);
+      assert.equal(entries.handler(flag, 17, 29), 17);
+    }
+    assert.deepEqual(entries.chain(7, 17, 29), [91, 7, 7, 91]);
+    assert.deepEqual(entries.initialized(-7), [-7, -7]);
+    assert.deepEqual(entries.clear(a, b, 0), [null, null, null]);
+    assert.deepEqual(entries.distant(7, 17), [7, 7]);
+  }
+} else if (mode === 'prepare-linked-exits') {
+  const step = (name, transfer, prefix = '') => `(func $${name} (export "${name}") (type $step)
+    local.get 0 i32.eqz if i32.const 37 i64.const -1 return end
+    local.get 0 i32.const 1 i32.and if local.get 0 i32.const 1 i32.sub ${transfer} end
+    ${prefix} local.get 0 i32.const 1 i32.sub ${transfer})`;
+  const finish = terminal => `
+    local.get 0 if i32.const 3 call $observe drop ${terminal} end
+    i32.const 1 call $observe drop
+    i32.const 3 call $observe drop ${terminal}`;
+  const tuple = 'local.get 1 i64.extend_i32_s local.get 1 call $observe';
+  const guarded = 'local.get 1 call $observe i32.const 10 i32.add return';
+  const checks = (tail, start = 1) => [0, 1, 2].map(n =>
+    `local.get 0 i32.const ${start + n} i32.eq if ${tail} return end`).join('\n');
+  await fs.writeFile(pathname, `(module
+    (type $step (func (param i32) (result i32 i64)))
+    (tag $fail (export "fail") (param i32))
+    (global $ticks (export "ticks") (mut i32) (i32.const 0))
+    (func $observe (param i32) (result i32)
+      global.get $ticks i32.const 1 i32.add global.set $ticks
+      local.get 0 i32.const 0 i32.lt_s if local.get 0 throw $fail end local.get 0)
+    ;; Catches use the enclosing depth. Only the two function targets
+    ;; in this table cross the boundary to a wider depth encoding.
+    (func (export "guards") (param i32 i32) (result i32)
+      try_table (catch $fail 0) local.get 0 call $observe drop end
+      ${checks('i32.const 0')}
+      block $inner (result i32)
+        ${'block '.repeat(126)}
+        local.get 0 i32.eqz if i32.const 0 return end
+        i32.const 41 local.get 1 br_table 127 $inner 127
+        ${'end unreachable '.repeat(126)}
+      end local.get 0 i32.add)
+    ;; One return discards a surplus value. The other path changes
+    ;; the argument and falls through with exactly the result tuple.
+    (func (export "tuple") (param i32 i32) (result i64 i32)
+      local.get 0 if i32.const 71 ${tuple} return end
+      i32.const 5 local.set 1 ${tuple})
+    (func (export "cast") (param i32 externref i32) (result eqref)
+      i32.const 74 ref.i31 local.get 1 br_on_null 0 drop drop
+      local.get 2 if (result eqref) local.get 2 ref.i31 else ref.null eq end
+      br_on_cast 0 eqref (ref i31) drop
+      ${checks('i32.const 31 ref.i31')}
+      ${checks('i32.const 43 ref.i31', 4)}
+      i32.const 43 ref.i31)
+    (func (export "void") (param i32 i32)
+      loop $again
+        i32.const 1 call $observe drop
+        local.get 0 i32.const 1 i32.sub local.tee 0 if br $again end
+      end
+      local.get 1 i32.const 1 i32.eq if return end
+      local.get 1 i32.const 2 i32.eq if br 1 end
+      local.get 1 if br 0 end
+      local.get 1 i32.const 3 i32.eq if i32.const 1 call $observe drop return end
+      i32.const 1 call $observe drop
+      i32.const 1 call $observe drop)
+    (table 1 funcref) (elem (i32.const 0) func $indirect)
+    ${step('direct', 'return_call $direct')}
+    ;; The final indirect transfer discards an operand below its argument and selector.
+    ${step('indirect', 'i32.const 0 return_call_indirect (type $step)', 'i32.const 77')}
+    ${step('reference', 'ref.func $reference return_call_ref $step')}
+    (func (export "trap") (param i32) ${finish('unreachable')})
+    (func (export "rethrow") (param i32) (local $saved exnref)
+      block $caught (result exnref)
+        try_table (catch_all_ref $caught) local.get 0 throw $fail end unreachable
+      end local.set $saved ${finish('local.get $saved throw_ref')})
+    (func (export "handler") (param i32 i32) (result i32)
+      block $caught (result i32)
+        try_table (catch $fail $caught) local.get 0 if ${guarded} end end
+        ${guarded}
+      end i32.const 1 i32.add)
+    ;; The common bytes need an incoming operand or an initialization
+    ;; that is only known inside the original control frame.
+    (func (export "input") (param i32) (result i32)
+      i32.const 19 local.get 0 if (param i32) (result i32)
+        i32.const 7 i32.sub i32.const 3 i32.mul return
+      end i32.const 11 i32.sub i32.const 7 i32.sub i32.const 3 i32.mul)
+    (func (export "initialized") (param i32 externref) (result externref) (local (ref extern))
+      local.get 1 ref.as_non_null local.set 2 ${checks('local.get 2')} ref.null extern)
+    (func (export "simd") (param i32) (result i32)
+      ${checks('v128.const i32x4 7 11 13 15 i32x4.extract_lane 1')} i32.const 37))`);
+} else if (mode === 'verify-linked-exits') {
+  for (const file of [pathname, optimizedPath]) {
+    const {instance: {exports: entries}} = await WebAssembly.instantiate(await fs.readFile(file));
+    const {ticks, fail} = entries, ref = {};
+    const raised = n => error => error instanceof WebAssembly.Exception &&
+      error.is(fail) && error.getArg(fail, 0) === n;
+    for (const n of [-1, 0, 1, 2, 3, 4, 5, 6, 7]) {
+      for (const target of [0, 1, 2]) {
+        assert.equal(entries.guards(n, target), n < 0 ? n : n <= 3 ? 0 : target === 1 ? 41 + n : 41);
+      }
+      const matched = n >= 1 && n <= 3;
+      assert.equal(entries.cast(n, null, 17), 74);
+      assert.equal(entries.cast(n, ref, 17), 17);
+      assert.equal(entries.cast(n, ref, 0), matched ? 31 : 43);
+      assert.equal(entries.initialized(n, ref), matched ? ref : null);
+      assert.equal(entries.simd(n), matched ? 11 : 37);
+    }
+    assert.throws(() => entries.initialized(0, null), WebAssembly.RuntimeError);
+    for (const flag of [0, 1]) {
+      for (const name of ['trap', 'rethrow']) {
+        ticks.value = 0;
+        assert.throws(() => entries[name](flag), name === 'trap' ? WebAssembly.RuntimeError : raised(flag));
+        assert.equal(ticks.value, flag ? 1 : 2);
+      }
+      ticks.value = 0;
+      assert.deepEqual(entries.tuple(flag, 13), flag ? [13n, 13] : [5n, 5]);
+      assert.equal(ticks.value, 1);
+      assert.equal(entries.input(flag), flag ? 36 : 3);
+      assert.equal(entries.handler(flag, 4), 14);
+      if (flag) assert.equal(entries.handler(flag, -5), -4);
+      else assert.throws(() => entries.handler(flag, -5), raised(-5));
+      assert.equal(ticks.value, 3);
+    }
+    for (const n of [0, 1, 2, 3]) {
+      ticks.value = 0;
+      entries.void(4, n);
+      assert.equal(ticks.value, n === 0 ? 6 : n === 3 ? 5 : 4);
+    }
+    for (const name of ['direct', 'indirect', 'reference']) assert.deepEqual(entries[name](125000), [37, -1n]);
+  }
 } else if (mode === 'prepare-linked-operands') {
   await fs.writeFile(pathname, `(module
     (tag $stop)
@@ -1741,6 +1952,45 @@ if (mode === 'prepare') {
     assert.equal(entries.read(), 7);
     entries.set(53);
     assert.equal(entries.table.get(0)(), 53);
+  }
+} else if (mode === 'prepare-linked-slots' || mode === 'verify-linked-slots') {
+  // The cheapest short slot has two exports, two reads and one write.
+  // The new immutable declaration costs six bytes. Only SMALL's i31
+  // prefixes put it over that threshold. PROTECTED must not help TIE.
+  const slots = Array.from({length: 127}, (_, i) => i + 1);
+  const tie = 5 + 6, wide = 16, protectedUses = 24;
+  if (mode === 'prepare-linked-slots') {
+    await fs.writeFile(pathname, `(module
+      (global $counter (export "counter") (export "alias") (mut i32) (i32.const -65))
+      ${slots.map(i => `(global $s${i} i32 (i32.const ${i}))`).join('\n')}
+      (func (export "sum") (result i32) i32.const 0
+        ${slots.map(i => `global.get $s${i} i32.add\n`.repeat(6)).join('')})
+      (func (export "bump") (param i32) (result i32)
+        global.get $counter local.get 0 i32.add global.set $counter global.get $counter)
+      (func (export "small") (param i32) (result i32 i32 (ref extern))
+        local.get 0 ${'i32.const -65 i32.add '.repeat(tie)}
+        i32.const -65 ref.i31 i31.get_u
+        i32.const -65 ref.i31 extern.convert_any)
+      (func (export "wide") (param i64) (result i64)
+        local.get 0 ${'i64.const -65 i64.add '.repeat(wide)})
+      (func (export "tie") (result i32) i32.const 0 ${'i32.const 101 i32.add '.repeat(tie)})
+      (func (export "protected") (result i32) i32.const 0 ${'i32.const 101 i32.add '.repeat(protectedUses)}))`);
+  } else {
+    const original = await fs.readFile(pathname), compact = await fs.readFile(optimizedPath);
+    assert.ok(compact.length < original.length, 'Short constants must repay the displaced globals.');
+    for (const bytes of [original, compact]) {
+      const e = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+      assert.equal(e.counter.value, -65);
+      e.alias.value = 42;
+      assert.equal(e.bump(7), 49);
+      assert.equal(e.counter.value, 49);
+      assert.equal(e.alias.value, 49);
+      assert.equal(e.sum(), slots.reduce((sum, i) => sum + 6 * i, 0));
+      assert.deepEqual(e.small(13), [13 - 65 * tie, 2 ** 31 - 65, -65]);
+      assert.equal(e.wide(13n), 13n - 65n * BigInt(wide));
+      assert.equal(e.tie(), 101 * tie);
+      assert.equal(e.protected(), 101 * protectedUses);
+    }
   }
 } else if (mode === 'prepare-linked-constants') {
   const constants = [

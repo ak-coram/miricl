@@ -273,10 +273,10 @@
                    (assert (= 2 (wasmtime:instance-call context instance "count"))))
               (wasmtime::wasmtime-module-delete module)))))))
   (dolist (fixture '("linked-control" "rejected-control" "linked-storage" "linked-restores"
-                     "linked-constants" "linked-gc-reads" "linked-gc-conversions"
+                     "linked-constants" "linked-slots" "linked-gc-reads" "linked-gc-conversions"
                      "linked-call-suffixes" "linked-call-chains" "linked-structured"
                      "linked-table" "linked-ifs" "linked-loops" "linked-dispatch"
-                     "linked-tails" "linked-operands"))
+                     "linked-tails" "linked-exits" "linked-operands" "linked-copies"))
     (let ((source (merge-pathnames (format nil "~A.wat" fixture) directory))
           (original (merge-pathnames (format nil "~A-original.wasm" fixture) directory))
           (optimized (merge-pathnames (format nil "~A-optimized.wasm" fixture) directory)))
@@ -289,6 +289,8 @@
                                  ((string= fixture "linked-loops") #'miricl-compiler::module-loop-stores)
                                  ((string= fixture "linked-dispatch") #'miricl-compiler::module-thread-states)
                                  ((string= fixture "linked-tails") #'miricl-compiler::module-move-terminal-tails)
+                                 ((string= fixture "linked-exits") #'miricl-compiler::module-share-terminal-tails)
+                                 ((string= fixture "linked-copies") #'miricl-compiler::module-forward-local-copies)
                                  ((string= fixture "linked-operands") #'miricl-compiler::module-reorder-local-operands)))
              (joins nil)
              (packaged nil)
@@ -308,16 +310,25 @@
                        ;; Each selected case must save space on its own. LANDING
                        ;; needs its write but can reuse a dead parameter slot.
                        (when (member fixture '("linked-restores" "linked-storage" "linked-tails"
-                                               "linked-operands" "linked-ifs")
+                                               "linked-operands" "linked-ifs" "linked-copies" "linked-exits")
                                      :test #'string=)
                          (let ((restores (string= fixture "linked-restores"))
                                (ifs (string= fixture "linked-ifs"))
                                (exports (cdr (assoc 7 (miricl-compiler::module-linked-code-sections bytes))))
                                (only (miricl-compiler::linked-module-function-policies named)))
+                           (when (member fixture '("linked-copies" "linked-exits") :test #'string=)
+                             (assert (equalp bytes (miricl-compiler::module-rewrite-policy-bodies
+                                                    bytes only control-pass 1)))
+                             (assert (equalp bytes (miricl-compiler::module-rewrite-policy-bodies
+                                                    bytes (fill only 0) control-pass))))
                            (dolist (names (cond (restores '(("native-restore-environment" "trySafe")
                                                             ("native-restore-environment" "native-environment" "capture")
                                                             ("native-restore-environment" "divide")))
                                                 (ifs '(("joinTuple") ("joinRetained")))
+                                                ((string= fixture "linked-exits")
+                                                 '(("guards") ("tuple") ("cast") ("void") ("trap") ("rethrow")
+                                                   ("direct") ("indirect") ("reference")))
+                                                ((string= fixture "linked-copies") '(("stable") ("nullable") ("alias") ("pair")))
                                                 ((string= fixture "linked-operands") '(("live") ("dead") ("transfer")))
                                                 (control-pass '(("direct") ("conditional")))
                                                 (t '(("deadSet") ("deadTee") ("landing")
@@ -350,6 +361,34 @@
                               (miricl::native-link-validate engine candidate)
                               (assert (< (length candidate) (length bytes))))
                             result))
+                         ((string= fixture "linked-slots")
+                          (let* ((exports (cdr (assoc 7 (miricl-compiler::module-linked-code-sections bytes))))
+                                 (policies (miricl-compiler::linked-module-function-policies named))
+                                 (ordinary (miricl-compiler::compact-linked-wasm-code bytes nil :layout-globals t)))
+                            (labels ((enable (&rest names)
+                                       (fill policies 0)
+                                       (miricl-compiler::module-map-function-exports exports
+                                         (lambda (name index)
+                                           (when (member name names :test #'equal)
+                                             (setf (aref policies index) nil))))
+                                       policies)
+                                     (layout (table &rest options)
+                                       (apply #'miricl-compiler::compact-linked-wasm-code bytes nil
+                                              :layout-globals t :policies table options)))
+                              ;; Neither protected constants nor a net zero gain justify displacement.
+                              (dolist (policy '(0 25 31))
+                                (assert (equalp ordinary (layout (fill policies policy)))))
+                              (assert (equalp ordinary (layout #())))
+                              (assert (equalp ordinary (layout (enable "tie"))))
+                              (assert (equalp ordinary (layout (enable "small" "wide") :budget 1)))
+                              (dolist (name '("small" "wide"))
+                                (let ((candidate (layout (enable name))))
+                                  (miricl::native-link-validate engine candidate)
+                                  (assert (< (length candidate) (length ordinary)))))
+                              (enable "small" "wide" "tie")
+                              (setf packaged (miricl::compact-runtime-code engine bytes nil
+                                               :compact-storage-p t :policies policies))
+                              (layout policies))))
                          ((string= fixture "linked-restores")
                           (let* ((policies (miricl-compiler::linked-module-function-policies named))
                                  (result (miricl-compiler::module-remove-redundant-restores bytes policies)))

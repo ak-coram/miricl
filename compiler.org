@@ -1641,6 +1641,11 @@ At packaging SPACE 3, eligible stripped cores can pool immutable numeric
 and reference constants, share conversions and field reads, and outline
 repeated expressions and adjacent runtime calls. Exact encodings preserve
 reference nullability, concrete heap types, signed zero and NaN payloads.
+Frequent integer constants can use a short global index when the saving
+pays for the immutable definition and wider references to displaced
+globals, including export aliases. The packager compares the resulting
+module with ordinary layout before accepting the pool.
+
 Within a function, repeated reference tests and casts can reuse the
 first result in a typed local. The first check stays in place and must
 dominate every reuse. A later write to the source local prevents sharing.
@@ -1669,26 +1674,32 @@ Control cleanup turns an explicit exit into fallthrough only when the
 operand stack holds exactly the frame's results after any test. A
 reversed branch must also preserve the types of those results. The
 packager validates these changes before removing unused scopes. It
-reconstructs typed conditionals and shares exits, stores and loop
-continuations. Null tests can pass the tested reference directly to a
-branch or its continuation. Both arms can share a straight-line prefix
-after predicate evaluation if it leaves the operand stack untouched.
-A terminal sequence can move to its sole incoming branch when it
-supplies its own operands and keeps the same handlers. Rewrites
-preserve stack operands at joins, branch and catch destinations, polls
-and exceptional visibility.
+reconstructs typed conditionals and shares stores and loop continuations.
+Null tests can pass the tested reference directly to a branch or its
+continuation. Both arms can share a straight-line prefix after predicate
+evaluation if it leaves the operand stack untouched.
 Exchanging arms requires an exact complement. Ordered float comparisons
 lack one in the presence of NaNs.
+
+A terminal sequence that supplies its own operands can move to its
+sole incoming branch if it keeps the same handlers. With no active
+handler, paths in one function can branch to a shared copy of the
+sequence. Each effect still runs once on the chosen path. Rewrites
+preserve tail calls, stack operands at joins, branch and catch
+destinations, polls and exceptional visibility.
 
 Moving literals or unchanged local reads before a self-contained
 expression can keep its result on the stack. After control cleanup,
 values can also stay on the stack across a conditional branch if the
 test and every branch argument are above them. The linker recomputes
-liveness before removing stores or sharing local slots. It preserves
-required reference clears and initialization. In bodies with handlers,
-liveness connects each call and throw to every local handler destination.
-If that exceeds the edge budget, these sites keep all locals live and
-slots stay distinct.
+liveness before removing stores or sharing local slots. A copy between
+identically typed locals can use the source directly if the copy is the
+only entrance to its live range and the source stays unchanged throughout.
+This proof can cross branches and loops. Required reference clears and
+initialization stay in place. In bodies with handlers, liveness connects
+each call and throw to every local handler destination. If that exceeds
+the edge budget, these sites keep all locals live, slots stay distinct
+and copies across control flow remain.
 Unknown stack effects preclude dependent rewrites even when structural
 scanning can continue.
 

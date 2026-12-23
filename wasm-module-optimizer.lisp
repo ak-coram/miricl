@@ -1301,6 +1301,10 @@ and the first appended helper index when outlining adds helpers."
                (module-if-step frame consumed produced))))))
     (unless (zerop (length stack)) (unsupported-wasm-optimization))))
 
+(defun module-if-label-arity (target)
+  (if (eql (module-if-frame-opcode target) #x03)
+      (module-if-frame-inputs target) (module-if-frame-outputs target)))
+
 (defun module-terminal-branches (body signature types functions)
   (let* ((*native-module-stack-effects* (make-hash-table :test 'eq))
          (ops (module-read-body body signature types functions *native-module-stack-effects* nil nil nil nil))
@@ -1318,8 +1322,7 @@ and the first appended helper index when outlining adds helpers."
              (invertible (frame target)
                ;; BR_IF re-pushes its target's declared payload types. On
                ;; fallthrough they must not widen a reference in the result.
-               (let ((n (if (eql (module-if-frame-opcode target) #x03)
-                            (module-if-frame-inputs target) (module-if-frame-outputs target))))
+               (let ((n (module-if-label-arity target)))
                  (or (zerop n)
                      (and (<= n (module-if-frame-outputs frame) 64)
                           (equal (payload target) (last (payload frame) n)))))))
@@ -1638,6 +1641,148 @@ and the first appended helper index when outlining adds helpers."
                (out (module-write-retargeted-edits body retained edits)))
           (if (< (length out) (length body)) out body))))))
 
+(defun module-place-terminal-tails (body header last guard groups roots edits)
+  ;; A shared tail follows a new void BLOCK enclosing the original code.
+  ;; Select disjoint groups, innermost first. Only the first can also take
+  ;; natural fallthrough, and only the last RETURN can become implicit.
+  (let ((taken (make-array (1+ last) :element-type 'bit :initial-element 0))
+        (tails nil) (implicit nil))
+    (loop for level below 16
+          for best = 0 for winner = nil for natural = nil
+          ;; All label operands targeting the function cross each new block.
+          for growth = (loop for (nil nil nil depth) in roots
+                             for old = (+ depth level)
+                             sum (- (wasm-u32-width (1+ old)) (wasm-u32-width old))) do
+      (loop for (bytes returns . sites) in groups do
+        (let ((gain (- (if returns 1 0) (if implicit 1 0) growth 3 (length bytes)))
+              (available nil) (fallthrough nil))
+          (loop for site in sites for (i from end opcode depth) = site
+                when (and (zerop (sbit taken i)) (or opcode (zerop level))) do
+            (let ((saving (- end from (if opcode (1+ (wasm-u32-width (+ depth level))) 0))))
+              (when (plusp saving)
+                (unless opcode (setf fallthrough t))
+                (incf gain saving)
+                (push site available))))
+          (when (and (zerop level) guard (not fallthrough)) (decf gain))
+          ;; Give the one fallthrough slot to a profitable match if possible.
+          (when (and (cdr available) (plusp gain)
+                     (if (eq natural fallthrough) (> gain best) fallthrough))
+            (setf natural fallthrough best gain winner (list bytes returns available)))))
+      (unless winner (return))
+      (destructuring-bind (bytes returns sites) winner
+        (setf implicit returns)
+        (push bytes tails)
+        ;; Straight runs ending in distinct transfers cannot overlap.
+        (loop for (i from end opcode depth) in sites do
+          (setf (sbit taken i) 1)
+          (unless opcode (setf guard nil))
+          (push (list from end opcode (when opcode (+ depth level))) edits))))
+    (dolist (ref roots)
+      (when (or tails (third ref))
+        (incf (fourth ref) (length tails))
+        (push ref edits)))
+    (let ((inner (module-write-control-edits body (sort edits #'< :key #'first))))
+      (unless tails
+        (return-from module-place-terminal-tails (if (< (length inner) (length body)) inner body)))
+      (let ((out (with-wasm-bytes
+                   (wasm-append inner 0 header)
+                   (loop repeat (length tails) do (wasm-byte #x02) (wasm-byte #x40))
+                   (wasm-append inner header (1- (length inner)))
+                   (when guard (wasm-byte #x0f))
+                   (loop for (tail . more) on (nreverse tails) do
+                     (wasm-byte #x0b)
+                     (wasm-append tail 0 (- (length tail) (if (and implicit (null more)) 1 0))))
+                   (wasm-byte #x0b))))
+        (if (< (length out) (length body)) out body)))))
+
+(defun module-share-terminal-tails (body signature types functions)
+  (multiple-value-bind (locals header) (module-local-types body signature)
+    (unless locals (return-from module-share-terminal-tails body))
+    (let* ((*native-module-stack-effects* (make-hash-table :test 'eq))
+           (references nil)
+           (ops (module-read-body body signature types functions *native-module-stack-effects* nil nil
+                  (lambda (depth from to) (push (list from to nil depth) references)) nil))
+           (last (1- (length ops))) (results (aref signature 5)) (handlers 0)
+           (index (make-hash-table :test 'equalp)) (groups nil) (roots nil) (edits nil))
+      (labels ((start (i) (native-op-start (aref ops i)))
+               (end (i) (native-op-end (aref ops i)))
+               (code (i) (aref body (start i)))
+               (whole-if (frame j i)
+                 ;; The entire arm is straight through the transfer, so
+                 ;; neither ELSE nor a reference to this label can intervene.
+                 (and (eql (module-if-frame-opcode frame) #x04)
+                      (zerop (module-if-frame-inputs frame)) (zerop (module-if-frame-outputs frame))
+                      (= j (1+ (module-if-frame-open frame))) (= (code (1+ i)) #x0b)))
+               (direct (i frame stack)
+                 (when (and (member (code i) '(#x0c #x0f)) (whole-if frame i i))
+                   (let ((depth (if (= (code i) #x0f) (1- (length stack))
+                                    (native-op-argument (aref ops i)))))
+                     (when (and (plusp depth)
+                                (zerop (module-if-label-arity (aref stack (- (length stack) 1 depth)))))
+                       (1- depth)))))
+               (offer (i j frame depth fall)
+                 (let ((key (subseq body (start j) (end i))))
+                   ;; Key natural fallthrough as an explicit RETURN.
+                   (when (= i last) (setf (aref key (1- (length key))) #x0f))
+                   (let ((group (gethash key index)))
+                     (unless group
+                       (when (>= (hash-table-count index) 4096) (return-from offer))
+                       (setf group (list key (or (= i last) (= (code i) #x0f))) (gethash key index) group))
+                     (when (and (cddr group) (null (cdddr group))) (push group groups))
+                     (push (cond (fall (list i (start j) (start last) nil nil))
+                                 ((whole-if frame j i)
+                                  (list i (start (1- j)) (end (1+ i)) '(#x0d) (1- depth)))
+                                 (t (list i (start j) (end i) '(#x0c) depth)))
+                           (cddr group)))))
+               (scan (i frame depth needed)
+                 ;; Walk back to every self-contained suffix. An excess
+                 ;; result here would survive below the terminal operands.
+                 ;; A final transfer can enter the shared tail without BR
+                 ;; only if removing the suffix leaves an empty stack.
+                 (loop with fall = (and (>= i (1- last)) (eql (module-if-frame-height frame) needed))
+                       for j downfrom i to 0 repeat 41 while (<= (- (end i) (start j)) 128) do
+                   (when (< j i)
+                     (unless (module-straight-op-p body (start j)) (return))
+                     ;; A nondefaultable local initialized inside the new
+                     ;; block need not be definitely initialized after END.
+                     (when (= (code j) #x20)
+                       (let ((slot (native-op-argument (aref ops j))))
+                         (when (and (>= slot (aref signature 4)) (= (car (aref locals slot)) #x64))
+                           (return))))
+                     (multiple-value-bind (in out) (native-op-stack (aref ops j))
+                       (when (> out needed) (return))
+                       (incf needed (- in out))))
+                   (when (and (zerop needed) (or (< j i) (not (member (code i) '(#x0b #x0f)))))
+                     (offer i j frame depth fall)))))
+        (setf references (nreverse references))
+        (module-map-if-frames body signature types ops
+          (lambda (i opcode frame stack)
+            (let ((depth (1- (length stack))) (jump (direct i frame stack)))
+              ;; Catches use the enclosing depth before TRY_TABLE opens.
+              ;; A whole IF replacement owns its BR immediate as well.
+              (loop while (and references (< (caar references) (end i))) do
+                (let ((ref (pop references)))
+                  (when (and (not jump) (= (fourth ref) depth)) (push ref roots))))
+              (cond (jump
+                     (let ((edit (list (start (1- i)) (end (1+ i)) '(#x0d) jump)))
+                       (if (= jump (1- depth)) (push edit roots) (push edit edits))))
+                    ((= opcode #x1f) (incf handlers))
+                    ((and (= opcode #x0b) (eql (module-if-frame-opcode frame) #x1f)) (decf handlers))
+                    ((zerop handlers)
+                     (case opcode
+                       (#x00 (scan i frame depth 0))
+                       (#x0a (scan i frame depth 1))
+                       (#x0f (scan i frame depth results))
+                       ;; Tail transfers consume the arguments and any
+                       ;; selector, with no results in the current frame.
+                       ((#x12 #x13 #x15) (scan i frame depth (native-op-stack (aref ops i))))
+                       (#x0b (when (and (= i last) (eql (module-if-frame-height frame) results))
+                               (scan i frame depth results)))))))))
+        (if (or groups roots edits)
+            (module-place-terminal-tails body header last
+              (and (plusp last) (not (module-terminal-op-p (code (1- last))))) groups roots edits)
+            body)))))
+
 (defun module-dispatch-header (scope get)
   ;; Restarting the loop must do nothing except read the selector and
   ;; dispatch. Every arm begins at the same empty operand stack boundary.
@@ -1927,16 +2072,17 @@ and the first appended helper index when outlining adds helpers."
               bytes)))
     (unsupported-wasm-optimization () bytes)))
 
+(defun module-policy-body-test (policies budget)
+  (lambda (index size)
+    (let ((policy (module-packaging-policy policies index)))
+      (when (and policy (<= size (min budget (module-policy-work-limit policy))))
+        (decf budget size)
+        t))))
+
 (defun module-rewrite-policy-bodies (bytes policies pass &optional (budget 2000000) prepare)
   "Bound analysis of validated, stripped bodies before function index layout."
   (if (and policies (plusp budget))
-      (rewrite-linked-wasm-control bytes pass
-        (lambda (index size)
-          (let ((policy (module-packaging-policy policies index)))
-            (when (and policy (<= size (min budget (module-policy-work-limit policy))))
-              (decf budget size)
-              t)))
-        prepare)
+      (rewrite-linked-wasm-control bytes pass (module-policy-body-test policies budget) prepare)
       bytes))
 
 (defun module-reconstruct-linked-ifs (bytes policies &key (budget 2000000) (mode :joins))
@@ -2060,6 +2206,80 @@ and the first appended helper index when outlining adds helpers."
                 (push (list (native-op-start store) (native-op-end get) '(#x22) slot) edits)
                 (setf first-free (1+ j)))))))
       (module-write-control-edits body (nreverse edits)))))
+
+(defun module-forward-local-copies (body signature types functions)
+  ;; A copy can outlive a branch or loop even when the two slots cannot
+  ;; share a color for the whole function. Only redirect reads of this
+  ;; definition, leaving all heap observations and the source write intact.
+  (let ((locals (and (find #x20 body) (module-local-types body signature))))
+    (when (< (length locals) 2) (return-from module-forward-local-copies body))
+    (let* ((ops (module-read-body body signature types functions (make-hash-table :test 'eq)
+                  nil nil #'module-check-flow-depth nil))
+           (size (length ops)) (budget (* 16 size))
+           (incoming (make-array size :initial-element 0))
+           (seen (make-array size :initial-element nil))
+           (edits (make-array size :initial-element nil)))
+      ;; All-live call sites alone would miss side entrances to the region.
+      (when (and (native-op-flow ops) (not (module-add-handler-edges ops)))
+        (return-from module-forward-local-copies body))
+      (native-op-liveness ops (length locals) nil)
+      ;; A lexical predecessor such as END after an unconditional transfer
+      ;; need not be reachable. Finish counting all reachable edges first.
+      ;; Each instruction enters the worklist once, at its first incoming edge.
+      (incf (aref incoming 0)) ; function entry
+      (loop with pending = (list 0) while pending do
+        (dolist (j (native-op-successors (aref ops (pop pending))))
+          (when (= 1 (incf (aref incoming j))) (push j pending))))
+      (flet ((forward (i producer store)
+               (let* ((src (native-op-argument producer)) (dst (native-op-argument store))
+                      (pending (list i)) (missing 0) (limit 512) (reads nil))
+                 (unless (and (/= src dst) (equal (aref locals src) (aref locals dst))
+                              (/= (car (aref locals dst)) #x64)
+                              (logbitp dst (native-op-live-out store)))
+                   (return-from forward))
+                 ;; Count incoming edges on first visit. Cancel every edge
+                 ;; from this store or a visited instruction, including
+                 ;; backedges. Anything left enters without this copy.
+                 (loop while pending do
+                   (dolist (j (native-op-successors (aref ops (pop pending))))
+                     (when (or (minusp (decf limit)) (minusp (decf budget)))
+                       (return-from forward))
+                     (let ((op (aref ops j)))
+                       (when (logbitp dst (native-op-live-in op))
+                         (decf missing)
+                         (unless (eql i (aref seen j))
+                           (setf (aref seen j) i)
+                           (incf missing (aref incoming j))
+                           (when (logbitp src (native-op-definitions op)) (return-from forward))
+                           (when (logbitp dst (native-op-uses op))
+                             (when (aref edits j) (return-from forward))
+                             (push j reads))
+                           (push j pending))))))
+                 ;; Reserve both instructions even if the producer survives.
+                 ;; Overlapping copies need a fresh flow and liveness pass.
+                 (let ((code (cond ((= (native-op-code store) #x22) (native-op-code producer))
+                                   ((= (native-op-code producer) #x22) #x21))))
+                   (when (and (zerop missing)
+                              (< (* (length reads) (- (wasm-u32-width src) (wasm-u32-width dst)))
+                                 (+ 1 (wasm-u32-width dst) (if code 0 (1+ (wasm-u32-width src))))))
+                     (setf (aref edits (1- i))
+                             (list (native-op-start producer) (native-op-end producer)
+                                   (when code (list code)) (when code src))
+                           (aref edits i) (list (native-op-start store) (native-op-end store)))
+                     (dolist (j reads)
+                       (let ((op (aref ops j)))
+                         (setf (aref edits j) (list (1+ (native-op-start op)) (native-op-end op) nil src)))))))))
+        (loop with clear = nil for op across ops for i from 0
+              for code = (native-op-code op) for prior = (and (plusp i) (aref ops (1- i)))
+              while (plusp budget) do
+          (when (and prior (not clear) (member code '(#x21 #x22))
+                     (member (native-op-code prior) '(#x20 #x22))
+                     (plusp (aref incoming (1- i))) (plusp (aref incoming i))
+                     (not (aref edits (1- i))) (not (aref edits i)))
+            (forward i prior op))
+          ;; Preserve every destination in a REF.NULL TEE* SET chain.
+          (unless (= code #x22) (setf clear (= code #xd0)))))
+      (module-write-control-edits body (loop for edit across edits when edit collect edit)))))
 
 (defun module-remove-dead-tees (body signature types functions)
   ;; Bound declaration expansion and liveness together. Parameter-only
@@ -2188,17 +2408,21 @@ helpers but cannot establish their semantics for arbitrary linked modules."
 (defstruct module-pooled-constant
   bytes key type (uses 0) index)
 
+(defun module-record-constant (pool body start end type)
+  ;; Include the opcode and all immediate bytes, including float NaN payloads.
+  (let* ((bytes (subseq body start end))
+         (key (map 'string #'code-char bytes))
+         (entry (or (gethash key pool)
+                    (setf (gethash key pool)
+                          (make-module-pooled-constant :bytes bytes :key key :type type)))))
+    (incf (module-pooled-constant-uses entry))
+    entry))
+
 (defun module-constant-sites (body signature types functions pool extensions)
   (let ((pending nil) (i31 nil) (sites nil))
     (labels ((record-constant (start end type)
                (when (> (- end start) 3)
-                 (let* ((bytes (subseq body start end))
-                        ;; Include all immediate bytes, including float NaN payloads.
-                        (key (map 'string #'code-char bytes))
-                        (entry (or (gethash key pool)
-                                   (setf (gethash key pool)
-                                         (make-module-pooled-constant :bytes bytes :key key :type type)))))
-                   (incf (module-pooled-constant-uses entry))
+                 (let ((entry (module-record-constant pool body start end type)))
                    (push (list start entry) sites)
                    entry))))
       (module-read-body body signature types functions nil nil
@@ -2230,11 +2454,34 @@ helpers but cannot establish their semantics for arbitrary linked modules."
               (#x44 (record-constant start end '(#x7c))))))))
     (nreverse sites)))
 
-(defun module-constant-pool-saving (entry uses)
-  ;; A global.get takes at most three bytes in the admitted index range.
-  ;; Later global layout can shorten the most frequently accessed ones.
+(defun module-constant-pool-saving (entry uses &optional (load-size 3))
+  ;; Charge the maximum GLOBAL.GET width until layout can assign a short slot.
   (let ((size (length (module-pooled-constant-bytes entry))))
-    (- (* uses (- size 3)) (+ size (length (module-pooled-constant-type entry)) 2))))
+    (- (* uses (- size load-size)) (+ size (length (module-pooled-constant-type entry)) 2))))
+
+(defun module-order-constants (entries)
+  ;; Give small indices to frequent values. The byte key breaks ties
+  ;; independently of hash traversal order.
+  (sort entries
+    (lambda (a b)
+      (let ((a-uses (module-pooled-constant-uses a))
+            (b-uses (module-pooled-constant-uses b)))
+        (if (= a-uses b-uses)
+            (string< (module-pooled-constant-key a) (module-pooled-constant-key b))
+            (> a-uses b-uses))))))
+
+(defun module-write-constant-global (entry index)
+  (setf (module-pooled-constant-index entry) index)
+  (dolist (byte (module-pooled-constant-type entry)) (wasm-byte byte))
+  (wasm-byte 0) ; immutable
+  (wasm-append (module-pooled-constant-bytes entry))
+  (wasm-byte #x0b))
+
+(defun module-ensure-global-section (sections)
+  (or (assoc 6 sections)
+      (loop for tail on sections
+            when (member (caadr tail) '(7 9 12 10 11)) do
+              (return (car (push (cons 6 nil) (cdr tail)))))))
 
 (defun module-pool-constants (bytes eligible-p)
   "Pool repeated immediate values in a validated, stripped and import-free core."
@@ -2292,32 +2539,15 @@ helpers but cannot establish their semantics for arbitrary linked modules."
            pool)
           (unless (and selected (<= (+ global-count (length selected)) 16384))
             (return-from module-pool-constants bytes))
-          ;; Give small indices to frequent values if the module has room.
-          ;; The byte key breaks ties independently of hash traversal order.
-          (setf selected
-            (sort selected
-              (lambda (a b)
-                (let ((a-uses (module-pooled-constant-uses a))
-                      (b-uses (module-pooled-constant-uses b)))
-                  (if (= a-uses b-uses)
-                      (string< (module-pooled-constant-key a) (module-pooled-constant-key b))
-                      (> a-uses b-uses))))))
+          (setf selected (module-order-constants selected))
           (let ((globals
                   (with-wasm-bytes
                     (wasm-u32 (+ global-count (length selected)))
                     (when global-section
                       (wasm-append (cdr global-section) (wasm-input-position global-input)))
                     (loop for entry in selected for index from global-count do
-                      (setf (module-pooled-constant-index entry) index)
-                      (dolist (byte (module-pooled-constant-type entry)) (wasm-byte byte))
-                      (wasm-byte 0) ; immutable
-                      (wasm-append (module-pooled-constant-bytes entry))
-                      (wasm-byte #x0b)))))
-            (if global-section
-                (setf (cdr global-section) globals)
-                (let ((previous (position-if (lambda (section) (member (car section) '(7 9 12 10 11)))
-                                             sections)))
-                  (push (cons 6 globals) (cdr (nthcdr (1- previous) sections)))))
+                      (module-write-constant-global entry index)))))
+            (setf (cdr (module-ensure-global-section sections)) globals)
             (setf (cdr code-section)
               (with-wasm-bytes
                 (wasm-u32 (length bodies))
@@ -2842,6 +3072,20 @@ helpers but cannot establish their semantics for arbitrary linked modules."
                 do (setf (aref indices low) high (aref indices high) low)))))
     indices))
 
+(defun module-short-constants (pool counts globals)
+  ;; In the ordinary layout each incumbent would pay one byte per
+  ;; reference to leave the first 128 slots. Fill unused slots for free,
+  ;; then displace the cheapest incumbents. All candidates cost the same
+  ;; to define, so a failed marginal comparison ends the search.
+  (let ((costs (make-array 128 :initial-element 0)))
+    (dotimes (i (min 128 (length counts)))
+      (setf (aref costs i) (aref counts (or (aref globals i) i))))
+    (loop for cost across (sort costs #'<)
+          for entry in (module-order-constants (loop for e being the hash-values of pool collect e))
+          repeat (- 16383 (length counts)) ; stay within MODULE-SHORT-INDEX-SWAPS
+          while (> (module-constant-pool-saving entry (module-pooled-constant-uses entry) 2) cost)
+          collect entry)))
+
 (defun module-layout-neighbors (bodies pinned indices)
   ;; INDICES initially contains disjoint swaps for short call operands.
   ;; Keep those assignments and all identity-sensitive indices. Order the
@@ -2915,11 +3159,14 @@ helpers but cannot establish their semantics for arbitrary linked modules."
   (let ((start 0))
     (loop for (from end kind argument operand-end) in edits do
       (ecase kind
-        ((:call :global)
-         (let* ((mapping (if (eq kind :call) indices globals))
-                (index (and mapping (aref mapping argument))))
+        ((:call :global :constant)
+         (let ((index (case kind
+                        (:call (and indices (aref indices argument)))
+                        (:global (and globals (aref globals argument)))
+                        (:constant (module-pooled-constant-index argument)))))
            (when index
              (wasm-append body start from)
+             (when (eq kind :constant) (wasm-byte #x23))
              (wasm-u32 index)
              (setf start end))))
         (:null-branch
@@ -2929,8 +3176,9 @@ helpers but cannot establish their semantics for arbitrary linked modules."
          (setf start end))))
     (wasm-append body start)))
 
-(defun compact-linked-wasm-code (bytes first-helper &key layout-globals)
-  "Shorten function indices, global indices and null branches in a validated, stripped and fully linked core."
+(defun compact-linked-wasm-code (bytes first-helper &key layout-globals policies (budget 2000000))
+  "Shorten indices and null branches in a validated, stripped and fully linked core.
+If short indices enable constant pooling, return the ordinary layout as a fallback."
   (handler-case
       (let ((sections (module-linked-code-sections bytes)))
         (unless (and (assoc 1 sections) (assoc 3 sections) (assoc 10 sections))
@@ -2949,8 +3197,11 @@ helpers but cannot establish their semantics for arbitrary linked modules."
                 (handler-case (module-layout-pins sections count)
                   (unsupported-wasm-optimization (condition)
                     (when first-helper (error condition)))))
-            (let ((global-counts (when (and layout-globals global-definitions)
-                                   (make-array (length global-definitions) :initial-element 0))))
+            (let* ((global-counts (when (and layout-globals pinned)
+                                    (make-array (length global-definitions) :initial-element 0)))
+                   (pool (when (and policies global-counts (< (length global-counts) 16383))
+                           (make-hash-table :test 'equal)))
+                   (eligible-p (when pool (module-policy-body-test policies budget))))
               (loop for (nil nil kind index) in (append exports elements)
                     for uses = (if (eq kind :call) counts global-counts)
                     when uses do (incf (aref uses index)))
@@ -2959,8 +3210,9 @@ helpers but cannot establish their semantics for arbitrary linked modules."
               (module-layout-check-end function-input)
               (unless (= (module-uleb code) count) (unsupported-wasm-optimization))
               (dotimes (i count)
-                (let ((body (module-span code (module-uleb code)))
-                      (local nil) (test-start nil) (branch-operand nil) (branch-end nil))
+                (let* ((body (module-span code (module-uleb code)))
+                       (pool-p (and pool (funcall eligible-p i (length body))))
+                       (local nil) (test-start nil) (branch-operand nil) (branch-end nil))
                   (setf (aref bodies i) body)
                   (module-read-body body (aref types (aref functions i)) types functions nil
                     (when first-helper
@@ -2972,6 +3224,12 @@ helpers but cannot establish their semantics for arbitrary linked modules."
                       (when (and global-counts (member opcode '(#x23 #x24)))
                         (incf (aref global-counts argument))
                         (push (list (1+ start) end :global argument) (aref edits i)))
+                      ;; Only the integer instruction changes, even when
+                      ;; followed by REF.I31 or another conversion.
+                      (when (and pool-p (member opcode '(#x41 #x42)) (= (- end start) 3))
+                        (let ((entry (module-record-constant pool body start end
+                                       (if (= opcode #x41) '(#x7f) '(#x7e)))))
+                          (push (list start end :constant entry) (aref edits i))))
                       (cond
                         ((and branch-end (= opcode #x20) (= argument local))
                          ;; The taken edge discards the null reference. The
@@ -2994,11 +3252,9 @@ helpers but cannot establish their semantics for arbitrary linked modules."
                                 (module-layout-neighbors bodies pinned indices)
                                 indices))
                      (globals (when global-counts (module-short-index-swaps global-counts nil))))
-                (unless (or changed (some #'identity indices) (some #'identity globals))
-                  (return-from compact-linked-wasm-code bytes))
                 ;; ORDER selects each definition with its signature. INDICES
                 ;; maps old operands and every export alias to the new slot.
-                (let ((result
+                (flet ((encode (globals global-definitions)
                         (with-wasm-bytes
                           (wasm-append bytes 0 8)
                           (loop for (id . payload) in sections do
@@ -3012,8 +3268,10 @@ helpers but cannot establish their semantics for arbitrary linked modules."
                                        (with-wasm-bytes
                                          (wasm-u32 (length globals))
                                          (dotimes (i (length globals))
-                                           (let ((span (aref global-definitions (or (aref globals i) i))))
-                                             (wasm-append payload (car span) (cdr span)))))
+                                           (let ((def (aref global-definitions (or (aref globals i) i))))
+                                             (if (consp def)
+                                                 (wasm-append payload (car def) (cdr def))
+                                                 (module-write-constant-global def i)))))
                                        payload))
                                 (9 (if (and indices elements)
                                        (with-wasm-bytes
@@ -3037,7 +3295,22 @@ helpers but cannot establish their semantics for arbitrary linked modules."
                                           (wasm-u32 (length rewritten))
                                           (wasm-append rewritten)))))
                                 (otherwise payload)))))))
-                  (if (<= (length result) (length bytes))
-                      (coerce result '(simple-array (unsigned-byte 8) (*)))
-                      bytes)))))))
+                  ;; Compare complete layouts, including every body and
+                  ;; section length. Reuse the same function permutation.
+                  (let* ((ordinary (when (or changed (some #'identity indices) (some #'identity globals))
+                                     (encode globals global-definitions)))
+                         (best (if (and ordinary (<= (length ordinary) (length bytes)))
+                                   (coerce ordinary '(simple-array (unsigned-byte 8) (*)))
+                                   bytes))
+                         (extra (when pool (module-short-constants pool global-counts globals))))
+                    (when extra
+                      (module-ensure-global-section sections)
+                      (let* ((uses (concatenate 'vector global-counts
+                                     (mapcar #'module-pooled-constant-uses extra)))
+                             (pooled (encode (module-short-index-swaps uses nil)
+                                             (concatenate 'vector global-definitions extra))))
+                        (when (< (length pooled) (length best))
+                          (return-from compact-linked-wasm-code
+                            (values (coerce pooled '(simple-array (unsigned-byte 8) (*))) best)))))
+                    best)))))))
     (unsupported-wasm-optimization () bytes)))

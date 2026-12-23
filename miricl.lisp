@@ -150,6 +150,12 @@
                  (setf first-helper (or first-helper first-new)))))
            (retain ()
              (rewrite #'miricl-compiler::module-retain-local-values eligible-p))
+           (forward-copies ()
+             (admit (miricl-compiler::module-rewrite-policy-bodies bytes policies
+                      #'miricl-compiler::module-forward-local-copies)))
+           (share-exits ()
+             (admit (miricl-compiler::module-rewrite-policy-bodies bytes policies
+                      #'miricl-compiler::module-share-terminal-tails)))
            (control ()
              ;; Validate fallthrough with its frames still in place. Removing
              ;; them first can admit a different result on the operand stack.
@@ -163,6 +169,10 @@
     (when (and compact-storage-p policies)
       (retain)
       (admit (miricl-compiler::module-pool-constants bytes eligible-p))
+      ;; Expose common operands before matching repeated expressions.
+      (forward-copies)
+      ;; Merge exits within their function before introducing helper calls.
+      (share-exits)
       ;; Share complete expressions before replacing their operands by
       ;; private helper calls. Later control cleanup exposes more joins.
       (outline policies t)
@@ -212,15 +222,20 @@
         (outline policies t)
         ;; Keep short arms available for sharing before nesting the remaining
         ;; exits inside result conditionals.
+        (share-exits)
         (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies)))
+      ;; Joins, slot sharing and disjoint copy chains expose new copies.
+      (forward-copies)
       ;; Keep complete field reads and call suffixes available for outlining
       ;; before sharing the remaining checks within each body.
       (admit (miricl-compiler::module-rewrite-policy-bodies bytes policies
-               #'miricl-compiler::module-reuse-local-casts))))
-  (let ((compact (miricl-compiler::compact-linked-wasm-code bytes first-helper
-                   :layout-globals compact-storage-p)))
-    (unless (eq bytes compact) (native-link-validate engine compact))
-    compact))
+               #'miricl-compiler::module-reuse-local-casts)))
+    (multiple-value-bind (compact ordinary)
+        (miricl-compiler::compact-linked-wasm-code bytes first-helper
+          :layout-globals compact-storage-p :policies policies)
+      (unless (admit compact)
+        (when ordinary (admit ordinary))))
+    bytes))
 
 (defun compact-packaged-runtime-code (engine raw first-helper &key (space 3) runtime-environment-p)
   (let ((storage-p (= space 3)))
