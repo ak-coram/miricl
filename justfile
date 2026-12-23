@@ -241,16 +241,20 @@ setup-game-of-life:
     cp --remove-destination {{ quote(build_dir) }}/{miricl.wasm,miricl-asdf.wasm,miricl-repl.wasm,miricl-loader.mjs} game-of-life/
     cd game-of-life && PATH="$PWD/../build/launchers:$PATH" NODE={{ quote(node) }} miricl --script prepare.lisp
 
-# Prepare each Go study with its own local npm project and matching launcher.
+# Prepare each app with its own local npm project and matching launcher.
 setup-gocl:
     @if [[ ! -s build/launchers/miricl ]]; then {{quote(just_executable())}} build-asdf build-swank build-slynk build-lsp build-launcher; fi
     cd gocl && NODE={{ quote(node) }} ../build/launchers/miricl --prepare-deps gocl
     cp {{ quote(precompiled) }} {{ quote(asdf_image) }} {{ quote(build_dir) }}/miricl-loader.mjs gocl/
 
-setup-goclj:
+_setup-miriclj-app app:
     @if [[ ! -s build/launchers/miriclj ]]; then {{quote(just_executable())}} build-miriclj-image build-nrepl build-miriclj-lsp build-miriclj-launcher; fi
-    cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --prepare-deps
-    cp build/miriclj/site/{miriclj-image.wasm.gz,miricl-loader.mjs,DEPENDENCY-LICENSES.txt} goclj/
+    cd {{ quote(app) }} && NODE={{ quote(node) }} ../build/launchers/miriclj --prepare-deps
+    cp build/miriclj/site/{miriclj-image.wasm.gz,miricl-loader.mjs,DEPENDENCY-LICENSES.txt} {{ quote(app) }}/
+
+setup-goclj: (_setup-miriclj-app "goclj")
+
+setup-raftclj: (_setup-miriclj-app "raftclj")
 
 dev-gocl:
     @echo 'Open http://127.0.0.1:8000/dev.html'
@@ -260,6 +264,10 @@ dev-goclj:
     @echo 'Open http://127.0.0.1:8000/dev.html'
     NODE={{ quote(node) }} build/launchers/miriclj --directory goclj --dev-server
 
+dev-raftclj:
+    @echo 'Open http://127.0.0.1:8000/index.html?dev'
+    NODE={{ quote(node) }} build/launchers/miriclj --directory raftclj --dev-server
+
 build-gocl: setup-gocl
     cd gocl && NODE={{ quote(node) }} ../build/launchers/miricl --bundle gocl --output study.wasm
     cd gocl && {{ quote(node) }} package.mjs ../build/gocl
@@ -268,6 +276,10 @@ build-goclj: setup-goclj
     cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle model.clj sgf.clj dom.clj app.clj --native --output study.wasm
     cd goclj && {{ quote(node) }} package.mjs ../build/goclj
 
+build-raftclj: setup-raftclj
+    cd raftclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle raft.clj cluster.clj view.clj app.clj --native --output raftclj.wasm
+    cd raftclj && {{ quote(node) }} package.mjs ../build/raftclj
+
 test-gocl: build-gocl
     {{ quote(node) }} tests/go-model.mjs gocl {{ quote(build_dir) }}
     {{ quote(node) }} tests/browser-go.mjs gocl
@@ -275,6 +287,10 @@ test-gocl: build-gocl
 test-goclj: build-goclj
     {{ quote(node) }} tests/go-model.mjs goclj
     {{ quote(node) }} tests/browser-go.mjs goclj
+
+test-raftclj: build-raftclj
+    cd raftclj && NODE={{ quote(node) }} ../build/launchers/miriclj -i raft.clj -i cluster.clj test.clj
+    {{ quote(node) }} tests/browser-raftclj.mjs
 
 # Build Game of Life with separate HTML, adapter, runtime and application files.
 build-game-of-life: setup-game-of-life

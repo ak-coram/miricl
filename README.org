@@ -35,6 +35,7 @@ of these applications.
 - [[https://ak-coram.github.io/miricl/mcclim/][McCLIM demonstrations]]
 - [[https://ak-coram.github.io/miricl/miriclj/][miriclj Clojure REPL]] ([[file:miriclj/README.org][README]])
 - [[https://ak-coram.github.io/miricl/quil/][Quil quantum simulator]] ([[file:quil/README.org][QVM and quilc in the browser]])
+- [[https://ak-coram.github.io/miricl/raftclj/][raftclj]] — paint pixels across five Raft servers running on Clojure =core.async= ([[file:raftclj/README.org][experiments and setup]])
 
 Miricl passes the [[https://gitlab.common-lisp.net/ansi-test/ansi-test][ANSI Common Lisp test suite]].
 It supports CLOS, conditions and restarts, cooperative green threads,

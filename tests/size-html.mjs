@@ -204,14 +204,14 @@ try {
     assert.throws(() => collectImageSizes(directory), /Invalid miriclj site asset list/);
   }
   fs.writeFileSync(manifest, JSON.stringify({assets: languageAssets}));
-  const studies = ['gocl', 'goclj'];
-  for (const app of studies) {
+  const bundles = new Map([['gocl', 'study.wasm'], ['goclj', 'study.wasm'], ['raftclj', 'raftclj.wasm']]);
+  for (const [app, bundle] of bundles) {
     const root = path.join(directory, 'build', app);
     fs.mkdirSync(path.join(root, 'site'), {recursive: true});
-    for (const file of ['index.html', 'go.css', 'miricl-loader.mjs', 'LICENSES.txt'])
+    for (const file of ['index.html', app === 'raftclj' ? 'style.css' : 'go.css', 'miricl-loader.mjs', 'LICENSES.txt'])
       fs.writeFileSync(path.join(root, 'site', file), app + ' ' + file);
-    fs.writeFileSync(path.join(root, 'site', 'study.wasm'), repeatedSections);
-    fs.writeFileSync(path.join(root, 'site', 'study.wasm.gz'), gzipImage(repeatedSections));
+    fs.writeFileSync(path.join(root, 'site', bundle), repeatedSections);
+    fs.writeFileSync(path.join(root, 'site', bundle + '.gz'), gzipImage(repeatedSections));
     if (app === 'gocl') fs.writeFileSync(path.join(root, 'site', 'miricl.wasm.gz'), gzipImage(repeatedSections));
     else fs.writeFileSync(path.join(root, 'site', 'miriclj-image.wasm.gz'), gzipSync(repeatedSections));
     fs.writeFileSync(path.join(root, 'index.html'), app + ' offline');
@@ -242,10 +242,10 @@ try {
   assert.equal(wasi.kind, 'wasm');
   assert.equal(wasi.rawBytes, fs.statSync(wasiCommand).size);
   assert.match(renderImageSizes(report), /href="miriclj\/"/);
-  for (const app of studies) {
-    const study = report.artifacts.find(row => row.file === app + '/');
-    const image = 'build/' + app + '/site/study.wasm';
-    assert.ok(study.files.some(row => row.file === image + '.gz'));
+  for (const [app, bundle] of bundles) {
+    const site = report.artifacts.find(row => row.file === app + '/');
+    const image = 'build/' + app + '/site/' + bundle;
+    assert.ok(site.files.some(row => row.file === image + '.gz'));
     assert.ok(renderImageSizes(report).includes(`href="${app}/"`));
     assert.equal(report.artifacts.find(row => row.file === image).kind, 'wasm');
     assert.equal(report.artifacts.find(row => row.file === 'build/' + app + '/index.html').kind, 'html');
@@ -382,7 +382,7 @@ try {
   for (const app of fs.readdirSync(path.join(directory, 'build'))) {
     const site = path.join(directory, 'build', app, 'site');
     if (fs.existsSync(site)) fs.cpSync(site, path.join(publicDir, app), {recursive: true});
-    if (studies.includes(app))
+    if (bundles.has(app))
       fs.copyFileSync(path.join(directory, 'build', app, 'index.html'), path.join(publicDir, app, 'offline.html'));
   }
   const siteReport = path.join(publicDir, 'image-sizes.html');
@@ -398,8 +398,8 @@ try {
     const link = `href="./bin/${path.basename(file)}" download`;
     assert.ok(siteHtml.split('</tbody>')[0].includes(link), link);
   }
-  for (const app of studies)
-    for (const file of ['offline.html', 'study.wasm', 'study.wasm.gz', 'study.wasm.br'])
+  for (const [app, bundle] of bundles)
+    for (const file of ['offline.html', bundle, bundle + '.gz', bundle + '.br'])
       assert.ok(siteHtml.includes(`href="./${app}/${file}" download`), file);
   for (const target of ['miricl.wasm', 'miricl.wasm.gz', 'miricl.wasm.br', 'game-of-life/game-of-life.wasm.gz',
     'miriclj/miriclj-image.wasm.gz', 'miriclj/miriclj-image.wasm.br', 'maxima/maxima.core.gz',

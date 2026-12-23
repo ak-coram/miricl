@@ -1392,8 +1392,8 @@ jobs:
         if: runner.os == 'macOS'
         run: node tests/js-counter.mjs sh --prepare-only
 
-  go-studies:
-    name: React counters and Go studies
+  bundled-apps:
+    name: React counters, Go studies and raftclj
     needs: [common-lisp-editors, clojure-editor]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1417,12 +1417,15 @@ jobs:
           chmod +x build/launchers/miricl build/launchers/miriclj
           just test-gocl test-goclj
           node tests/go-dependencies.mjs
+      - name: Test Raft replication and the packaged browser demo
+        run: just test-raftclj
       - uses: actions/upload-artifact@v7
         with:
-          name: go-studies
+          name: bundled-apps
           path: |
             build/gocl/
             build/goclj/
+            build/raftclj/
           if-no-files-found: error
 
   browser-examples:
@@ -1446,7 +1449,7 @@ jobs:
       - windows-miriclj
       - js-dependencies
       - js-modules
-      - go-studies
+      - bundled-apps
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -1468,7 +1471,7 @@ jobs:
           name: runtime-pages
       - uses: actions/download-artifact@v8
         with:
-          name: go-studies
+          name: bundled-apps
           path: build
       - name: Download the tested application sites together
         uses: actions/download-artifact@v8
@@ -1499,7 +1502,7 @@ jobs:
             mv "build/applications/application-$app" "build/$app/site"
             cp -R "build/$app/site" "public/$app"
           done
-          for app in gocl goclj; do
+          for app in gocl goclj raftclj; do
             cp -R "build/$app/site" "public/$app"
             cp "build/$app/index.html" "public/$app/offline.html"
           done

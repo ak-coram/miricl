@@ -1,0 +1,83 @@
+#+title: raftclj
+
+Paint on a 16×16 canvas replicated by five [[https://raft.github.io/raft.pdf][Raft]] servers. Each runs in a
+miricl green thread. Watch a pixel travel through the network, enter a
+majority of logs, and appear on the replicas.
+
+[[https://ak-coram.github.io/miricl/raftclj/][Run raftclj]] or save the [[https://ak-coram.github.io/miricl/raftclj/offline.html][single-file version]] for offline use.
+
+* Standalone setup
+
+Use Node.js 26 and a [[https://ak-coram.github.io/miricl/bin/miriclj][miriclj launcher]] with =clojure.core.async= and
+persistent queue support on =PATH=. This directory can live anywhere.
+Download [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]], [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]] and [[https://ak-coram.github.io/miricl/miriclj/DEPENDENCY-LICENSES.txt][DEPENDENCY-LICENSES.txt]]
+from the matching distribution into this directory. Keep the image compressed.
+
+Run these commands here in PowerShell or a Unix shell. Preparation fetches
+PixiJS into =deps/=. Repeat it after changing JavaScript imports.
+
+#+begin_src sh
+miriclj --prepare-deps
+miriclj -i raft.clj -i cluster.clj test.clj
+miriclj --bundle raft.clj cluster.clj view.clj app.clj --native --output raftclj.wasm
+miriclj --dev-server
+#+end_src
+
+Open [[http://127.0.0.1:8000/index.html][index.html]] for the native bundle. For live editing open
+[[http://127.0.0.1:8000/index.html?dev][index.html?dev]] instead. That page loads the four Clojure sources directly
+and connects to the terminal REPL. Try =(:nodes @raftclj.cluster/world)=.
+
+After bundling, run =node package.mjs= to produce =build/site/= for static
+hosting and =build/index.html= for offline use. Both include PixiJS and
+the application and dependency notices.
+
+* Try it
+
+- The simulation starts at ¼× so you can follow individual packets.
+  Wait for a blue leader, pick a color and draw. Use the paper swatch to
+  erase. With the canvas focused, use the arrow keys and Space.
+- Inset pixels are proposals. A full tile means the client saw a commit.
+  The last 16 log entries below each server are outlined until applied.
+  Hover over a tile for its index and term. Each miniature shows only the
+  pixels that server has applied.
+- Select the leader and click *Isolate*. Paint a pixel before the other
+  servers elect a replacement. Two leaders can coexist in different terms.
+  The client follows the newest leader. Paint a different color in the
+  same spot and reconnect the old leader to see its uncommitted entry replaced.
+- Crash three servers. The remaining two cannot commit a write. Restart
+  one to restore a majority. A crash preserves term, vote and log in memory.
+  After a full restart a new write can commit the surviving prefix.
+- *Timeout* starts an election on a follower or candidate. On a leader the
+  same button sends a heartbeat. *Inspect* shows the selected server's
+  timer and log indexes, including peer replication progress on a leader.
+- *Step* pauses and advances one delivery, deadline or automatic write.
+  A tick already in progress finishes first.
+
+* Measure a run
+
+Use the native page. Choose 1× and 5 px/s, enable *Auto paint*, then
+*Reset*. The client draws a heart repeatedly, changing color each pass.
+After warmup, sample the footer for 30 seconds. Repeat at 20 px/s.
+Keep the tab visible and use the same browser and window size. Turn off
+automatic painting to check that all five applied indexes converge.
+
+The footer reports rendered frames, simulated milliseconds, attempted RPCs
+and committed writes per wall-clock second. The last commit latency uses
+simulation time. One link takes 150 simulated ms each way. A slow machine
+can advance less than 1000 simulated ms per second at 1×. The six go loops
+are the five servers and the router, including parked servers. Logs grow
+until reset. The demo has fixed membership and no snapshotting.
+
+* Read the code
+
+1. [[file:raft.clj][raft.clj]] implements the transitions in Figure 2 of the Raft paper.
+   =step= takes one server, one message and virtual time and returns the
+   updated server and outgoing RPCs. Applying committed entries is synchronous.
+2. [[file:cluster.clj][cluster.clj]] gives each server a core.async inbox. The router waits
+   for each reply before advancing the clock. Fixed link latency lets a
+   FIFO queue deliver packets in order. Seeded timeouts and virtual paint
+   deadlines make the workload repeatable across frame rates.
+3. [[file:view.clj][view.clj]] draws the network and interpolates packets with PixiJS.
+   [[file:app.clj][app.clj]] connects controls, replica canvases and the browser frame loop.
+4. [[file:test.clj][test.clj]] exercises elections, conflicts, delayed messages, partitions,
+   restarts and the same workload with different clock increments.

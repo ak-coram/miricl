@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#9999cc">
+<title>raftclj / Replicated paint</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<main>
+<header>
+  <h1>raftclj</h1>
+  <button id="reset">Reset</button><button id="pause">Pause</button>
+  <button id="step" title="Pause and advance to the next packet or deadline">Step</button>
+  <select id="speed">
+    <option value="0.25" selected>¼×</option><option value="0.5">½×</option>
+    <option value="1">1×</option><option value="2">2×</option><option value="4">4×</option>
+  </select>
+  <button id="auto">Auto paint</button>
+  <select id="rate">
+    <option value="2">2 px/s</option><option value="5" selected>5 px/s</option>
+    <option value="10">10 px/s</option><option value="20">20 px/s</option>
+  </select>
+</header>
+<div id="status">Loading raftclj…</div>
+<section id="network">
+  <div id="left"></div>
+  <section id="paint">
+    <h2>Replicated paint <span>16×16</span></h2>
+    <canvas id="board" width="320" height="320" tabindex="0"></canvas>
+    <div id="palette"></div>
+    <div id="client"></div>
+  </section>
+  <div id="right"></div>
+  <div id="wires"></div>
+</section>
+<div id="legend"><span>□ Heartbeat</span><span>◆ Election</span><span>■ Paint</span>
+  <span>✓ Accepted</span><span>× Rejected</span></div>
+<section id="controls">
+  <b id="selected"></b>
+  <button id="crash">Crash</button><button id="isolate">Isolate</button>
+  <button id="timeout">Timeout</button><button id="inspect">Inspect</button>
+  <span id="hint">Select a server to change its state.</span>
+</section>
+<pre id="details" hidden></pre>
+<footer id="metrics"></footer>
+</main>
+<template id="node">
+  <button class="node">
+    <strong></strong>
+    <span class="replica"><canvas width="64" height="64"></canvas><span></span></span>
+    <span class="timer"><i></i></span>
+    <span class="log"></span>
+  </button>
+</template>
+<script type="module">
+  import {loadMiricl, readMiriclFile} from './miricl-loader.mjs';
+  const params = new URLSearchParams(location.search);
+  const dev = params.has('dev') ? {jsBundle: true} : undefined;
+  if (dev && params.has('ws')) dev.url = 'ws://127.0.0.1:' + Number(params.get('ws')) + '/repl';
+  const report = error => {
+    document.getElementById('status').textContent = [error.message, error.output].filter(Boolean).join('\n');
+    console.error(error);
+  };
+  try {
+    const vm = await loadMiricl('./miriclj-image.wasm.gz', {dev, onThreadError: report});
+    if (dev) {
+      for (const file of ['raft.clj', 'cluster.clj', 'view.clj', 'app.clj']) {
+        const source = await fetch(file, {cache: 'no-store'});
+        if (!source.ok) throw Error('Cannot read ' + file);
+        await vm.evaluateClojure(await source.text(), {file: '/' + file});
+      }
+    } else {
+      vm.mountFile('/raftclj.wasm', await readMiriclFile('./raftclj.wasm'));
+      await vm.evaluateClojure('(miriclj/load-library "/raftclj.wasm")');
+    }
+    await vm.clojureFunction('raftclj.app/mount!')();
+    globalThis.miriclInterpreter = vm;
+  } catch (error) { report(error); }
+</script>
+</body>
+</html>
