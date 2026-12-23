@@ -220,8 +220,9 @@
             ;; reverse the bias. The LZ parser would collapse these runs.
             ;; Cross the individual/grouped context boundary, then reverse
             ;; the low bit within a single grouped context.
-            (let ((runs (loop for byte in '(0 255 31 32 33 32)
-                              append (loop repeat 4 collect (make-list 64 :initial-element byte)))))
+            (let* ((split miricl::+library-literal-split+)
+                   (runs (loop for byte in (list 0 255 (1- split) split (1+ split) split)
+                               append (loop repeat 4 collect (make-list 64 :initial-element byte)))))
               (list (list (apply #'append runs)
                           (coerce (loop for run in runs append (cons 63 run)) 'vector))))
             (loop for distance in '(255 256)

@@ -81,6 +81,13 @@ omit private compiler source when a unique library symbol matches the
 installed binding. Startup keeps the evaluator and record reader hooks
 and the runtime definitions used before installation.
 
+After substituting native primitives, the image builder adds all remaining
+top-level DEFUNs in the thread and JavaScript libraries to
+=*native-runtime-image-functions*=. Each selected runtime function compiles
+from closed source into its own module, preserving live calls to other
+runtime definitions. This costs image space and avoids interpreter
+dispatch on thread handoffs, lock acquisitions and JavaScript calls.
+
 =ensure-compiler= prevents reentry and records success or failure. Cold
 first use installs all compiler definitions before reporting readiness.
 Explicit interpreted mode keeps live source definitions available.
@@ -943,6 +950,24 @@ callback depth govern charging. Pending Lisp interrupts and exhaustion
 independently enter service. Service preserves ambient values, delivers
 queued work in order and checks a monotonic deadline at exhaustion. The
 nominal 4 ms slice uses host suspension and thread switching.
+
+On JavaScript hosts a scheduler task starts a 1 ms window for up to 31
+additional handoffs. A suspending thread can queue the next scheduler
+turn as a microtask within that window. The count also limits chains
+when the host clock has coarse resolution. A new task gives timers and
+input a chance to run. The window limits when a handoff can start and
+does not shorten a running thread's slice.
+
+Runnable threads form a circular queue including the running thread.
+Yield moves the caller to the tail. Parking or finishing unlinks it.
+Waking a parked thread appends it once. A growable array maps the host's
+numeric ID to a live record. Retirement clears the slot before ID reuse.
+
+The scheduler tracks a lower bound on the earliest timer deadline.
+An early wake can leave this bound stale. When the bound is reached or
+the queue empties with a timer outstanding, the scheduler scans the live
+threads, wakes expired sleepers and recomputes the bound. Ordinary yields
+do not visit parked threads. Host notifications still search the live list.
 
 File I/O, JavaScript waits and Lisp synchronization identify each park
 with a fresh object. The driver queues host notifications. Wasm checks
@@ -2112,7 +2137,10 @@ global imports and installation work for that rewrite.
 
 Bootstrap source, character properties, static tables, text and symbol
 names use bounded LZ and adaptive range coding. Each stream has independent
-models. Decoding validates extents, backward distances, output length and
+models. The preceding output byte selects a literal model. ASCII bytes
+have individual models to capture common letter pairs, while higher bytes
+share models in groups of eight to limit temporary storage.
+Decoding validates extents, backward distances, output length and
 code termination before publication. Source encoding can replay complete
 forms or strings while creating fresh objects where the reader would.
 Short CLOS symbol references carry the high byte of the symbol index
@@ -2589,11 +2617,12 @@ The portable interpreter reads the marker in its block. Native code calls
 the site import, and the final module decoder finds surviving markers
 after rewriting and relocation. To record a native site, the runtime
 checks the owner's live map. Each thread keeps the owner, map and marker
-number together in a ring. The ring grows on demand from 64 to 512
-activations without changing slot offsets. Reports still show at
-most 64 frames. Inspection, displacement and markers that need the
-general decoder materialize a separate frame so that slot reuse cannot
-change a displaced caller's site.
+number together in a ring. New worker threads start with eight slots.
+The ring grows on demand to 512 activations without changing slot
+offsets. Workers allocate the two 64-entry diagnostic buffers on
+first capture. Reports show at most 64 frames. Inspection, displacement
+and markers that need the general decoder materialize a separate frame
+so that slot reuse cannot change a displaced caller's site.
 
 Error backtraces show the active expression in the innermost frame and
 the call site in each caller when those locations are available.

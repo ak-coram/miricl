@@ -21,7 +21,7 @@
     #@(if (i32.and (i32.eq (struct.get $green-thread $state (local.get $thread)) (i32.const 1))
             (i32.eq (struct.get $green-thread $waiting-loopback (local.get $thread)) (local.get $handle)))
       (then (if (i32.and (struct.get $green-thread $waiting-events (local.get $thread)) (local.get $events))
-        (then (struct.set $green-thread $state (local.get $thread) (i32.const 0))))))))
+        (then (call $thread-set-state (local.get $thread) (i32.const 0))))))))
 
 ;; 1 listen, 2 bound port, 3 accept, 4 read, 5 write, 6 probe, 7 close.
 ;; 8 is a blocking drain using the writable bit of the nonblocking probe.

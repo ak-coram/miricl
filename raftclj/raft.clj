@@ -3,7 +3,7 @@
 ;; Raft, Figure 2. A server sees only its own state, one message and the clock.
 ;; All indexes start at one. Entry zero matches every server's empty prefix.
 (def ids ["A" "B" "C" "D" "E"])
-(def seeds (zipmap ids [1 2 3 4 5]))
+(def seeds (zipmap ids (range 1 (inc (count ids)))))
 
 (defn arm [s now]
   ;; Independent, repeatable pseudo-random election timers.
@@ -11,10 +11,15 @@
         delay (if (= :leader (:role s)) 500 (+ 1600 (mod seed 1500)))]
     (assoc s :seed seed :since now :deadline (+ now delay))))
 
-(defn server [id now]
-  (arm {:id id :seed (seeds id) :role :follower :term 0 :vote nil
-        :log [{:term 0}] :commit 0 :pixels {} :votes #{} :match {} :next {}}
-       now))
+(defn server
+  ([id now] (server ids id (get seeds id) now))
+  ([members id seed now]
+   (arm {:id id :members members :initial-seed seed :seed seed
+         :role :follower :term 0 :vote nil :log [{:term 0}] :commit 0
+         :pixels {} :votes #{} :match {} :next {}} now)))
+
+(defn quorum-size [n] (inc (quot n 2)))
+(defn quorum [members] (quorum-size (count members)))
 
 (defn last-index [s] (dec (count (:log s))))
 (defn last-term [s] (:term (peek (:log s))))
@@ -22,7 +27,7 @@
   (assoc body :type type :term (:term s) :from (:id s) :to peer))
 
 (defn broadcast [s message]
-  [s (mapv #(message s %) (remove #(= (:id s) %) ids))])
+  [s (mapv #(message s %) (remove #(= (:id s) %) (:members s)))])
 
 (defn ask [s peer]
   (rpc s peer :request {:index (last-index s) :last-term (last-term s)}))
@@ -33,10 +38,21 @@
     (rpc s peer :append {:prev (dec start) :prev-term (:term (nth (:log s) (dec start)))
                          :entries entries :color (:color (peek entries)) :commit (:commit s)})))
 
+(defn tally [candidate now]
+  (let [members (:members candidate)]
+    (if (< (count (:votes candidate)) (quorum members))
+      [candidate []]
+      (broadcast (arm (assoc candidate :role :leader
+                             :next (zipmap members (repeat (count (:log candidate))))
+                             :match (assoc (zipmap members (repeat 0))
+                                           (:id candidate) (last-index candidate)))
+                      now) append-rpc))))
+
 (defn election [s now]
-  (let [id (:id s)]
-    (broadcast (arm (assoc s :role :candidate :term (inc (:term s))
-                           :vote id :votes #{id}) now) ask)))
+  (let [id (:id s)
+        candidate (arm (assoc s :role :candidate :term (inc (:term s))
+                              :vote id :votes #{id}) now)]
+    (if (= 1 (count (:members s))) (tally candidate now) (broadcast candidate ask))))
 
 (defn request [s {:keys [term from index last-term]} now]
   ;; The final term takes precedence over log length.
@@ -48,13 +64,7 @@
 
 (defn vote [s {:keys [term from ok]} now]
   (if (and ok (= term (:term s)) (= :candidate (:role s)))
-    (let [candidate (update s :votes conj from)]
-      (if (< (count (:votes candidate)) 3)
-        [candidate []]
-        (broadcast (arm (assoc candidate :role :leader
-                               :next (zipmap ids (repeat (count (:log s))))
-                               :match (assoc (zipmap ids (repeat 0)) (:id s) (last-index s)))
-                        now) append-rpc)))
+    (tally (update s :votes conj from) now)
     [s []]))
 
 ;; Apply the committed prefix in order. Application is synchronous here,
@@ -91,11 +101,14 @@
     (cond
       (or (not= :leader (:role s)) (not= term (:term s))) [s []]
       (and ok (> index matched))
-      (let [leader (-> s (assoc-in [:match from] index) (assoc-in [:next from] (inc index)))
-            ;; The middle of five match indexes is replicated on a majority.
-            majority (nth (sort (vals (:match leader))) 2)]
-        ;; Only a current-term entry can commit the preceding prefix by counting replicas.
-        [(if (= term (:term (nth (:log s) majority))) (commit leader majority) leader) []])
+      (let [leader (-> s (assoc-in [:match from] index) (assoc-in [:next from] (inc index)))]
+        ;; Catching up to the committed prefix adds no votes for a later entry.
+        (if (<= index (:commit s))
+          [leader []]
+          (let [members (:members leader)
+                majority (nth (sort (vals (:match leader))) (- (count members) (quorum members)))]
+            ;; Only a current-term entry can commit the preceding prefix by counting replicas.
+            [(if (= term (:term (nth (:log s) majority))) (commit leader majority) leader) []])))
 
       ;; Retry only a rejection of the current probe, never an old failure.
       (and (not ok) (> prev matched) (= (inc prev) (get (:next s) from)))
@@ -110,14 +123,18 @@
             state)
         leader (= :leader (:role s))]
     (case (:type msg)
-      :restart [(merge (server (:id s) now) (select-keys s [:term :vote :log])) []]
+      :restart [(merge (server (:members s) (:id s) (:initial-seed s) now)
+                       (select-keys s [:term :vote :log])) []]
       :timeout (if leader (broadcast (arm s now) append-rpc) (election s now))
       :request (request s msg now)
       :vote (vote s msg now)
       :append (append-entries s msg now)
       :ack (acknowledge s msg)
       :paint (if leader
-               (let [entry (assoc (select-keys msg [:cell :color :at]) :term (:term s))]
-                 (broadcast (-> s (update :log conj entry)
-                                (assoc-in [:match (:id s)] (inc (last-index s)))) append-rpc))
+               (let [entry (assoc (select-keys msg [:cell :color :at]) :term (:term s))
+                     index (inc (last-index s))
+                     next-s (-> s (update :log conj entry) (assoc-in [:match (:id s)] index))]
+                 (if (= 1 (count (:members s)))
+                   [(commit next-s index) []]
+                   (broadcast next-s append-rpc)))
                [s []]))))

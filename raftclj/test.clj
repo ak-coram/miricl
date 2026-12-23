@@ -26,6 +26,32 @@
     (is (false? (:ok (packet restarted (packet (fresh "C") timeout "B") "C"))))
     (is (= :follower (:role (receive (elect a) (assoc vote :term 2)))))))
 
+(deftest singleton
+  (let [leader (receive (r/server [0] 0 1 0) timeout)
+        [written rpcs] (r/step leader paint 100)]
+    (is (= :leader (:role leader)))
+    (is (empty? rpcs))
+    (is (= 1 (:commit written)))
+    (is (= {12 3} (:pixels written)))))
+
+(deftest even-majority
+  (let [nodes (:nodes (c/initial-world [0 1 2 3]))
+        initial (receive (get nodes 0) {:type :restart})
+        ballot (fn [id] (packet (get nodes id) (packet initial timeout id) 0))
+        tied (-> initial (receive timeout) (receive (ballot 1)) (receive (ballot 1)))
+        leader (receive tied (ballot 2))
+        ack (fn [id] (packet (get nodes id) (packet leader paint id) 0))
+        waiting (-> leader (receive paint) (receive (ack 1)) (receive (ack 1)))]
+    (is (= :candidate (:role tied)))
+    (is (= :leader (:role leader)))
+    (is (= 0 (:commit waiting)))
+    (let [committed (receive waiting (ack 2))
+          caught-up (receive committed (ack 3))]
+      (is (= {12 3} (:pixels committed)))
+      (is (= 1 (:commit caught-up)))
+      (is (= 1 (get-in caught-up [:match 3])))
+      (is (= 1 (:prev (packet caught-up timeout 3)))))))
+
 (deftest replication
   (let [a (elect (fresh "A")) b (fresh "B")
         append (packet a paint "B")
@@ -65,6 +91,22 @@
     (doseq [msg controls] (c/send! msg))
     (c/send! {:type :barrier :reply reply})
     (a/<!! reply)))
+
+(deftest simultaneous-arrivals
+  (c/start!)
+  ;; Elect at 300 and send appends at 650 to tie the leader's heartbeat at 800.
+  (let [step {:type :step}
+        first-arrival (simulate! {:type :reset} (assoc timeout :to "A")
+                                 {:type :tick :dt 650} (assoc paint :to "A") step)
+        second-arrival (simulate! step)]
+    (is (= 800 (:now first-arrival) (:now second-arrival)))
+    (is (= 1 (r/last-index (get-in first-arrival [:nodes "B"]))))
+    (is (= 0 (r/last-index (get-in first-arrival [:nodes "C"]))))
+    (is (= 1 (r/last-index (get-in second-arrival [:nodes "C"]))))
+    (is (= 800 (get-in second-arrival [:nodes "A" :deadline])))
+    (let [drained (simulate! {:type :tick :dt 0})]
+      (is (every? #(= 1 (r/last-index %)) (vals (:nodes drained))))
+      (is (> (get-in drained [:nodes "A" :deadline]) (:now drained))))))
 
 (deftest partition-and-recovery
   (c/start!)

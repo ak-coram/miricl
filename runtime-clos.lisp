@@ -205,6 +205,15 @@ Generate only source forms here; the compiler-free guest needs no contract table
     %lambda-profile %dispatch-key %key-equal %required %instancep %subclassp %keyword find-class
     %slot-cell %cpl make-load-form-saving-slots))
 
+(defparameter *runtime-image-functions*
+  ;; In addition to the complete JavaScript and thread libraries, compile
+  ;; these runtime paths as singleton modules with live calls between them.
+  '(%qualified %primary %auxiliary %execute-standard %around
+    %dispatch-cache-permitted-p %quote %coerce
+    nreverse (setf slot-value) (setf cdr) replace %debug-form-p
+    miricl-debugger::%origin miricl-debugger::%remember
+    miricl-debugger::%location miricl-debugger::%steps))
+
 (defun compiler-library-definition-p (form private)
   (when (and (consp form) (eq (car form) 'defun))
     (let* ((name (second form)) (symbol (if (consp name) (second name) name)))
@@ -439,7 +448,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   (let ((*gensym-counter* 0) (*runtime-library-compiler-statistics* compiler)
         (miricl-compiler::*hir-library-temporary* (make-symbol "%HIR-LOCAL"))
         (extension-signatures nil)
-        (compiler-names nil) (private-names nil) (groups nil))
+        (compiler-names nil) (private-names nil) (runtime-names nil) (groups nil))
   (loop for file in '("clos-library.lisp" "method-combination-library.lisp" "development-library.lisp" "pathname-library.lisp"
                                   "logical-pathname-library.lisp" "filesystem-library.lisp" "time-library.lisp" "compiler-library.lisp" "file-compiler-library.lisp" "environment-library.lisp" "pretty-library.lisp" "javascript-library.lisp" "thread-library.lisp" "loopback-library.lisp" "diagnostics-library.lisp" "compiler-notes.lisp" "debugger-library.lisp" "bundle-library.lisp" "core-library.lisp" "fasl-utilities.lisp" "hir-code.lisp" "fasl-format.lisp" "whole-program.lisp" "compiler-input.lisp" "hir.lisp" "hir-interpreter.lisp" "hir-reconstruction.lisp" "compiler-statistics.lisp" "standard-contracts.lisp" "hir-types.lisp" "hir-optimize.lisp" "wasm-compiler.lisp" "wasm-optimizer.lisp" "wasm-disassembly.lisp" "evaluation-library.lisp" "interpreter-library.lisp")
     unless (and (not compiler)
@@ -550,12 +559,15 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (when compiler
           (let ((private (member file '("compiler-library.lisp" "file-compiler-library.lisp"
                                         "evaluation-library.lisp" "interpreter-library.lisp") :test #'equal))
+                (runtime (member file '("javascript-library.lisp" "thread-library.lisp") :test #'equal))
                 (group nil))
             (dolist (form forms)
-              (when (compiler-library-definition-p form private)
-                (push (second form) group)
-                (if private (push (second form) private-names)
-                    (push (second form) compiler-names))))
+              (cond ((and runtime (consp form) (eq (car form) 'defun))
+                     (push (second form) runtime-names))
+                    ((compiler-library-definition-p form private)
+                     (push (second form) group)
+                     (if private (push (second form) private-names)
+                         (push (second form) compiler-names)))))
             (when group (push (cons file (nreverse group)) groups))))
         ;; Establish the native package and symbol identities before DEFSTRUCT
         ;; generates accessors. Public exports are declared in PACKAGE.LISP.
@@ -593,10 +605,13 @@ Generate only source forms here; the compiler-free guest needs no contract table
             (return
               (if compiler
                   (let* ((private (nreverse private-names))
-                         (seeds (append (nreverse compiler-names) private)))
+                         (seeds (append (nreverse compiler-names) private))
+                         (runtime (append *runtime-image-functions* (nreverse runtime-names))))
                     (values
                       (append library
-                        (list (lower-runtime-library `(setq miricl-compiler::*native-compiler-seeds* ',seeds))))
+                        (list (lower-runtime-library
+                                `(setq miricl-compiler::*native-compiler-seeds* ',seeds
+                                       miricl-compiler::*native-runtime-image-functions* ',runtime))))
                       (compiler-image-kernel-ranges seeds groups)
                       private))
                   library)))))

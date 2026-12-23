@@ -171,7 +171,7 @@
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $events)))
   #@(if (i32.and (local.get $ready) (global.get $terminal-waiting))
     (then
-      (struct.set $green-thread $state (call $thread-find (i32.const 0)) (i32.const 0))
+      (call $thread-set-state (call $thread-find (i32.const 0)) (i32.const 0))
       (global.set $terminal-waiting (i32.const 0))))
   #@(local.get $ready))
 

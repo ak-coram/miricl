@@ -2,8 +2,8 @@
 (in-package #:miricl)
 (named-readtables:in-readtable :miricl-wat)
 
-;; Keep the diagnostic window at 64 frames. The private ring starts at
-;; that size but can retain 512 activations before displacing a caller.
+;; Keep the diagnostic window at 64 frames. The private ring grows up
+;; to 512 activations before displacing a caller.
 ;; Consecutive owner, map and index cells keep slot addresses independent
 ;; of growth, even across a callback, suspension or exceptional return.
 (defun backtrace-slot-wat (&optional (depth '(i32.sub (global.get $backtrace-depth) (i32.const 1))))
@@ -96,8 +96,13 @@
   #@(global.set $backtrace-locations (ref.null eq))
   #@(local.set $count (select (global.get $backtrace-depth) (i32.const 64)
     (i32.lt_u (global.get $backtrace-depth) (i32.const 64))))
-  #@(array.fill $objects (global.get $backtrace-saved) (i32.const 0) (ref.null eq) (i32.const 64))
-  #@(array.fill $objects (global.get $backtrace-sites) (i32.const 0) (ref.null eq) (i32.const 64))
+  #@(if (i32.eqz (array.len (global.get $backtrace-saved)))
+    (then
+      (global.set $backtrace-saved (array.new_default $objects (i32.const 64)))
+      (global.set $backtrace-sites (array.new_default $objects (i32.const 64))))
+    (else
+      (array.fill $objects (global.get $backtrace-saved) (i32.const 0) (ref.null eq) (i32.const 64))
+      (array.fill $objects (global.get $backtrace-sites) (i32.const 0) (ref.null eq) (i32.const 64))))
   #@(block $done (loop $next (br_if $done (i32.ge_u (local.get $i) (local.get $count)))
     (local.set $frame (call $materialize-backtrace-frame
       ,(backtrace-slot-wat '(i32.sub (i32.sub (global.get $backtrace-depth) (i32.const 1)) (local.get $i)))))

@@ -1,3 +1,5 @@
+import {readFile} from 'node:fs/promises';
+
 // Scheduler contracts shared by the Node JSPI and Wasmtime hosts. ANSI does not define threads.
 export const threadCases = [
   ['main thread', '(and (miricl-threads:threadp (miricl-threads:current-thread)) (string= (miricl-threads:thread-name (miricl-threads:current-thread)) "Main thread"))'],
@@ -159,6 +161,8 @@ export const threadCases = [
       (eq *read-default-float-format* 'single-float) (random-state-p *random-state*)))
     :initial-bindings miricl-threads:*standard-io-bindings*))`],
   ['semaphore timeout', '(not (miricl-threads:wait-on-semaphore (miricl-threads:make-semaphore) :timeout 0.005))'],
+  ['nested interrupt wait and timer progress during repeated yields',
+    await readFile(new URL('./thread-wakeups.lisp', import.meta.url), 'utf8')],
   ['error isolation', `(let ((worker (miricl-threads:make-thread (lambda () (error "thread failure")))))
     (handler-case (progn (miricl-threads:join-thread worker) nil)
       (miricl-threads:abnormal-exit (c) (and (typep (miricl-threads:abnormal-exit-condition c) 'error)

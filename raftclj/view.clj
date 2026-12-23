@@ -39,8 +39,23 @@
           start (+ y (* sign 12 (- 2 lane))) end (+ v (* sign 24))]
       [[x start] [left start] [left rail] [right rail] [right end] [u end]])))
 
-(defn distance [[x y] [u v]]
-  (+ (abs (- x u)) (abs (- y v))))
+;; Each straight segment maps distance along the wire to a position.
+;; Calculate the bends and slopes once per layout, in both directions.
+(defn motion [points]
+  (let [[length locate]
+        (reduce (fn [[start previous] [[x y] [u v]]]
+                  (let [dx (- u x) dy (- v y) d (+ (abs dx) (abs dy))]
+                    (if (zero? d)
+                      [start previous]
+                      (let [sx (/ (double dx) d) sy (/ (double dy) d)]
+                        [(+ start d)
+                         (fn [at]
+                           (if (< at start)
+                             (previous at)
+                             (let [along (- at start)]
+                               [(+ x (* sx along)) (+ y (* sy along))])))]))))
+                [0 (constantly (first points))] (partition 2 1 points))]
+    (fn [fraction] (locate (* length fraction)))))
 
 (defn layout! [{:keys [element app wires]} width height down isolated]
   (.resize (.-renderer app) width height)
@@ -51,22 +66,12 @@
     (reduce
       (fn [routes [a b]]
         (let [points (route (ports a) (ports b) a b height)
-              [x y] (first points)
-              length (reduce + (map distance points (rest points)))]
+              [x y] (first points)]
           (.moveTo wires x y)
           (doseq [[u v] (rest points)] (.lineTo wires u v))
           (.stroke wires #js {:width 1.5 :color "#999988"})
-          (assoc routes [a b] [points length] [b a] [(reverse points) length])))
+          (assoc routes [a b] (motion points) [b a] (motion (reverse points)))))
       {} (for [a ids b ids :when (neg? (compare a b))] [a b]))))
-
-;; Move at constant speed along the bends of a wire.
-(defn position [[points length] fraction]
-  (loop [path points remaining (* fraction length)]
-    (let [[p q] path d (distance p q)]
-      (if (and (> remaining d) (next (next path)))
-        (recur (next path) (- remaining d))
-        (let [[x y] p [u v] q t (/ remaining (max 1 d))]
-          [(+ x (* t (- u x))) (+ y (* t (- v y)))])))))
 
 (defn square! [g x y r color]
   (.fill (.rect g (- x r) (- y r) (* 2 r) (* 2 r)) color))
@@ -93,5 +98,5 @@
       (.clear g)
       (doseq [{:keys [sent due from to] :as packet} packets]
         (when-let [path (paths [from to])]
-          (packet! g (position path (min 1.0 (/ (double (+ (- now sent) offset)) (- due sent)))) packet)))
+          (packet! g (path (min 1.0 (/ (double (+ (- now sent) offset)) (- due sent)))) packet)))
       (.render app))))

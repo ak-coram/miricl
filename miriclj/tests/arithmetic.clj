@@ -30,6 +30,20 @@
 (assert (same-number? 9223372036854775808N (-' lo)))
 (assert (= [0 1 nil nil] [(+) (*) (+ nil) (* nil)]))
 
+;; Arithmetic after promotion uses one binary64 operation, even when the
+;; exact result is too large or too small for a finite nonzero double.
+(let [tiny 4.9e-324 large 1.0e308]
+  (assert (pos? tiny))
+  (assert (= tiny (/ (* tiny 2) 2)))
+  (assert (= ##-Inf (/ 1.0 (/ tiny -2))))
+  (assert (= ##Inf (+ large large)))
+  (assert (= ##-Inf (* large -2)))
+  (assert (NaN? (- ##Inf ##Inf)))
+  (assert (NaN? (* ##Inf 0)))
+  (assert (NaN? (/ 0.0 0.0)))
+  (assert (= ##Inf (/ 1.0 (- -0.0 -0.0))))
+  (assert (= 9007199254740992.0 (+ 9007199254740993 0.0))))
+
 (let [promoted (inc hi)]
   (assert (same-number? 1/2 (/ promoted 18446744073709551616N)))
   (assert (same-number? 0.5M (+ (- promoted promoted) 0.5M)))

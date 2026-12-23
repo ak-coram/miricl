@@ -40,7 +40,14 @@ class GreenThreads {
     this.wakes = [];
     this.running = false;
     this.initialized = false;
-    const dispatch = () => { this.scheduled = false; if (!this.closed) this.pump(); };
+    this.resume = () => { this.scheduled = false; if (!this.closed) this.pump(); };
+    const dispatch = () => {
+      // Only a host task replenishes this budget. A coarse or frozen
+      // clock must not let a chain of yields starve input and timers.
+      this.until = performance.now() + 1;
+      this.handoffs = 31;
+      this.resume();
+    };
     if (typeof globalThis.setImmediate === 'function') {
       this.postTask = () => globalThis.setImmediate(dispatch);
     } else if (typeof MessageChannel === 'function') {
@@ -90,7 +97,7 @@ class GreenThreads {
     if (this.owner.closed) throw Error('The interpreter was closed.');
     const pending = Promise.withResolvers();
     this.waiting.set(id, pending);
-    this.schedule();
+    this.schedule(0, !this.prefixJob);
     return pending.promise;
   }
   wake(token) {
@@ -112,11 +119,17 @@ class GreenThreads {
     this.channel?.port1.close();
     this.channel?.port2.close();
   }
-  schedule(delay = 0) {
+  schedule(delay = 0, handoff = false) {
     if (this.closed) return;
     if (this.timer !== undefined) clearTimeout(this.timer);
     if (delay <= 0) {
-      if (!this.scheduled) { this.scheduled = true; this.postTask(); }
+      if (this.scheduled) return;
+      this.scheduled = true;
+      // JSPI must finish suspending before the next stack can run.
+      if (handoff && this.handoffs > 0 && performance.now() < this.until) {
+        this.handoffs--;
+        queueMicrotask(this.resume);
+      } else this.postTask();
     } else {
       this.timer = setTimeout(() => { this.timer = undefined; if (!this.closed) this.pump(); }, Math.min(delay, 2147483647));
     }

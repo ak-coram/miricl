@@ -17,8 +17,9 @@
       (a/>! replies [next-node rpcs])
       (recur next-node))))
 
-(defn initial-world []
-  {:now 0 :nodes (zipmap raft/ids (map #(raft/server % 0) raft/ids))
+(defn initial-world [members]
+  {:now 0 :members members
+   :nodes (zipmap members (map-indexed (fn [i id] (raft/server members id (inc i) 0)) members))
    :packets #queue [] :down #{} :isolated #{} :rpcs 0
    :painted 0 :committed 0 :pixels {} :latency 0})
 
@@ -69,13 +70,17 @@
 
 ;; Prefer an arriving packet over a simultaneous timeout. Break timer
 ;; ties in server order. A crashed server has no running timer.
-(defn next-event [{:keys [nodes down packets]}]
-  (reduce (fn [event id]
-            (let [deadline (:deadline (get nodes id))]
-              (if (and (not (down id)) (or (nil? event) (< deadline (:due event))))
-                {:type :timeout :to id :due deadline}
-                event)))
-          (peek packets) raft/ids))
+(defn next-event [{:keys [now nodes down packets members]}]
+  (let [packet (peek packets)]
+    ;; No running timer precedes now. Drain simultaneous arrivals in FIFO order.
+    (if (and packet (= now (:due packet)))
+      packet
+      (reduce (fn [event id]
+                (let [deadline (:deadline (get nodes id))]
+                  (if (and (not (down id)) (or (nil? event) (< deadline (:due event))))
+                    {:type :timeout :to id :due deadline}
+                    event)))
+              packet members))))
 
 (defn advance [inboxes replies w dt period]
   (let [until (+ (:now w) (or dt 0))]
@@ -107,7 +112,7 @@
   (case type
     :tick (advance inboxes replies w dt (:period msg))
     :step (advance inboxes replies w nil (:period msg))
-    :reset (let [fresh (initial-world)]
+    :reset (let [fresh (initial-world (:members w))]
              (doseq [[id initial] (:nodes fresh)]
                (deliver inboxes replies fresh {:type :reset :to id :initial initial}))
              fresh)
@@ -117,12 +122,18 @@
     (if (or (nil? to) ((:down w) to)) w
         (deliver inboxes replies w (assoc msg :at (:now w))))))
 
-(defn start! []
+;; Membership is fixed for the lifetime of the router and its server loops.
+(defn start-cluster! [members]
+  (when (and @commands (not= members (:members @world)))
+    (throw (ex-info "Cannot resize a running cluster" {})))
   (when-not @commands
     (let [control (a/chan 8)
-          inboxes (zipmap raft/ids (map (fn [_] (a/chan)) raft/ids))
+          inboxes (zipmap members (map (fn [_] (a/chan)) members))
           replies (a/chan)
-          initial (initial-world)]
+          initial (initial-world members)]
+      (when (or (empty? members) (not (every? identity members))
+                (not= (count members) (count inboxes)))
+        (throw (ex-info "Expected nonempty membership with distinct IDs excluding nil and false" {})))
       (reset! world initial)
       (reset! commands control)
       (doseq [[id inbox] inboxes]
@@ -133,6 +144,8 @@
           (reset! world after)
           (when (= :tick (:type msg)) (reset! ticking false))
           (recur after))))))
+
+(defn start! [] (start-cluster! raft/ids))
 
 ;; Browser callbacks cannot park. Under load slow down the virtual clock
 ;; rather than queueing up animation frames behind user actions.

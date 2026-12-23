@@ -533,9 +533,9 @@ Return reusable match chains for small inputs when the bounded parse succeeds."
 (defconstant +library-literal-context+ 6)
 ;; Keep the parse cost estimate coarse even when coding with more contexts.
 (defconstant +library-price-contexts+ (+ +library-literal-context+ 16))
-;; Individual trees for small values (tags and short integers), then
-;; aligned groups of eight. Group 4 immediately follows tree 31.
-(defconstant +library-literal-split+ 32)
+;; Give each preceding ASCII byte its own tree to retain letter pairs
+;; in names and text. Higher bytes share trees in aligned groups of eight.
+(defconstant +library-literal-split+ 128)
 (defconstant +library-group-offset+ (- +library-literal-split+ (ash +library-literal-split+ -3)))
 
 (defun library-model-size ()

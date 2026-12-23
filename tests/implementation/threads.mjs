@@ -9,6 +9,8 @@ const errors = [];
 const callbackFixture = {
   save(good, bad) {this.good = good; this.bad = bad;},
   parked() {this.cleanupEntered = true;},
+  schedule() {setImmediate(() => this.events.push('host'));},
+  finish() {this.events.push('lisp');},
 };
 const vm = await Miricl.instantiate(await fs.readFile(binary), {
   imports: {threadCallbacks: callbackFixture}, onThreadError: error => errors.push(error),
@@ -296,6 +298,13 @@ await vm.evaluateAsync('(defparameter *background-worker* (miricl-threads:make-t
 assert.equal(vm.evaluate('(+ 20 22)').output, '42\n');
 assert.equal((await vm.evaluateAsync('(miricl-threads:join-thread *background-worker*)')).output, '17\n');
 console.log('PASS synchronous evaluation alongside a background thread');
+
+// Keep a worker runnable throughout. A chain of promise resumptions
+// must give the host a turn even when no Lisp thread needs a timer.
+callbackFixture.events = [];
+await vm.evaluateAsync(await fs.readFile(new URL('./thread-handoffs.lisp', import.meta.url), 'utf8'));
+assert.deepEqual(callbackFixture.events, ['host', 'lisp']);
+console.log('PASS repeated green thread yields allow host tasks to run');
 
 // Application builders transfer compiled files after async LOAD finishes.
 // Let the host clock advance beyond that evaluation's time slice, then make

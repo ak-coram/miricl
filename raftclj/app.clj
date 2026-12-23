@@ -29,18 +29,27 @@
     (.fillRect ctx (+ (* size (mod cell 16)) inset)
                    (+ (* size (quot cell 16)) inset) edge edge)))
 
-(defn pixels! [canvas pixels size old]
+(defn pixels! [canvas pixels size]
   (let [ctx (.getContext canvas "2d")]
-    ;; A replica only adds or overwrites pixels until a restart.
-    (when (or (nil? old) (empty? pixels))
-      (set! (.-fillStyle ctx) (first view/palette))
-      (.fillRect ctx 0 0 (* 16 size) (* 16 size)))
-    (doseq [[cell color] pixels :when (not= color (get old cell))]
-      (tile! ctx cell (nth view/palette color) size 0))
+    (set! (.-fillStyle ctx) (first view/palette))
+    (.fillRect ctx 0 0 (* 16 size) (* 16 size))
+    (reduce-kv (fn [_ cell color] (tile! ctx cell (nth view/palette color) size 0))
+               nil pixels)
     ctx))
 
+(defn replica! [canvas {:keys [pixels log commit]} old]
+  ;; A committed prefix cannot change. Check the last applied entry's
+  ;; identity too, since Reset can replace the entire cluster between frames.
+  (let [start (:commit old)]
+    (if (and start (pos? start) (<= start commit)
+             (identical? (nth log start) (nth (:log old) start)))
+      (let [ctx (.getContext canvas "2d")]
+        (doseq [{:keys [cell color]} (subvec log (inc start) (inc commit))]
+          (tile! ctx cell (nth view/palette color) 4 0)))
+      (pixels! canvas pixels 4))))
+
 (defn board! [pixels leader committed]
-  (let [ctx (pixels! (el "board") pixels 20 nil)
+  (let [ctx (pixels! (el "board") pixels 20)
         pending (when leader
                   (let [log (:log leader)]
                     (subvec log (min (count log) (inc committed)))))]
@@ -59,16 +68,32 @@
     (text! (el "client") (if leader (str "Via " (:id leader) " · " (count pending) " pending")
                              "Waiting for a leader"))))
 
-(defn log! [card {:keys [log commit]}]
-  (let [tiles (.-children (find-in card ".log"))]
-    (dotimes [n 16]
-      (let [i (+ (max 1 (- (count log) 16)) n)
-            entry (get log i) tile (.item tiles n)
-            color (when entry (nth view/palette (:color entry)))]
-        (set! (.-title tile) (if entry (str "#" i " · term " (:term entry)
-                                             (if (<= i commit) " · applied" " · pending")) ""))
-        (set! (.-borderColor (.-style tile)) (if entry (if (<= i commit) "#555" color) ""))
-        (set! (.-background (.-style tile)) (if (and entry (<= i commit)) color ""))))))
+(def log-width 16)
+(defn log-start [log] (max 1 (- (count log) log-width)))
+
+(defn log-tile! [tile i entry applied?]
+  (let [style (.-style tile)
+        color (when entry (nth view/palette (:color entry)))]
+    (set! (.-title tile) (if entry (str "#" i " · term " (:term entry)
+                                         (if applied? " · applied" " · pending")) ""))
+    (set! (.-borderColor style) (if entry (if applied? "#555" color) ""))
+    (set! (.-background style) (if (and entry applied?) color ""))))
+
+(defn log! [card {:keys [log commit]} old]
+  (let [row (find-in card ".log") tiles (.-children row)
+        old-log (:log old) old-commit (:commit old)
+        start (log-start log)
+        shift (- start (log-start old-log))
+        retained (if (and old (<= 0 shift)) (max 0 (- log-width shift)) 0)]
+    ;; Recycle tiles that slid out of view. The retained tiles still have
+    ;; the same indices, but reconciliation may have replaced their entries.
+    (when (pos? retained)
+      (dotimes [_ shift] (.appendChild row (.-firstElementChild row))))
+    (dotimes [n log-width]
+      (let [i (+ start n) entry (get log i) applied? (<= i commit)]
+        (when-not (and (< n retained) (identical? entry (get old-log i))
+                       (= applied? (<= i old-commit)))
+          (log-tile! (.item tiles n) i entry applied?))))))
 
 (defn node! [{:keys [now isolated down nodes]} id old]
   (let [{:keys [role term vote votes since deadline pixels commit] :as s} (nodes id)
@@ -85,9 +110,9 @@
     (set! (.-width (.-style (find-in card ".timer i")))
           (str (if (down id) 0 (quot (* 100 (- deadline now)) (- deadline since))) "%"))
     (when-not (identical? pixels (:pixels old))
-      (pixels! (find-in card "canvas") pixels 4 (:pixels old)))
+      (replica! (find-in card "canvas") s old))
     (when (or (not= commit (:commit old)) (not (identical? (:log s) (:log old))))
-      (log! card s))))
+      (log! card s old))))
 
 (defn status! [{:keys [nodes down isolated committed now]} ls]
   (let [id @selected s (nodes id)
@@ -167,7 +192,7 @@
   (doseq [id raft/ids]
     (let [card (.cloneNode (.-firstElementChild (.-content (el "node"))) true)]
       (set! (.-id card) (str "node-" id))
-      (dotimes [_ 16] (.appendChild (find-in card ".log") (.createElement js/document "i")))
+      (dotimes [_ log-width] (.appendChild (find-in card ".log") (.createElement js/document "i")))
       (.appendChild (el (if (#{"A" "B"} id) "left" "right")) card)
       (click! (.-id card) #(reset! selected id))))
   (doseq [op [:crash :isolate :timeout]]

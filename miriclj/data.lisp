@@ -924,6 +924,7 @@
 (defun number-double-value (value)
   (let ((x (integer-magnitude value)))
     (cond ((typep x 'double-float) x)
+          ((typep x '(signed-byte 64)) (float x 1d0))
           ((float-special x) (special-float (float-special x)))
           ((clj-decimal-p x)
            (let ((n (clj-decimal-unscaled x)))
@@ -936,9 +937,11 @@
           ((realp x) (exact-double x))
           (t (raise-clj :type "Expected a number")))))
 
+;; The midpoint between the maximum finite double and 2^1024 rounds up.
+(defconstant +double-overflow-threshold+ (- (ash 1 1024) (ash 1 970)))
+
 (defun exact-double (x)
-  ;; The midpoint between the maximum finite double and 2^1024 rounds up.
-  (if (and (rationalp x) (>= (abs x) (- (ash 1 1024) (ash 1 970))))
+  (if (and (rationalp x) (>= (abs x) +double-overflow-threshold+))
       (special-float (if (minusp x) :negative-infinity :positive-infinity))
       (float x 1d0)))
 
@@ -1759,28 +1762,18 @@
   (raise-clj :arithmetic "Integer outside [~D,~D]" low high))
 
 (defun arithmetic-op (op x y)
+  ;; Use IEEE overflow and underflow for floating operands.
+  (declare (optimize (safety 1)))
   (ecase op (:add (+ x y)) (:subtract (- x y)) (:multiply (* x y)) (:divide (/ x y))))
 
 (defun double-operation (op x y)
-  (let* ((a (float-special x)) (b (float-special y))
-         (neg-x (logbitp 63 (ieee-bits x))) (neg-y (logbitp 63 (ieee-bits y)))
-         (negative (not (eq neg-x neg-y)))
-         (zero-x (and (null a) (zerop x))) (zero-y (and (null b) (zerop y))))
-    (cond ((or (eq a :nan) (eq b :nan)) (special-float :nan))
-          ((member op '(:add :subtract))
-           (let ((negative-y (if (eq op :subtract) (not neg-y) neg-y)))
-             (cond ((and a b (not (eq neg-x negative-y))) (special-float :nan))
-                   (a x)
-                   (b (special-float (if negative-y :negative-infinity :positive-infinity)))
-                   ((and zero-x zero-y) (if (and neg-x negative-y) -0d0 0d0))
-                   (t (exact-double (arithmetic-op op (rational x) (rational y)))))))
-          ((if (eq op :multiply) (or (and a zero-y) (and b zero-x))
-               (or (and a b) (and zero-x zero-y)))
-           (special-float :nan))
-          ((or a (if (eq op :multiply) b zero-y))
-           (special-float (if negative :negative-infinity :positive-infinity)))
-          ((or zero-x (if (eq op :multiply) zero-y b)) (if negative -0d0 0d0))
-          (t (exact-double (arithmetic-op op (rational x) (rational y)))))))
+  ;; Both operands have already undergone Clojure's Number.doubleValue
+  ;; conversion. Round once in binary64, including subnormals and signed
+  ;; zero. Mask traps on the bootstrap host too.
+  #+sbcl
+  (sb-int:with-float-traps-masked (:invalid :divide-by-zero :overflow :underflow :inexact)
+    (arithmetic-op op x y))
+  #-sbcl (arithmetic-op op x y))
 
 (defun decimal-sum (x sx y sy)
   (when (> sx sy) (rotatef x y) (rotatef sx sy))

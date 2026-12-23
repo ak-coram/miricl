@@ -18383,18 +18383,9 @@ inlining; explicit local INLINE and NOTINLINE declarations take precedence."
         (when debug (setq factory (compiler-primitive 34 factory debug 0)))
         (values (funcall factory) bytes unit)))))
 
-(defparameter *native-runtime-image-functions*
-  ;; Compile hot runtime paths for applications and the compiler as singleton
-  ;; modules. Keep their guest declarations and live calls to other private
-  ;; runtime functions, including the helpers used to track source locations.
-  '(miricl::%qualified miricl::%primary miricl::%auxiliary
-    miricl::%execute-standard miricl::%around
-    miricl::%dispatch-cache-permitted-p miricl::%quote miricl::%coerce
-    miricl-js::%module-query miricl-js:module-export
-    nreverse (setf slot-value) (setf cdr) replace
-    miricl::%debug-form-p
-    miricl-debugger::%origin miricl-debugger::%remember
-    miricl-debugger::%location miricl-debugger::%steps))
+;; Packing supplies the original library symbols, including private names
+;; that reading the compiler source again could intern as distinct symbols.
+(defvar *native-runtime-image-functions*)
 
 (defvar *native-compiler-seeds* nil
   "Ordered names of compiler definitions selected when packing the guest library.")
