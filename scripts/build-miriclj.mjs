@@ -8,6 +8,7 @@ import {gzipImage} from './image-gzip.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
 import {initializeMiriclj} from './snapshot-miriclj.mjs';
 import {loaderSource} from './build-adapter.mjs';
+import {coreAsyncSources} from '../miriclj/ports.mjs';
 
 const root = path.resolve(import.meta.dirname, '..'), app = path.join(root, 'miriclj');
 const directory = path.join(root, 'build/miriclj');
@@ -72,6 +73,15 @@ async function buildOverlay(dependencies) {
     }
     compiler.mountFile('/' + dependencyFile, dependencies);
     const sources = [];
+    for (const name of ['test', 'threads']) {
+      const guest = '/miriclj/' + name + '.clj';
+      compiler.mountFile(guest, await fs.readFile(path.join(app, name + '.clj')));
+      sources.push('"' + guest + '"');
+    }
+    for (const [guest, source] of await coreAsyncSources()) {
+      compiler.mountFile(guest, source);
+      sources.push('"' + guest + '"');
+    }
     for (const [index, file] of options.source.entries()) {
       const guest = `/sources/${index}/${path.basename(file)}`;
       compiler.mountFile(guest, await fs.readFile(file));
@@ -97,7 +107,10 @@ await Promise.all([
 ]);
 const dependencies = await fs.readdir(path.join(app, 'quicklisp'));
 // These notices also ship with the CLI.
-const notices = [];
+const notices = [
+  'core.async (ported for miriclj)\nCopyright (c) Rich Hickey and contributors. All rights reserved.',
+  await fs.readFile(path.join(root, 'vendor/core.async/LICENSE'), 'utf8'),
+];
 for (const name of dependencies.sort()) {
   const dir = path.join(app, 'quicklisp', name);
   const files = await fs.readdir(dir);

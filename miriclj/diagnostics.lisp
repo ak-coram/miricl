@@ -103,14 +103,14 @@
                       (write-string (diagnostic-value (form-value node)) s))
                      (t
                       (let ((kind (form-kind node)))
-                        (write-string (case kind (:vector "[") (:set "#{") (:map "{")
+                        (write-string (case kind (:vector "[") (:queue "#queue [") (:set "#{") (:map "{")
                                         (:js-array "#js [") (:js-object "#js {") (t "(")) s)
                         (loop for children = (form-value node) then (cdr children)
                               while (consp children) for index from 0 do
                           (when (plusp index) (write-char #\Space s))
                           (unless (plusp left) (write-string "…" s) (return))
                           (show (car children) (1+ depth)))
-                        (write-char (case kind ((:vector :js-array) #\])
+                        (write-char (case kind ((:vector :queue :js-array) #\])
                                       ((:map :set :js-object) #\}) (t #\))) s))))))
           (show form 0))))))
 

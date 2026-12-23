@@ -1,4 +1,11 @@
-(ns batch.defs)
+(ns batch.defs (:require [clojure.test :refer [deftest is use-fixtures]]))
+
+;; The compiled initializer must attach fixtures to this namespace.
+(def ^:dynamic *jobs* nil)
+(use-fixtures :once (fn [run] (binding [*jobs* '#queue [:first :second]] (run))))
+(deftest queued-jobs
+  (is (= "#queue [:second :third]" (pr-str (conj (pop *jobs*) :third)))))
+
 (defn target [x] [:first x])
 (defmacro call-target [x] `(target ~x))
 (defn ^:redef open-target [] :original)

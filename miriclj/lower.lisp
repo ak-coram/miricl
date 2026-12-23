@@ -6,7 +6,7 @@
   (state (make-reference-state)))
 (defvar *var-bindings* nil)
 (defvar *conveyed-bindings* nil)
-(defstruct (clj-namespace (:constructor new-namespace (name))) name meta)
+(defstruct (clj-namespace (:constructor new-namespace (name))) name (state (make-reference-state)))
 ;; Strings index the portable symbol keys. Only the symbol entry holds the Var.
 ;; Both entries follow the owning registry when a suite or thread binds *VARS*.
 (defvar *vars* (make-hash-table :test 'equal))
@@ -53,7 +53,7 @@
   (or (gethash name *namespaces*)
       (setf (gethash name *namespaces*) (new-namespace (%name :symbol name)))))
 
-(intern-namespace "user")
+(defun clj-namespace-meta (ns) (reference-state-meta (clj-namespace-state ns)))
 
 (defun qualified-name (namespace name) (concatenate 'string namespace "/" name))
 
@@ -178,6 +178,15 @@
                 ((core-var name) (qualified-name "clojure.core" name))
                 (t local))))))
 
+(defun resolved-builtin-type (name)
+  ;; A Var in the current namespace takes precedence, including in
+  ;; syntax-quoted forms expanded before its definition is installed.
+  (let ((entry (builtin-type-entry name)))
+    (when entry
+      (let ((qualified (resolve-qualified name)))
+        (unless (or (find-var qualified) (member qualified *pending-names* :test #'equal))
+          entry)))))
+
 (defun module-owner (specifier)
   ;; Alias resolution and syntax quote both produce qualified symbols.
   ;; Give each module a distinct internal owner with no embedded slash.
@@ -268,6 +277,26 @@
 (defcore "create-ns" (1 1) (name) (intern-namespace (require-symbol-text name)))
 (defcore-forward "the-ns" (1 1) namespace-object)
 (defcore "ns-name" (1 1) (ns) (clj-namespace-name (namespace-object ns)))
+(defcore "all-ns" (0 0) ()
+  (make-data :list (loop for ns being the hash-values of *namespaces* collect ns)))
+
+(defun map-namespace-vars (owner public-only fn)
+  (let ((size (length owner)) (private (keyword-value "private")))
+    (loop for var being the hash-values of *vars* when (clj-var-p var) do
+      (let ((name (clj-var-qualified-name var)))
+        (when (and (eql size (position #\/ name)) (string= name owner :end1 size)
+                   (not (and public-only
+                             (truthy-p (value-get (reference-state-meta (clj-var-state var)) private)))))
+          (funcall fn (subseq name (1+ size)) var))))))
+
+(defun namespace-vars (ns public-only)
+  (let ((vars (%collection :map #())))
+    (map-namespace-vars (namespace-binding-name (namespace-object ns)) public-only
+      (lambda (name var) (setf vars (assoc-pair vars (%name :symbol name) var))))
+    vars))
+
+(defcore "ns-interns" (1 1) (ns) (namespace-vars ns nil))
+(defcore "ns-publics" (1 1) (ns) (namespace-vars ns t))
 (defcore "var?" (1 1) (value) (clj-bool (clj-var-p value)))
 (defcore "var-get" (1 1) (var) (var-value (require-var var)))
 
@@ -1179,9 +1208,13 @@
 (defun enter-namespace (namespace aliases refers meta modules)
   (install-requires namespace aliases refers modules nil)
   (let ((owner (intern-namespace namespace)))
-    (when meta (setf (clj-namespace-meta owner) meta))
+    (when meta (setf (reference-state-meta (clj-namespace-state owner)) meta))
     (let ((ns (gethash 'miriclj.user::|clojure.core/*ns*| *vars*)))
-      (when (assoc ns *var-bindings*) (set-bound-var ns owner))))
+      ;; EVAL-SOURCE binds *ns* for a submission. Compiled file initializers
+      ;; also run directly during library builds and loads, outside that scope.
+      (when ns
+        (if (assoc ns *var-bindings*) (set-bound-var ns owner)
+            (bind-var-root ns owner nil)))))
   (setq *current-namespace* namespace)
   nil)
 
@@ -1217,8 +1250,12 @@
                                            (token-is operand :symbol "js")))
                        (compile-error-at operand "Expected a module alias other than js without a slash"))
                      (push (cons (form-value operand) owner) aliases))
-                    ((and (token-is option :keyword "refer") (eq (form-kind operand) :vector))
+                    ((and (token-is option :keyword "refer")
+                          (or (eq (form-kind operand) :vector) (and (not module) (eq (form-kind operand) :list))))
                      (mapc #'refer (form-value operand)))
+                    ((and (not module) (token-is option :keyword "refer") (token-is operand :keyword "all"))
+                     (map-namespace-vars owner t
+                       (lambda (name var) (push (cons name (clj-var-qualified-name var)) refers))))
                     ((and module (token-is option :keyword "default")) (refer operand "default"))
                     (t (compile-error-at option "Unsupported :require option"))))))))
     (values aliases refers (nreverse modules))))
@@ -1865,10 +1902,8 @@
                                  (or (gethash value *generated-class-names*)
                                      (member value *pending-class-names* :test #'equal)))
                             (named-hir 'lookup-generated-class (constant-hir value)))
-                           ((and (builtin-class-key value)
-                                 (not (find-var (resolve-qualified value)))
-                                 (not (member (resolve-qualified value) *pending-names* :test #'equal)))
-                            (constant-hir (builtin-class-key value)))
+                           ((let ((entry (resolved-builtin-type value)))
+                              (when entry (constant-hir (third entry)))))
                            (t
                             (multiple-value-bind (key var) (known-var-key expanded nil environment)
                               (when (and var (clj-var-macro-p var)
@@ -1887,7 +1922,7 @@
                   (lower-fn expanded (cdr value) environment callback))
                  (t (lower-call expanded environment tail restarts (unless *debug-region* as-test) awaited))))
           ((:js-array :js-object) (lower-js-literal expanded environment nil))
-          ((:vector :map :set)
+          ((:vector :map :set :queue)
            (let ((collection (emit-data kind (exprs value environment))))
              (if (form-meta expanded) (named-hir 'with-value-meta collection (constant-hir (form-meta expanded)))
                  collection)))

@@ -35,6 +35,9 @@
 (defvar *pending-interface*
   (make-clj-protocol :name "clojure.lang.IPending"
     :methods (list (make-protocol-method :name "isRealized" :arities '(1)))))
+(defvar *counted-interface*
+  (make-clj-protocol :name "clojure.lang.Counted"
+    :methods (list (make-protocol-method :name "count" :arities '(1)))))
 (defvar *seqable-interface*
   (make-clj-protocol :name "clojure.lang.Seqable"
     :methods (list (make-protocol-method :name "seq" :arities '(1)))))
@@ -63,6 +66,7 @@
         ((equal owner "clojure.lang.IDeref") *deref-interface*)
         ((equal owner "clojure.lang.IBlockingDeref") *blocking-deref-interface*)
         ((equal owner "clojure.lang.IPending") *pending-interface*)
+        ((equal owner "clojure.lang.Counted") *counted-interface*)
         ((equal owner "clojure.lang.Seqable") *seqable-interface*)
         ((equal owner "clojure.lang.Reversible") *reversible-interface*)
         ((equal owner "clojure.lang.IKVReduce") *kv-reduce-interface*)
@@ -527,15 +531,16 @@
     ("clojure.lang.IDeref" nil :deref-interface)
     ("clojure.lang.IBlockingDeref" nil :blocking-deref-interface)
     ("clojure.lang.IPending" nil :pending-interface)
+    ("clojure.lang.Counted" nil :counted-interface)
     ("clojure.lang.Future" ("java.util.concurrent.Future") :future-interface)
     ("clojure.lang.Seqable" nil :seqable-interface)
     ("clojure.lang.Reversible" nil :reversible-interface)
     ("clojure.lang.IKVReduce" nil :kv-reduce-interface)
     ("clojure.lang.IPersistentCollection" nil :collection-interface :seqable-interface)
     ("clojure.lang.Associative" nil :associative-interface :collection-interface :lookup-interface)
-    ("clojure.lang.IPersistentVector" nil :vector-interface :associative-interface :reversible-interface)
-    ("clojure.lang.IPersistentMap" nil :map-interface :associative-interface)
-    ("clojure.lang.IPersistentSet" nil :set-interface :collection-interface)
+    ("clojure.lang.IPersistentVector" nil :vector-interface :associative-interface :reversible-interface :counted-interface)
+    ("clojure.lang.IPersistentMap" nil :map-interface :associative-interface :counted-interface)
+    ("clojure.lang.IPersistentSet" nil :set-interface :collection-interface :counted-interface)
     ("clojure.lang.IRecord" nil :record-interface)
     ("clojure.lang.ISeq" nil :seq-interface :collection-interface)
     ("clojure.lang.Keyword" nil :keyword-class :object-class :ifn-interface :comparable-interface)
@@ -553,7 +558,8 @@
     ("clojure.lang.APersistentSet" nil :set-class :object-class :set-interface :ifn-interface)
     ("clojure.lang.PersistentHashSet" nil :hash-set-class :set-class :editable-interface)
     ("clojure.lang.PersistentTreeSet" nil :tree-set-class :set-class :reversible-interface)
-    ("clojure.lang.PersistentList" nil :list-class :object-class :seq-interface)
+    ("clojure.lang.PersistentQueue" nil :queue-class :object-class :seq-interface :counted-interface)
+    ("clojure.lang.PersistentList" nil :list-class :object-class :seq-interface :counted-interface)
     ("clojure.lang.LazySeq" nil :lazy-class :object-class :seq-interface :pending-interface)
     ("clojure.lang.Seq" nil :sequence-class :object-class :seq-interface)
     ("clojure.lang.Function" nil :function-class :object-class :ifn-interface :comparator-interface)

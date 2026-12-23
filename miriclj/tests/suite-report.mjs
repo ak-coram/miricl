@@ -6,6 +6,7 @@ import fs from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import {discoverSuite, namespaceInventory, referenceProjection} from './suite-inventory.mjs';
+import {asyncRoot, coreAsyncTests} from './core-async.mjs';
 
 const upstream = new URL('../upstream/', import.meta.url);
 const portability = 'clojure.core-test.portability';
@@ -289,11 +290,17 @@ function dependencyFiles(entry, byName) {
 
 export async function runUpstream(site, selected = []) {
   assert.ok(Number.isSafeInteger(timeoutMs) && timeoutMs > 0, 'Invalid suite timeout');
-  const git = args => promisify(execFile)('git', args, {cwd: upstream, encoding: 'utf8'});
-  const revision = (await git(['rev-parse', 'HEAD'])).stdout.trim();
-  const changes = (await git(['status', '--porcelain', '--untracked-files=all', '--', 'test'])).stdout;
-  assert.equal(changes.trim(), '', 'The pinned test sources must be unchanged');
+  async function testRevision(cwd, path) {
+    const git = args => promisify(execFile)('git', args, {cwd, encoding: 'utf8'});
+    const changes = (await git(['status', '--porcelain', '--untracked-files=all', '--', path])).stdout;
+    assert.equal(changes.trim(), '', 'The pinned test sources must be unchanged');
+    return (await git(['rev-parse', 'HEAD'])).stdout.trim();
+  }
+  const revision = await testRevision(upstream, 'test');
+  const coreAsyncRevision = await testRevision(asyncRoot, 'src/test/clojure');
   const inventory = await discoverSuite(new URL('test/', upstream));
+  const asyncSources = Object.fromEntries(await coreAsyncTests());
+  for (const [file, text] of Object.entries(asyncSources)) inventory.push(namespaceInventory(text, file));
   const byName = new Map(inventory.map(x => [x.namespace, x]));
   for (const name of selected) assert.ok(byName.has(name), 'Missing suite namespace ' + name);
   const files = selected.length ? inventory.filter(x => selected.includes(x.namespace)) : inventory;
@@ -314,7 +321,7 @@ export async function runUpstream(site, selected = []) {
     fs.readFile(new URL(name, import.meta.url), 'utf8')));
   const image = await fs.readFile(new URL('miriclj-image.wasm.gz', site));
   const assetVersion = createHash('sha256').update(image).digest('hex').slice(0, 16);
-  const report = {revision, assetVersion, features: [':miriclj', ':default'],
+  const report = {revision, coreAsyncRevision, assetVersion, features: [':miriclj', ':default'],
     conditionalSelection: 'Expected selection from source, including sites the guest never reached.',
     inventory, modes: {}};
   const regressions = [];
@@ -325,7 +332,7 @@ export async function runUpstream(site, selected = []) {
     try {
       for (const entry of files) {
         let result;
-        child ??= await startGuest(fileURLToPath(site), mode, {suite, fixture});
+        child ??= await startGuest(fileURLToPath(site), mode, {suite, fixture, asyncSources});
         if (entry.namespace === portability) result = portabilityReport(entry, child.portabilityDefinitions);
         else {
           const dependencies = dependencyFiles(entry, byName);
@@ -335,7 +342,7 @@ export async function runUpstream(site, selected = []) {
           result = account(entry, observed.events);
           const reference = references.get(entry.file);
           if (reference) {
-            child ??= await startGuest(fileURLToPath(site), mode, {suite, fixture});
+            child ??= await startGuest(fileURLToPath(site), mode, {suite, fixture, asyncSources});
             const comparison = await observeFile(child, reference.inventory, dependencies, definitions, reference.sites);
             if (comparison.restart) child = undefined;
             const compared = account(reference.inventory, comparison.events, reference.sites);

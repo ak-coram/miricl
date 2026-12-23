@@ -11,7 +11,7 @@
   (defstruct peer server socket reader writer closed
     (ready (miricl-threads:make-semaphore)) frames (bytes 0) jobs)
   (defstruct session id retained bindings out-limit closed current queue
-    inspector subscription cider-state diagnostic debugger prompt
+    inspector subscription cider-state diagnostic debugger prompt test-results
     waiter input (index 0) (size 0) after-cr)
   (defstruct request peer fields session size handler query thread running cancelled interrupt)
   (defstruct prompt key input (ready (miricl-threads:make-semaphore)))

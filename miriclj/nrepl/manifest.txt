@@ -17,4 +17,5 @@ stacktrace.lisp
 debugger.lisp
 instrument.lisp
 evaluation.lisp
+test.lisp
 server.lisp

@@ -1,4 +1,7 @@
-(ns snapshot-check)
+(ns snapshot-check (:require [clojure.core.async :as a]))
+(def saved-queue (into #queue [] (range 70)))
+(def saved-channel (a/chan 1 (map inc)))
+(a/put! saved-channel 41)
 (def basket {[:pear] ^{:source "market"} #{:ripe}})
 (def held-var #'basket)
 (def held-key :pear)

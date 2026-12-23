@@ -269,8 +269,8 @@ jobs:
       MIRICL_STATISTICS_JOB: application-miriclj
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout ASDF
-        run: git submodule update --init --depth 1 -- vendor/asdf
+      - name: Checkout ASDF and core.async
+        run: git submodule update --init --depth 1 -- vendor/asdf vendor/core.async
       - uses: ./.github/actions/setup-miricl
         with:
           lisp: 'true'
@@ -326,8 +326,8 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout the upstream Clojure suite
-        run: git submodule update --init --depth 1 -- miriclj/upstream
+      - name: Checkout the upstream Clojure and core.async suites
+        run: git submodule update --init --depth 1 -- miriclj/upstream vendor/core.async
       - uses: ./.github/actions/setup-miricl
         with:
           cli: 'true'

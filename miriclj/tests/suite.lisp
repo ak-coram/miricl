@@ -42,6 +42,11 @@
           (push (suite-call row "clojure.test/is" (suite-replace template bindings)) forms)))
       (apply #'suite-call at "do" (nreverse forms)))))
 
+(defun suite-thrown (form type body)
+  (suite-call form "try"
+              (apply #'suite-call form "do" (append body (list (suite-form form :literal :false))))
+              (suite-call form "catch" type (suite-form form :symbol "exception") (suite-form form :literal t))))
+
 (defun suite-expand (form env)
   (declare (ignore env))
   (let* ((items (and (eq (form-kind form) :list) (form-value form)))
@@ -81,10 +86,13 @@
              ;; p/thrown?, even in namespaces which do not give that alias to
              ;; the portability namespace (e.g. core_test/next.cljc).
              (let* ((assertion (first args))
-                    (body (if (equal (operator-name assertion) "p/thrown?")
-                              (apply #'suite-call assertion "clojure.core-test.portability/thrown?"
-                                     (cdr (form-value assertion)))
-                              assertion)))
+                    (body (cond ((equal (operator-name assertion) "p/thrown?")
+                                 (suite-thrown assertion (suite-form assertion :symbol "Throwable")
+                                               (cdr (form-value assertion))))
+                                ((equal (operator-name assertion) "thrown?")
+                                 (suite-thrown assertion (second (form-value assertion))
+                                               (cddr (form-value assertion))))
+                                (t assertion))))
                (apply #'suite-call form "miriclj.test/check"
                       (suite-call form "fn" (suite-form form :vector nil) body) arguments)))))
       ((equal qualified "clojure.test/are") (suite-are form args))
@@ -101,10 +109,7 @@
                           (list (suite-call form "finally"
                                   (suite-call form "clojure.core-test.portability/delete-file" symbol))))))))
       ((equal qualified "clojure.core-test.portability/thrown?")
-       (suite-call form "try"
-                   (apply #'suite-call form "do" (append args (list (suite-form form :literal :false))))
-                   (suite-call form "catch" (suite-form form :symbol "Throwable")
-                               (suite-form form :symbol "exception") (suite-form form :literal t))))
+       (suite-thrown form (suite-form form :symbol "Throwable") args))
       (t form))))
 
 (defun suite-register (name line column var)

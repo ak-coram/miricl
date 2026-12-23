@@ -120,19 +120,21 @@
                   (t (incf column (if (consp event) (car event) 1))))
                 (emit event))))))))
 
+(defun cider-print-plain (value stream readably settings)
+  (let ((depth 0))
+    (flet ((plain (event)
+             (case event
+               (:open (when (> (incf depth) 128) (error "CIDER print nesting limit exceeded.")))
+               (:close (decf depth))
+               (t (write-char #\Space stream)))))
+      (miriclj::write-clj-value value stream readably nil 0 (list* nil :events #'plain settings)))))
+
 (defun cider-print (request value stream pretty)
   (let ((settings (cider-print-options (field request "nrepl.middleware.print/options") pretty)))
     (if pretty
         (let ((events (cider-layout stream)))
           (miriclj::write-pprint value (make-instance 'layout-stream :events events) settings events))
-        (let ((depth 0))
-          (flet ((plain (event)
-                   (case event
-                     (:open (when (> (incf depth) 128) (error "CIDER print nesting limit exceeded.")))
-                     (:close (decf depth))
-                     (t (write-char #\Space stream)))))
-            (miriclj::write-clj-value value stream (miriclj::print-readably-p) nil 0
-                                     (list* nil :events #'plain settings)))))))
+        (cider-print-plain value stream (miriclj::print-readably-p) settings))))
 
 (defun print-to-stream (request value stream)
   (let ((default (miriclj::read-var "nrepl.middleware.print/*print-fn*")))

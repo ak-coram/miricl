@@ -14,6 +14,7 @@ import {ciderXref} from './cider-xref.mjs';
 import {ciderInspect} from './cider-inspect.mjs';
 import {ciderState} from './cider-state.mjs';
 import {ciderStacktrace} from './cider-stacktrace.mjs';
+import {ciderTests} from './cider-tests.mjs';
 import {ciderDebug} from './cider-debug.mjs';
 
 export const editorPort = 7888 + testPorts.tcp - 4005;
@@ -128,6 +129,7 @@ export async function exercise({runtime, host, plain, submit, reload}) {
     await ciderInspect(editorPort);
     await ciderState(editorPort);
     await ciderStacktrace(editorPort);
+    await ciderTests(editorPort);
     await ciderDebug(editorPort);
     await stock();
     await stockCider();

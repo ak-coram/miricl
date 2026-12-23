@@ -418,6 +418,11 @@ async function checkPackaged(mode) {
     await checkPprint(session, mode);
     await checkJavaScript(session, mode);
     await checkReduce(session, mode);
+    if (mode === 'native') await assert.rejects(session.evaluate('#queue (1 2)', {mode}), /#queue expects a vector/u);
+    for (const file of ['queue.clj', 'core-async.clj']) {
+      const {value, output} = await session.evaluate((await fixture(file)).toString('utf8'), {file, mode});
+      assert.equal(value, 'true', mode + ' ' + file + '\n' + output);
+    }
     const arithmetic = 'arithmetic.clj';
     const result = await session.evaluate((await fixture(arithmetic)).toString('utf8'), {file: arithmetic, mode});
     assert.equal(result.value, ':arithmetic-passed', mode + ' arithmetic');

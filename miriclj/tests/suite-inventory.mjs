@@ -128,7 +128,9 @@ function inventoryForms(roots, file, auditAssertions) {
       requires.push(owner.value);
       for (let i = 0; i < options.length; i += 2) {
         if (options[i].value === ':as') names.set(options[i + 1].value, owner.value);
-        if (options[i].value === ':refer')
+        if (options[i].value === ':refer' && options[i + 1].value === ':all' && owner.value === 'clojure.test')
+          for (const op of ['deftest', 'is', 'are']) names.set(op, owner.value + '/' + op);
+        else if (options[i].value === ':refer')
           for (const ref of options[i + 1].items ?? []) names.set(ref.value, owner.value + '/' + ref.value);
       }
     }
@@ -189,7 +191,8 @@ function inventoryForms(roots, file, auditAssertions) {
           assertionSites.push({name: testName, line: rows[i].line, column: rows[i].column});
       }
     }
-    const executable = code && !['quote', 'comment', 'clojure.core/comment'].includes(op) &&
+    // Namespace clauses contain data, including :refer (deftest is are).
+    const executable = code && node !== namespace && !['quote', 'comment', 'clojure.core/comment'].includes(op) &&
       node.kind !== 'tag' && !(node.kind === 'prefix' && ["'", '`', '#'].includes(node.value));
     for (const child of items) walk(child, branches, enclosingGuards, active, executable, testName);
   }

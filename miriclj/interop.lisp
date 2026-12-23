@@ -398,6 +398,12 @@
 
 (defcore "js-available?" (0 0) () (clj-bool (javascript-available-p)))
 
+;; A synchronous JavaScript call cannot leave a green thread parked.
+;; Check before registering a waiter, while the operation can still fail
+;; without consuming a value or leaving a callback behind.
+(install-var "miriclj.internal" "can-park?"
+  (lambda () (clj-bool (or (not (javascript-available-p)) (js-ffi:can-await-p)))))
+
 (defun foreign-random-uuid ()
   (when (javascript-available-p)
     (with-foreign-errors
@@ -593,7 +599,7 @@
 (defun contains-js-literal-p (form)
   (case (form-kind form)
     ((:js-array :js-object) t)
-    ((:list :map :vector :set) (some #'contains-js-literal-p (form-value form)))))
+    ((:list :map :vector :set :queue) (some #'contains-js-literal-p (form-value form)))))
 
 (defun lower-quotation (form environment)
   (cond ((not (contains-js-literal-p form)) (constant-hir (quoted-value form)))

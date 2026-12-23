@@ -3,7 +3,7 @@
 (in-package #:miriclj.nrepl)
 
 (defun query-strings (job key)
-  (let ((items (field job key)))
+  (let ((items (if (hash-table-p job) (gethash key job) (field job key))))
     (unless (and (listp items) (every #'stringp items))
       (error "Expected a list of strings for ~A." key))
     items))

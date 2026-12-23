@@ -37,6 +37,43 @@
 
 (install-var "miriclj.internal" "invoke-with-monitor" #'invoke-with-monitor)
 
+;; Keep the native lock itself as the Clojure value. Explicit acquisitions
+;; and scoped acquisitions share ownership and recursion depth.
+#-sbcl
+(defun check-thread-lock (lock recursive)
+  (unless (if recursive (miricl-threads:recursive-lock-p lock) (miricl-threads:lockp lock))
+    (raise-clj :type "Expected a ~Alock" (if recursive "recursive " "nonrecursive "))))
+
+#-sbcl
+(progn
+  (install-var "miriclj.internal" "make-lock"
+    (lambda (recursive name)
+      (when (and name (not (stringp name))) (raise-clj :type "Expected a lock name string"))
+      (if (truthy-p recursive)
+          (miricl-threads:make-recursive-lock :name name)
+          (miricl-threads:make-lock :name name))))
+  (install-var "miriclj.internal" "acquire-lock"
+    (lambda (recursive lock wait timeout)
+      (check-thread-lock lock (truthy-p recursive))
+      (unless (or (null timeout) (and (realp timeout) (not (minusp timeout))))
+        (raise-clj :argument "Expected a nonnegative lock timeout in seconds"))
+      (handler-case
+          (clj-bool (if (truthy-p recursive)
+                        (miricl-threads:acquire-recursive-lock lock :wait (truthy-p wait) :timeout timeout)
+                        (miricl-threads:acquire-lock lock :wait (truthy-p wait) :timeout timeout)))
+        (miricl-threads:thread-error (e) (raise-clj :argument "~A" e)))))
+  (install-var "miriclj.internal" "release-lock"
+    (lambda (recursive lock)
+      (check-thread-lock lock (truthy-p recursive))
+      (handler-case
+          (if (truthy-p recursive)
+              (miricl-threads:release-recursive-lock lock)
+              (miricl-threads:release-lock lock))
+        (miricl-threads:thread-error (e) (raise-clj :argument "~A" e)))))
+  (install-var "miriclj.threads" "current-thread" #'miricl-threads:current-thread)
+  (install-var "miriclj.internal" "call-without-interrupts"
+    (lambda (f) (miricl-threads:without-interrupts (invoke-value-0 f)))))
+
 (defstruct (clj-delay (:constructor new-delay (thunk)))
   thunk value failure trace (state (make-reference-state)))
 
@@ -90,7 +127,9 @@
              (when (and ms (<= ms 0)) (return-from read-completion default))
              (setf waiter (new-waiter))
              (push waiter (completion-waiters object)))
-           (if (wait-for-signal waiter (and ms (/ ms 1000)))
+           ;; A synchronous JS callback can reenter the recursive lock and
+           ;; deliver between the first status check and waiter registration.
+           (if (or (completion-status object) (wait-for-signal waiter (and ms (/ ms 1000))))
                (completion-result object)
                default))
       (when waiter

@@ -228,7 +228,7 @@
   (and (collection-p object) (eq (collection-kind object) kind)))
 
 (defun seq-value-p (value)
-  (and (collection-p value) (member (collection-kind value) '(:list :seq :vector))))
+  (and (collection-p value) (member (collection-kind value) '(:list :seq :vector :queue))))
 
 (defun value-meta (value)
   (cond ((collection-p value) (collection-meta value))
@@ -684,12 +684,64 @@
                                (let ((,state (collection-storage ,value))) ,on-list)
                                ,fallback)))))
 
+;; Okasaki's bootstrapped queue (1996 thesis, figure 7.1). The middle
+;; is itself a queue of delayed list reversals. NIL is the empty state.
+;; Balance counts the front and middle elements minus the rear elements.
+;; Both enqueue and dequeue use one unit of balance.
+(defmacro queue-count (state) `(or (car ,state) 0))
+(defmacro queue-front (state) `(cadr ,state))
+(defmacro queue-balance (state) `(caddr ,state))
+(defmacro queue-rear (state) `(cadddr ,state))
+(defmacro queue-middle (state) `(cddddr ,state))
+
+(defun queue-from-list (items)
+  (when items
+    (let ((size (length items))) (list size items size nil))))
+
+(defun queue-batch (middle)
+  ;; Memoize the reversal in its private cell. The source is immutable,
+  ;; so concurrent evaluations can safely compute the same result.
+  (let ((batch (car (queue-front middle))))
+    (or (car batch) (setf (car batch) (reverse (cdr batch))))))
+
+(defun balance-queue (state count front rear)
+  (let ((balance (1- (queue-balance state))) (middle (queue-middle state)))
+    (when (minusp balance)
+      (setf middle (queue-add middle (cons nil rear)) rear nil balance count))
+    (unless front
+      (setf front (queue-batch middle) middle (queue-drop middle)))
+    (list* count front balance rear middle)))
+
+(defun queue-add (state item)
+  (if state
+      (balance-queue state (1+ (car state)) (queue-front state) (cons item (queue-rear state)))
+      (list 1 (list item) 1 nil)))
+
+(defun queue-drop (state)
+  (when (> (car state) 1)
+    (balance-queue state (1- (car state)) (cdr (queue-front state)) (queue-rear state))))
+
+(defun queue-with-state (queue state)
+  (let ((result (copy-collection queue)))
+    (setf (collection-storage result) state)
+    result))
+
+(defun queue-seq (front rear middle remaining)
+  (when front
+    (sequence-position remaining (car front)
+      (cond ((cdr front) (queue-seq (cdr front) rear middle (1- remaining)))
+            (middle (queue-seq (queue-batch middle) rear (queue-drop middle) (1- remaining)))
+            (rear (list-wrapper (reverse rear)))))))
+
 (defun seq-from-collection (value)
   (setf value (array-elements value))
   (cond ((null value) nil)
         ((and (kindp value :map) (simple-vector-p (collection-storage value)))
          (array-map-seq (collection-storage value) 0))
         ((kindp value :vector) (vector-sequence value nil))
+        ((kindp value :queue)
+         (let ((state (collection-storage value)))
+           (queue-seq (queue-front state) (queue-rear state) (queue-middle state) (queue-count state))))
         ((collection-p value)
          (let ((storage (collection-storage value)) (map-p (kindp value :map)))
            (cond ((consp storage)
@@ -751,6 +803,7 @@
          (let ((kind (collection-kind value)))
            (case kind
              (:vector (nth-value 1 (vector-base-storage value)))
+             (:queue (queue-count (collection-storage value)))
              (:list (let ((data (collection-storage value)))
                       (if (list-link-p data) (list-link-count data) (length data))))
              (:seq (loop for s = (seq-value value) then (seq-next s) while s
@@ -764,6 +817,7 @@
                       (t (length storage))))))))
         ((clj-transient-p value) (transient-count value))
         ((record-value-p value) (+ (length (record-fields value)) (value-count (record-extensions value))))
+        ((implements-owner-p value "clojure.lang.Counted") (call-interface "clojure.lang.Counted" "count" value))
         (t (raise-clj :type "count requires a collection"))))
 
 (defun decimal64-ratio (value)
@@ -1467,6 +1521,7 @@
   (ecase kind
     (:list (if items (list-wrapper items) *empty-list*))
     (:vector (vector-value items))
+    (:queue (%collection :queue (queue-from-list items)))
     (:map
      (let ((size (length items)))
        (when (oddp size) (raise-clj :reader "Map literal requires an even number of forms"))
@@ -1484,31 +1539,33 @@
        (%collection :set set)))))
 
 (defun conj-one (value item)
-  (cond ((or (null value) (kindp value :list))
-         (%collection :list (list-link item (and value (seq-value value)) (1+ (value-count value)))
-                      (value-meta value)))
-        ((kindp value :seq) (sequence-cons item value))
-        ((kindp value :set)
-         (when (and (sorted-collection-p value) (not (ordered-collection-p value))) (check-sorted-key item))
-         (let* ((old (collection-storage value))
-                (new (if (or (consp old) (typep old 'fset:ch-map))
-                         (hash-assoc old item item :keep)
-                         (with-tree-order value (fset2:with old (storage-object item))))))
-           (if (eq old new) value (map-or-set-with-storage value :set new (value-meta value)))))
-        ((kindp value :vector)
-         (if (subvector-p value) (assoc-pair value (value-count value) item)
-             (%collection :vector (vector-storage-with (vector-storage-for-update value) nil item)
-                          (value-meta value))))
-        ((map-value-p value)
-         (if (kindp item :vector)
-             (progn (unless (if (record-value-p value) (>= (value-count item) 2) (= 2 (value-count item)))
-                      (raise-clj :argument "Invalid map entry vector length"))
-                    (assoc-pair value (value-get item 0) (value-get item 1)))
-             (loop with result = value for s = (seq-value item) then (seq-next s) while s
-                   for entry = (seq-first s) do
-               (unless (map-entry-p entry) (raise-clj :argument "Expected a map entry"))
-               (setf result (conj-one result entry)) finally (return result))))
-        (t (raise-clj :type "conj requires a collection"))))
+  (let ((kind (and (collection-p value) (collection-kind value))))
+    (cond ((or (null value) (eq kind :list))
+           (%collection :list (list-link item (and value (seq-value value)) (1+ (value-count value)))
+                        (value-meta value)))
+          ((eq kind :seq) (sequence-cons item value))
+          ((eq kind :queue) (queue-with-state value (queue-add (collection-storage value) item)))
+          ((eq kind :set)
+           (when (and (sorted-collection-p value) (not (ordered-collection-p value))) (check-sorted-key item))
+           (let* ((old (collection-storage value))
+                  (new (if (or (consp old) (typep old 'fset:ch-map))
+                           (hash-assoc old item item :keep)
+                           (with-tree-order value (fset2:with old (storage-object item))))))
+             (if (eq old new) value (map-or-set-with-storage value :set new (value-meta value)))))
+          ((eq kind :vector)
+           (if (subvector-p value) (assoc-pair value (value-count value) item)
+               (%collection :vector (vector-storage-with (vector-storage-for-update value) nil item)
+                            (value-meta value))))
+          ((or (eq kind :map) (record-value-p value))
+           (if (kindp item :vector)
+               (progn (unless (if (record-value-p value) (>= (value-count item) 2) (= 2 (value-count item)))
+                        (raise-clj :argument "Invalid map entry vector length"))
+                      (assoc-pair value (value-get item 0) (value-get item 1)))
+               (loop with result = value for s = (seq-value item) then (seq-next s) while s
+                     for entry = (seq-first s) do
+                 (unless (map-entry-p entry) (raise-clj :argument "Expected a map entry"))
+                 (setf result (conj-one result entry)) finally (return result))))
+          (t (raise-clj :type "conj requires a collection")))))
 
 (defvar *expanding-macro* nil)
 
@@ -1815,7 +1872,7 @@
   (let ((kind (and (collection-p value) (collection-kind value))))
     (multiple-value-bind (item found)
         (cond ((eq kind :vector) (vector-index-lookup value n))
-              ((or (eq kind :list) (eq kind :seq))
+              ((member kind '(:list :seq :queue))
                (let* ((steps (max 0 n)) (data (and (eq kind :list) (collection-storage value)))
                       (items (and (consp data) data))
                       (s (if items (nthcdr steps items) (seq-value value))))
@@ -2048,11 +2105,11 @@
   (clj-bool (nth-value 1 (value-lookup v k))))
 (defcore "conj" (0 nil) (&optional (v (vector-value nil)) &rest items)
   (reduce #'conj-one items :initial-value v))
-(register-core-workers "conj" (core-function "conj") nil nil '(nil nil conj-one))
+(register-core-workers "conj" (core-function "conj") t nil '(nil nil conj-one))
 (defcore-forward "count" (1 1) value-count)
 
 (defun clj-seq-test (v)
-  (clj-bool (and (collection-p v) (case (collection-kind v) ((:list :seq) t)))))
+  (clj-bool (and (collection-p v) (case (collection-kind v) ((:list :seq :queue) t)))))
 
 (defcore-forward "seq" (1 1 t) seq-value)
 (defcore-forward "seq?" (1 1 t) clj-seq-test)
@@ -2064,7 +2121,8 @@
   (clj-bool (or (record-value-p v) (clj-transient-p v) (and (collection-p v)
                  (or (not (kindp v :seq))
                      (let ((state (collection-storage v)))
-                       (cursor-count state)))))))
+                       (cursor-count state))))
+                (implements-owner-p v "clojure.lang.Counted"))))
 (defcore "coll?" (1 1) (v) (clj-bool (or (collection-p v) (record-value-p v))))
 (defcore "associative?" (1 1) (v) (clj-bool (or (map-value-p v) (kindp v :vector))))
 (defcore "map?" (1 1) (v) (clj-bool (map-value-p v)))
@@ -2217,19 +2275,27 @@
            (call-interface "clojure.lang.IPending" "isRealized" v))
           (t (raise-clj :type "Expected a pending value")))))
 (defcore "list" (0 nil) (&rest args) (make-data :list args))
-(defcore "peek" (1 1) (v)
-  (cond ((null v) nil) ((kindp v :list) (seq-first v))
-        ((kindp v :vector) (vector-index-lookup v nil))
-        (t (raise-clj :type "peek requires a stack"))))
-(defcore "pop" (1 1) (v)
-  (cond ((null v) nil)
-        ((subvector-p v) (subvector-pop v))
-        ((or (kindp v :vector) (kindp v :list))
-         (when (zerop (value-count v)) (raise-clj :bounds "Cannot pop an empty stack"))
-         (if (kindp v :vector)
-             (%collection :vector (vector-storage-pop (vector-storage-for-update v)) (value-meta v))
-             (or (seq-tail v) (with-value-meta *empty-list* (value-meta v)))))
-        (t (raise-clj :type "pop requires a stack"))))
+(defun clj-peek (v)
+  (case (and (collection-p v) (collection-kind v))
+    (:list (list-storage-first (collection-storage v)))
+    (:queue (car (queue-front (collection-storage v))))
+    (:vector (vector-index-lookup v nil))
+    (otherwise (when v (raise-clj :type "peek requires a stack")))))
+
+(defun clj-pop (v)
+  (let ((kind (and (collection-p v) (collection-kind v))))
+    (case kind
+      (:queue (let ((state (collection-storage v)))
+                (if state (queue-with-state v (queue-drop state)) v)))
+      ((:list :vector)
+       (when (zerop (value-count v)) (raise-clj :bounds "Cannot pop an empty stack"))
+       (cond ((eq kind :list) (or (seq-tail v) (with-value-meta *empty-list* (value-meta v))))
+             ((subvector-p v) (subvector-pop v))
+             (t (%collection :vector (vector-storage-pop (vector-storage-for-update v)) (value-meta v)))))
+      (otherwise (when v (raise-clj :type "pop requires a stack"))))))
+
+(defcore-forward "peek" (1 1 t) clj-peek)
+(defcore-forward "pop" (1 1 t) clj-pop)
 (defcore "empty" (1 1) (v)
   (when (record-value-p v) (raise-clj :type "Cannot create an empty record"))
   (when (and (collection-p v) (not (map-entry-p v)))
@@ -2242,6 +2308,7 @@
                  ((kindp v :map) (fset2:empty-map-like data))
                  (t (fset2:empty-set-like data))) meta))
         (:vector (%collection :vector #() meta))
+        (:queue (%collection :queue nil meta))
         (:list (with-value-meta *empty-list* meta))
         (:seq *empty-list*)))))
 

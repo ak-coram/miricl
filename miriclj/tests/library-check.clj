@@ -1,3 +1,5 @@
+(let [summary (clojure.test/run-tests 'batch.defs)]
+  (assert (and (pos? (:pass summary)) (clojure.test/successful? summary))))
 (assert (identical? (batch.calls/open-call) (keyword "replacement")))
 (let [v batch.defs/held k (keyword "batch" "held")]
   (assert (identical? k (v 0)))

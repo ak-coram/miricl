@@ -42,7 +42,7 @@
       ;; input occurrence. In particular keywords and empty lists may alias.
       (when (and *argument-origins* (< (hash-table-count *argument-origins*) 4096)
                  (or (eq :symbol (form-kind form))
-                     (and (form-value form) (member (form-kind form) '(:list :map :vector :set)))))
+                     (and (form-value form) (member (form-kind form) '(:list :map :vector :set :queue)))))
         (setf (gethash result *argument-origins*) form))
       result)))
 
@@ -492,7 +492,7 @@
                    (let* ((name (form-value form)) (n (number-of name)))
                      (push form symbols)
                      (cond ((eq n :rest) (setf rest-p t)) (n (setf required (max n required)))))
-                   (when (member (form-kind form) '(:list :vector :map :set :js-array :js-object))
+                   (when (member (form-kind form) '(:list :vector :map :set :queue :js-array :js-object))
                      (mapc #'collect-names (form-value form))))))
       (collect-names body)
       (let ((prefix (loop for p = (format nil "p__~D_" (incf *anon-counter*))
@@ -554,6 +554,10 @@
            (cond (*suppress-data-readers* (derived-form origin :literal nil))
                  ((and (not (eq (source-reader-mode r) :edn)) (equal name "js"))
                   (read-js-literal r origin body))
+                 ((and (not (eq (source-reader-mode r) :edn)) (equal name "queue"))
+                  (unless (eq (form-kind body) :vector)
+                    (reader-issue r :reader "#queue expects a vector"))
+                  (derived-form origin :queue (form-value body)))
                  ;; Module discovery and editor context need syntax, never a
                  ;; user-supplied data reader or the value of its argument.
                  ((eq (source-reader-mode r) :syntax) (derived-form origin :literal nil))
@@ -577,7 +581,7 @@
                   (make-data :map (list (keyword-value "tag") (quoted-value spec))))
                  (t (reader-issue r :reader "Expected metadata map, symbol, string or keyword"))))
          (target (required-form r)))
-    (unless (member (form-kind target) '(:list :map :vector :set :symbol))
+    (unless (member (form-kind target) '(:list :map :vector :set :queue :symbol))
       (reader-issue r :reader "Metadata requires a collection or symbol"))
     (setf (form-meta target) (if (form-meta target) (conj-one (form-meta target) meta) meta))
     target))
@@ -759,8 +763,8 @@ Use :ALLOW to select reader conditional branches or :PRESERVE to retain the cond
            (format s "#~A" (language-class-name (class-of value))))
          (let* ((events (getf (cdr layout) :events))
                 (kind (if (record-value-p value) :map (collection-kind value)))
-                (prefix (case kind (:map "{") (:set "#{") (:vector "[") (t "(")))
-                (suffix (case kind ((:map :set) "}") (:vector "]") (t ")"))))
+                (prefix (case kind (:map "{") (:set "#{") (:queue "#queue [") (:vector "[") (t "(")))
+                (suffix (case kind ((:map :set) "}") ((:vector :queue) "]") (t ")"))))
            (if (and layout (not events))
                (pprint-logical-block (s nil :prefix prefix :suffix suffix)
                  (write-clj-items value s kind readably nil (1+ depth) layout))

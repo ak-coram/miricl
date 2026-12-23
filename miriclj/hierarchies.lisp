@@ -47,6 +47,7 @@
            (:vector (cond ((map-entry-p value) :entry-class) ((subvector-p value) :subvector-class)
                           (t :vector-class)))
            (:list :list-class)
+           (:queue :queue-class)
            (:seq (if (deferred-sequence-p (collection-storage value)) :lazy-class :sequence-class))))
         ((clj-transient-p value)
          (ecase (clj-transient-kind value)

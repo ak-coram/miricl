@@ -24,7 +24,7 @@
              (setf (gethash name *template-symbols*)
                    (format nil "~A__~D__auto__" (subseq name 0 (1- (length name)))
                            (incf *template-counter*)))))
-        (t (resolve-qualified name))))
+        (t (or (first (resolved-builtin-type name)) (resolve-qualified name)))))
 
 (defun template-collection (kind &rest pieces)
   (let ((items (loop for piece in pieces append (data-items piece))))
@@ -34,6 +34,7 @@
                               ((value-equal kind (keyword-value "vector")) :vector)
                               ((value-equal kind (keyword-value "map")) :map)
                               ((value-equal kind (keyword-value "set")) :set)
+                              ((value-equal kind (keyword-value "queue")) :queue)
                               (t (raise-clj :argument "Unknown syntax-quote collection kind")))
                         items)))))
 
@@ -50,7 +51,7 @@
     (cond
       ((equal op "unquote") (template-argument form))
       ((equal op "unquote-splicing") (compile-error-at form "Splicing requires an enclosing collection"))
-      ((member kind '(:list :map :set :vector :js-array :js-object))
+      ((member kind '(:list :map :set :vector :queue :js-array :js-object))
        (let ((parts
                (loop for item in (form-value form) collect
                  (if (equal (operator-name item) "unquote-splicing")
@@ -103,7 +104,7 @@
                    ((:symbol :keyword)
                     (unless (and (stringp items) (plusp (length items))) (invalid "Expected a name")))
                    (:literal nil)
-                   ((:list :map :vector :set :js-array :js-object)
+                   ((:list :map :vector :set :queue :js-array :js-object)
                     (let ((odd nil))
                       (loop while (consp items) do
                         (setf odd (not odd))
@@ -128,7 +129,16 @@
                                            append (list (%name :symbol name) t))))
          (function (var-value var))
          (origins (make-hash-table :test 'eq))
-         (whole (let ((*argument-origins* origins)) (quoted-value form)))
+         ;; A macro can use &form to report the call site without adding
+         ;; location metadata to its operands or to user-quoted data.
+         (whole (let* ((*argument-origins* origins) (call (quoted-value form))
+                       (located (with-value-meta call
+                                  (value-assoc (value-meta call)
+                                    (keyword-value "file") (form-file form)
+                                    (keyword-value "line") (form-line form)
+                                    (keyword-value "column") (form-column form)))))
+                  (setf (gethash located origins) form)
+                  located))
          (operands (let ((*argument-origins* origins)) (mapcar #'quoted-value (rest (form-value form)))))
          (result (let ((*expanding-macro* function))
                    (apply #'invoke-value function whole environment operands))))

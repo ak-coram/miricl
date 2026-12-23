@@ -331,6 +331,7 @@
       (let ((storage (collection-storage coll)))
         (case (collection-kind coll)
           ((:seq :list) :cursor)
+          (:queue :queue)
           (:vector :vector)
           (:map (and (typep storage '(or simple-vector cons fset:wb-map fset:ch-map)) storage))
           (:set (and (typep storage '(or cons fset:wb-set fset:ch-map)) storage))))
@@ -497,6 +498,18 @@
                 (t (funcall step result key (svref pairs (1+ i))))))
           finally (return (if spill (reduce-table step result (cdr spill) kind) result)))))
 
+(defun reduce-queue (step acc state)
+  ;; Walk batches directly. A reduced result must stop before forcing
+  ;; the next reversal, even at the last element of a batch.
+  (flet ((consume (batch)
+           (dolist (item batch)
+             (advance-reduction acc (funcall step acc item) reduce-queue))))
+    (consume (queue-front state))
+    (loop for middle = (queue-middle state) then (queue-drop middle)
+          while middle do (consume (queue-batch middle)))
+    (consume (reverse (queue-rear state)))
+    acc))
+
 (defun reduce-storage-steps (step init coll storage cursor)
   (cond ((eq storage :cursor)
          (loop while (truthy-p cursor) do
@@ -522,6 +535,7 @@
                     (advance-reduction init (funcall step init (clj-first cursor)))
                     (setf cursor (clj-next cursor)))))
                finally (return init)))
+        ((eq storage :queue) (reduce-queue step init (collection-storage coll)))
         ((eq storage :vector) (reduce-vector-storage step init coll nil))
         ((or (simple-vector-p storage) (consp storage))
          (reduce-pairs step init storage (collection-kind coll)))

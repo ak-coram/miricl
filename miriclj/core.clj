@@ -169,6 +169,9 @@
 (defmacro sync [flags & body] `(miriclj.internal/transaction (fn [] ~@body)))
 (defmacro dosync [& body] `(sync nil ~@body))
 
+(defmacro while [test & body]
+  `(loop [] (when ~test ~@body (recur))))
+
 (defmacro dotimes [bindings & body]
   (if (and (vector? bindings) (= 2 (count bindings)) (symbol? (first bindings)))
     (let [i (first bindings) n (nth bindings 1)]

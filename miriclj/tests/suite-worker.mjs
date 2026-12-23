@@ -7,7 +7,7 @@ import {namespaceInventory} from './suite-inventory.mjs';
 import {account} from './suite-report.mjs';
 
 const [site, mode] = process.argv.slice(2);
-const [{suite, fixture}] = await once(process, 'message');
+const [{suite, fixture, asyncSources}] = await once(process, 'message');
 const upstream = new URL('../upstream/test/', import.meta.url);
 const quote = text => '"' + text.replace(/["\\]/gu, '\\$&') + '"';
 const classSites = (file, sites) => "'(" + sites.map(({line, column}) =>
@@ -51,7 +51,7 @@ process.on('message', async ({file, dependencies, definitions, hostClassAssertio
   try {
     for (const path of [...dependencies, file]) {
       if (!mounted.has(path)) {
-        session.vm.mountFile('/' + path, await fs.readFile(new URL(path, upstream)));
+        session.vm.mountFile('/' + path, asyncSources?.[path] ?? await fs.readFile(new URL(path, upstream)));
         mounted.add(path);
       }
     }

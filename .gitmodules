@@ -220,3 +220,6 @@
 [submodule "quil/deps/cl-heap"]
 	path = quil/deps/cl-heap
 	url = https://github.com/TheRiver/CL-HEAP
+[submodule "vendor/core.async"]
+	path = vendor/core.async
+	url = https://github.com/clojure/core.async.git

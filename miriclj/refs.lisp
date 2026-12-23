@@ -8,6 +8,7 @@
   #-sbcl (miricl-threads:make-recursive-lock))
 
 (defstruct reference-state meta validator watches (lock (new-reference-lock)))
+(intern-namespace "user")
 (defstruct (clj-atom (:constructor new-atom (value state))) value state)
 
 (defmacro with-reference-lock ((state) &body body)
@@ -20,6 +21,19 @@
         ((clj-ref-p ref) (clj-ref-state ref))
         ((clj-var-p ref) (clj-var-state ref))
         (t (raise-clj :type "Expected a watchable reference"))))
+
+(defun change-meta (ref value fn args)
+  (let ((state (if (clj-namespace-p ref) (clj-namespace-state ref) (watched-state ref))))
+    (with-reference-lock (state)
+      (when fn (setf value (apply #'invoke-value fn (value-meta ref) args)))
+      (unless (or (null value) (map-value-p value))
+        (raise-clj :type "Reference metadata must be a map or nil"))
+      (setf (reference-state-meta state) value))))
+
+(defcore "reset-meta!" (2 2) (ref meta) (change-meta ref meta nil nil))
+(defcore "alter-meta!" (2 nil) (ref fn &rest args)
+  (unless fn (raise-clj :type "Expected a metadata function"))
+  (change-meta ref nil fn args))
 
 (defun reference-value (ref)
   (cond ((clj-atom-p ref) (clj-atom-value ref))

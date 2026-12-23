@@ -1,3 +1,7 @@
+(assert (= (range 1 71) (conj (pop saved-queue) 70)))
+(assert (= (range 70) saved-queue))
+(assert (= 42 (a/poll! saved-channel)))
+(assert (a/offer! saved-channel 41))
 (assert (= 42 (saved-linked-increment 41)))
 (assert (= held-instant #inst "2023-11-14T22:13:20.123456789Z"))
 (assert (= 1700000000123456789N (.-epochNanoseconds held-instant)))

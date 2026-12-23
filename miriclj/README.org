@@ -241,6 +241,11 @@ The =miriclj-wasm= application artifact from [[https://github.com/ak-coram/miric
 compiles the dependencies, frontend, core and terminal driver once.
 It loads the library into a saved image for browsers and Node.js.
 
+The default image includes a port of the pinned JVM core.async sources.
+If you checked out the project without submodules, initialize
+=vendor/core.async= alongside =vendor/asdf=. The build applies
+[[file:ports.mjs][the port]] to in-memory copies and leaves the checkout unchanged.
+
 Run the build commands from the repository root. To build the single-file
 Node.js command with its matching Clojure image, nREPL and LSP, run
 
@@ -346,6 +351,108 @@ Realization stays on by default. Explicit =:length=, =:level=, =:realize=
 and =:js= options still apply in either order. For example, use
 =:full true :js false= to keep JavaScript summaries. For an infinite
 lazy sequence, keep a finite =:length= or use =:realize false=.
+
+* Writing tests
+
+The default image includes =clojure.test=. Define tests in a namespace,
+then run them from a file or the REPL.
+
+#+begin_src clojure
+(ns example.jobs-test
+  (:require [clojure.test :refer [deftest is testing run-tests]]))
+
+(deftest next-job
+  (testing "jobs leave in arrival order"
+    (let [jobs #queue [:first :second]]
+      (is (= :first (peek jobs)))
+      (is (= :second (peek (pop jobs)))))))
+
+(run-tests)
+;; => {:test 1 :pass 2 :fail 0 :error 0 :type :summary}
+#+end_src
+
+=run-tests= defaults to the current namespace. From another namespace
+use =(clojure.test/run-tests 'example.jobs-test)=. Use =run-test= with
+a test name to run a single test, or pass the summary to =successful?=
+to check for failures and errors.
+
+=are= expands a table of inputs into assertions. Inside =is=, use
+=thrown?= or =thrown-with-msg?= to check exceptions. Register setup
+and cleanup with =use-fixtures=, using =:once= for a namespace or
+=:each= for an individual test. Each fixture receives a zero-argument
+function that runs the enclosed tests.
+
+Miriclj has no project classpath, so [[https://docs.cider.mx/cider/testing/running_tests.html][CIDER's test commands]] only see
+loaded namespaces, even for a project-wide run.
+
+* Persistent queues
+
+Use the ClojureScript =#queue= tag with a vector. =conj= adds items
+at the back. =peek= reads the front and =pop= returns a new queue
+with that item removed. On an empty queue, =peek= returns =nil=
+and =pop= returns the empty queue.
+
+#+begin_src clojure
+(def jobs #queue [:first :second])
+(peek jobs)                        ;; => :first
+(conj (pop jobs) :third)           ;; => #queue [:second :third]
+(into #queue [] (range 3))         ;; => #queue [0 1 2]
+(= jobs [:first :second])          ;; => true
+(clojure.edn/read-string (pr-str jobs))
+;; => #queue [:first :second]
+#+end_src
+
+Queues are sequential collections. Equality and hashing use the
+elements in FIFO order, so an equal vector or list works as the
+same map key.
+
+* Channels and green threads
+
+The default image provides =clojure.core.async=. Use =go= and
+=go-loop= with =<!=, =>!= and =alts!=. A go block runs on a miricl
+green thread. A wait suspends that thread and lets other work run.
+The result channel closes when the body finishes.
+
+#+begin_src clojure
+(require '[clojure.core.async :as a])
+(def jobs (a/chan 2))
+(def result (a/go (inc (a/<! jobs))))
+(a/>!! jobs 41)
+(a/<!! result)                     ;; => 42
+(a/<!! result)                     ;; => nil
+#+end_src
+
+At the suspendable REPL, in a future, or inside a =^:async= function,
+use =<!!=, =>!!= and =alts!!= for ordinary sequential code. A synchronous
+JavaScript callback must return to its caller before the scheduler
+can resume other threads. Use =put!=, =take!=, =offer!= or =poll!=
+there, or start a =go= block. The blocking operations reject synchronous
+JavaScript calls before registering a reader or writer.
+
+The port includes fixed, sliding, dropping and promise buffers,
+transducers, timeouts, pipelines, mult, mix and pub/sub. The JVM
+executor settings, datafy extensions and deprecated stream processing
+helpers are omitted. Green threads share a scheduler, so a pipeline
+can overlap waits but does not parallelize CPU work across cores.
+
+** Locks
+
+=miriclj.threads= exposes the miricl locks. Use =with-lock-held=
+to release the lock on normal return and on exceptions. For nested
+acquisitions by the same thread, pair =make-recursive-lock= with
+=with-recursive-lock-held=.
+
+#+begin_src clojure
+(require '[miriclj.threads :as threads])
+(def guard (threads/make-lock :name "cache"))
+(threads/with-lock-held [guard :timeout 0.1] :acquired)
+#+end_src
+
+=acquire-lock= and =acquire-recursive-lock= return a boolean.
+=:wait false= tries once and =:timeout= limits the wait in seconds.
+The scoped forms accept the same options and return =nil= if the
+lock is unavailable. Match each successful explicit acquisition with
+=release-lock= or =release-recursive-lock= on the owning thread.
 
 * Built-in type names
 
