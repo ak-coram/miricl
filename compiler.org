@@ -1639,25 +1639,44 @@ records the resulting indices.
 
 At packaging SPACE 3, eligible stripped cores can pool immutable numeric
 and reference constants, share conversions and field reads, and outline
-repeated call suffixes or adjacent runtime calls. Exact encodings preserve
+repeated expressions and adjacent runtime calls. Exact encodings preserve
 reference nullability, concrete heap types, signed zero and NaN payloads.
-The packager works back from each direct call through nested calls,
-scalar operations and conversions. Already evaluated operands and
-interleaved local reads become typed helper parameters. Each site pays
-for its own reads and keeps its call or tail transfer. The helper
-preserves the order of mutable observations, traps and effects, then
-tail calls the original target. A nested call cannot move past a tail
-transfer that discards its handler. Existing matching signatures can
-serve private helpers without changing recursive type groups.
+Within a function, repeated reference tests and casts can reuse the
+first result in a typed local. The first check stays in place and must
+dominate every reuse. A later write to the source local prevents sharing.
+Field accesses and other mutable observations still run at each site.
 
-Control cleanup removes unused scopes, reconstructs typed conditionals
-and shares exits, stores and loop continuations. Null tests can pass
-the tested reference directly to a branch or its continuation. Identical
-straight-line prefixes of both arms can run after predicate evaluation
-if they leave the operand stack untouched. A terminal sequence can
-move to its sole incoming branch when it supplies its own operands and
-keeps the same handlers. Rewrites preserve stack operands at joins,
-branch and catch destinations, polls and exceptional visibility.
+Outlined expressions take already evaluated operands and unchanged
+local values as typed parameters. Each site pays for its own reads.
+Matching signatures can serve private helpers without changing recursive
+type groups. A shared call suffix preserves operand evaluation order
+and tail calls the original target. A nested call cannot move past a
+tail transfer that discards its handler.
+
+Outlining a whole block or conditional requires a recorded SPACE 3
+policy on the caller to limit cold startup costs. The packager requires
+larger net savings per helper than for call suffixes because sharing
+marginal cases can slow list processing. The region must have no local
+writes and all its branches must stay inside. A conditional can include
+its test.
+
+The caller keeps its handlers, and each arm retains its own mutable
+observations and traps. The helper can tail call an arm's final target
+with matching results. Keeping the helper frame across any other call
+requires a bounded proof that the callee's call graph is acyclic.
+
+Control cleanup turns an explicit exit into fallthrough only when the
+operand stack holds exactly the frame's results after any test. A
+reversed branch must also preserve the types of those results. The
+packager validates these changes before removing unused scopes. It
+reconstructs typed conditionals and shares exits, stores and loop
+continuations. Null tests can pass the tested reference directly to a
+branch or its continuation. Both arms can share a straight-line prefix
+after predicate evaluation if it leaves the operand stack untouched.
+A terminal sequence can move to its sole incoming branch when it
+supplies its own operands and keeps the same handlers. Rewrites
+preserve stack operands at joins, branch and catch destinations, polls
+and exceptional visibility.
 Exchanging arms requires an exact complement. Ordered float comparisons
 lack one in the presence of NaNs.
 

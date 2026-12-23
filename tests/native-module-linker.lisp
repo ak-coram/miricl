@@ -274,7 +274,8 @@
               (wasmtime::wasmtime-module-delete module)))))))
   (dolist (fixture '("linked-control" "rejected-control" "linked-storage" "linked-restores"
                      "linked-constants" "linked-gc-reads" "linked-gc-conversions"
-                     "linked-call-suffixes" "linked-call-chains" "linked-table" "linked-ifs" "linked-loops" "linked-dispatch"
+                     "linked-call-suffixes" "linked-call-chains" "linked-structured"
+                     "linked-table" "linked-ifs" "linked-loops" "linked-dispatch"
                      "linked-tails" "linked-operands"))
     (let ((source (merge-pathnames (format nil "~A.wat" fixture) directory))
           (original (merge-pathnames (format nil "~A-original.wasm" fixture) directory))
@@ -284,16 +285,17 @@
                         :output *standard-output* :error-output *error-output*)
       (let* ((named (wasmtime:wat-to-wasm (uiop:read-file-string source)))
              (bytes (miricl::wasm-without-debug-names named))
-             (control-pass (cond ((string= fixture "linked-loops") #'miricl-compiler::module-loop-stores)
+             (control-pass (cond ((string= fixture "rejected-control") #'miricl-compiler::module-terminal-branches)
+                                 ((string= fixture "linked-loops") #'miricl-compiler::module-loop-stores)
                                  ((string= fixture "linked-dispatch") #'miricl-compiler::module-thread-states)
                                  ((string= fixture "linked-tails") #'miricl-compiler::module-move-terminal-tails)
                                  ((string= fixture "linked-operands") #'miricl-compiler::module-reorder-local-operands)))
+             (joins nil)
              (packaged nil)
              (result (wasmtime:with-engine (engine)
                        (miricl::native-link-validate engine bytes)
-                       ;; Exercise repeated cleanup after a rejected fallthrough
-                       ;; and in combination with the isolated control rewrites.
-                       (when (or control-pass (string= fixture "rejected-control"))
+                       ;; Exercise repeated cleanup alongside the isolated control rewrites.
+                       (when control-pass
                          (setf packaged (miricl::compact-packaged-runtime-code engine named nil)))
                        (when (string= fixture "linked-control")
                          (dolist (pass (list #'miricl-compiler::module-untargeted-scopes
@@ -305,14 +307,17 @@
                              (assert (< (length candidate) (length bytes))))))
                        ;; Each selected case must save space on its own. LANDING
                        ;; needs its write but can reuse a dead parameter slot.
-                       (when (member fixture '("linked-restores" "linked-storage" "linked-tails" "linked-operands")
+                       (when (member fixture '("linked-restores" "linked-storage" "linked-tails"
+                                               "linked-operands" "linked-ifs")
                                      :test #'string=)
                          (let ((restores (string= fixture "linked-restores"))
+                               (ifs (string= fixture "linked-ifs"))
                                (exports (cdr (assoc 7 (miricl-compiler::module-linked-code-sections bytes))))
                                (only (miricl-compiler::linked-module-function-policies named)))
                            (dolist (names (cond (restores '(("native-restore-environment" "trySafe")
                                                             ("native-restore-environment" "native-environment" "capture")
                                                             ("native-restore-environment" "divide")))
+                                                (ifs '(("joinTuple") ("joinRetained")))
                                                 ((string= fixture "linked-operands") '(("live") ("dead") ("transfer")))
                                                 (control-pass '(("direct") ("conditional")))
                                                 (t '(("deadSet") ("deadTee") ("landing")
@@ -322,10 +327,10 @@
                                (lambda (name index)
                                  (when (member name names :test #'string=) (setf (aref only index) nil))))
                              (let ((candidate
-                                     (if restores
-                                         (miricl-compiler::module-remove-redundant-restores bytes only)
-                                         (miricl-compiler::module-rewrite-policy-bodies
-                                           bytes only (or control-pass #'miricl-compiler::module-remove-dead-tees)))))
+                                     (cond (restores (miricl-compiler::module-remove-redundant-restores bytes only))
+                                           (ifs (miricl-compiler::module-reconstruct-linked-ifs bytes only))
+                                           (t (miricl-compiler::module-rewrite-policy-bodies
+                                                bytes only (or control-pass #'miricl-compiler::module-remove-dead-tees))))))
                                (miricl::native-link-validate engine candidate)
                                (assert (< (length candidate) (length bytes)) ()
                                        "No saving with only ~S enabled." names)))))
@@ -373,33 +378,72 @@
                          ((string= fixture "linked-ifs")
                           (let* ((policies (miricl-compiler::linked-module-function-policies named))
                                  (single (miricl-compiler::module-reconstruct-linked-ifs
-                                           bytes policies :single-arm-p t)))
+                                           bytes policies :mode :single-arm)))
+                            (setf joins (miricl-compiler::module-reconstruct-linked-ifs bytes policies))
                             ;; Check prefix sharing, inversion and reconstruction independently.
                             (dolist (candidate
-                                     (list single
+                                     (list single joins
+                                           (miricl-compiler::module-reconstruct-linked-ifs bytes policies :mode :two-arm)
                                            (miricl-compiler::module-rewrite-policy-bodies
                                              bytes policies #'miricl-compiler::module-common-if-prefixes)
                                            (miricl-compiler::module-rewrite-policy-bodies
                                              bytes policies #'miricl-compiler::module-non-null-branches)
                                            (miricl-compiler::rewrite-linked-wasm-control
-                                             bytes #'miricl-compiler::module-invert-ifs)
-                                           (miricl-compiler::module-reconstruct-linked-ifs bytes policies)))
+                                             bytes #'miricl-compiler::module-invert-ifs)))
                               (miricl::native-link-validate engine candidate)
                               (assert (< (length candidate) (length bytes))))
-                            (assert (equalp bytes (miricl-compiler::module-reconstruct-linked-ifs
-                                                   bytes policies :single-arm-p t :budget 1)))
+                            (dolist (mode '(:single-arm :two-arm :joins))
+                              (assert (equalp bytes (miricl-compiler::module-reconstruct-linked-ifs
+                                                     bytes policies :mode mode :budget 1))))
                             ;; Enable only oneArm, whose later exit still targets the new IF.
                             (fill policies 0 :start 1)
                             (assert (< (length (miricl-compiler::module-reconstruct-linked-ifs
-                                                 bytes policies :single-arm-p t))
+                                                 bytes policies :mode :single-arm))
                                        (length bytes)))
                             (dolist (policy '(0 25 26 27 31))
                               (fill policies policy)
-                              (dolist (single-arm-p '(nil t))
+                              (dolist (mode '(:single-arm :two-arm :joins))
                                 (assert (eq bytes (miricl-compiler::module-reconstruct-linked-ifs
-                                                    bytes policies :single-arm-p single-arm-p)))))
+                                                    bytes policies :mode mode)))))
                             (setf packaged (miricl::compact-packaged-runtime-code engine named nil))
                             single))
+                         ((string= fixture "linked-structured")
+                          (let* ((miricl-compiler::*wasm-outline-policies* (make-hash-table :test 'equal))
+                                 (space-3 (miricl-compiler::native-size-policy '((declare (optimize (space 3)))) 25))
+                                 (policies nil))
+                            ;; Only the callers opt in. OBSERVE and RAISE have no policy.
+                            (dolist (name '("select" "blocks" "caught" "leave" "tail"))
+                              (setf (gethash name miricl-compiler::*wasm-outline-policies*) space-3))
+                            (setf policies (miricl-compiler::linked-module-function-policies named))
+                            (labels ((outline (&optional caller (table policies))
+                                       (miricl-compiler::module-outline-linked-sites bytes
+                                         (lambda (i) (or (null caller) (= i caller)))
+                                         table t)))
+                              (setf packaged (miricl::compact-packaged-runtime-code engine named nil))
+                              (let ((candidate (outline)))
+                                (miricl::native-link-validate engine candidate)
+                                (assert (< (length candidate) (length bytes)))
+                                (let ((miricl-compiler::*native-outlining-budget* 1))
+                                  (assert (equalp bytes (outline))))
+                                ;; Each region must pay for its helper independently.
+                                (miricl-compiler::module-map-function-exports
+                                  (cdr (assoc 7 (miricl-compiler::module-linked-code-sections bytes)))
+                                  (lambda (name index)
+                                    (when (member name '("select" "blocks" "caught") :test #'equal)
+                                      (let ((only (outline index)) (implicit (copy-seq policies)))
+                                        (miricl::native-link-validate engine only)
+                                        (assert (< (length only) (length bytes)) () "No sharing in ~A" name)
+                                        (setf (aref implicit index) nil)
+                                        (assert (equalp bytes (outline index implicit)))))
+                                    ;; A caller with only protected targets must retain its calls.
+                                    (when (equal name "caught")
+                                      (let ((protected (fill (copy-seq policies) 0)))
+                                        (setf (aref protected index) space-3)
+                                        (assert (equalp bytes (outline index protected)))))))
+                                (dolist (policy '(nil 0 25 31))
+                                  (fill policies policy)
+                                  (assert (equalp bytes (outline))))
+                                candidate))))
                          ((member fixture '("linked-call-suffixes" "linked-call-chains") :test #'string=)
                           (let ((miricl-compiler::*wasm-outline-policies* (make-hash-table :test 'equal)))
                             (labels ((pack () (miricl::compact-packaged-runtime-code engine named nil))
@@ -422,12 +466,19 @@
                                             "linked-gc-conversions" "linked-table")
                                   :test #'string=)
                           (assert (equalp bytes (miricl::compact-packaged-runtime-code engine bytes nil :space 2)))
-                          (miricl::compact-packaged-runtime-code engine bytes nil :space 3))
+                          (setf packaged (miricl::compact-packaged-runtime-code engine bytes nil :space 3))
+                          (if (member fixture '("linked-gc-reads" "linked-gc-conversions") :test #'string=)
+                              ;; Isolate the cast rewrite from GC helper outlining.
+                              (let ((candidate (miricl-compiler::module-rewrite-policy-bodies
+                                                 bytes (miricl-compiler::linked-module-function-policies named)
+                                                 #'miricl-compiler::module-reuse-local-casts)))
+                                (miricl::native-link-validate engine candidate)
+                                candidate)
+                              packaged))
                          (t (miricl::compact-runtime-code engine bytes nil))))))
         (with-open-file (output original :direction :output :element-type '(unsigned-byte 8))
           (write-sequence bytes output))
-        (dolist (candidate (if (and packaged (not (equalp result packaged)))
-                               (list result packaged) (list result)))
+        (dolist (candidate (remove-duplicates (remove nil (list result joins packaged)) :test #'equalp))
           (with-open-file (output optimized :direction :output :if-exists :supersede
                                            :element-type '(unsigned-byte 8))
             (write-sequence candidate output))

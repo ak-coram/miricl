@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 
 const suffixCallCount = 32;
+const regionCount = 16;
 const storageHandlerCount = 24;
 const word = value => {
   const bytes = [];
@@ -901,8 +902,41 @@ const linkedControlFixture = `(module
     ref.is_null))`;
 
 const rejectedControlFixture = `(module
+  (type $pair (func (param i32 i64) (result i32 i64)))
   (func (export "discardAtBranch") (result i32)
     i32.const 1 block i32.const 2 br 0 end return unreachable)
+  (func (export "discardAtReturn") (result i32)
+    i32.const 2 i32.const 3 return)
+  (func (export "discardAtInversion") (param i32) (result i32)
+    block $out (result i32)
+      block $inner (result i32)
+        i32.const 9 i32.const 17 local.get 0 br_if $inner br $out
+      end
+      i32.const 1 i32.add
+    end)
+  ;; Inverting to BR_IF $out would make the inner result nullable.
+  (func (export "widenAtInversion") (param i32) (result i32)
+    block $out (result (ref null i31))
+      block $inner (result (ref i31))
+        i32.const 5 ref.i31 local.get 0 br_if $inner br $out
+      end
+      drop ref.null i31
+    end ref.is_null)
+  ;; Only the first arm can fall through. The other drops a surplus value.
+  (func (export "mixed") (param i32) (result i32 i64)
+    i32.const 3 i64.const 4 local.get 0
+    if (type $pair)
+      i64.const 1 i64.add br 0
+    else
+      drop i32.const 6 i64.const 7 br 0
+    end)
+  (func (export "backedge") (param i32) (result i32)
+    block $out
+      loop $again
+        local.get 0 i32.eqz br_if $out
+        local.get 0 i32.const 1 i32.sub local.set 0 br $again
+      end
+    end local.get 0)
   (func (export "nested") (result i32)
     block loop block i32.const 17 drop end end end i32.const 19))`;
 
@@ -1749,6 +1783,105 @@ if (mode === 'prepare') {
     }
   }
   console.log('Native module optimizer: pooled constants preserve integer values, i31 representation, signed zero, and NaN bits.');
+} else if (mode === 'prepare-linked-structured') {
+  const repeat = emit => Array.from({length: regionCount}, (_, i) => emit(i)).join('\n');
+  await fs.writeFile(pathname, `(module
+    (tag $fail (export "fail") (param i32))
+    (global $count (export "count") (mut i32) (i32.const 0))
+    (func $observe (param externref) (result externref)
+      global.get $count i32.const 1 i32.add global.set $count local.get 0)
+    (func $select (export "select") (param i32 i32 externref externref) (result i32 i64 i32 externref)
+      (local $seen externref)
+      ;; Keep the first result below both block arguments. Test a fresh
+      ;; reference once, then use that same local in the selected arm.
+      i32.const 77 i64.const -4294967297 i32.const 13
+      ${repeat(i => `
+        local.get ${2 + i % 2} call $observe local.tee $seen ref.is_null
+        if (param i64 i32) (result i64 i32)
+          local.get ${i % 2} local.get ${i % 2} i32.mul i32.add
+        else
+          local.get $seen ref.as_non_null call $observe drop
+          local.get ${1 - i % 2} i32.sub global.get $count i32.add
+        end`)}
+      local.get $seen)
+    (func $blocks (export "blocks") (param i32 i64) (result i64)
+      local.get 1
+      ${repeat(() => `
+        block $out (param i64) (result i64)
+          block $inner (param i64) (result i64)
+            i64.const 7 i64.sub local.get 0 br_table $inner $out
+          end
+          i64.const 11 i64.add
+        end`)})
+    (func $leave (export "leave") (param i32) (result i32) (local $n i32)
+      block $done (result i32)
+        ${repeat(() => `
+          local.get $n i32.const 1 i32.add local.set $n
+          local.get $n local.get 0 i32.eq if
+            i32.const 100 local.get $n i32.add br $done
+          else
+            local.get $n i32.const 1 i32.add local.set $n
+          end`)}
+        local.get $n
+      end)
+    (func $raise (param i32) (result i32)
+      ref.null extern call $observe drop
+      local.get 0 i32.const 0 i32.lt_s if local.get 0 throw $fail end
+      local.get 0)
+    (func $caught (export "caught") (param i32) (result i32)
+      block $caught (result i32)
+        try_table (catch $fail $caught)
+          i32.const 0
+          ${repeat(() => `
+            local.get 0 if (result i32)
+              local.get 0 i32.const 5 i32.sub call $raise
+            else i32.const 17 end i32.add`)}
+          return
+        end unreachable
+      end i32.const 100 i32.add)
+    (func $tail (export "tail") (param i32) (result i32)
+      block $caught (result i32)
+        try_table (catch $fail $caught)
+          local.get 0 i32.eqz if i32.const 42 return end
+          ${repeat(i => `
+            local.get 0 i32.const ${i + 2} i32.rem_s i32.eqz if
+              local.get 0 i32.const 1 i32.sub return_call $tail
+            end`)}
+          local.get 0 i32.const 0 i32.lt_s if local.get 0 return_call $raise end
+          local.get 0 i32.const 1 i32.sub return_call $tail
+        end unreachable
+      end))`);
+} else if (mode === 'verify-linked-structured') {
+  for (const file of [pathname, optimizedPath]) {
+    const {instance} = await WebAssembly.instantiate(await fs.readFile(file));
+    const {select, blocks, leave, caught, tail, count, fail} = instance.exports;
+    for (const args of [[-2, 5, null, {}], [7, 3, {}, null], [2, 8, {}, {}]]) {
+      count.value = 0;
+      let sum = 13, calls = 0;
+      for (let i = 0; i < regionCount; i++) {
+        calls++;
+        if (args[2 + i % 2] === null) sum += args[i % 2] ** 2;
+        else sum += ++calls - args[1 - i % 2];
+      }
+      const [prefix, wide, value, seen] = select(...args);
+      assert.deepEqual([prefix, wide, value, count.value], [77, -4294967297n, sum, calls]);
+      assert.equal(seen, args[2 + (regionCount - 1) % 2]);
+    }
+    for (const flag of [0, 1, -1]) {
+      assert.equal(blocks(flag, -31n), -31n + BigInt(regionCount * (flag ? -7 : 4)));
+    }
+    assert.equal(leave(5), 105);
+    assert.equal(leave(6), 2 * regionCount);
+    count.value = 0;
+    assert.equal(caught(0), regionCount * 17);
+    assert.equal(caught(2), 97);
+    assert.equal(count.value, 1);
+    assert.equal(caught(8), regionCount * 3);
+    assert.equal(count.value, regionCount + 1);
+    assert.equal(tail(125000), 42);
+    assert.throws(() => tail(-1), error =>
+      error instanceof WebAssembly.Exception && error.is(fail) && error.getArg(fail, 0) === -1);
+  }
 } else if (mode === 'prepare-linked-call-chains') {
   const operands = 'local.get 0 call $next local.get 1';
   await fs.writeFile(pathname, `(module
@@ -1852,16 +1985,25 @@ if (mode === 'prepare') {
     (type $box (struct))
     (func (export "box") (result externref) struct.new $box extern.convert_any)
     (func (export "number") (result externref) i32.const 5 ref.i31 extern.convert_any)
+    (func (export "classify") (param externref) (result i32 i32 i32 i32 i32 i32)
+      (local $saved anyref)
+      local.get 0 any.convert_extern local.tee $saved ref.test (ref $box)
+      local.get $saved ref.test (ref null $box)
+      local.get $saved ref.test (ref i31)
+      ${'local.get $saved ref.test (ref $box)\n'.repeat(3)})
     ${conversions.map(([name, ops, type]) =>
       `(func (export "${name}") (param externref) (result ${Array(32).fill(type).join(' ')})
         ${('local.get 0 any.convert_extern ' + ops + '\n').repeat(32)})`).join('\n')})`);
 } else if (mode === 'verify-linked-gc-conversions') {
   const original = await fs.readFile(pathname), compact = await fs.readFile(optimizedPath);
-  assert.ok(compact.length < original.length, 'Shared conversions must repay the helper cost.');
+  assert.ok(compact.length < original.length, 'Sharing conversions must reduce the complete module.');
   for (const bytes of [original, compact]) {
     const entries = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
     const box = entries.box(), number = entries.number();
     for (const input of [null, {}, number, box]) {
+      const expected = +(input === box);
+      assert.deepEqual(entries.classify(input),
+        [expected, +(input === box || input === null), +(input === number), expected, expected, expected]);
       assert.deepEqual(entries.test(input), Array(32).fill(+(input === box)));
       assert.deepEqual(entries.testNull(input), Array(32).fill(+(input === box || input === null)));
       for (const [cast, valid] of [[entries.cast, input === box],
@@ -1876,6 +2018,8 @@ if (mode === 'prepare') {
     }
   }
 } else if (mode === 'prepare-linked-gc-reads') {
+  const cast = 'local.get 0 any.convert_extern ref.cast (ref $box)';
+  const read = `${cast} struct.get_s $box 0`;
   const readers = [
     ['signed', 'any.convert_extern ref.cast (ref $box) struct.get_s $box 0'],
     ['unsigned', 'any.convert_extern ref.cast (ref null $box) struct.get_u $box 0'],
@@ -1899,9 +2043,34 @@ if (mode === 'prepare') {
       local.get 0 array.new_default $array extern.convert_any)
     (func (export "small") (param i32) (result externref)
       local.get 0 ref.i31 extern.convert_any)
-    (func (export "write") (param externref i32)
+    (func $write (export "write") (param externref i32)
       local.get 0 call $bridge ref.cast (ref $box)
       local.get 1 struct.set $box 0)
+    (func (export "change") (param externref i32) (result i32 i32 i32)
+      ${read}
+      local.get 0 local.get 1 call $write
+      ${read}
+      ${cast} i32.const 77 struct.set $box 0
+      ${read})
+    (func (export "replace") (param externref externref) (result i32)
+      (local $sum i32) (local $again i32)
+      ${read} local.set $sum
+      loop $next
+        local.get $sum ${read} i32.add local.set $sum
+        local.get 1 local.set 0
+        local.get $again i32.eqz local.tee $again br_if $next
+      end
+      local.get $sum ${read} i32.add)
+    (global $stage (export "stage") (mut i32) i32.const 0)
+    (func (export "checked") (param anyref i32)
+      i32.const 1 global.set $stage
+      local.get 1 if
+        local.get 0 ref.cast (ref $box) drop
+      end
+      local.get 0 ref.cast (ref null $box) drop
+      i32.const 2 global.set $stage
+      ${'local.get 0 ref.cast (ref $box) drop\n'.repeat(4)}
+      i32.const 3 global.set $stage)
     (func (export "boxSmall") (param i32) (result ${Array(16).fill('(ref extern)').join(' ')})
       ${'local.get 0 ref.i31 extern.convert_any\n'.repeat(16)})
     ${readers.map(([name, ops, type = 'i32']) =>
@@ -1909,7 +2078,7 @@ if (mode === 'prepare') {
         ${('local.get 0 ' + ops + '\n').repeat(16)})`).join('\n')})`);
 } else if (mode === 'verify-linked-gc-reads') {
   const original = await fs.readFile(pathname), compact = await fs.readFile(optimizedPath);
-  assert.ok(compact.length < original.length, 'Shared GC reads must repay the complete helper and signature cost.');
+  assert.ok(compact.length < original.length, 'Sharing GC reads must reduce the complete module.');
   for (const bytes of [original, compact]) {
     const module = new WebAssembly.Module(bytes);
     assert.deepEqual(WebAssembly.Module.exports(module),
@@ -1927,6 +2096,15 @@ if (mode === 'prepare') {
     }
     entries.write(box, 91);
     assert.deepEqual(entries.signed(box), Array(16).fill(91), 'Reads observe live fields.');
+    assert.deepEqual(entries.change(box, -3), [91, -3, 77]);
+    assert.equal(entries.replace(box, entries.box(5, 0)), 2 * (77 + 5));
+    assert.throws(() => entries.replace(box, array), WebAssembly.RuntimeError);
+    for (const [bad, early, stage] of [[null, 1, 1], [null, 0, 2], [array, 0, 1]]) {
+      assert.throws(() => entries.checked(bad, early), WebAssembly.RuntimeError);
+      assert.equal(entries.stage.value, stage);
+      entries.checked(box, early);
+      assert.equal(entries.stage.value, 3);
+    }
     const [inner, ...others] = entries.innerRef(box);
     for (const result of others) assert.equal(result, inner);
     for (const value of [{}, array, small, null]) {
@@ -2043,6 +2221,54 @@ if (mode === 'prepare') {
           local.get 0 br_if $alternate i32.const 17 br $join
         end i32.const 29
       end)
+    (func (export "joinTuple") (param i32 i32) (result i32 (ref i31) i64)
+      i32.const 77
+      block $outer (result (ref i31) i64)
+        block $join (result (ref i31) i64)
+          local.get 0 if
+            local.get 1 if
+              i32.const 3 ref.i31 i64.const -11
+              local.get 1 i32.const 1 i32.sub br_table $join $outer
+            end
+            i32.const 7 ref.i31 i64.const -5 br $join
+          end
+          local.get 1 if i32.const 5 ref.i31 i64.const 19 br $join end
+          i32.const 17 ref.i31 i64.const 13
+        end
+        i64.const 1 i64.add
+      end)
+    ;; The first handler needs the parent before the IF opens. The second
+    ;; must still skip the addition after becoming part of the ELSE arm.
+    (func (export "joinRetained") (param i32 i32 i32) (result i32)
+      block $outer (result i32)
+        block $join (result i32)
+          try_table (catch $exception $join) local.get 0 call $maybe end
+          local.get 1 if i32.const 11 br $join end
+          try_table (catch $exception $outer) local.get 2 call $maybe end
+          i32.const 17
+        end
+        i32.const 1 i32.add
+      end)
+    (func (export "joinGuard") (param i32 i32) (result i32 i32 i32 i32 i32) (local $n i32)
+      block $join (result i32)
+        local.get 0 if $skip local.get 1 br_if $skip i32.const 7 br $join end
+        i32.const 11
+      end
+      block $join (result i32)
+        local.get 0 if nop else i32.const 13 br $join end
+        i32.const 17
+      end
+      block $join (result i32)
+        i32.const 19 local.get 0 if i32.const 23 br $join end
+      end
+      block $join (result i32)
+        local.get 0 if i32.const 29 i32.const 31 br $join end
+        i32.const 37
+      end
+      loop $again
+        local.get $n i32.const 1 i32.add local.set $n
+        local.get 1 if i32.const 0 local.set 1 br $again end
+      end local.get $n)
     (func (export "falseSurplus") (param i32) (result i32)
       i32.const 100
       block $join (result i32)
@@ -2064,6 +2290,15 @@ if (mode === 'prepare') {
       assert.deepEqual(entries.pair(left, right, 0), left < right ? [29, 0] : [17, -0]);
       assert.deepEqual(entries.pair(left, right, 1), [43, 1]);
     }
+    assert.deepEqual(entries.joinTuple(0, 0), [77, 17, 14n]);
+    assert.deepEqual(entries.joinTuple(0, 1), [77, 5, 20n]);
+    assert.deepEqual(entries.joinTuple(1, 0), [77, 7, -4n]);
+    assert.deepEqual(entries.joinTuple(1, 1), [77, 3, -10n]);
+    assert.deepEqual(entries.joinTuple(1, 2), [77, 3, -11n]);
+    assert.equal(entries.joinRetained(1, 1, 1), 44);
+    assert.equal(entries.joinRetained(0, 1, 1), 12);
+    assert.equal(entries.joinRetained(0, 0, 1), 43);
+    assert.equal(entries.joinRetained(0, 0, 0), 18);
     const before = entries.calls.value;
     for (const test of [0, 1, -3]) {
       assert.equal(entries.catchJoin(test), test ? 43 : 17);
@@ -2080,6 +2315,8 @@ if (mode === 'prepare') {
       if (test) assert.equal(entries.oneArmSurplus(test), 77);
       else assert.throws(() => entries.oneArmSurplus(test), WebAssembly.RuntimeError);
       for (const other of [0, -2]) {
+        assert.deepEqual(entries.joinGuard(test, other),
+          [test && !other ? 7 : 11, test ? 17 : 13, test ? 23 : 19, test ? 31 : 37, other ? 2 : 1]);
         const calls = entries.calls.value;
         assert.deepEqual(entries.nested(test, other), test ? [test, other] : other ? [19, 23] : [13, 17]);
         assert.equal(entries.calls.value - calls, test ? 0 : 1);
@@ -2103,6 +2340,14 @@ if (mode === 'prepare') {
     const entries = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
     if (mode === 'verify-rejected-control') {
       assert.equal(entries.discardAtBranch(), 1);
+      assert.equal(entries.discardAtReturn(), 3);
+      assert.equal(entries.discardAtInversion(0), 17);
+      assert.equal(entries.discardAtInversion(-1), 18);
+      assert.equal(entries.widenAtInversion(0), 0);
+      assert.equal(entries.widenAtInversion(1), 1);
+      assert.deepEqual(entries.mixed(1), [3, 5n]);
+      assert.deepEqual(entries.mixed(0), [6, 7n]);
+      assert.equal(entries.backedge(3), 0);
       assert.equal(entries.nested(), 19);
     } else {
       assert.equal(entries.invert(0), 61);

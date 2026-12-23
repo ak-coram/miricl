@@ -143,9 +143,9 @@
                  (miricl-compiler::compiler-input-error () nil))))
            (rewrite (pass &optional guard)
              (admit (miricl-compiler::rewrite-linked-wasm-control bytes pass guard)))
-           (outline (&optional call-policies)
+           (outline (&optional call-policies structured-p)
              (multiple-value-bind (candidate first-new)
-                 (miricl-compiler::module-outline-linked-sites bytes eligible-p call-policies)
+                 (miricl-compiler::module-outline-linked-sites bytes eligible-p call-policies structured-p)
                (when (admit candidate)
                  (setf first-helper (or first-helper first-new)))))
            (retain ()
@@ -157,18 +157,21 @@
              (rewrite #'miricl-compiler::module-untargeted-scopes)
              (rewrite #'miricl-compiler::module-fold-result-blocks)
              (rewrite #'miricl-compiler::module-remove-loop-traps)
-             (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies))
+             (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies :mode :two-arm))
              (rewrite #'miricl-compiler::module-invert-ifs)
              (rewrite #'miricl-compiler::module-null-branches eligible-p)))
     (when (and compact-storage-p policies)
       (retain)
       (admit (miricl-compiler::module-pool-constants bytes eligible-p))
+      ;; Share complete expressions before replacing their operands by
+      ;; private helper calls. Later control cleanup exposes more joins.
+      (outline policies t)
       (outline)
       (outline policies)
       (when runtime-environment-p
         (admit (miricl-compiler::module-remove-redundant-restores bytes policies)))
       ;; Capture joins before fallthrough simplification removes explicit exits.
-      (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies)))
+      (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies :mode :two-arm)))
     ;; New conditionals and shorter local lifetimes expose further matches.
     ;; Allow one more round in eligible images, before function index layout.
     (loop repeat (if (and compact-storage-p policies) 2 1)
@@ -201,12 +204,19 @@
       ;; policy vector excludes appended helpers as both callers and targets.
       (when policies
         (outline policies)
-        ;; Leave two-arm joins and terminal branches to the earlier rounds.
-        (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies :single-arm-p t))
+        (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies :mode :single-arm))
         (admit (miricl-compiler::module-rewrite-policy-bodies bytes policies
                  #'miricl-compiler::module-move-terminal-tails))
         (admit (miricl-compiler::module-rewrite-policy-bodies bytes policies
-                 #'miricl-compiler::module-non-null-branches)))))
+                 #'miricl-compiler::module-non-null-branches))
+        (outline policies t)
+        ;; Keep short arms available for sharing before nesting the remaining
+        ;; exits inside result conditionals.
+        (admit (miricl-compiler::module-reconstruct-linked-ifs bytes policies)))
+      ;; Keep complete field reads and call suffixes available for outlining
+      ;; before sharing the remaining checks within each body.
+      (admit (miricl-compiler::module-rewrite-policy-bodies bytes policies
+               #'miricl-compiler::module-reuse-local-casts))))
   (let ((compact (miricl-compiler::compact-linked-wasm-code bytes first-helper
                    :layout-globals compact-storage-p)))
     (unless (eq bytes compact) (native-link-validate engine compact))
