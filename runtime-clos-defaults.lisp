@@ -1698,13 +1698,12 @@
   #@(local.set $value (call $car (local.get $args)))
   #@(local.set $object (if (result (ref null eq)) (local.get $writer)
     (then (call $car (call $cdr (local.get $args)))) (else (local.get $value))))
-  #@(return_call $specialized-slot-operation (local.get $function) (local.get $object) (local.get $value)))
+  #@(return_call $specialized-slot-operation (local.get $function) (local.get $object) (local.get $value) (local.get $writer)))
 
 (define-runtime-function $specialized-slot-operation
-    (($function (ref $direct-function)) ($object :nullable-object) ($value :nullable-object)) (:nullable-object)
+    (($function (ref $direct-function)) ($object :nullable-object) ($value :nullable-object) ($writer i32)) (:nullable-object)
   (:locals ($plan (ref $objects)) ($cell :nullable-object) ($scan :nullable-object) ($name :nullable-object)
-           ($slot :nullable-object) ($descriptor :nullable-object) ($locations (ref null $objects)) ($writer i32) ($offset i32))
-  #@(local.set $writer (i32.eq (struct.get $direct-function $mode (local.get $function)) (i32.const 16)))
+           ($slot :nullable-object) ($descriptor :nullable-object) ($locations (ref null $objects)) ($offset i32))
   (wat-fail-when #@(i32.eqz (ref.test (ref $objects) (struct.get $direct-function $slot (local.get $function)))) :malformed-form)
   #@(local.set $plan (ref.cast (ref $objects) (struct.get $direct-function $slot (local.get $function))))
   (wat-fail-when #@(i32.ne (array.len (local.get $plan)) (i32.const 8)) :malformed-form)
@@ -1729,6 +1728,12 @@
         (br_if $general (i32.ge_u (local.get $offset) (array.len (local.get $locations))))
         (br_if $general (i32.eqz (ref.eq (array.get $objects (ref.cast (ref $objects) (local.get $descriptor)) (local.get $offset))
                                          (local.get $name))))
+        ;; Finish a proven dense store before any call that could run Lisp.
+        (if (local.get $writer)
+          (then (if (call $initialization-value-proven-p (local.get $value)
+                    (array.get $objects (local.get $plan) (i32.const 5)))
+            (then (array.set $objects (local.get $locations) (local.get $offset) (local.get $value))
+              (call $clear-values) (return (local.get $value))))))
         (local.set $cell (ref.i31 (local.get $offset)))))
     (if (local.get $writer)
       (then
@@ -1809,9 +1814,9 @@
 ;; This bounded cache is derived process state, deliberately absent from the
 ;; saved core roots. Only this runtime owns its array and entries. Epoch changes
 ;; discard the complete table, so old layouts cannot accumulate without bound.
-(defparameter *slot-read-cache-size* 1024)
+(defparameter *slot-access-cache-size* 1024)
 
-(define-runtime-function $slot-read-probe-permitted () (i32)
+(define-runtime-function $slot-access-probe-permitted () (i32)
   (:locals ($scan :nullable-object) ($entry :nullable-object) ($name :nullable-object)
            ($function :nullable-object))
   #@(if (i32.eqz (call $boundp ,(clos-library-reference '%standard-slot-protocols)))
@@ -1838,25 +1843,25 @@
   (:locals ($class :nullable-object) ($entry :nullable-object) ($function :nullable-object)
            ($plan (ref null $objects)) ($index i32) ($cache (ref null $objects)) ($proof-token :nullable-object))
   (progn
-    (assert (and (<= 1 *slot-read-cache-size* 4096)
-                 (zerop (logand *slot-read-cache-size* (1- *slot-read-cache-size*)))))
+    (assert (and (<= 1 *slot-access-cache-size* 4096)
+                 (zerop (logand *slot-access-cache-size* (1- *slot-access-cache-size*)))))
     (wat-fragment ""))
   #@(block $general
-    (br_if $general (local.get $mode))
+    (br_if $general (i32.gt_u (local.get $mode) (i32.const 1)))
     (br_if $general (i32.ne (call $tag (local.get $object)) (i32.const 23)))
     (br_if $general (i32.eqz (call $symbolp (local.get $name))))
     (local.set $class (struct.get $obj $a (ref.cast (ref $obj) (local.get $object))))
     (br_if $general (i32.and (i32.ne (call $tag (local.get $class)) (i32.const 17))
       (i32.ne (call $tag (local.get $class)) (i32.const 23))))
-    (if (i32.or (ref.is_null (global.get $slot-read-cache))
-          (i32.eqz (ref.eq (global.get $slot-read-epoch) (global.get $slot-access-token))))
+    (if (i32.or (ref.is_null (global.get $slot-access-cache))
+          (i32.eqz (ref.eq (global.get $slot-cache-epoch) (global.get $slot-access-token))))
       (then
-        (global.set $slot-read-cache (array.new_default $objects (i32.const ,*slot-read-cache-size*)))
-        (global.set $slot-read-epoch (global.get $slot-access-token))))
-    (local.set $cache (global.get $slot-read-cache))
+        (global.set $slot-access-cache (array.new_default $objects (i32.const ,*slot-access-cache-size*)))
+        (global.set $slot-cache-epoch (global.get $slot-access-token))))
+    (local.set $cache (global.get $slot-access-cache))
     (local.set $index (i32.and (i32.xor
       (i32.shr_u (struct.get $obj $tag (ref.cast (ref $obj) (local.get $class))) (i32.const 6))
-      (call $id (local.get $name))) (i32.const ,(1- *slot-read-cache-size*))))
+      (call $id (local.get $name))) (i32.const ,(1- *slot-access-cache-size*))))
     (local.set $entry (array.get $objects (local.get $cache) (local.get $index)))
     (block $miss
       (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $entry))))
@@ -1865,29 +1870,31 @@
       (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $plan) (i32.const 1)) (local.get $class))))
       (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $plan) (i32.const 3)) (local.get $name))))
       (return (call $specialized-slot-operation (ref.cast (ref $direct-function) (local.get $entry))
-        (local.get $object) (local.get $value))))
+        (local.get $object) (local.get $value) (local.get $mode))))
     (if (if (result i32) (i32.eq (call $tag (local.get $entry)) (i32.const 7))
           (then (ref.eq (call $car (local.get $entry)) (local.get $class))) (else (i32.const 0)))
       (then (br_if $general (ref.eq (call $cdr (local.get $entry)) (local.get $name)))))
     ;; Cold probing cannot invoke overridden metadata getters and then repeat
     ;; their effects on fallback. Validate those getters before consulting them.
-    (if (i32.or (i32.lt_s (global.get $slot-read-probe-allowed) (i32.const 0))
-          (i32.eqz (ref.eq (global.get $slot-read-probe-epoch) (global.get $slot-access-token))))
+    (if (i32.or (i32.lt_s (global.get $slot-access-probe-allowed) (i32.const 0))
+          (i32.eqz (ref.eq (global.get $slot-access-probe-epoch) (global.get $slot-access-token))))
       (then
         (local.set $proof-token (global.get $slot-access-token))
-        (global.set $slot-read-probe-allowed (i32.const 0))
-        (global.set $slot-read-probe-epoch (local.get $proof-token))
-        (global.set $slot-read-probe-allowed (call $slot-read-probe-permitted))
+        (global.set $slot-access-probe-allowed (i32.const 0))
+        (global.set $slot-access-probe-epoch (local.get $proof-token))
+        (global.set $slot-access-probe-allowed (call $slot-access-probe-permitted))
         (br_if $general (i32.eqz (ref.eq (local.get $proof-token) (global.get $slot-access-token))))
-        (global.set $slot-read-probe-epoch (local.get $proof-token))))
-    (if (i32.eqz (global.get $slot-read-probe-allowed))
+        (global.set $slot-access-probe-epoch (local.get $proof-token))))
+    (if (i32.eqz (global.get $slot-access-probe-allowed))
       (then (array.set $objects (local.get $cache) (local.get $index)
         (call $cons (local.get $class) (local.get $name))) (br $general)))
-    ;; Mark a miss before calling Lisp: recursive or cooperative reads use the
+    ;; Mark a miss before calling Lisp: recursive or cooperative accesses use the
     ;; ordinary path until a complete, epoch-checked plan is available.
     (array.set $objects (local.get $cache) (local.get $index)
       (call $cons (local.get $class) (local.get $name)))
-    ;; Direct accessor dispatch supplies all execution; no source closure is needed.
+    ;; The synthetic reader supplies the name and receiver. Specialization
+    ;; checks BOTH protocols, including all possible writer values. The
+    ;; private cache can therefore share one location across reads and writes.
     (local.set $function (call $node (i32.const 8) (i32.const 0) (ref.null eq) (ref.null eq) (ref.null eq)))
     (local.set $entry (call $specialize-accessor (local.get $function) (ref.null eq)
       (ref.cast (ref $direct-function) (call $direct-function
@@ -1903,7 +1910,7 @@
         (ref.cast (ref $direct-function) (local.get $entry)))) (i32.const 6)))))
     (array.set $objects (local.get $cache) (local.get $index) (local.get $entry))
     (return (call $specialized-slot-operation (ref.cast (ref $direct-function) (local.get $entry))
-      (local.get $object) (local.get $value))))
+      (local.get $object) (local.get $value) (local.get $mode))))
   #@(return_call $instance-slot-operation-general (local.get $mode) (local.get $object) (local.get $name) (local.get $value)))
 
 ;; This service has its own selector space. The established method metadata
@@ -2885,11 +2892,11 @@
   ($clos-applicable-class-key-p) ($clos-applicable-cache-hit)
   #@(global $slot-access-token (mut (ref null eq)) (ref.null eq))
   #@(global $dense-accessor-owners (ref $objects) (array.new_default $objects (i32.const ,*dense-accessor-owner-count*)))
-  #@(global $slot-read-cache (mut (ref null $objects)) (ref.null $objects))
-  #@(global $slot-read-epoch (mut (ref null eq)) (ref.null eq))
-  #@(global $slot-read-probe-epoch (mut (ref null eq)) (ref.null eq))
-  #@(global $slot-read-probe-allowed (mut i32) (i32.const -1))
-  ($slot-read-probe-permitted) ($instance-slot-operation)
+  #@(global $slot-access-cache (mut (ref null $objects)) (ref.null $objects))
+  #@(global $slot-cache-epoch (mut (ref null eq)) (ref.null eq))
+  #@(global $slot-access-probe-epoch (mut (ref null eq)) (ref.null eq))
+  #@(global $slot-access-probe-allowed (mut i32) (i32.const -1))
+  ($slot-access-probe-permitted) ($instance-slot-operation)
   ($invalidate-slot-access) ($slot-protocols-standard-p) ($specialize-accessor) ($specialized-slot-call) ($specialized-slot-operation)
   ($raw-instance-access)
   ($clos-meta-value) ($instance-slot-storage) ($standard-slot-cell) ($standard-slot-call)

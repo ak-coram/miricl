@@ -13,11 +13,22 @@
 
 (defun check-writer ()
   (let* ((class (find-class 'record)) (method nil)
-         (held #'(setf record-payload)) (existing (make-instance class :payload nil)))
+         (held #'(setf record-payload)) (existing (make-instance class :payload nil))
+         (direct (make-instance class :payload nil)))
     (dotimes (i 12) (make-instance class :payload i) (funcall held i existing))
+    (setf (slot-value direct 'payload) 1)
+    (assert (= (slot-value direct 'payload) 1))
     (unwind-protect
          (progn
            (setf method (install-writer))
+           ;; A warmed location must respect a new value-specific writer,
+           ;; even after a read and a write for which it does not apply.
+           (assert (= (slot-value direct 'payload) 1))
+           (setf (slot-value direct 'payload) nil)
+           (assert (not (slot-boundp direct 'written-slot)))
+           (assert (equal (multiple-value-list (setf (slot-value direct 'payload) 99)) '(99)))
+           (assert (and (= (record-payload direct) 99)
+                        (eq (slot-value direct 'written-slot) 'payload)))
            ;; The writer must also apply when none of the intervening
            ;; constructions used its EQL-specialized value.
            (dotimes (i 12) (make-instance class :payload i) (funcall held i existing))

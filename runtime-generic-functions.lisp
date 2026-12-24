@@ -2632,7 +2632,7 @@
         (then (br $operation (call $method-property-read (local.get $name) (local.get $a)))))
       (if (i32.ge_u (local.get $mode) (i32.const 15))
         (then (br $operation (call $specialized-slot-operation
-          (local.get $name) (local.get $object) (local.get $a)))))
+          (local.get $name) (local.get $object) (local.get $a) (local.get $writer)))))
       (call $instance-slot-operation (local.get $writer) (local.get $object)
         (struct.get $direct-function $slot (local.get $name)) (local.get $a)))))
 

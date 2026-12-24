@@ -1944,6 +1944,15 @@ backing and slot name. Tail accesses retain the generic frame identity.
 Unbound reads, layout changes and potentially signaling or callback-based
 checks enter the named accessor with ordinary cleanup.
 
+Direct =SLOT-VALUE= reads and writes share a bounded cache keyed by
+actual class and slot name. A plan for an owned instance slot requires
+standard reader and writer protocols for every receiver of that class
+and every incoming value. Protocol changes invalidate the cache. Each
+access checks the current layout and storage. Writes can initialize
+unbound slots. A proven value can be stored immediately. If a type
+check calls Lisp, the selected setter rechecks the location afterward.
+Shared slots and custom protocols use ordinary dispatch.
+
 *** Instance initialization
 
 Checked generic metadata uses private plist spines with live value cells

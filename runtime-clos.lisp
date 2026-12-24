@@ -114,6 +114,10 @@
     (copy-list . %%copy-list)
     (copy-structure . %%structure-copy)
     (slot-value . %%slot-value)
+    ((setf slot-value) . %%set-slot-value)
+    (slot-boundp . %%slot-boundp)
+    (slot-exists-p . %%slot-exists-p)
+    (slot-makunbound . %%slot-makunbound)
     (%optimize-debug-level . %%optimize-debug-level)
     (miricl-compiler::compiler-list-length . %%compiler-list-length)
     (list* . list*)
@@ -139,6 +143,8 @@
 (setf *clos-primitives* (append *clos-primitives* '(%%argument-box %%pattern-arguments)))
 (setf *clos-primitives* (append *clos-primitives* *loop-primitives* '(%%loopback)))
 (setf *clos-primitives* (append *clos-primitives* '(%%javascript-pretty)))
+(setf *clos-primitives* (append *clos-primitives*
+                               '(%%set-slot-value %%slot-boundp %%slot-exists-p %%slot-makunbound)))
 
 (defun clos-primitive-op (name) (position name *clos-primitives*))
 
@@ -210,7 +216,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   ;; these runtime paths as singleton modules with live calls between them.
   '(%qualified %primary %auxiliary %execute-standard %around
     %dispatch-cache-permitted-p %quote %coerce
-    nreverse (setf slot-value) (setf cdr) replace %debug-form-p
+    nreverse (setf cdr) replace %debug-form-p
     miricl-debugger::%origin miricl-debugger::%remember
     miricl-debugger::%location miricl-debugger::%steps))
 
