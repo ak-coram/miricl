@@ -1847,6 +1847,11 @@ EQL match. A bounded owner index locates this storage and checks its
 connection to the live history. Small working sets use a linear search.
 Larger sets hash one or two identities and compare both the class and
 any second class or EQL match. A collision falls back to the full index.
+For wider required lists, the runtime compares a small set of published
+keys with the current packet. It checks every discriminating position,
+including those beyond the first four. A count must have passed the
+generic function's arity check for that row. Packets of 31 or more
+arguments use ordinary lookup.
 Ordinary calls and tail accessors can reuse rows without retaining arguments.
 Different keys with the same ordered method list can share an effective
 function. Publication checks the observed token and copies the key and
@@ -1877,8 +1882,11 @@ actual count and keys checked against the generic function and applicable
 methods. A current row can remember accepted argument counts for its
 generic function. Keyword and method checks still apply.
 Standard adapters can consume a packet. Custom effective methods receive
-the public list. Positional bodies can share literal defaults and bindings
-between public and selected calls. Fixed native methods take the lexical
+the public list. Positional bodies share literal defaults and bindings
+between public and selected calls. For short keyword suffixes the binder
+selects the leftmost supplied value for each name. Wider workers receive
+the bound values in a separate packet so continuations retain the
+original arguments. Fixed native methods take the lexical
 context in the first slot. After the live method lookup, fixed calls
 can forward up to four checked operands directly. The runtime builds
 the lexical packet on commitment only when needed and pads unused

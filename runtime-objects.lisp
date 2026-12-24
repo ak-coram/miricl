@@ -102,6 +102,14 @@
   #@(drop)
   #@(i32.const 1))
 
+;; The scan already owns the element. Keep common cases in the loop
+;; and retain the array checks for packed and ordinary vector layouts.
+(defun wat-scan-value (value)
+  (wat-fragment (wat-admit-value value
+    (runtime-wat-sequence
+      #@(br_if $invalid (i32.eqz (call $array-value-p)))
+      #@(ref.null eq)))))
+
 ;; Only the three array layouts remain after direct admission.
 (define-runtime-function $array-value-p (($x (ref null any))) (i32)
   #@(block $not-array (result (ref null any))

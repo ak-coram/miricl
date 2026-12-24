@@ -2203,7 +2203,7 @@
     (($count i32) ($a externref) ($b externref) ($c externref) ($d externref)
      ($e externref) ($f externref) ($g externref) ($h externref)) (externref)
   (:export-raw "native-args-prefix")
-  (:locals ($data (ref $objects)) ($extra i32))
+  (:locals ($data (ref $objects)) ($extra i32) ($header (ref $obj)))
   (wat-fail-when #@(i32.ge_u (i32.sub (local.get $count) (i32.const 5)) (i32.const 65531))
     :malformed-form)
   #@(local.set $extra (i32.and (i32.sub (local.get $count) (i32.const 5)) (i32.const 3)))
@@ -2217,7 +2217,7 @@
             when (>= i 5) collect
               `(br_if $done (i32.eq (local.get $extra) (i32.const ,(- i 5))))
             collect `(array.set $objects (local.get $data) (i32.const ,i)
-                       (call $native-checked-value (local.get ,name)))))
+                       ,(native-call-operand-wat name))))
   #@(extern.convert_any (local.get $data)))
 
 (define-runtime-function $native-argument-set
@@ -2274,12 +2274,12 @@
   #@(local.get $packet))
 
 (define-runtime-function $native-valid-packet-p (($args (ref $objects))) (i32)
-  (:locals ($index i32))
+  (:locals ($index i32) ($header (ref $obj)))
   #@(block $invalid
     (br_if $invalid (i32.gt_u (array.len (local.get $args)) (i32.const 65536)))
     (loop $next
       (if (i32.eq (local.get $index) (array.len (local.get $args))) (then (return (i32.const 1))))
-      (br_if $invalid (i32.eqz (call $lisp-value-p (array.get $objects (local.get $args) (local.get $index)))))
+      (drop ,(wat-scan-value '(array.get $objects (local.get $args) (local.get $index))))
       (local.set $index (i32.add (local.get $index) (i32.const 1))) (br $next)))
   #@(i32.const 0))
 
@@ -5158,6 +5158,12 @@
     (br_if $ordinary (ref.test (ref $native-function) (local.get $name)))
     (local.set $op (i32.sub (call $native-function-header-code (local.get $name))
       (i32.const ,+clos-primitive-base+)))
+    ;; Resolve the common continuation directly after application service.
+    ;; Ready state 2 has already tried it at fixed ingress. A replaced
+    ;; argument list or a changed target keeps ordinary primitive dispatch.
+    (if (i32.and (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%call-next)))
+          (i32.and (i32.eq (local.get $count) (i32.const 2)) (i32.ne (local.get $ready) (i32.const 2))))
+      (then ,(method-next-transfer-wat :full)))
     ;; Variable arity JS primitives fit the existing four scalar slots.
     ;; Select against the actual captured function, including FUNCALL.
     (if (i32.ne (i32.and (call $short-primitive-layout (local.get $op)) (i32.const 7))
@@ -5179,10 +5185,6 @@
         (br_if $framed (i32.eqz (i32.and (ref.is_null (local.get $b))
           (i32.and (ref.is_null (local.get $c)) (ref.is_null (local.get $d))))))
         (return (br_on_null $framed (call $package-iterator-step (local.get $a) (i32.const 1)))))))
-    ;; Ready state 2 has already tried the continuation at fixed ingress.
-    (if (i32.and (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%call-next)))
-                 (i32.ne (local.get $ready) (i32.const 2)))
-      (then ,(method-next-transfer-wat :full)))
     (return ,(wat-apply-frame #@(block $primitive-result (result (ref null eq))
       (if (global.get $thread-active)
         (then (call $native-check-scalar-inputs (local.get $count)
@@ -5447,11 +5449,11 @@
           (i32.eq (local.get $id) (i32.const 2147483644)))
       (then (return_call $native-generic-fixed-tail-call (local.get $name) (ref.null eq) (local.get $count)
         (local.get $a) (local.get $b) (local.get $c) (local.get $d))))
+    ,(short-primitive-call-wat '(local.get $name) '(local.get $count)
+       '((local.get $a) (local.get $b) (local.get $c) (local.get $d)) :external)
     ,(fixed-object-query-wat '$name 1 :external t)
     ,(bounded-item-call-wat :tail)
     ,(native-fixed-list-map-wat :tail)
-    ,(short-primitive-call-wat '(local.get $name) '(local.get $count)
-       '((local.get $a) (local.get $b) (local.get $c) (local.get $d)) :external)
 
     ;; Tail dispatch already owns the first checkpoint. Preserve the application
     ;; observation and its full-value ABI while passing the checked slots.
@@ -5570,7 +5572,7 @@
   #@(block $ordinary
     (br_if $ordinary (global.get $debug-evaluating))
     (call $generic-recent-plan-ready (local.get $gf) (local.get $count)
-      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 0) (i32.const 0) (i32.const 1))
+      (local.get $a) (local.get $b) (local.get $c) (local.get $d) (i32.const 0) (ref.null $objects) (i32.const 1))
     (local.set $done) (local.set $selected)
     (if (local.get $done) (then (return (extern.convert_any (local.get $selected)))))
     ;; Native methods enter their direct worker in tail position. Other

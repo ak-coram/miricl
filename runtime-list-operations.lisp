@@ -7,7 +7,7 @@
      (i32.const ,(runtime-error-code :expected-designator))))
 
 (define-runtime-function $check-apply-list (($args :nullable-object)) ()
-  (:locals ($cursor :nullable-object) ($cell (ref $cons)) ($remaining i32))
+  (:locals ($cursor :nullable-object) ($cell (ref $cons)) ($remaining i32) ($header (ref $obj)))
   ;; Check a bounded prefix without counting or testing for cycles. A cycle
   ;; remains reachable from the suffix, even if it includes prefix cells.
   ;; Neither walk polls. Report the original argument on every failure.
@@ -17,7 +17,7 @@
     (block $end (result (ref null eq))
       (loop $next
         (local.set $cell (br_on_cast_fail $end (ref null eq) (ref $cons) (local.get $cursor)))
-        (br_if $invalid (i32.eqz (call $lisp-value-p (struct.get $cons $car (local.get $cell)))))
+        (drop ,(wat-scan-value '(struct.get $cons $car (local.get $cell))))
         (local.set $cursor (struct.get $cons $cdr (local.get $cell)))
         (br_if $next (local.tee $remaining (i32.sub (local.get $remaining) (i32.const 1)))))
       (local.get $cursor))
