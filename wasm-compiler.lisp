@@ -489,6 +489,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
                                (:i32 :i32 :i32 :i32 :i32))
     ("native-catch-enter" (:object :object) :object)
     ("native-catch-leave" (:object :object :i32) :object)
+    ("native-reference-span" (:object :i32 :i32 :i32) :i32)
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -7918,20 +7919,77 @@ local transfers alone. Visit all observers, including recursive edges."
         (wasm-byte #x0b)
         (list (list (- (if wide start scratch) base) #x7f) (list (if wide size 1) #x7e))))))
 
+(defun emit-native-reference-streams (streams base cursor stride count cost clear index record)
+  ;; Preflight every stream without service. Validate the original contents
+  ;; of read ranges and all independent store values. Aliasing is unrestricted
+  ;; because the loop performs loads and stores in the original order.
+  (let* ((size (length streams)) (data (+ base size)) (values (+ data size)))
+    (labels ((put (i) (wasm-byte #x21) (wasm-u32 i))
+             (miss () (wasm-byte #x45) (wasm-byte #x0d) (wasm-u32 0))
+             (signed (local sign)
+               (when (minusp sign) (wasm-integer 0))
+               (wasm-local local)
+               (when (minusp sign) (wasm-byte #x6b))))
+      (wasm-byte #x02) (wasm-byte #x40)
+      (loop for (array (scale offset bias) source) in streams for i from 0 do
+        (when (eq (first source) :held)
+          (wasm-local (second source)) (wasm-integer 0) (wasm-integer 0) (wasm-integer 0)
+          (wasm-call "native-reference-span") (miss)
+          (wasm-local (second source)) (wasm-gc #x1a) (wasm-gc #x17 #x6d) (put (+ values i)))
+        ;; Two signed i31 terms plus a small bias cannot wrap into
+        ;; the legal vector index interval [0,2^29).
+        (wasm-local array)
+        (signed cursor scale)
+        (when offset
+          (wasm-local (first offset)) (wasm-gc #x1a) (wasm-gc #x14 #x6c) (miss)
+          (wasm-local (first offset)) (wasm-gc #x1a) (wasm-gc #x16 #x6c) (wasm-gc #x1d)
+          (wasm-byte (if (plusp (second offset)) #x6a #x6b)))
+        (unless (zerop bias) (wasm-integer bias) (wasm-byte #x6a))
+        (wasm-byte #x22) (wasm-u32 (+ base i))
+        (signed stride scale) (signed count (if source -1 1))
+        (wasm-call "native-reference-span") (miss)
+        (wasm-local array) (wasm-gc #x1a) (wasm-gc #x16 4) (put (+ data i)))
+      (wasm-local count) (wasm-integer cost) (wasm-byte #x6c)
+      (wasm-byte #x03) (wasm-byte #x40)
+      (loop for stream in streams for i from 0 for source = (third stream) do
+        (wasm-local (+ data i)) (wasm-local (+ base i))
+        (if source
+            (progn
+              (ecase (first source)
+                (:read (wasm-local (+ values (second source))))
+                (:index (wasm-local cursor) (wasm-gc #x1c))
+                (:constant (wasm-integer (second source)) (wasm-gc #x1c))
+                (:nil (wasm-byte #xd0) (wasm-byte #x6d))
+                (:held (wasm-local (+ values i))))
+              (wasm-gc #x0e 4))
+            (progn (wasm-gc #x0b 4) (put (+ values i))))
+        (wasm-local (+ base i)) (wasm-local stride)
+        (wasm-byte (if (plusp (first (second stream))) #x6a #x6b)) (put (+ base i)))
+      (wasm-local cursor) (wasm-local stride) (wasm-byte #x6a) (put cursor)
+      (wasm-local count) (wasm-integer 1) (wasm-byte #x6b) (wasm-byte #x22) (wasm-u32 count)
+      (wasm-byte #x0d) (wasm-u32 0) (wasm-byte #x0b)
+      (wasm-call (if clear "native-packed-loop-complete" "native-work-complete"))
+      (wasm-local cursor)
+      (when (and record (svref record 8)) (wasm-byte #x22) (wasm-u32 (svref record 6)))
+      (emit-native-range-store index)
+      (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b)
+      (list (list size #x7f) (list size #x63 4) (list size #x6d)))))
+
 ;; Plan only compiler-owned, source-ordered spans. Bind private locals after
 ;; the ordinary packets have their final indices. An integer can decline
 ;; before the first store of an iteration. No operation in the inner loop
 ;; can signal, allocate or call back into the runtime.
 (defun emit-native-lane-span (details base record slots marker &optional scalar-only final-site rows)
   (destructuring-bind (precision index bound step comparison cost refs arrays offsets operands steps outputs
-                       guarded clear copies) details
+                       guarded clear copies &optional streams) details
     ;; A straight-line group uses the same checked grant for one visit.
     ;; It has held subscripts, no latch and an explicit site to restore.
     (let* ((addresses nil) (single (= precision 3)) (integer (= precision 2)))
       (dolist (op steps)
         (when (member (first op) '(:read :write))
           (pushnew (cons (second op) (third op)) addresses :test #'equal)))
-      (let* ((cursor (if integer (1+ base) base)) (stride (+ cursor 1))
+      (let* ((declinable (or integer streams))
+             (cursor (if declinable (1+ base) base)) (stride (+ cursor 1))
              (remaining (+ cursor 2)) (units (+ cursor 3)) (last (+ cursor 4))
              (extent (if final-site base (+ cursor 5))) (displacement (1+ extent))
              (factors (1+ displacement)) (delta (if final-site factors (+ factors (length arrays))))
@@ -7954,7 +8012,8 @@ local transfers alone. Visit all observers, including recursive edges."
                              (or (not (and (consp step) (eq (first step) :constant)))
                                  (= (second step) (if down -1 1)))))
              (registers (+ masks (length addresses)))
-             (extra (if vectorize (+ (length operands) (length steps)) 0)))
+             (extra (if vectorize (+ (length operands) (length steps)) 0))
+             (reference-groups nil))
         (labels ((put (i) (wasm-byte #x21) (wasm-u32 i))
                  (tee (i) (wasm-byte #x22) (wasm-u32 i))
                  (miss () (wasm-byte #x0d) (wasm-u32 0))
@@ -8042,10 +8101,20 @@ local transfers alone. Visit all observers, including recursive edges."
                    (wasm-byte #x71) (wasm-byte #x73)
                    (simd #x1c 0) (permute k) (wasm-gc #x0e 5)))
           (wasm-byte #x02) (wasm-byte #x40)
-          (when integer (wasm-local base) (miss))
+          (when declinable (wasm-local base) (miss))
           (unless final-site
             (grant)
             (tee remaining) (wasm-byte #x45) (miss) (put stride) (put cursor)
+            (when streams
+              (setq reference-groups
+                    (emit-native-reference-streams streams
+                      (if (= precision 1) (+ base 4) (+ registers extra))
+                      cursor stride remaining cost clear index record))
+              (when (= precision 1)
+                ;; Only a failed preflight falls through here. A denied
+                ;; scheduler grant can still retry after ordinary service.
+                (wasm-integer 1) (put base) (wasm-byte #x0b)
+                (return-from emit-native-lane-span (cons (list 4 #x7f) reference-groups))))
             (if rows
                 (progn
                   (wasm-integer 0) (put units)
@@ -8365,7 +8434,8 @@ local transfers alone. Visit all observers, including recursive edges."
                             (if (eql type (second (first groups))) (incf (caar groups))
                                 (push (list 1 type) groups))))))
                   (when arrays (list (list (length arrays) #x63 5)
-                                     (list (+ (- registers identity) extra) #x7b)))))))))
+                                     (list (+ (- registers identity) extra) #x7b)))
+                  reference-groups))))))
 
 (defun native-range-literal-slots (names)
   ;; Reserve one-based bytes in the actual EQ bank, including duplicate
@@ -8421,7 +8491,7 @@ local transfers alone. Visit all observers, including recursive edges."
                     (commit-native-range-literals pending)
                     (maphash (lambda (name n) (incf (gethash name *wasm-import-counts* 0) n)) counts)
                     (unless (eq (first details) :integer)
-                      (when (eighth details) (setq *wasm-object-types* t))
+                      (when (or (eighth details) (nth 15 details)) (setq *wasm-object-types* t))
                       ;; Function plans can be reused after a failed emission.
                       ;; Publish raw literal operands only in this attempt.
                       (let ((copied nil))
@@ -8430,7 +8500,7 @@ local transfers alone. Visit all observers, including recursive edges."
                             (unless copied
                               (setq *wasm-inline-constants* (copy-seq *wasm-inline-constants*) copied t))
                             (setf (native-value-slot *wasm-inline-constants* (fourth operand)) operand)))))
-                    (setf (cdr entry) (list :lanes body (car marker) (and (eql (first details) 2) base)
+                    (setf (cdr entry) (list :lanes body (car marker) (and (member (first details) '(1 2)) base)
                                             (cdr marker)))
                     (dolist (group groups) (incf base (first group)) (push group locals))))))))))
     (values (nreverse locals) base)))
@@ -11551,6 +11621,50 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
             (independent (hir-instruction-inputs ins) t)))
         (list (native-range-local seed t t) (box bound nil) (box stride sub) op fee)))))
 
+(defun native-reference-streams (events counter math observed checks reads owners nodes budget)
+  ;; A stream address is +/- counter, one optional signed i31 invariant
+  ;; and a small displacement. Keep read identities, including reads of
+  ;; the same position separated by a potentially aliasing store.
+  (let ((streams nil) (validated (list counter)) (used observed))
+    (labels ((require-stream (ok) (unless ok (return-from native-reference-streams nil)))
+             (held (v)
+               (require-stream (and (not (eq v counter)) (native-range-external-p v owners nodes)))
+               (let ((slot (native-range-local v (member v reads))))
+                 (require-stream (integerp slot)) slot))
+             (address (v)
+               (let ((scale 0) (base nil) (bias 0))
+                 (labels ((term (x sign)
+                            (require-stream (plusp (decf (car budget))))
+                            (cond ((eq x counter) (require-stream (zerop scale)) (setq scale sign))
+                                  ((typep x '(integer -65536 65536)) (incf bias (* sign x)))
+                                  ((member x math)
+                                   (require-stream (member (first x) '(+ -)))
+                                   (pushnew x used)
+                                   (term (second x) sign)
+                                   (term (third x) (if (eq (first x) '+) sign (- sign))))
+                                  (t (require-stream (not base))
+                                     (pushnew x validated)
+                                     (setq base (list (held x) sign))))))
+                   (term v 1))
+                 (require-stream (and (not (zerop scale)) (<= -65536 bias 65536)))
+                 (list scale base bias)))
+             (operand (x)
+               (cond ((member x events)
+                      (require-stream (eq (first x) :read))
+                      (list :read (position x events)))
+                     ((eq x counter) '(:index))
+                     ((typep x '(signed-byte 31)) (list :constant x))
+                     ((eq x :nil) '(:nil))
+                     (t (list :held (held x))))))
+      (when (nthcdr 8 events) (return-from native-reference-streams nil))
+      (dolist (event events)
+        (require-stream (and (member (first event) '(:read :write)) (= (length (third event)) 2)))
+        (push (list (held (second event)) (address (second (third event)))
+                    (and (eq (first event) :write) (operand (fourth event)))) streams))
+      (when (and (every (lambda (item) (member item used)) math)
+                 (every (lambda (x) (or (typep x '(signed-byte 31)) (member x validated))) checks))
+        (nreverse streams)))))
+
 (defun native-range-plan (nodes owners cells budget uses &optional lanes)
   ;; Audit one complete continuing path. The ordinary loop still executes
   ;; every exit, including a rejected final update. All its dominating SSA
@@ -11560,7 +11674,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
          (setup (native-checked-loop-edges nodes *wasm-loop-regions* budget (if (and lanes (not paired)) :path t)))
          (choice (and paired setup (native-range-choice nodes budget)))
          (lanes (and (not (or paired scalar)) lanes))
-         (active nil) (conditional nil) (length-bound nil)
+         (active nil) (conditional nil) (length-bound nil) (references-only nil)
          (bindings (native-value-table fn)) (writes nil) (reads nil)
          (exits nil) (pending nil) (selectors nil) (events nil) (access nil) (rank nil)
          (array nil) (special-read nil) (extra 0) (precision nil) (checks nil)
@@ -11695,7 +11809,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                               (member op '(< <= > >= /=))
                               (or (null mirror) (eq mirror-step update))
                               (<= cost 255)))
-                   (let ((stride (delta update)) (limit (scalar bound nil))
+                   (let ((stride (delta update)) (limit (scalar bound nil)) (streams nil)
                          (ordered (not (eq op '/=))))
                      (when (eq op '/=)
                        (need (and (consp stride) (eq (car stride) :constant)))
@@ -11705,6 +11819,17 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                      ;; The entry guard proves all inputs and endpoints.
                      ;; Each actual memory operation stays in source order.
                      (setq events (nreverse events))
+                     (when (and integer (not (or guards (cdr writes))))
+                       (setq streams (native-reference-streams events counter math observed checks reads owners nodes budget))
+                       (when streams
+                         ;; Keep the packed alternative for polymorphic AREF.
+                         ;; A reversed address or a dependent read can preclude
+                         ;; that alternative without invalidating this one.
+                         (let ((plan (list :lanes
+                                       (list 1 index limit stride op cost (reverse selectors)
+                                             nil nil nil nil nil nil (or clear access) nil streams))))
+                           (setq fallback (lambda () plan)))))
+                     (need (not references-only))
                      ;; A checked integer step can decline. Test every store
                      ;; before the first write of that iteration. Later reads
                      ;; would need forwarding through potentially aliased views.
@@ -11785,7 +11910,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                        (need float) (operand (car write)))) outputs)))
                      (list :lanes (list (or precision 2) index limit stride op cost (nreverse selectors)
                                         arrays offsets (mapcar #'cdr inputs) (nreverse steps) outputs
-                                        (not (null guards)) (or clear access (and precision boxed-binary)) copies)
+                                        (not (null guards)) (or clear access (and precision boxed-binary)) copies streams)
                            (and precision ordered (not (or guards mirror))
                                 (native-lane-rows nodes counter writes reads cells owners stride)))))))
              (translation (v)
@@ -11814,35 +11939,38 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                       (inputs (if setter (cdddr args) (cddr args)))
                       (n (length (rest inputs)))
                       (source (value (first inputs)))
-                      (ref (second args)))
-                 (need (and op (if lanes (member op '(0 3)) (not (nthcdr 8 events)))
+                      (ref (second args))
+                      (inline (gethash ins *wasm-inline-vector-calls*)))
+                 (need (and op (if lanes (member op '(0 3 4)) (not (nthcdr 8 events)))
                             (member n '(1 2 3))
                             (or (and setter (/= op 3)) (not (native-value-slot *wasm-live-values* ref)))
                             (or (< op 3) (= n 1))
-                            (not (and setter (or (>= op 4) (and (not lanes) (= n 3)))))
+                            (not (and setter (not lanes) (or (>= op 4) (= n 3))))
                             (not (and *wasm-reference-sites* (gethash ins *wasm-reference-sites*)))
                             (native-value-slot *wasm-scalar-groups* out)
                             (not (member ins *wasm-tail-calls*))
-                            (not (gethash ins *wasm-inline-vector-calls*))))
-                 (if setter
-                     (progn
-                       (need (and (eq (first name) 'setf) (null (cddr name))
-                                  (or lanes (not (native-value-slot *wasm-live-values* out)))))
-                       (if (= op 3)
-                           (need (eq kind :row-major-set))
-                           (progn
-                             (need (and (null kind) (member ref pending) (not (fourth selectors))
-                                        (native-value-slot *wasm-single-calls* out)))
-                             (setq pending (remove ref pending))
-                             (push name selectors))))
-                     (need (native-checked-loop-call-p ins name (1+ n)
+                            (or (not inline) (and lanes (= n 1) (not (native-value-slot *wasm-live-values* ref))))))
+                 (cond
+                   (inline (setq references-only t))
+                   (setter
+                    (need (and (eq (first name) 'setf) (null (cddr name))
+                               (or lanes (not (native-value-slot *wasm-live-values* out)))))
+                    (if (>= op 3)
+                        (need (eq kind (if (= op 3) :row-major-set :set-svref)))
+                        (progn
+                          (need (and (null kind) (member ref pending) (not (fourth selectors))
+                                     (native-value-slot *wasm-single-calls* out)))
+                          (setq pending (remove ref pending))
+                          (push name selectors))))
+                   (t (need (native-checked-loop-call-p ins name (1+ n)
                              (cond ((= op 5) (if (eq kind :character-code-at) kind :character-ref))
                                    ((= op 4) :svref) ((= op 3) :row-major-ref) ((and (= op 2) (= n 1)) :sbit-ref)
-                                   (t :standard-call)))))
+                                   (t :standard-call))))))
                  (when lanes
                    (let ((flow (and *wasm-tiered-values* (native-value-slot *wasm-tiered-values* out))))
-                     (need (and (not (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* out)))
-                                (not (native-vector-call-width args (hir-instruction-safety-level ins)))))
+                     (need (not (and *wasm-unboxed-values* (native-value-slot *wasm-unboxed-values* out))))
+                     (when (or (= op 4) (native-vector-call-width args (hir-instruction-safety-level ins)))
+                       (setq references-only t))
                      (when flow
                        (need (and (> (length flow) 5) (eq (svref flow 4) :load) (svref flow 5)))
                        (format-hint (svref flow 5)))
@@ -11850,12 +11978,12 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                    ;; Ranked readers and the fixed setter owe CALL and APPLY.
                    ;; The five-argument compact setter instead owes APPLY and
                    ;; the ranked subscript check. Both setters use live slots.
-                   (when (zerop op) (setq access t))
+                   (when (and (zerop op) (not inline)) (setq access t))
                    (let* ((x (and setter (value (third args))))
                           (subscript (cons (if (zerop op) n 0) (mapcar #'value (rest inputs))))
                           (event (lane-event (if setter (list :write source subscript x)
                                                  (list :read source subscript))
-                                             (cond ((plusp op) 0) ((= n 1) 1) (t 2)))))
+                                             (cond (inline 0) ((= op 4) 1) ((plusp op) 0) ((= n 1) 1) (t 2)))))
                      (return-from field (if setter x event))))
                  (when events
                    (need (and (= op access) (= rank n) (eq array source))))
@@ -11939,6 +12067,24 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                         (actuals (cddr args))
                         (flow (and *wasm-tiered-values* (native-value-slot *wasm-tiered-values* out))))
                    (need (< (hir-instruction-safety-level ins) 3))
+                   ;; Named integer folds have one observation for the
+                   ;; entire argument packet. Each term still needs a proof.
+                   (let ((name (native-scalar-call-name args)))
+                     (when (and (member name '(+ -)) (third actuals) (not flow)
+                                (not (some #'native-float-precision actuals))
+                                (native-checked-loop-call-p ins name (length actuals) :standard-call)
+                                (native-ieee-call-p ins)
+                                (native-value-slot *wasm-scalar-groups* out)
+                                (not (native-value-slot *wasm-live-values* (second args)))
+                                (not (and *wasm-reference-sites* (gethash ins *wasm-reference-sites*))))
+                       (setq references-only t clear t)
+                       (incf cost)
+                       (let ((a (value (first actuals))))
+                         (dolist (arg (rest actuals))
+                           (need (not (nthcdr 12 math)))
+                           (push (list name a (value arg)) math)
+                           (setq a (first math)))
+                         (return-from compute a))))
                    ;; OR and AND can feed an ordinary checked predicate to a
                    ;; scalar join. Track its exact value until the branch.
                    (when (member (gethash ins *wasm-inline-simple-calls*)
@@ -12398,7 +12544,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                      (let ((p (hir-value-producer v)))
                                        (and (%hir-instruction-p p) (eq (hir-instruction-opcode p) :call)
                                             (member (native-scalar-call-name (hir-instruction-inputs p))
-                                                    '((setf aref) (setf row-major-aref)) :test #'equal))))
+                                                    '((setf aref) (setf row-major-aref) (setf svref)) :test #'equal))))
                                    (hir-function-values function)))
                          (list 512))))
         (when cells

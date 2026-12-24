@@ -1380,6 +1380,38 @@
   #@(call $native-work-complete (local.get $units))
   #@(call $clear-values))
 
+
+;; Check one reference stream before the worker publishes any stores.
+;; Negative counts designate writes. Zero admits an invariant store value.
+;; During a grant only validated references can replace an earlier read.
+(define-runtime-function $native-reference-span
+    (($input externref) ($index i32) ($step i32) ($count i32)) (i32)
+  (:export-raw "native-reference-span")
+  (:locals ($data (ref $vector)) ($length i32) ($header (ref $obj)) ($n i32))
+  #@(block $invalid
+    (if (i32.eqz (local.get $count))
+      (then (return_call $lisp-value-p (any.convert_extern (local.get $input)))))
+    (br_if $invalid (i32.eqz (ref.test (ref $vector) (any.convert_extern (local.get $input)))))
+    (local.set $data (ref.cast (ref $vector) (any.convert_extern (local.get $input))))
+    (local.set $length (call $vector-shape-length (local.get $data)))
+    (br_if $invalid (i32.lt_s (local.get $length) (i32.const 0)))
+    (br_if $invalid (i32.ge_u (local.get $index) (local.get $length)))
+    (local.set $n (select (local.get $count) (i32.sub (i32.const 0) (local.get $count))
+      (i32.gt_s (local.get $count) (i32.const 0))))
+    (br_if $invalid (i32.gt_u (local.get $n) (i32.const ,+thread-work-max-units+)))
+    (br_if $invalid (i64.ge_u
+      (i64.add (i64.extend_i32_u (local.get $index))
+        (i64.mul (i64.extend_i32_s (local.get $step))
+          (i64.extend_i32_u (i32.sub (local.get $n) (i32.const 1)))))
+      (i64.extend_i32_u (local.get $length))))
+    (if (i32.gt_s (local.get $count) (i32.const 0))
+      (then (loop $next
+        (drop ,(wat-scan-value '(array.get $vector (local.get $data) (local.get $index))))
+        (local.set $index (i32.add (local.get $index) (local.get $step)))
+        (br_if $next (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))
+    (return (i32.const 1)))
+  #@(i32.const 0))
+
 ;; Return visits before the first exit. A -2 leaves the whole attempt
 ;; ordinary. Reuse packed EQL's checked needle and SIMD comparisons for
 ;; unit strides. Ordered predicates and strided scans need immediate lanes.
@@ -11347,6 +11379,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-projection-safe-p) ($native-i31-filter) ($native-reduction-prefix) ($native-transfer-reader-p)
   ($native-packed-predicate) ($native-predicate-prefix) ($native-conditional-strips)
   ($native-special-id) ($native-special-input) ($native-transfer-special) ($native-transfer-range)
+  ($native-reference-span)
   ($native-packed-loop-limit) ($native-packed-loop-rows) ($native-packed-kind-layout) ($native-packed-loop-data) ($native-packed-loop-complete)
   ($native-function-reference) ($native-standard-function-reference) ($native-literal-function) ($native-literal-standard-function)
   ($native-entry-valid) ($native-module-error)

@@ -534,6 +534,16 @@ Independent copies can move ordinary references. The worker snapshots
 their sources before updating any destination and commits the moves once
 per completed step. This requires scalar stepping even for packed data.
 
+For simple reference vectors, a bounded loop grant also covers affine
+subscripts with either sign, a held offset and a constant displacement.
+The runtime checks vector shapes, both endpoints, the original read
+slots and invariant store values before the first write. The worker
+then advances i32 subscripts in Wasm locals and uses WasmGC array.get
+and array.set in source order. This preserves dependencies through
+overlapping ranges, including reads of earlier writes. A failed check
+leaves the ordinary loop to perform any partial writes and signal at
+the original access. Polymorphic AREF can retain a packed alternative.
+
 For small list loops the Wasm backend can group bounded CAR and CDR
 paths, fresh list construction, simple queries and integer updates.
 Queries include a symbol's name or home package, a vector's active

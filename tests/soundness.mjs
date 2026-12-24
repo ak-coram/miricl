@@ -1470,6 +1470,23 @@ try {
   // Capture a Lisp function through the adapter's ordinary callback bridge,
   // then exercise the checked native boundary directly with foreign storage.
   const packetFunction = expression => lispFunction(vm, expression);
+  {
+    const worker = packetFunction(await fs.readFile(new URL('./soundness-reference-vector.lisp', import.meta.url), 'utf8'));
+    const run = (a, b) => vm.vm['native-call3'](worker, a, b, 4);
+    const source = publicVectors.make(5, null), target = publicVectors.make(5, null);
+    const set = vm.vm[`core-set:${vectorType}`];
+    const slots = a => [0, 1, 2, 3].map(i => vm.vm['native-svref'](a, i));
+    // A malformed later read must leave exactly the preceding stores visible.
+    set(source, 0, emptyVector);
+    set(source, 1, 9);
+    set(source, 2, packets.empty());
+    rejectPacketOperation(() => run(source, target));
+    assert.deepEqual(slots(target), [null, null, 9, emptyVector]);
+    // Aliased stores feed later reads, even when traversal directions differ.
+    set(source, 2, 3);
+    assert.equal(run(source, source), source);
+    assert.deepEqual(slots(source), [emptyVector, 9, 9, emptyVector]);
+  }
   // The arithmetic callback ingress sees externrefs even when invoked by
   // a sealed mapper. A valid list can still contain a private GC array.
   const step = packetFunction("#'1+");
