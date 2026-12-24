@@ -2623,7 +2623,7 @@
   #@(local.set $object (select (result (ref null eq)) (local.get $b) (local.get $a) (local.get $writer)))
   #@(block $ordinary
     (br_if $ordinary (i32.lt_u (local.get $mode) (i32.const 15)))
-    (call $bound-specialized-access (local.get $name) (local.get $object) (local.get $a) (local.get $writer))
+    (call $bound-specialized-access (local.get $name) (local.get $object) (local.get $a) (local.get $writer) (i32.const 0))
     (local.set $hit) (local.set $result)
     (if (local.get $hit) (then (call $clear-values) (return (local.get $result)))))
   (wat-apply-frame
@@ -3305,7 +3305,7 @@
   #@(i32.const 0))
 
 (define-runtime-function $bound-specialized-access
-    (($function (ref $direct-function)) ($object :nullable-object) ($value :nullable-object) ($writer i32))
+    (($function (ref $direct-function)) ($object :nullable-object) ($value :nullable-object) ($writer i32) ($entry i32))
     (:nullable-object i32)
   (:locals ($instance (ref $obj)) ($plan (ref $objects)) ($descriptor (ref $objects))
            ($values (ref $objects)) ($raw :nullable-object) ($position i32))
@@ -3330,8 +3330,13 @@
           (br_if $miss (i32.eqz (ref.test (ref $cons) (local.get $raw))))
           (local.set $value (struct.get $cons $car (ref.cast (ref $cons) (local.get $raw))))
           (br $read)))
-      (br_if $miss (i32.eqz (ref.eq (local.get $function)
-        (array.get $objects (global.get $dense-accessor-owners) ,(dense-accessor-owner-index-wat '$function)))))
+      (local.set $position ,(dense-accessor-owner-index-wat '$function))
+      (block $owned
+        (loop $probe
+          (br_if $owned (ref.eq (local.get $function)
+            (array.get $objects (global.get $dense-accessor-owners) (local.get $position))))
+          (br_if $probe (i32.and (local.tee $position (i32.add (local.get $position) (i32.const 1))) (i32.const 3))))
+        (br $miss))
       (local.set $raw (struct.get $obj $b (local.get $instance)))
       (br_if $miss (i32.eqz (ref.test (ref $objects) (local.get $raw))))
       (local.set $descriptor (ref.cast (ref $objects) (local.get $raw)))
@@ -3351,11 +3356,13 @@
         (then
           (local.set $raw (array.get $objects (local.get $plan) (i32.const 5)))
           (br_if $miss (i32.eqz (call $initialization-value-proven-p (local.get $value) (local.get $raw))))
+          (if (local.get $entry) (then ,(native-bounded-work-debit-wat '(i32.const 2))))
           (array.set $objects (local.get $values) (local.get $position) (local.get $value))
           (return (local.get $value) (i32.const 1))))
       (local.set $value (array.get $objects (local.get $values) (local.get $position))))
     (br_if $miss (ref.eq (local.get $value) ,(clos-library-reference '%slot-unbound-marker)))
     (br_if $miss (i32.eqz (call $lisp-value-p (local.get $value))))
+    (if (local.get $entry) (then ,(native-bounded-work-debit-wat '(i32.const 2))))
     (return (local.get $value) (i32.const 1)))
   #@(ref.null eq) #@(i32.const 0))
 
@@ -3364,12 +3371,12 @@
 ;; layout updates and calling type checks to the selected public entry.
 (define-runtime-function $generic-accessor-hit
     (($gf :nullable-object) ($accessor (ref $direct-function)) ($count i32)
-     ($a :nullable-object) ($b :nullable-object) ($tail i32)) (:nullable-object i32)
+     ($a :nullable-object) ($b :nullable-object) ($tail i32) ($entry i32)) (:nullable-object i32)
   (:locals ($value :nullable-object) ($writer i32))
   #@(local.set $writer (i32.eq (local.get $count) (i32.const 2)))
   #@(call $bound-specialized-access (local.get $accessor)
     (select (result (ref null eq)) (local.get $b) (local.get $a) (local.get $writer))
-    (local.get $a) (local.get $writer))
+    (local.get $a) (local.get $writer) (local.get $entry))
   #@(if (i32.eqz) (then (return (local.get $accessor) (i32.const 0))))
   #@(local.set $value)
   #@(if (i32.and (local.get $tail) (i32.ne (global.get $backtrace-depth) (i32.const 0)))
@@ -3432,7 +3439,12 @@
   #@(ref.null $generic-bank))
 
 (defun generic-owner-slot-wat (owner)
-  `(i32.and (i32.shr_u (struct.get $obj $tag ,owner) (i32.const 6)) (i32.const 255)))
+  `(i32.and (i32.shr_u (struct.get $obj $tag ,owner) (i32.const 6)) (i32.const 254)))
+
+;; An identity hash is only a hint to try the accessor probe. Stale
+;; entries and hash collisions cannot authorize a dispatch.
+(defun generic-accessor-hint-wat (owner)
+  `(i32.and (i32.shr_u (struct.get $obj $tag ,owner) (i32.const 6)) (i32.const 511)))
 
 ;; Release a detached history from both indices without evicting an
 ;; unrelated owner that happens to share a slot.
@@ -3444,7 +3456,11 @@
   #@(local.set $slot ,(generic-owner-slot-wat '(struct.get $generic-state $owner
     (struct.get $generic-bank $state (ref.cast (ref $generic-bank) (local.get $bank))))))
   #@(if (ref.eq (local.get $bank) (array.get $objects (global.get $generic-owner-banks) (local.get $slot)))
-    (then (array.set $objects (global.get $generic-owner-banks) (local.get $slot) (ref.null eq)))))
+    (then (array.set $objects (global.get $generic-owner-banks) (local.get $slot)
+      (array.get $objects (global.get $generic-owner-banks) (i32.add (local.get $slot) (i32.const 1)))))
+    (else (if (i32.eqz (ref.eq (local.get $bank) (array.get $objects (global.get $generic-owner-banks)
+      (i32.add (local.get $slot) (i32.const 1))))) (then (return)))))
+  #@(array.set $objects (global.get $generic-owner-banks) (i32.add (local.get $slot) (i32.const 1)) (ref.null eq)))
 
 ;; The private owner index is a shortcut through FUNCALLABLE-STATE,
 ;; CHECKED-METADATA-CACHE and CHECKED-HISTORY. Identity establishes the
@@ -3453,12 +3469,18 @@
 ;; A collision leaves the owner's original bank available on the slow path.
 (define-runtime-function $generic-owner-bank (($gf (ref $obj))) ((ref null $generic-bank))
   (:locals ($bank (ref $generic-bank)) ($state (ref $generic-state)) ($recent (ref $objects))
-           ($cell (ref $cons)) ($history :nullable-object))
+           ($cell (ref $cons)) ($history :nullable-object) ($slot i32))
   #@(block $miss
+    (local.set $slot ,(generic-owner-slot-wat '(local.get $gf)))
     (local.set $bank (ref.cast (ref $generic-bank) (br_on_null $miss
-      (array.get $objects (global.get $generic-owner-banks) ,(generic-owner-slot-wat '(local.get $gf))))))
+      (array.get $objects (global.get $generic-owner-banks) (local.get $slot)))))
     (local.set $state (struct.get $generic-bank $state (local.get $bank)))
-    (br_if $miss (i32.eqz (ref.eq (local.get $gf) (struct.get $generic-state $owner (local.get $state)))))
+    (if (i32.eqz (ref.eq (local.get $gf) (struct.get $generic-state $owner (local.get $state))))
+      (then
+        (local.set $bank (ref.cast (ref $generic-bank) (br_on_null $miss
+          (array.get $objects (global.get $generic-owner-banks) (i32.add (local.get $slot) (i32.const 1))))))
+        (local.set $state (struct.get $generic-bank $state (local.get $bank)))
+        (br_if $miss (i32.eqz (ref.eq (local.get $gf) (struct.get $generic-state $owner (local.get $state)))))))
     (br_if $miss (i32.ne (struct.get $obj $n (local.get $gf)) (i32.const 2147483645)))
     (br_if $miss (i32.eqz (ref.eq (local.get $state) (struct.get $obj $b (local.get $gf)))))
     (local.set $recent (struct.get $generic-bank $metadata (local.get $bank)))
@@ -3499,7 +3521,7 @@
 (define-runtime-function $generic-ensure-bank
     (($gf :nullable-object) ($recent (ref $objects)) ($history :nullable-object)
      ($table (ref $hash-table)) ($layout i32) ($large i32) ($classes i32)) ((ref null $generic-bank))
-  (:locals ($bank (ref $generic-bank)) ($state :nullable-object) ($cache :nullable-object))
+  (:locals ($bank (ref $generic-bank)) ($state :nullable-object) ($cache :nullable-object) ($slot i32))
   #@(block $ready (result (ref null $generic-bank))
     (br_on_non_null $ready (call $generic-bank-current (local.get $recent) (local.get $history)))
     (local.set $state (call $funcallable-state (local.get $gf)))
@@ -3522,8 +3544,10 @@
           (select (i32.const ,(* 3 *generic-bank-triples*)) (i32.const ,*generic-bank-triples*)
             (local.get $layout)) (local.get $large)))))
     (array.set $objects (local.get $recent) (i32.const ,*generic-bank-index*) (local.get $bank))
-    (array.set $objects (global.get $generic-owner-banks)
-      ,(generic-owner-slot-wat '(ref.cast (ref $obj) (local.get $gf))) (local.get $bank))
+    (local.set $slot ,(generic-owner-slot-wat '(ref.cast (ref $obj) (local.get $gf))))
+    (array.set $objects (global.get $generic-owner-banks) (i32.add (local.get $slot) (i32.const 1))
+      (array.get $objects (global.get $generic-owner-banks) (local.get $slot)))
+    (array.set $objects (global.get $generic-owner-banks) (local.get $slot) (local.get $bank))
     (local.get $bank)))
 
 ;; The caller observed the private key in the live standard table and
@@ -3587,6 +3611,59 @@
       (array.set $objects (local.get $slots) (i32.add (local.get $n) (i32.const 2)) (local.get $row)))
     (ref.null eq))))
 
+;; A single class has no second discriminator. The small representation
+;; shares the triple stride with tuples. Larger sets use hashed pairs.
+(define-runtime-function $generic-class-bank-row
+    (($bank (ref $generic-bank)) ($lower (ref eq))) ((ref null $objects))
+  (:locals ($slots (ref $objects)) ($index i32))
+  #@(local.set $slots (struct.get $generic-bank $slots (local.get $bank)))
+  #@(block $miss
+    (if (i32.eq (array.len (local.get $slots)) (i32.const ,(* 2 *generic-class-bank-size*)))
+      (then
+        (local.set $index ,(generic-class-bank-slot-wat))
+        (br_if $miss (i32.eqz (ref.eq (local.get $lower) (array.get $objects (local.get $slots) (local.get $index)))))
+        (return (ref.cast (ref $objects) (array.get $objects (local.get $slots)
+          (i32.add (local.get $index) (i32.const 1)))))))
+    (loop $test
+      (if (ref.eq (local.get $lower) (array.get $objects (local.get $slots) (local.get $index)))
+        (then (return (ref.cast (ref $objects) (array.get $objects (local.get $slots)
+          (i32.add (local.get $index) (i32.const 2)))))))
+      (local.set $index (i32.add (local.get $index) (i32.const 3)))
+      (br_if $test (i32.lt_u (local.get $index) (struct.get $generic-bank $size (local.get $bank))))))
+  #@(ref.null $objects))
+
+;; Only the exact unary reader or binary writer layout can use the
+;; receiver as the entire key. The owner index authenticates the live
+;; bank. Row publication established the executable's immutable fields.
+;; A hit checks the operands, including the writer's value, in the slot
+;; operation itself. No service is possible until both charges are paid.
+(define-runtime-function $generic-direct-access
+    (($gf (ref $obj)) ($count i32) ($a :nullable-object) ($b :nullable-object) ($tail i32))
+    (:nullable-object i32)
+  (:locals ($instance (ref $obj)) ($bank (ref $generic-bank)) ($row (ref $objects))
+           ($program (ref $direct-function)) ($layout i32))
+  #@(block $miss
+    (local.set $instance (br_on_null $miss (call $instance-header (select (result (ref null eq))
+      (local.get $a) (local.get $b) (i32.eq (local.get $count) (i32.const 1))))))
+    (local.set $bank (br_on_null $miss (call $generic-owner-bank (local.get $gf))))
+    (local.set $layout (i32.mul (local.get $count) (i32.const 17)))
+    (br_if $miss (i32.ne (local.get $layout) (struct.get $generic-bank $layout (local.get $bank))))
+    (local.set $row (br_on_null $miss (call $generic-class-bank-row (local.get $bank)
+      (br_on_null $miss (struct.get $obj $a (local.get $instance))))))
+    (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $row) (i32.const 3))
+      (ref.i31 (i32.or (local.get $layout) (i32.const 4096))))))
+    (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $row) (i32.const 0))
+      (global.get $generic-dispatch-version))))
+    (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $row) (i32.const 5))
+      (global.get $slot-access-token))))
+    (br_if $miss (i32.eqz (call $generic-index-eligible-p (local.get $gf)
+      (struct.get $generic-bank $metadata (local.get $bank)) (global.get $generic-dispatch-version))))
+    (local.set $program (ref.cast (ref $direct-function) (array.get $objects (local.get $row) (i32.const 2))))
+    (br_if $miss (struct.get $obj $n (local.get $program)))
+    (return_call $generic-accessor-hit (local.get $gf) (local.get $program)
+      (local.get $count) (local.get $a) (local.get $b) (local.get $tail) (i32.const 1)))
+  #@(ref.null eq) #@(i32.const 0))
+
 ;; Resolve exactly the current class and specializer. A negative EQL
 ;; requires checking every live specializer. Preserve profile length and
 ;; inactive-slot validation. Reuse the nonservicing specializer walk and
@@ -3639,11 +3716,10 @@
             (then (local.set $higher (br_on_null $miss (call $generic-argument-class ,(generic-axis-argument-wat))))))))
       (local.set $slots (struct.get $generic-bank $slots (local.get $bank)))
       (local.set $row (ref.cast (ref $objects) (block $matched (result (ref null eq))
-        (if (i32.eq (array.len (local.get $slots)) (i32.const ,(* 2 *generic-class-bank-size*)))
-          (then
-            (local.set $index ,(generic-class-bank-slot-wat))
-            (br_if $miss (i32.eqz (ref.eq (local.get $lower) (array.get $objects (local.get $slots) (local.get $index)))))
-            (br $matched (array.get $objects (local.get $slots) (i32.add (local.get $index) (i32.const 1))))))
+        (if (i32.eqz (i32.or (struct.get $generic-bank $high (local.get $bank))
+              (i32.and (local.get $layout) (i32.const 3840))))
+          (then (br $matched (br_on_null $miss (call $generic-class-bank-row
+            (local.get $bank) (ref.as_non_null (local.get $lower)))))))
         ;; A hashed triple leaves SIZE zero. Check both identities at
         ;; the nominated slot exactly once, including a negative EQL.
         (if (i32.eq (array.len (local.get $slots)) (i32.const ,(* 3 *generic-class-bank-size*)))
@@ -3680,7 +3756,7 @@
       ,(native-bounded-work-debit-wat '(i32.const 1))
       (if (local.get $accessor)
         (then (return_call $generic-accessor-hit (local.get $gf) (local.get $program)
-          (local.get $count) (local.get $a) (local.get $b) (local.get $tail))))
+          (local.get $count) (local.get $a) (local.get $b) (local.get $tail) (i32.const 0))))
       (return (local.get $program) (local.get $validate)))
     (ref.null eq)))
   #@(return_call $generic-history-lookup (local.get $gf) (local.get $count)
@@ -4777,8 +4853,11 @@
               ;; and observation. Record the row before a possible store.
               (call $generic-bank-record (local.get $gf) (local.get $recent) (local.get $history)
                 (local.get $layout) (local.get $observation) (ref.as_non_null (local.get $row)))
+              (array.set $digits (global.get $generic-accessor-hints)
+                ,(generic-accessor-hint-wat '(ref.cast (ref $obj) (local.get $gf)))
+                (struct.get $obj $tag (ref.cast (ref $obj) (local.get $gf))))
               (return_call $generic-accessor-hit (local.get $gf) (local.get $accessor)
-                (local.get $count) (local.get $a) (local.get $b) (local.get $tail)))))
+                (local.get $count) (local.get $a) (local.get $b) (local.get $tail) (i32.const 0)))))
         ,@(loop for (operand axis class-field eql-field)
                   in '(($c $cc $class-c $eql-c) ($b $cb $class-b $eql-b) ($a $ca $class-a $eql-a))
                 collect
@@ -5776,5 +5855,7 @@
     (field $layout i32) (field $low i32) (field $high i32)
     (field $size (mut i32)) (field $slots (ref $objects))))
   #@(global $generic-owner-banks (ref $objects) (array.new_default $objects (i32.const 256)))
+  #@(global $generic-accessor-hints (ref $digits) (array.new_default $digits (i32.const 512)))
   ($generic-bank-storage-current-p) ($generic-owner-bank) ($generic-drop-bank)
-  ($generic-bank-current) ($generic-bank-record) ($generic-bank-lookup) ($generic-accessor-hit))
+  ($generic-bank-current) ($generic-bank-record) ($generic-class-bank-row)
+  ($generic-bank-lookup) ($generic-direct-access) ($generic-accessor-hit))

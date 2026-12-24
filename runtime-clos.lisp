@@ -1963,9 +1963,11 @@ Generate only source forms here; the compiler-free guest needs no contract table
 
 (defparameter *dense-accessor-owner-count* 1024)
 
+;; Accessors created while specializing a family of related classes can
+;; collide repeatedly. Keep four identities per bucket, newest first.
 (defun dense-accessor-owner-index-wat (function)
   `(i32.and (i32.shr_u (struct.get $obj $tag (local.get ,function)) (i32.const 6))
-     (i32.const ,(1- *dense-accessor-owner-count*))))
+     (i32.const ,(- *dense-accessor-owner-count* 4))))
 
 (define-runtime-function $dense-storage-values
     (($descriptor (ref $objects)) ($storage :nullable-object)) ((ref null $objects))

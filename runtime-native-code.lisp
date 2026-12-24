@@ -5634,28 +5634,57 @@
   #@(return_call $native-fixed-tail-call (call $native-checked-designator (local.get $function)) (i32.const 0)
     (ref.null eq) (ref.null eq) (ref.null eq) (ref.null eq)))
 
-(defun native-structure-tail-wat (arity)
+(defun native-structure-entry-wat (arity &optional primary-target)
   ;; A hit in FIXED-STRUCTURE-VALUES admits the live callable header
   ;; and all supplied arguments before committing either observation.
   ;; Leave other representations to ordinary ordered ingress.
-  (wat-fragment
-    #@(block $ordinary
-      (br_if $ordinary (i32.eqz (ref.test (ref $direct-function) (any.convert_extern (local.get $function)))))
+  (let ((target (or primary-target '(any.convert_extern (local.get $function)))))
+    (wat-fragment
+      #@(block $ordinary
+      (br_if $ordinary (i32.eqz (ref.test (ref $direct-function) ,target)))
+      ;; Only a writer has the same single-value contract at CALL2.
+      ,@(when primary-target
+          `((br_if $ordinary (i32.ne (struct.get $direct-function $mode
+            (ref.cast (ref $direct-function) ,target)) (i32.const 1)))))
       ,@(loop for name in '($a $b) repeat arity collect
           `(br_if $ordinary (i32.eqz (ref.test (ref null eq) (any.convert_extern (local.get ,name))))))
       (call $fixed-structure-values
-        (ref.cast (ref $direct-function) (any.convert_extern (local.get $function)))
+        (ref.cast (ref $direct-function) ,target)
         (i32.const ,arity)
         ,@(loop for name in '($a $b $c $d) for i from 0 collect
             (if (< i arity) `(ref.cast (ref null eq) (any.convert_extern (local.get ,name))) '(ref.null eq)))
         (i32.const 2))
       (br_if $ordinary (i32.eqz))
-      (return (extern.convert_any)))))
+      (return (extern.convert_any))))))
 
 (defun native-tail-call-wat (arguments)
   #@(return_call $native-fixed-tail-call (call $native-checked-designator (local.get $function))
     (i32.const ,(length arguments)) ,@(mapcar #'native-call-operand-wat arguments)
     ,@(make-list (- 4 (length arguments)) :initial-element '(ref.null eq))))
+
+;; For a fixed call the selected generic function and individual operands
+;; are still available. A miss leaves all observations to normal dispatch.
+(defun native-generic-access-wat (arguments tail)
+  (if (> (length arguments) 2)
+      ""
+      (wat-fragment
+        #@(block $ordinary
+          ,@(when tail
+              `((br_if $ordinary (i32.eqz (ref.test (ref $obj) (any.convert_extern (local.get $function)))))
+                (local.set $header (ref.cast (ref $obj) (any.convert_extern (local.get $function))))
+                (br_if $ordinary (i32.ne (struct.get $obj $n (local.get $header)) (i32.const 2147483645)))
+                (br_if $ordinary (global.get $debug-evaluating))))
+          ,(let ((gf (if tail '(local.get $header) '(local.get $candidate))))
+             `(br_if $ordinary (i32.ne (struct.get $obj $tag ,gf)
+               (array.get $digits (global.get $generic-accessor-hints) ,(generic-accessor-hint-wat gf)))))
+          ,@(loop for arg in arguments collect
+              `(br_if $ordinary (i32.eqz (ref.test (ref null eq) (any.convert_extern (local.get ,arg))))))
+          (call $generic-direct-access (local.get ,(if tail '$header '$candidate)) (i32.const ,(length arguments))
+            ,@(loop for arg in arguments collect (native-object `(local.get ,arg)))
+            ,@(unless (second arguments) '((ref.null eq)))
+            (i32.const ,(if tail 1 0)))
+          (br_if $ordinary (i32.eqz))
+          (return (extern.convert_any))))))
 
 (defmacro define-native-tail-call (name arguments)
   (let ((count (length arguments)))
@@ -5664,8 +5693,9 @@
        (:export-raw ,(string-downcase (subseq (symbol-name name) 1)))
        (:locals ($header (ref $obj)) ,@(when (>= count 3) '(($integer-result :nullable-object))))
        ,(if (<= count 2)
-            `(native-structure-tail-wat ,count)
+            `(native-structure-entry-wat ,count)
             `(native-short-integer-call-wat ',arguments :held :primary 2))
+       (native-generic-access-wat ',arguments t)
        (native-tail-call-wat ',arguments))))
 
 (define-native-tail-call $native-tail-call1 ($a))
@@ -5991,6 +6021,7 @@
             (br_if $miss (global.get $debug-evaluating))
             (br_if $miss (i32.ne (struct.get $obj $n (local.get $candidate)) (i32.const 2147483645)))
             (br_if $miss (i32.ne ,(wat-header-kind '(local.get $candidate)) (i32.const 8)))
+            ,@(unless early (list (native-generic-access-wat arguments nil)))
             ,@(when early (list (native-bounded-work-debit-wat '(i32.const 1))))
             (local.get $candidate) (i32.const ,count)
             ,@(mapcar #'native-call-operand-wat arguments)
@@ -7506,7 +7537,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (if (ref.is_null (struct.get $generic-fixed-plan $method (local.get $plan)))
         (then
           (call $bound-specialized-access (ref.as_non_null (local.get $reader)) (local.get $receiver)
-            (ref.null eq) (i32.const 0))
+            (ref.null eq) (i32.const 0) (i32.const 0))
           (local.set $ok) (local.set $value)
           (br_if $done (i32.eqz (local.get $ok))))
         (else
@@ -7528,12 +7559,13 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (runtime-wat-sequence
       (if named #@(local.set $function ,(wat-fragment (native-literal-function-wat))) "")
       (native-held-call-wat arguments :target target)
-      (if (= (length arguments) 1)
-          #@(drop (block $other (result (ref null any))
-            (return_call $native-direct-unary
-              (br_on_cast_fail $other (ref null any) (ref $direct-function) ,target)
-              (local.get $a))))
-          "")
+      (case (length arguments)
+        (1 #@(drop (block $other (result (ref null any))
+             (return_call $native-direct-unary
+               (br_on_cast_fail $other (ref null any) (ref $direct-function) ,target)
+               (local.get $a)))))
+        (2 (native-structure-entry-wat 2 target))
+        (otherwise ""))
       #@(return_call ,dispatch ,(if named '(extern.convert_any (local.get $function)) '(local.get $function))
           ,@(loop for arg in arguments collect `(local.get ,arg))))))
 
@@ -7678,19 +7710,37 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (return (local.get $raw) (i32.const 1)))
   #@(ref.null eq) #@(i32.const 0))
 
-;; Only a non-signaling read of the current bound slot, or a checked
-;; predicate, may answer without a frame. A miss consumes no checkpoint.
-(define-runtime-function $bound-structure-unary
+;; The effective slot's property list is mutable. Find its first live
+;; :TYPE, even after a replacement. Leave long lists, arbitrary type
+;; predicates and every potentially signaling check to the framed writer.
+(define-runtime-function $structure-write-proven-p
+    (($slot :nullable-object) ($value :nullable-object)) (i32)
+  (:locals ($scan :nullable-object) ($key (ref $cons)) ($cell (ref $cons)) ($left i32))
+  #@(drop (block $miss (result (ref null eq))
+    (local.set $scan (struct.get $obj $b (br_on_cast_fail $miss (ref null eq) (ref $obj) (local.get $slot))))
+    (local.set $left (i32.const 16))
+    (loop $next
+      (local.set $key (br_on_cast_fail $miss (ref null eq) (ref $cons) (local.get $scan)))
+      (local.set $cell (br_on_cast_fail $miss (ref null eq) (ref $cons) (struct.get $cons $cdr (local.get $key))))
+      (if (ref.eq (struct.get $cons $car (local.get $key)) ,(clos-library-reference :type))
+        (then (return_call $initialization-value-proven-p (local.get $value) (struct.get $cons $car (local.get $cell)))))
+      (local.set $scan (struct.get $cons $cdr (local.get $cell)))
+      (br_if $next (local.tee $left (i32.sub (local.get $left) (i32.const 1)))))
+    (ref.null eq)))
+  #@(i32.const 0))
+
+;; Keep the less common predicate and sequence checks out of the dense
+;; slot path. The predicate alone can return false for an unrelated class.
+(define-runtime-function $bound-structure-predicate
     (($name (ref $direct-function)) ($object :nullable-object) ($units i32)) (:nullable-object i32)
-  (:locals ($instance (ref $obj)) ($raw :nullable-object) ($descriptor (ref $objects))
-           ($values (ref $objects)) ($index i32) ($match i32))
+  (:locals ($instance (ref $obj)) ($raw :nullable-object) ($match i32))
   #@(block $miss
+    (br_if $miss (i32.ne (struct.get $direct-function $mode (local.get $name)) (i32.const 22)))
+    (if (i32.eqz (ref.is_null (struct.get $direct-function $slot (local.get $name))))
+      (then (return_call $bound-structure-sequence (local.get $name) (local.get $object) (local.get $units))))
     (block $found
       (local.set $instance (block $dense (result (ref $obj))
         (br_on_non_null $dense (call $instance-header (local.get $object)))
-        (if (i32.or (i32.ne (struct.get $direct-function $mode (local.get $name)) (i32.const 22))
-              (i32.eqz (ref.is_null (struct.get $direct-function $slot (local.get $name)))))
-          (then (return_call $bound-structure-sequence (local.get $name) (local.get $object) (local.get $units))))
         ;; Repeat the factory's untyped predicate check on the held class.
         ;; Its name may now denote another class.
         (local.set $instance (br_on_null $miss (call $instance-header
@@ -7705,28 +7755,43 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
         ,(fixed-class-operand-wat '(local.get $object))
         (br $found)))
       (local.set $raw (struct.get $obj $a (local.get $instance)))
-      (if (struct.get $direct-function $mode (local.get $name))
-        (then
-          (br_if $miss (i32.ne (struct.get $direct-function $mode (local.get $name)) (i32.const 22)))
-          (br_if $miss (i32.eqz (ref.is_null (struct.get $direct-function $slot (local.get $name)))))
-          (br_if $miss (ref.is_null (call $instance-header (local.get $raw)))))
-        (else (br_if $miss (i32.eqz (ref.test (ref i31) (struct.get $obj $c (local.get $name)))))))
-      ;; :INCLUDE permits a different class. A negative answer is useful
-      ;; only to the predicate. Readers retain the ordinary type error.
+      (br_if $miss (ref.is_null (call $instance-header (local.get $raw))))
       (local.set $match (ref.eq (local.get $raw) (struct.get $direct-function $owner (local.get $name))))
       (if (i32.eqz (local.get $match))
         (then
           (local.set $match (call $bounded-class-match (local.get $raw)
             (struct.get $direct-function $owner (local.get $name))))
           (br_if $miss (i32.lt_s (local.get $match) (i32.const 0)))))
-      (if (struct.get $direct-function $mode (local.get $name))
+      (local.set $raw (call $bool (local.get $match))))
+    (if (local.get $units) (then ,(native-bounded-work-debit-wat '(local.get $units))))
+    (return (local.get $raw) (i32.const 1)))
+  #@(ref.null eq) #@(i32.const 0))
+
+;; Only a bound read or a proven dense store can answer without a
+;; frame. A miss consumes no checkpoint and never stores a value.
+(define-runtime-function $bound-structure-access
+    (($name (ref $direct-function)) ($object :nullable-object) ($value :nullable-object) ($units i32))
+    (:nullable-object i32)
+  (:locals ($instance (ref $obj)) ($descriptor (ref $objects)) ($values (ref $objects))
+           ($index i32) ($mode i32))
+  #@(drop (block $other (result (ref null eq))
+    (block $miss
+      (local.set $mode (struct.get $direct-function $mode (local.get $name)))
+      (if (i32.gt_u (local.get $mode) (i32.const 1))
+        (then (return_call $bound-structure-predicate (local.get $name) (local.get $object) (local.get $units))))
+      (if (i32.eqz (ref.test (ref i31) (struct.get $obj $c (local.get $name))))
         (then
-          (local.set $raw (call $bool (local.get $match)))
-          (br $found)))
-      (br_if $miss (i32.eqz (local.get $match)))
-      (local.set $raw (struct.get $obj $b (local.get $instance)))
-      (br_if $miss (i32.eqz (ref.test (ref $objects) (local.get $raw))))
-      (local.set $descriptor (ref.cast (ref $objects) (local.get $raw)))
+          (br_if $miss (local.get $mode))
+          (return_call $bound-structure-sequence (local.get $name) (local.get $object) (local.get $units))))
+      (local.set $instance (br_on_cast_fail $other (ref null eq) (ref $obj) (local.get $object)))
+      (br_if $miss (i32.ne ,(wat-header-kind '(local.get $instance)) (i32.const 23)))
+      (if (i32.eqz (ref.eq (struct.get $obj $a (local.get $instance)) (struct.get $direct-function $owner (local.get $name))))
+        (then
+          ;; A child can narrow the inherited declaration.
+          (br_if $miss (local.get $mode))
+          (br_if $miss (i32.ne (call $bounded-class-match (struct.get $obj $a (local.get $instance))
+            (struct.get $direct-function $owner (local.get $name))) (i32.const 1)))))
+      (local.set $descriptor (br_on_cast_fail $other (ref null eq) (ref $objects) (struct.get $obj $b (local.get $instance))))
       ;; Children can relocate inherited slots. Search a short descriptor
       ;; by name on a wrong hint, never a borrowed property list.
       (local.set $index (call $structure-slot-index (local.get $descriptor)
@@ -7735,11 +7800,18 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (br_if $miss (i32.eqz (local.get $index)))
       (local.set $values (br_on_null $miss (call $dense-storage-values
         (local.get $descriptor) (struct.get $obj $c (local.get $instance)))))
-      (local.set $raw (array.get $objects (local.get $values) (local.get $index)))
-      (br_if $miss (ref.eq (local.get $raw) ,(clos-library-reference '%slot-unbound-marker)))
-      (br_if $miss (i32.eqz (call $lisp-value-p (local.get $raw)))))
-    (if (local.get $units) (then ,(native-bounded-work-debit-wat '(local.get $units))))
-    (return (local.get $raw) (i32.const 1)))
+      (if (local.get $mode)
+        (then (br_if $miss (i32.eqz (call $structure-write-proven-p
+          (struct.get $direct-function $slot (local.get $name)) (local.get $value)))))
+        (else
+          (local.set $value (array.get $objects (local.get $values) (local.get $index)))
+          (br_if $miss (ref.eq (local.get $value) ,(clos-library-reference '%slot-unbound-marker)))
+          (br_if $miss (i32.eqz (call $lisp-value-p (local.get $value))))))
+      (if (local.get $units) (then ,(native-bounded-work-debit-wat '(local.get $units))))
+      (if (local.get $mode)
+        (then (array.set $objects (local.get $values) (local.get $index) (local.get $value))))
+      (return (local.get $value) (i32.const 1)))
+    (ref.null eq)))
   #@(ref.null eq) #@(i32.const 0))
 
 ;; Keep CALL1's original held target and validation order if a service is
@@ -7754,7 +7826,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (br_if $miss (i32.eqz (ref.test (ref null eq) (any.convert_extern (local.get $a)))))
-    (call $bound-structure-unary (local.get $name) (ref.cast (ref null eq) (any.convert_extern (local.get $a)))
+    (br_if $miss (i32.eq (struct.get $direct-function $mode (local.get $name)) (i32.const 1)))
+    (call $bound-structure-access (local.get $name) (ref.cast (ref null eq) (any.convert_extern (local.get $a))) (ref.null eq)
       (select (i32.const 2) (i32.const 1) (struct.get $direct-function $mode (local.get $name))))
     (br_if $miss (i32.eqz))
     (call $clear-values)
@@ -7783,13 +7856,17 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
           (br $framed)))
       (if (i32.eq (local.get $mode) (i32.const 1))
         (then (br_if $miss (i32.ne (local.get $count) (i32.const 2)))
+          (block $ordinary-writer
+            (call $bound-structure-access (local.get $name) (local.get $b) (local.get $a) (local.get $units))
+            (br_if $ordinary-writer (i32.eqz))
+            (call $clear-values) (i32.const 1) (return))
           (br_if $miss (i32.eqz (call $lisp-value-p (local.get $b))))
           (br $framed)))
       (br_if $miss (i32.ne (local.get $count) (i32.const 1)))
       (br_if $miss (i32.and (i32.ne (local.get $mode) (i32.const 0))
         (i32.gt_u (i32.sub (local.get $mode) (i32.const 22)) (i32.const 1))))
       (br_if $framed (i32.eq (local.get $mode) (i32.const 23)))
-      (call $bound-structure-unary (local.get $name) (local.get $a) (local.get $units))
+      (call $bound-structure-access (local.get $name) (local.get $a) (ref.null eq) (local.get $units))
       (br_if $framed (i32.eqz))
       (call $clear-values) (i32.const 1) (return))
     (br_if $miss (i32.eqz (call $lisp-value-p (local.get $a))))
@@ -11302,7 +11379,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-unary-captured) ($native-unary-primitive) ($native-call-values1-miss)
   ($native-call-values1-ready) ($native-capture-result) ($native-call-values1) ($native-call-captured1)
   ($native-call-captured) ($native-fixed-call-captured)
-  ($bound-structure-sequence) ($bound-structure-unary) ($native-direct-unary)
+  ($bound-structure-sequence) ($bound-structure-predicate) ($structure-write-proven-p) ($bound-structure-access) ($native-direct-unary)
   ($fixed-structure-values) ($fixed-structure-apply) ($fixed-symbol-query) ($fixed-class-query)
   ($native-call1-leaf) ($native-call1-other) ($native-call1-fallback) ($fixed-input-character) ($fixed-character)
   ($native-small-binary) ($native-small-division) ($native-cons-store) ($fixed-cons-mutation) ($fixed-deposit-apply)

@@ -1679,8 +1679,12 @@
   ;; Only an instance accessor produced by this protocol check may perform
   ;; a dense operation outside its frame. Eviction or restore costs a miss.
   #@(if (ref.is_null (local.get $cell))
-    (then (array.set $objects (global.get $dense-accessor-owners)
-      ,(dense-accessor-owner-index-wat '$accessor) (local.get $accessor))))
+    (then
+      (local.set $offset ,(dense-accessor-owner-index-wat '$accessor))
+      (array.copy $objects $objects (global.get $dense-accessor-owners)
+        (i32.add (local.get $offset) (i32.const 1)) (global.get $dense-accessor-owners)
+        (local.get $offset) (i32.const 3))
+      (array.set $objects (global.get $dense-accessor-owners) (local.get $offset) (local.get $accessor))))
   #@(local.get $accessor))
 
 (define-runtime-function $specialized-slot-call
