@@ -2,6 +2,6 @@
   "name": "raftclj",
   "private": true,
   "dependencies": {
-    "pixi.js": "8.16.0"
+    "pixi.js": "8.24.0"
   }
 }

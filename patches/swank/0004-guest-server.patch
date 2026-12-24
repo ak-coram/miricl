@@ -64,7 +64,7 @@ Subject: [PATCH] Run listener and connection workers on the guest scheduler
  
  (defun stop-server (port)
    "Stop server running on PORT."
-@@ -726,32 +715,10 @@
+@@ -726,33 +715,10 @@
    (sleep 5)
    (create-server :port port :style style :dont-close dont-close))
  
@@ -81,19 +81,20 @@ Subject: [PATCH] Run listener and connection workers on the guest scheduler
 -                   *main-thread-used* nil))
 -           (serve-requests (setf connection (make-connection socket client style))))
 -      (unless dont-close
--        (%stop-server :socket socket)
--        (when (and connection
--                   (eq style :spawn))
--          (with-connection (connection)
--            (loop
--             (dcase (wait-for-event `(:run-on-main-thread _))
--               ((:run-on-main-thread function)
--                (setf *main-thread-used* (current-thread))
--                (catch 'exit-to-main-thread
--                  (funcall function))
--                (setf *main-thread-used* nil)
--                (unless *main-thread*
--                  (return)))))))))))
+-        (%stop-server :socket socket)))
+-    (when (and (not dont-close)
+-               connection
+-               (eq style :spawn))
+-      (with-connection (connection)
+-        (loop
+-         (dcase (wait-for-event `(:run-on-main-thread _))
+-           ((:run-on-main-thread function)
+-            (setf *main-thread-used* (current-thread))
+-            (catch 'exit-to-main-thread
+-              (funcall function))
+-            (setf *main-thread-used* nil)
+-            (unless *main-thread*
+-              (return)))))))))
 +(defun start-client (socket client style)
 +  (let ((connection (make-connection socket client style)))
 +    (handler-case (serve-requests connection)
@@ -101,7 +102,7 @@ Subject: [PATCH] Run listener and connection workers on the guest scheduler
  
  (defun authenticate-client (stream)
    (let ((secret (slime-secret)))
-@@ -882,33 +849,12 @@
+@@ -883,33 +849,12 @@
    (connection.socket-io *emacs-connection*))
  
  (defun close-connection% (c condition backtrace)
@@ -140,7 +141,7 @@ Subject: [PATCH] Run listener and connection workers on the guest scheduler
  
  ;;;;;; Thread based communication
  
-@@ -916,7 +862,8 @@
+@@ -917,7 +862,8 @@
    (let ((input-stream (connection.socket-io connection))
          (control-thread (mconn.control-thread connection)))
      (with-swank-error-handler (connection)
@@ -150,7 +151,7 @@ Subject: [PATCH] Run listener and connection workers on the guest scheduler
  
  (defun dispatch-loop (connection)
    (let ((*emacs-connection* connection))
-@@ -1139,20 +1086,7 @@
+@@ -1140,20 +1086,7 @@
      (dispatch-loop connection)))
  
  (defun cleanup-connection-threads (connection)
@@ -172,7 +173,7 @@ Subject: [PATCH] Run listener and connection workers on the guest scheduler
  
  ;;;;;; Signal driven IO
  
-@@ -3650,10 +3584,8 @@
+@@ -3651,10 +3584,8 @@
  
  ;;;; Thread listing
  

@@ -22,7 +22,7 @@ this copyright message.
 sra@ecs.soton.ac.uk
 
 miricl-swank.wasm contains the Swank sources from SLIME 2.32.git
-https://github.com/slime/slime/tree/6234c9d378f41ca074b273d45351a26b544a1435
+https://github.com/slime/slime/tree/475d28a154aae6d9d2f7d0f04208c5c87b9186ee
 
 miricl-slynk.wasm contains the Slynk sources from SLY 1.0.43
 https://github.com/joaotavora/sly/tree/70350623eecd1f41837c9e57cbb6d5c06678a60d

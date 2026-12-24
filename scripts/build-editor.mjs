@@ -10,7 +10,7 @@ import {renderMetaSpec} from './build-metaspec.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const pins = {
-  swank: {client: 'slime', revision: '6234c9d378f41ca074b273d45351a26b544a1435', version: '2.32.git'},
+  swank: {client: 'slime', revision: '475d28a154aae6d9d2f7d0f04208c5c87b9186ee', version: '2.32.git'},
   slynk: {client: 'sly', revision: '70350623eecd1f41837c9e57cbb6d5c06678a60d', version: '1.0.43'},
 };
 

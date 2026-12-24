@@ -453,7 +453,7 @@ set the page's =dev.url= to match, for example
 
 ** Build miricl from source
 
-Install Git, [[https://just.systems/][just]], Node.js 26, SBCL, Quicklisp and the [[https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.0][Wasmtime 52.0.0 C API]]
+Install Git, [[https://just.systems/][just]], Node.js 26, SBCL, Quicklisp and the [[https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.1][Wasmtime 52.0.1 C API]]
 shared library. Make the library discoverable by your system loader.
 Set =QUICKLISP_SETUP= if Quicklisp is outside =~/quicklisp/setup.lisp=.
 The source build uses npm to install the versions of Arborist, semver
@@ -940,7 +940,7 @@ The usual Lisp hash table operations work on the result.
 
 ** Run with Wasmtime
 
-Download [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] and use [[https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.0][Wasmtime 52.0.0]] on a non-ARM host.
+Download [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]] and use [[https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.1][Wasmtime 52.0.1]] on a non-ARM host.
 This command maps the working directory to the Lisp root.
 
 #+begin_src sh

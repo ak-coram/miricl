@@ -81,7 +81,7 @@ const coreEdits = [
     ""
   ],
   [
-    "               #+sbcl\n               sb-concurrency\n",
+    "               #+sbcl\n               \"sb-concurrency\"\n",
     ""
   ],
   [

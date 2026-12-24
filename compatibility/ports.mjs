@@ -42,8 +42,8 @@ export function patchCompatibility(patch) {
     ]));
   patch('/deps/trivial-gray-streams/package.lisp', [
     ['#+sbcl :sb-gray', '#+miricl :miricl-gray\n               #+sbcl :sb-gray'],
-    ['#-(or sbcl allegro cmu clisp openmcl lispworks ecl clasp mkcl abcl mocl genera mezzano dotcl clamiga) ...',
-     '#-(or miricl sbcl allegro cmu clisp openmcl lispworks ecl clasp mkcl abcl mocl genera mezzano dotcl clamiga) ...']
+    ['#-(or sbcl allegro cmu clisp openmcl lispworks ecl clasp mkcl abcl mocl genera mezzano dotcl clamiga egcl miser) ...',
+     '#-(or miricl sbcl allegro cmu clisp openmcl lispworks ecl clasp mkcl abcl mocl genera mezzano dotcl clamiga egcl miser) ...']
   ]);
   patch('/deps/trivial-gray-streams/trivial-gray-streams.asd', [
     [':serial t\n  :components ((:file "package") (:file "streams"))',
