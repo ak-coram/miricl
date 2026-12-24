@@ -13,6 +13,18 @@
       (assert (and (= 1 (length got)) (eq (if (car got) :same :other) (car seen))))))
   (values))
 
+;; A callback can bypass the first EQ. Its result then does not
+;; dominate the identical test after the catch, even for immutable inputs.
+(let ((probe (miricl-compiler:compile-native
+               '(lambda (x y visit)
+                  (values (catch 'escape (funcall visit) (eq x y)) (eq x y)))))
+      (x (list :item)))
+  (dolist (y (list x (copy-list x)) (values))
+    (let ((same (eq x y)))
+      (assert (equal (multiple-value-list (funcall probe x y #'values)) (list same same)))
+      (assert (equal (multiple-value-list (funcall probe x y (lambda () (throw 'escape :left))))
+                     (list :left same))))))
+
 ;; VECTOR captures the old binding before a later element assigns it.
 ;; Both the discarded constructor and unselected elements still run their
 ;; operand effects once. Exercise checked and declared vector reads.

@@ -853,6 +853,16 @@ The native environment separately identifies the special bindings,
 package and nonlocal targets. Restoring that same environment can skip
 the writes. Other writers of these roots invalidate its identity,
 including on thread switches. Binding cells stay live.
+
+Private native source lowering moves small straight-line =CATCH= bodies
+into the caller below DEBUG 2. A runtime target on the usual catch chain
+holds the enclosing dynamic roots. A Wasm =try_table= covers the entry
+poll and body. Both paths restore the roots, and a transfer to a different
+target propagates. A final =THROW= to the innermost tag can deliver its
+values directly after both operands have run. The join invalidates predicate
+reuse because a transfer can skip any suffix of the body. Branches, lexical
+stores and dynamic bindings keep the shared closure path.
+
 Supported tail calls use Wasm tail transfers with complete
 groups, entry checks and unwind behavior. A standard builtin fallback
 can call and return normally.

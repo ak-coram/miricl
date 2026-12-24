@@ -487,6 +487,8 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-packed-loop-rows" (:i32 :i32 :i32 :object :i32 :object :i32
                                 :i64 :i32 :object :object :object :i32 :i32)
                                (:i32 :i32 :i32 :i32 :i32))
+    ("native-catch-enter" (:object :object) :object)
+    ("native-catch-leave" (:object :object :i32) :object)
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -1777,6 +1779,10 @@ Liveness can then remove an allocation whose identity is never observed."
       (let ((first nil) (first-epoch 0) (started nil) (epoch 0))
         (declare (type (integer 0 4096) epoch first-epoch))
         (dolist (instruction (hir-block-instructions block))
+          ;; The transfer arm can bypass every predicate in the body,
+          ;; including stable tests normally shared across effects.
+          (when (eq (hir-instruction-opcode instruction) :catch-result)
+            (setq first nil started nil seen nil))
           ;; Cheap tag tests are rematerialized across effectful operations:
           ;; keeping their result alive can cost more code than recomputing it.
           (unless (native-removable-p instruction)
@@ -1911,6 +1917,11 @@ Liveness can then remove an allocation whose identity is never observed."
                             (first (hir-instruction-attributes instruction))))
                (parameter (and target (first (hir-block-parameters target)))))
           (cond
+            ;; A terminal THROW may miss this tag and needs its entire
+            ;; packet. Normal returns only serve this catch's continuation.
+            ((and (eq opcode :catch-result) (null (third (hir-instruction-inputs instruction))))
+             (push (second (hir-instruction-inputs instruction))
+                   (native-value-slot sources (hir-instruction-output instruction))))
             (parameter
              (push (if (eq opcode :jump) (first (hir-instruction-inputs instruction))
                        (third (hir-instruction-inputs instruction))) (native-value-slot sources parameter)))
@@ -5388,7 +5399,7 @@ local transfers alone. Visit all observers, including recursive edges."
              (setq active (native-environment-root (first (hir-instruction-inputs op)) function 32)))
             ((:block-enter :block-environment)
              (when (hir-target-captured-p (first (hir-instruction-attributes op))) (setq active nil)))
-            ((:control-call :restart-signal) (setq active nil))))
+            ((:control-call :restart-signal :catch-enter :catch-result) (setq active nil))))
         (setf (svref exit (hir-block-id block)) active)
         (dolist (next (hir-instruction-attributes (hir-block-terminator block)))
           (unless (and active (eq active (native-environment-root (hir-block-environment next) function 32)))
@@ -6445,6 +6456,35 @@ local transfers alone. Visit all observers, including recursive edges."
         :keyword-argument :keyword-present :check-keywords :check-arguments)
        (emit-native-binding instruction))
       (:poll (wasm-call "native-poll"))
+      (:catch-enter
+       (wasm-get (first inputs)) (wasm-get (second inputs))
+       (wasm-call "native-catch-enter") (wasm-set output)
+       (setq *wasm-exceptions* t)
+       (wasm-byte #x02) (wasm-type :object)
+       (wasm-byte #x02) (wasm-byte #x40)
+       (dolist (byte '(#x1f #x40 1 0 0 0)) (wasm-byte byte))
+       (return-from emit-native-instruction nil))
+      (:catch-result
+       ;; The current catch is innermost. Check after both tag and
+       ;; result evaluation, while the transfer handler is still active.
+       (when (third inputs)
+         (wasm-get (third inputs)) (wasm-get (fourth inputs))
+         (wasm-call "native-eq-test") (wasm-byte #x45)
+         (wasm-byte #x04) (wasm-byte #x40)
+         (emit-native-throw (list (fifth inputs) (third inputs) (second inputs)))
+         (wasm-byte #x0b))
+       (wasm-get (first inputs)) (wasm-get (second inputs))
+       (let ((single (native-value-slot *wasm-scalar-groups* output)))
+         (if (native-value-slot *wasm-scalar-groups* (second inputs))
+             (unless single (wasm-null) (wasm-call "native-cons"))
+             (when single (wasm-call "native-primary"))))
+       (wasm-integer 0) (wasm-call "native-catch-leave")
+       (wasm-byte #x0c) (wasm-u32 2)
+       (wasm-byte #x0b) (wasm-byte #x0b)
+       (wasm-get (first inputs)) (wasm-null)
+       (wasm-integer 1) (wasm-call "native-catch-leave")
+       (when (native-value-slot *wasm-scalar-groups* output) (wasm-call "native-primary"))
+       (wasm-byte #x0b))
       (:walk
        ;; Only a private source unit can contain a walk. OPEN validates a
        ;; list, suffix list, sequence or table (0..3), in operand order.

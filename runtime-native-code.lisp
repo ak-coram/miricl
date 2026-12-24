@@ -3176,8 +3176,42 @@
   #@(call $clear-values)
   #@(extern.convert_any (global.get $transfer-values)))
 
-;; Shared dynamic-control paths keep exception plumbing out of every emitted
-;; function. Bodies and handlers are native closures, never interpreter forms.
+;; A straight-line protected body can stay in its caller. Keep the ordinary
+;; dynamic chain for THROW from arbitrary callees and for debugger queries.
+;; Save all roots before publication, including handlers temporarily hidden
+;; while a condition is signalled. No service between publication and TRY.
+(define-runtime-function $native-catch-enter (($environment externref) ($tag externref)) (externref)
+  (:export-raw "native-catch-enter")
+  (:locals ($target :nullable-object) ($snapshot (ref $objects)))
+  #@(call $native-restore-environment (local.get $environment))
+  #@(local.set $snapshot (block $ready (result (ref $objects))
+    (br_on_non_null $ready (global.get $cached-dynamic-scope))
+    (call $capture-dynamic-scope)))
+  #@(local.set $target (call $node (i32.const 21) (global.get $backtrace-depth)
+    (call $native-checked-value (local.get $tag)) (local.get $snapshot) (ref.null eq)))
+  #@(global.set $catches (call $cons (local.get $target) (global.get $catches)))
+  #@(extern.convert_any (local.get $target)))
+
+(define-runtime-function $native-catch-leave
+    (($token externref) ($values externref) ($thrown i32)) (externref)
+  (:export-raw "native-catch-leave")
+  (:locals ($target (ref $obj)) ($snapshot :nullable-object))
+  (wat-fail-when #@(i32.eqz (ref.test (ref $obj) (any.convert_extern (local.get $token)))) :malformed-form)
+  #@(local.set $target (ref.cast (ref $obj) (any.convert_extern (local.get $token))))
+  (wat-fail-when #@(i32.eqz (ref.eq (local.get $target) (call $car (global.get $catches)))) :malformed-form)
+  #@(local.set $snapshot (struct.get $obj $b (local.get $target)))
+  (wat-fail-when #@(i32.eqz (ref.test (ref $objects) (local.get $snapshot))) :malformed-form)
+  #@(call $restore-dynamic-scope (ref.cast (ref $objects) (local.get $snapshot)))
+  ;; The transfer register can retain the target after this extent ends.
+  #@(struct.set $obj $b (local.get $target) (ref.null eq))
+  #@(if (local.get $thrown)
+    (then
+      (if (i32.eqz (ref.eq (global.get $transfer-target) (local.get $target))) (then (throw $transfer)))
+      (return_call $native-block-values)))
+  #@(call $clear-values)
+  #@(local.get $values))
+
+;; General dynamic-control paths keep exception plumbing out of complex bodies.
 (define-runtime-function $native-control
     (($environment externref) ($mode i32) ($thunk externref) ($data externref) ($no-error externref)) (externref)
   (:export-raw "native-control")
@@ -11307,7 +11341,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-two-arguments) ($native-packed-argument) ($native-list-tail-cl) ($native-list-tail) ($native-private-spine-count-cl) ($native-check-private-spine) ($native-argument-cl) ($native-argument) ($native-rest-argument-cl) ($native-rest-argument) ($native-prepare-dynamic-rest) ($native-dynamic-rest-length) ($native-check-arguments-cl) ($native-check-arguments) ($native-check-apply-arguments) ($native-check-apply-list) ($native-environment)
   ($native-restore-environment) ($native-bind)
   ($native-block-enter) ($native-block-environment) ($native-block-return) ($native-block-match) ($native-block-values)
-  ($native-control) ($native-restart-signal) ($native-throw)
+  ($native-catch-enter) ($native-catch-leave) ($native-control) ($native-restart-signal) ($native-throw)
   ($native-global-read) ($native-global-write) ($native-literal-symbol-read) ($native-literal-symbol-write)
   ($native-transfer-bank) ($native-loop-literals-p) ($packed-transfer-scalar) ($packed-transfer)
   ($native-projection-safe-p) ($native-i31-filter) ($native-reduction-prefix) ($native-transfer-reader-p)

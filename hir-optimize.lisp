@@ -973,7 +973,7 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
                           (hir-inline-limit (if speed :speed-growth :growth)) limit)
                     *hir-owner-walks*))))))))
 
-(defun hir-walk-flow (child flatten barriers fuel &optional template)
+(defun hir-walk-flow (child flatten barriers fuel &optional template catchp)
   ;; Audit the actual worker after tail formation. Move normal acyclic
   ;; control with one return. Branch-local dynamic bindings would require
   ;; tracking each edge's current environment and restoration obligations.
@@ -1015,6 +1015,7 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
         (unless (and (null end) (case (hir-instruction-opcode exit)
                                   ((:branch :jump) t)
                                   (:block-return (and template (hir-instruction-attributes exit)))
+                                  (:throw (and catchp (setq end exit)))
                                   (:return (setq end exit))))
           (return-from hir-walk-flow nil))))
     (when end
@@ -1180,6 +1181,7 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
                (inputs (if piece (list (funcall project (mapcar #'resolve (second piece))))
                            (mapcar #'resolve (hir-instruction-inputs end)))))
           (when (eq op :return) (return (first inputs)))
+          (when (eq op :throw) (return (values (third inputs) (second inputs))))
           (let* ((*hir-origin* (location end)) (*hir-safety-level* (hir-instruction-safety-level end))
                  (next (or target (first (hir-instruction-attributes end)))))
             (cond ((and plan (eq old (gethash next plan)))
@@ -1525,11 +1527,22 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
                         (delete-if (lambda (f) (gethash f deleted)) (hir-unit-functions unit)))))))
 
 (defun hir-native-walks (unit groups)
-  (let ((entries nil) (walks nil))
+  (let ((entries nil) (walks nil) (removed nil))
     (dolist (group groups)
-      (let ((ordinary (remove-if (lambda (site) (eq (first site) :entry)) (fourth group))))
-        (cond (ordinary (push (list (first group) (second group) (third group) ordinary) walks))
-              ((null (cdr (fourth group))) (push group entries)))))
+      (if (eq (car group) :catch)
+          (push (cdr group) removed)
+          (let ((ordinary (remove-if (lambda (site) (eq (first site) :entry)) (fourth group))))
+            (cond (ordinary (push (list (first group) (second group) (third group) ordinary) walks))
+                  ((null (cdr (fourth group))) (push group entries))))))
+    ;; Recheck after lowering all siblings. A surviving closure or an
+    ;; intervening parent can still need the very same lexical location.
+    (when removed
+      (let ((barriers (hir-optimization-barriers unit 65536)))
+        (when barriers
+          (dolist (captures removed)
+            (dolist (binding captures)
+              (when (and (%hir-binding-p binding) (not (gethash (hir-binding-cell binding) barriers)))
+                (setf (hir-binding-captured-p binding) nil)))))))
     (when entries (hir-local-entries unit entries))
     (setq groups (nreverse walks))
     (unless groups (return-from hir-native-walks nil)))

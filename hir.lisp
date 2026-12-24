@@ -1472,6 +1472,34 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
        (push (hir-single (hir-form (third form) variables functions targets)) bindings)
        (setq body (cdddr form) mode (if (eq operator 'progv) 7 6))))
     (let ((function (hir-close (list* 'lambda parameters body) variables functions targets)))
+      ;; Move a single-entry, single-exit thunk into a private native
+      ;; region. A transfer can skip any suffix, so no lexical stores or
+      ;; bindings may reach the continuation. Only CATCH-RESULT escapes.
+      (when (and (eql mode 0) (eq *hir-unit* (car *hir-native-walks*))
+                 (null *hir-inlining*) (< *hir-debug-level* 2)
+                 (< (hir-function-debug-level *hir-function*) 2))
+        (let* ((closure (hir-value-producer function))
+               (child (first (hir-instruction-attributes closure)))
+               (captures (hir-instruction-inputs closure))
+               (flow (and (eq child (car (hir-unit-functions *hir-unit*)))
+                          (= 1 (hir-function-block-count child))
+                          (hir-walk-flow child nil nil (list 256) nil t))))
+          (when (and flow
+                     (not (some (lambda (ins)
+                                  (member (hir-instruction-opcode ins)
+                                          '(:cell-write :dynamic-bind :environment-restore)))
+                                (hir-block-instructions (hir-function-entry child)))))
+            (setf (hir-unit-functions *hir-unit*) (cdr (hir-unit-functions *hir-unit*)))
+            (when captures (push (cons :catch (hir-function-captures child)) (cdr *hir-native-walks*)))
+            (setf (hir-instruction-opcode closure) :catch-enter
+                  (hir-instruction-inputs closure) (list *hir-dynamic* payload)
+                  (hir-instruction-attributes closure) nil
+                  (hir-instruction-effect closure) :control)
+            (multiple-value-bind (group tag) (hir-walk-callback child captures nil flow nil)
+              (return-from hir-control-form
+                (hir-emit :catch-result
+                  (if tag (list function group tag payload *hir-dynamic*) (list function group))
+                  :multiple nil :call))))))
       (hir-emit :control-call
         (list* *hir-dynamic* function no-error (or payload (hir-constant nil)) (nreverse bindings))
         :multiple (list mode) :call))))

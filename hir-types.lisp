@@ -949,7 +949,7 @@ This is a local certificate, not a runtime length or general loop analysis."
                     (setf (gethash instruction locations) block
                           (gethash instruction positions) (incf position))
                     (case (hir-instruction-opcode instruction)
-                      ((:control-call :restart-signal) (setq unsupported t))
+                      ((:control-call :restart-signal :catch-enter :catch-result) (setq unsupported t))
                       (:cell-write (push instruction (gethash (first (hir-instruction-inputs instruction)) writes)))))
                   ;; Derive edges from actual terminators, never predecessor annotations.
                   (dolist (target (hir-instruction-attributes terminator))
@@ -2138,7 +2138,7 @@ operation can still have finite bounds, as with a nonnegative LOGAND operand."
             (charge)
             (dolist (input (hir-instruction-inputs instruction)) (declare (ignore input)) (charge))
             (case (hir-instruction-opcode instruction)
-              ((:control-call :restart-signal) (setf (gethash function control) t))
+              ((:control-call :restart-signal :catch-enter :catch-result) (setf (gethash function control) t))
               (:block-enter
                ;; An emitted exceptional landing can skip the clock guard.
                (when (hir-target-captured-p (first (hir-instruction-attributes instruction)))
