@@ -375,8 +375,8 @@
 
 (defun regex-seq-step (matcher)
   (when (regex-advance matcher)
-    (let ((match (regex-groups matcher)))
-      (sequence-node (lambda () match) (lambda () (regex-seq-step matcher)) t))))
+    (sequence-cons (regex-groups matcher)
+                   (lazy-sequence (lambda () (regex-seq-step matcher))))))
 
 (defcore-forward "re-pattern" (1 1) compile-pattern)
 (defcore-forward "re-matcher" (2 2) regex-matcher)

@@ -134,7 +134,7 @@ try {
   stage='drawing';
   let pixels;
   await wait(async () => {
-    const rawMetrics=await lisp('(let* ((i (lem:implementation)) (v (lem:window-view (lem:current-window)))) (setf (js:property (js:global "globalThis") "lemObservedSource") (lem-browser::view-canvas v) (js:property (js:global "globalThis") "lemObservedFrame") (lem-browser::browser-frames i)) (format t "[~D,~D,~D,~D,~D]" (lem-if:get-char-width i) (lem-if:get-char-height i) (lem-if:view-height i v) (lem-browser::view-cursor-x v) (lem-browser::view-cursor-y v)) (values))');
+    const rawMetrics=await lisp('(let* ((i (lem:implementation)) (v (lem:window-view (lem:current-window)))) (setf (js:property (js:global "globalThis") "lemObservedSource") (lem-browser::view-canvas v) (js:property (js:global "globalThis") "lemObservedFrame") (lem-browser::browser-frames i)) (format t "[~D,~D,~D,~D,~D]" (lem-if:cell-width i) (lem-if:cell-height i) (lem-if:view-height i v) (lem-browser::view-cursor-x v) (lem-browser::view-cursor-y v)) (values))');
     observations.push({initialRawMetrics:rawMetrics});
     const metrics=JSON.parse(rawMetrics);
     assert.equal(metrics.length,5);
@@ -196,8 +196,8 @@ try {
     (format t "[~D,~D,~D,~D,~D,~D,~D,~,8F]"
       (lem-browser::view-x view) (lem-browser::view-y view)
       (lem-browser::view-columns view) (lem-browser::view-body-rows view)
-      (lem:window-border *browser-test-popup*) (lem-if:get-char-width (lem:implementation))
-      (lem-if:get-char-height (lem:implementation)) (lem-browser::browser-dpr lem-browser:*browser*)) (values))`);
+      (lem:window-border *browser-test-popup*) (lem-if:cell-width (lem:implementation))
+      (lem-if:cell-height (lem:implementation)) (lem-browser::browser-dpr lem-browser:*browser*)) (values))`);
   let lastPopupBodyPoint;
   const inspectPopup = async () => {
     await wait(async () => await popupLive() === 'T\n', 'Real floating message did not become live');

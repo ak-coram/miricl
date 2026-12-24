@@ -621,6 +621,27 @@
            (cons part (partition n step pad (nthrest s step)))
            (list (take n (concat part pad)))))))))
 
+(defn partition-all
+  ([n]
+   (fn [rf]
+     (let [pending (volatile! [])]
+       (fn
+         ([] (rf))
+         ([result]
+          (let [part (deref pending)]
+            (vreset! pending [])
+            (rf (if (seq part) (unreduced (rf result part)) result))))
+         ([result x]
+          (let [part (vswap! pending conj x)]
+            (if (= n (count part))
+              (do (vreset! pending []) (rf result part))
+              result)))))))
+  ([n coll] (partition-all n n coll))
+  ([n step coll]
+   (lazy-seq
+     (when-let [s (seq coll)]
+       (cons (take n s) (partition-all n step (drop step s)))))))
+
 (defn distinct
   ([]
    (fn [rf]
@@ -996,6 +1017,19 @@
 
 (ns clojure.set)
 
+(defn union
+  ([] #{})
+  ([s] s)
+  ([s other]
+   (if (< (count s) (count other)) (into other s) (into s other)))
+  ([s other & more]
+   ;; Start with the last largest set, then preserve input order for ties
+   ;; between equal elements absent from that set.
+   (let [sets (cons s (cons other more))
+         base (reduce (fn [a b] (if (> (count a) (count b)) a b)) sets)]
+     (reduce (fn [result items] (if (identical? base items) result (into result items)))
+             base sets))))
+
 (defn intersection
   ([s] s)
   ([s other]
@@ -1013,5 +1047,50 @@
      (reduce disj s other)))
   ([s other & more]
    (reduce difference (difference s other) more)))
+
+(defn select [pred s]
+  (reduce (fn [result x] (if (pred x) result (disj result x))) s s))
+
+(defn subset? [s other]
+  (and (<= (count s) (count other)) (every? #(contains? other %) s)))
+
+(defn superset? [s other] (subset? other s))
+
+(defn project [rel ks]
+  (into #{} (map #(select-keys % ks)) rel))
+
+(defn rename-keys [m kmap]
+  ;; Read every value from the original map so keys can swap places.
+  (reduce (fn [result entry]
+            (let [k (key entry)]
+              (if (contains? m k) (assoc result (val entry) (get m k)) result)))
+          (reduce dissoc m (keys kmap)) kmap))
+
+(defn rename [rel kmap]
+  (into #{} (map #(rename-keys % kmap)) rel))
+
+(defn map-invert [m]
+  (reduce (fn [result entry] (assoc result (val entry) (key entry))) {} m))
+
+(defn index [rel ks]
+  (reduce (fn [result row]
+            (let [k (select-keys row ks)]
+              (assoc result k (conj (get result k #{}) row))))
+          {} rel))
+
+(defn join
+  ([xrel yrel]
+   (let [ks (intersection (set (keys (first xrel))) (set (keys (first yrel))))]
+     (join xrel yrel (zipmap ks ks))))
+  ([xrel yrel kmap]
+   (let [small-x (<= (count xrel) (count yrel))
+         mapping (if small-x (map-invert kmap) kmap)
+         lookup (index (if small-x xrel yrel) (vals mapping))
+         ks (keys mapping)]
+     (reduce (fn [result row]
+               (let [k (rename-keys (select-keys row ks) mapping)]
+                 (reduce (fn [out match] (conj out (merge match row)))
+                         result (get lookup k))))
+             #{} (if small-x yrel xrel)))))
 
 (ns user)

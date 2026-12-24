@@ -419,7 +419,7 @@ async function checkPackaged(mode) {
     await checkJavaScript(session, mode);
     await checkReduce(session, mode);
     if (mode === 'native') await assert.rejects(session.evaluate('#queue (1 2)', {mode}), /#queue expects a vector/u);
-    for (const file of ['queue.clj', 'core-async.clj']) {
+    for (const file of ['queue.clj', 'core-async.clj', 'set.clj']) {
       const {value, output} = await session.evaluate((await fixture(file)).toString('utf8'), {file, mode});
       assert.equal(value, 'true', mode + ' ' + file + '\n' + output);
     }

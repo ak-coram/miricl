@@ -5,7 +5,7 @@
      (error (condition)
        ;; Core display error handlers may log and continue. Preserve a visible
        ;; failed state so a partially drawn frame cannot certify startup.
-       (record-failure ,browser :render-line condition)
+       (record-failure ,browser :render-row condition)
        (error condition))))
 
 ;; A primary method runs inside the core's WITH-DISPLAY-ERROR around method.
@@ -41,22 +41,12 @@
       (or (lem:parse-color (lem:attribute-background attribute)) (view-background browser view))
       (lem:attribute-foreground-color attribute)))
 
-(defmethod lem-if:object-width ((browser browser) object)
-  (unsupported (format nil "drawing object ~S" (type-of object))))
-(defmethod lem-if:object-height ((browser browser) object)
-  (declare (ignore object)) (browser-char-height browser))
-(defmethod lem-if:object-width ((browser browser) (object lem-core/display:void-object)) 0)
-(defmethod lem-if:object-width ((browser browser) (object lem-core/display:text-object))
-  (* (lem:string-width (lem-core/display:text-object-string object)) (browser-char-width browser)))
 (defmethod lem-if:object-width ((browser browser) (object lem-core/display:control-character-object))
   (* 2 (browser-char-width browser)))
 (defmethod lem-if:object-width ((browser browser) (object lem-core/display:folder-object))
   (* 2 (browser-char-width browser)))
 (defmethod lem-if:object-width ((browser browser) (object lem-core/display:emoji-object))
   (* 2 (length (lem-core/display:text-object-string object)) (browser-char-width browser)))
-(defmethod lem-if:object-width ((browser browser) (object lem-core/display:eol-cursor-object)) 0)
-(defmethod lem-if:object-width ((browser browser) (object lem-core/display:extend-to-eol-object)) 0)
-
 (defgeneric draw-object (browser view object x y height))
 (defmethod draw-object ((browser browser) view object x y height)
   (declare (ignore view x y height))
@@ -102,30 +92,33 @@
                (lem-core/display:eol-cursor-object-color object)
                (lem-core/display:eol-cursor-object-true-cursor-p object))
   0)
-(defmethod draw-object ((browser browser) (view browser-view)
-                       (object lem-core/display:extend-to-eol-object) x y height)
-  (fill-rectangle (view-context view) x y (- (view-pixel-width browser view) x) height
-                  (lem-core/display:extend-to-eol-object-color object))
-  0)
-(defun draw-objects (browser view objects x y height)
-  (dolist (object objects) (incf x (draw-object browser view object x y height)))
-  (values))
-(defmethod lem-if:render-line ((browser browser) (view browser-view) x y objects height)
+(defun draw-row (browser view row background)
+  (let ((context (view-context view))
+        (width (view-pixel-width browser view))
+        (top (lem-core/display:row-top row))
+        (height (lem-core/display:row-height row))
+        (fill (lem-core/display:row-fill-color row)))
+    (fill-rectangle context 0 top width height background)
+    (when fill
+      (let ((x (lem-core/display:row-fill-x row)))
+        (fill-rectangle context x top (- width x) height fill)))
+    (dolist (placement (lem-core/display:row-placements row))
+      (let ((object (lem-core/display:placement-object placement)))
+        (draw-object browser view object
+                     (lem-core/display:placement-x placement)
+                     (lem-core/display:placement-top placement)
+                     (lem-if:object-height browser object))))))
+
+(defmethod lem-if:render-row ((browser browser) (view browser-view) row)
   (with-render-errors (browser)
-    (fill-rectangle (view-context view) x y (- (view-pixel-width browser view) x) height
-                    (view-background browser view))
-    (draw-objects browser view objects x y height)))
-(defmethod lem-if:render-line-on-modeline ((browser browser) (view browser-view)
-                                          left right attribute height)
+    (draw-row browser view row (view-background browser view))))
+
+(defmethod lem-if:render-modeline-row ((browser browser) (view browser-view) row attribute)
   (with-render-errors (browser)
-   (let ((y (- (view-pixel-height browser view) height)))
-    (fill-rectangle (view-context view) 0 y (view-pixel-width browser view) height
-                    (lem:attribute-background-with-reverse attribute))
-    (draw-objects browser view left 0 y height)
-    (draw-objects browser view right
-                  (- (view-pixel-width browser view)
-                     (reduce #'+ right :key (lambda (object) (lem-if:object-width browser object))
-                             :initial-value 0)) y height))))
+    (let ((y (- (view-pixel-height browser view) (lem-core/display:row-height row))))
+      (draw-row browser view (lem-core/display:translate-row row y)
+                (lem:attribute-background-with-reverse attribute)))))
+
 (defmethod lem-if:clear-to-end-of-window ((browser browser) (view browser-view) y)
   (fill-rectangle (view-context view) 0 y (view-pixel-width browser view)
                   (- (view-pixel-height browser view) y) (view-background browser view)))
