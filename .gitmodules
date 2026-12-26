@@ -223,3 +223,6 @@
 [submodule "vendor/core.async"]
 	path = vendor/core.async
 	url = https://github.com/clojure/core.async.git
+[submodule "vendor/clj-kondo"]
+	path = vendor/clj-kondo
+	url = https://github.com/clj-kondo/clj-kondo.git

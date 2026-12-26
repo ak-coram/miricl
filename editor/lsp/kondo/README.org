@@ -1,0 +1,229 @@
+#+title: clj-kondo in the miriclj language server
+
+* Build and use
+
+The miriclj launcher includes clj-kondo in its embedded language server.
+In browsers the same diagnostics are part of =miriclj-lsp.wasm=.
+Both run inside Wasm and use the existing JavaScript LSP transport.
+No JVM, external lint process or separate clj-kondo download is needed
+to use the server.
+
+To build from source, start with matching miriclj and ASDF images and the
+[[https://github.com/clj-kondo/clj-kondo/tree/v2026.12.07][clj-kondo v2026.12.07]] checkout in =vendor/clj-kondo=. From the project root,
+build the library, split the editor images, and package the launcher.
+
+#+begin_src sh
+just build-nrepl build-miriclj-lsp split-miriclj-editors build-miriclj-launcher
+just test-miriclj-kondo
+just test-miriclj-kondo-browser
+just test-miriclj-lsp
+node scripts/wasm-size.mjs miriclj-lsp.wasm
+#+end_src
+
+Use =miriclj --lsp= with an LSP client. The browser worksheet embeds
+the library in its evaluation worker. Other browser applications can
+load it alongside their miriclj image.
+
+For example, opening this buffer should report both a duplicate key and
+a call with one missing argument. Fixing both clears the diagnostics.
+
+#+begin_src clojure
+{:a 1 :a (select-keys {})}
+#+end_src
+
+* Live diagnostics
+
+The server synchronizes incremental changes in order. With pull diagnostics,
+it checks a version on the first request and returns its cached result on
+subsequent requests. With push diagnostics, it publishes on open and after
+125 ms of inactivity in the changed buffer. Already queued requests have
+priority. Closing a buffer discards pending work and clears its diagnostics.
+The worksheet's CodeMirror client also batches edits before sending them.
+
+There is no clj-kondo file length or finding count cutoff. The existing
+LSP document, session and scanner safeguards still apply. The scanner
+reports structural errors such as a missing delimiter or map value
+first. Linting resumes when the syntax is complete.
+
+Both hosts use the bundled rule levels. Neither looks for =.clj-kondo=
+directories, merges project settings or runs hooks. To suppress all
+findings on a form, use =#_:clj-kondo/ignore=. To suppress just one
+rule, name it in a discard before the form.
+
+#+begin_src clojure
+#_{:clj-kondo/ignore [:unused-binding]}
+(let [reserved 1] (select-keys {}))
+#+end_src
+
+The missing argument is still reported.
+
+* Required namespaces
+
+The server checks direct calls through an alias, a fully qualified name
+or an explicit =:refer=. For example, with these files in the same LSP
+session, the second file gets an =invalid-arity= finding on =(p/fetch 1)=.
+
+#+begin_src clojure
+;; provider.clj
+(ns sample.provider)
+(defn fetch [a b] [a b])
+#+end_src
+
+#+begin_src clojure
+;; caller.clj
+(ns sample.caller (:require [sample.provider :as p]))
+(p/fetch 1)
+#+end_src
+
+The [[https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/textDocument/didOpen.md][LSP client manages each open document]] from =didOpen= through
+=didChange= to =didClose=. It can keep documents open in the background.
+Changing =fetch= to take one argument clears the finding in the caller
+without saving either file. Each connection owns its unsaved text.
+
+For a namespace already loaded into the guest, the server can also use
+the path recorded for its =ns= form by nREPL or a Var's source metadata.
+It scans readable =.clj= and =.cljc= files in the guest filesystem and
+checks the namespace name. It caches the signatures and visibility,
+checking the path and file timestamp on subsequent queries. A save
+notification clears this file cache. When source is unavailable, the
+server can use the arities of installed miriclj functions.
+
+Open documents take precedence. No source is evaluated or loaded for
+linting. A dedicated =miriclj --lsp= process has no project mount.
+A live guest with =--lsp-port= or a browser can use sources already
+available to that guest. Requiring a namespace alone grants no file
+access. There is no workspace crawl or persistent classpath index.
+
+* Coverage
+
+The table describes the supported cases.
+Upstream rules that need the full analyzer can report different results.
+
+| Area | Checks in the image | Remaining gaps |
+|------+---------------------+----------------|
+| Literals | Duplicate map keys and set elements, including compound keys. | Tagged data, reader macros and some namespaced maps. |
+| Bindings | Unused bindings, duplicate parameters, binding vectors, common destructuring and lexical shadows. | Macro-defined scopes, unbound defaults and some nested destructuring. |
+| Namespaces | Unused requires, referred Vars, imports and private Vars. Duplicate requires, refers and conflicting aliases. Calls to known private Vars across files. | Project indexing, unresolved symbols, namespaces and Vars, complex libspecs and namespace/path matching. |
+| Calls | Known core, local and required function signatures, multiple arities, variadics, anonymous functions, common higher-order calls, literal callability. | Primitives without signatures, arbitrary macro expansion, threading, type inference and protocol implementation checks. |
+| Control flow | Missing else, invalid if and cond, constant cond tests, duplicate and quoted case tests, missing when bodies and try clauses, direct recur checks. | Full tail-position and reachability analysis, loop-without-recur and general constant propagation. |
+| Other warnings | Single logical and comparison operands, redundant do and let, unused literal values. | General unused expressions, format strings, docstrings, test-specific checks and library-specific rules. |
+
+Reader conditionals follow the editor's =:miriclj= and =:default= choices.
+Unknown calls can refer to names without being safe to interpret as
+ordinary calls. The analyzer conservatively counts those references.
+Expect missed findings and some false positives in these cases.
+Java, ClojureScript, Datalog, project EDN and CLI analysis are outside
+the current integration.
+
+* How it works
+
+[[file:sources.mjs][The build adapter]] checks the Git revision and source files, applies the
+[[file:../../../patches/clj-kondo/parser.patch][parser patch]] to temporary copies and [[file:analysis.mjs][selects independent rule definitions]]
+and checks from the analyzer, utilities, configuration and linters.
+A changed boundary stops the build. The guest compiles the ordered
+Clojure sources with =miriclj:compile-library= and direct linking.
+The base miriclj image, Common Lisp LSP and shared editor dependencies
+stay independent of clj-kondo.
+
+[[file:../syntax.lisp][The editor scanner]] groups complete top-level forms into regions. Each
+region records its actual scanner boundaries, comments and node count.
+After an edit the dispatcher can reuse a prefix ending before the changed
+token and a suffix where both scanners agree on a boundary. A single
+displacement moves all spans in a reused region. The dispatcher owns
+one current snapshot per URI and transfers the regions after committing
+the edit. Changes that arrive before a query narrow both reusable ranges.
+
+[[file:analysis.lisp][The scope walk]] collects declarations and tracks the bindings, uses and
+signatures seen while traversing forms. A cached region needs matching
+namespace directives, declarations and signatures read from other regions.
+Replaying its uses and definitions lets the final unused-name checks
+account for later edits. Core arities come from the bundled public
+argument lists at build time. [[file:analysis.clj][The Clojure adapter]] applies upstream checks
+to candidates from the walk. Edited forms are never evaluated.
+
+[[file:namespaces.lisp][The namespace index]] checks cross-file calls after replaying the regions.
+Each caller records the signatures and visibility it used, including
+missing entries. A change to a declaration can invalidate a caller's
+diagnostics while its local syntax and scope checks remain reusable.
+Looking up declarations never recursively lints the other file.
+
+[[file:lint.clj][The literal and condition checks]] use rewrite-clj nodes for candidate
+keys and conditions. Ordinary calls and distinct keys need no second
+parse. [[file:cursor.clj][The input adapter]] normalizes CRLF and lone CR. The [[file:cursor.lisp][string cursor]]
+implements single-character pushback and takes token tails and string
+lines as slices. The parser shares its character dispatch table and
+uses miriclj protocols, records and EDN scalar reading. The upstream
+findings registration and map/set rules run unchanged in Wasm.
+
+[[file:diagnostics.lisp][The LSP adapter]] validates one-based rows and exclusive columns against
+the snapshot. The existing =span= function handles negotiated UTF-8,
+UTF-16 and UTF-32 positions. A failed secondary parse leaves the accepted
+document available for navigation and subsequent edits. A temporary
+keyword table avoids keeping literals from earlier edits. The library
+restores the caller's REPL namespace after loading. It still shares
+the live image's Vars and protocol implementations.
+
+* Upstream tests
+
+[[file:../../../miriclj/tests/kondo/upstream.mjs][The upstream runner]] loads the built library into the matching miriclj
+image. It runs the original =utils=, =config=, =parser=, =linters=,
+=macroexpand= and =types= test namespaces. The test session supplies
+extra upstream definitions and small adapters for =Double=, string
+operations and =update-vals=. Those extra definitions are absent from
+the LSP. Three original =main_test.clj= tests exercise duplicate map
+keys, missing values and duplicate set elements. Their harness runs
+=lint!= in memory and adapts the submap assertions.
+
+The full suite needs a different runner. Most tests use
+=clj-kondo.test-utils=, which imports JVM test tooling and calls the CLI.
+Some others inspect HotSpot class files, extract Clojure or ClojureScript
+metadata, use filesystem configuration or compare Transit resources.
+The [[file:../../../miriclj/tests/kondo/roundtrip.mjs][LSP checks]] exercise the real worksheet connection in Node and Chromium,
+including incremental edits after a non-BMP character, malformed input,
+recovery, symbol queries, suppression, repeated pulls, cyclic requires,
+loaded namespaces and unsaved changes across documents.
+
+* Dependency decisions
+
+The upstream =clj-kondo.core/run!= entry point does not compile directly.
+The namespace lowerer rejects its =:refer-clojure= clause. JVM imports,
+reflection flags, prefix libspecs and class calls occur throughout its
+statically required namespaces. The generated =var-info-gen= and
+=var-info= libraries compile unchanged, but their symbol sets cannot
+supply arities. The parser and tools.reader are already vendored inside
+clj-kondo. None of the eight libraries in its [[file:../../../vendor/clj-kondo/deps.edn][runtime manifest]] is
+required by the current slice.
+
+| Dependency | Direct compilation finding | LSP decision |
+|------------+----------------------------+--------------|
+| transit-clj | JVM streams and transit-java | Use in-memory definitions. Convert selected built-in data at build time if needed. |
+| datalog-parser | Some helpers compile. Its reader conditional selects neither =:clj= nor =:cljs= here. | Defer Datalog query rules. |
+| cheshire | Jackson imports | Keep the existing JS JSON transport. |
+| bencode | JVM stream imports | Omit the pod transport. |
+| SCI | JVM namespace and interop dependencies | Exclude executable hooks and config evaluation. |
+| babashka/fs | Java file and path APIs | Accept client-owned URIs and text. |
+| ASM | Java class files | Omit bytecode indexing. |
+| javaparser-core | Java class files | Omit Java source analysis. |
+
+* Integration plan
+
+1. Extend the upstream in-memory harness with independent, default-enabled
+   rules. Compare both messages and ranges, particularly for reader
+   conditionals, threading macros, destructuring and shadowed names.
+2. Model the available miriclj core, =js/=, =#js= and module aliases
+   before enabling unresolved-name diagnostics. Extend the session index
+   to additional libspecs and generated definitions where the available
+   source establishes their names and arities.
+3. Port the necessary portions of the upstream index and type checks.
+   Test any built-in metadata conversion for symbol, keyword, set and
+   reference identity. Keep browser and Node inputs identical.
+4. Profile large individual forms and cold document opens separately.
+   Preserve interactive requests during long checks. Verify cancellation,
+   edits and recovery on both hosts and track complete image sizes.
+
+* Sources
+
+The submodule pins =d29df9a49a7594472ad7783a26263ab45d37337d=.
+clj-kondo is copyright Michiel Borkent and contributors, distributed
+under the [[file:../../../vendor/clj-kondo/LICENSE][Eclipse Public License 1.0]]. Its parser contains modified
+[[https://github.com/xsc/rewrite-clj][rewrite-clj]] code under the MIT license. See the [[file:../../../vendor/clj-kondo/README.md][upstream credits]].

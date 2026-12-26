@@ -130,20 +130,8 @@
                           "doc" (if (stringp doc) doc "")) matches))))))
     (dict "apropos-matches" (sort matches #'string< :key (lambda (v) (gethash "name" v))))))
 
-(defvar *namespace-sources* (dict))
-
-(defun record-namespace-source (form)
-  (let ((source (miriclj::form-file form)))
-    (when (and (equal "ns" (miriclj::operator-name form))
-               (stringp source) (plusp (length source)) (char/= #\< (char source 0)))
-      (setf (gethash miriclj::*current-namespace* *namespace-sources*) source))))
-
 (defun query-path (ns)
-  (let ((path (or (gethash ns *namespace-sources*)
-                  (loop for var in (registry-vars ns)
-                        for file = (gethash "file" (stored-var-meta var))
-                        when (and (stringp file) (plusp (length file)) (char/= #\< (char file 0)))
-                          return file))))
+  (let ((path (namespace-source ns)))
     (if path (dict "path" path) (dict))))
 
 (defun known-alias-targets ()

@@ -25,7 +25,7 @@ const clEditorLibraries = [
 ];
 const cljEditorLibraries = [
   {file: 'miriclj-nrepl.wasm', description: 'Optional nREPL server for miriclj', kind: 'wasm'},
-  {file: 'miriclj-lsp.wasm', description: 'Optional Clojure language server for LSP clients', kind: 'wasm'},
+  {file: 'miriclj-lsp.wasm', description: 'Clojure language server with clj-kondo diagnostics', kind: 'wasm'},
 ];
 const applications = [
   {file: 'miricl.html', description: 'Complete browser REPL page', kind: 'html'},

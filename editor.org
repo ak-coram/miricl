@@ -66,6 +66,14 @@ The client can request diagnostics or receive them on edits. Completion
 and signature help include short documentation when available. Hover
 provides the longer description.
 
+The miriclj launcher and the browser LSP image include
+[[file:editor/lsp/kondo/README.org][clj-kondo diagnostics]]. Both check the open buffer using the same fixed
+rule levels. The server applies incremental edits in order, coalesces
+pending diagnostics for each buffer and reuses unchanged forms.
+Calls to required functions can use definitions in other documents
+managed by the same LSP connection. For loaded namespaces, miriclj
+also checks recorded source files available in the guest filesystem.
+
 The [[file:repl/README.org][browser worksheets]] run the language server in the evaluation worker.
 After loading the library, =(miricl-lsp:connect send)= accepts a
 JavaScript function that receives one JSON string per outgoing message.
@@ -623,6 +631,7 @@ Common Lisp LSP downloads carry the rendered help.
 Start with matching runtime and ASDF images. Both Clojure builds also use
 the miriclj image from =just build-miriclj=. Each recipe creates one
 portable library. Swank and Slynk require the client sources in the submodules.
+The Clojure LSP build requires the pinned =vendor/clj-kondo= submodule.
 All Common Lisp editor builds verify the cached MetaSpec data. To build offline,
 set =MIRICL_METASPEC= to the verified =.sdoc= file.
 

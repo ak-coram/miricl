@@ -1186,8 +1186,12 @@ jobs:
     needs: miriclj
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      CHROMIUM: google-chrome
     steps:
       - uses: actions/checkout@v7
+      - name: Checkout the pinned clj-kondo sources and tests
+        run: git submodule update --init --depth 1 -- vendor/clj-kondo
       - uses: ./.github/actions/setup-miricl
         with:
           just: 'true'
@@ -1199,22 +1203,27 @@ jobs:
           path: |
             miriclj-nrepl.wasm
             miriclj-lsp.wasm
-          key: clj-editors-${{ hashFiles('miricl.wasm', 'miricl-asdf.wasm', 'build/miriclj/site/miriclj-image.wasm.gz', 'miriclj/nrepl/**', 'miriclj/definition-info.lisp', 'editor/build.lisp', 'editor/lsp/**', 'compatibility/utf8.lisp', 'compatibility/package-local-nicknames.lisp', 'compatibility/gray-streams/miricl-gray.lisp', 'scripts/build-editor.mjs', 'scripts/miricl-loader.mjs') }}
+          key: clj-editors-${{ hashFiles('miricl.wasm', 'miricl-asdf.wasm', 'build/miriclj/site/miriclj-image.wasm.gz', 'miriclj/nrepl/**', 'miriclj/definition-info.lisp', 'miriclj/load-core.lisp', 'editor/build.lisp', 'editor/lsp/**', 'patches/clj-kondo/**', 'vendor/clj-kondo/parser/**', 'vendor/clj-kondo/src/**', 'compatibility/utf8.lisp', 'compatibility/package-local-nicknames.lisp', 'compatibility/gray-streams/miricl-gray.lisp', 'scripts/build-editor.mjs', 'scripts/miricl-loader.mjs') }}
       - name: Build standalone server libraries
         if: steps.editors.outputs.cache-hit != 'true'
         run: just build-nrepl build-miriclj-lsp
+      - name: Test clj-kondo in miriclj and check diagnostics in Node and Chromium
+        run: just test-miriclj-kondo test-miriclj-kondo-browser
       - name: Package the single-file miriclj command
         run: |
           just split-miriclj-editors
           just build-miriclj-launcher
       - name: Prepare editor downloads
-        run: node scripts/wasm-size.mjs --write-compressed miriclj-nrepl.wasm miriclj-lsp.wasm
+        run: |
+          cp editor/lsp/kondo/NOTICE miriclj-lsp-NOTICE.txt
+          node scripts/wasm-size.mjs --write-compressed miriclj-nrepl.wasm miriclj-lsp.wasm
       - uses: actions/upload-artifact@v7
         with:
           name: miriclj-editors
           path: |
             miriclj-nrepl.wasm*
             miriclj-lsp.wasm*
+            miriclj-lsp-NOTICE.txt
             editor-images/miriclj/
             build/launchers/miriclj
           if-no-files-found: error
@@ -1492,7 +1501,7 @@ jobs:
           node scripts/stage-worksheet.mjs build/worksheet-dist/support
           tar -czf public/support/worksheet.tar.gz -C build/worksheet-dist support
           cp build/launchers/miricl build/launchers/miriclj public/bin/
-          cp editor-NOTICE.txt miricl.js miricl-loader.mjs miricl*.wasm miricl*.wasm.gz miricl*.wasm.br public/
+          cp editor-NOTICE.txt miriclj-lsp-NOTICE.txt miricl.js miricl-loader.mjs miricl*.wasm miricl*.wasm.gz miricl*.wasm.br public/
           cp miricl.html public/index.html
           cp todo.html public/todo.html
           mv build/applications/application-game-of-life game-of-life/build

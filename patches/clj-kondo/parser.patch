@@ -1,0 +1,733 @@
+--- a/parser/clj_kondo/impl/rewrite_clj/node/protocols.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/node/protocols.clj
+@@ -1,11 +1,6 @@
+-(ns
+-  ^{:no-doc true} clj-kondo.impl.rewrite-clj.node.protocols
+-  (:require [clj-kondo.impl.rewrite-clj.potemkin :refer [defprotocol+]]
+-            [clojure.string :as string]))
+-
+-;; ## Node
+-
+-(defprotocol+ Node
++(ns clj-kondo.impl.rewrite-clj.node.protocols
++  (:require [clojure.string :as string]))
++(defprotocol Node
+   "Protocol for EDN/Clojure nodes."
+   (tag [_]
+     "Keyword representing the type of the node.")
+@@ -18,15 +13,6 @@
+     "Get number of characters for the string version of this node.")
+   (string [_]
+     "Convert node to printable string."))
+-
+-(extend-protocol Node
+-  Object
+-  (tag [_] :unknown)
+-  (printable-only? [_] false)
+-  (sexpr [this] this)
+-  (length [this] (count (string this)))
+-  (string [this] (pr-str this)))
+-
+ (defn sexprs
+   "Given a seq of nodes, convert those that represent s-expressions
+    to the respective forms."
+@@ -47,7 +33,7 @@
+
+ ;; ## Inner Node
+
+-(defprotocol+ InnerNode
++(defprotocol InnerNode
+   "Protocol for non-leaf EDN/Clojure nodes."
+   (inner? [_]
+     "Check whether the node can contain children.")
+@@ -57,55 +43,12 @@
+     "Replace the node's children.")
+   (leader-length [_]
+     "How many characters appear before children?"))
+-
+-(extend-protocol InnerNode
+-  Object
+-  (inner? [_] false)
+-  (children [_]
+-    (throw (UnsupportedOperationException.)))
+-  (replace-children [_ _]
+-    (throw (UnsupportedOperationException.)))
+-  (leader-length [_]
+-    (throw (UnsupportedOperationException.))))
+-
+ (defn child-sexprs
+   "Get all child s-expressions for the given node."
+   [node]
+   (if (inner? node)
+     (sexprs (children node))))
+-
+-;; ## Coerceable
+-
+-(defprotocol+ NodeCoerceable
+-  "Protocol for values that can be coerced to nodes."
+-  (coerce [_]))
+-
+-;; ## Print Helper
+-
+-(defn- ^:no-doc node->string
+-  ^String
+-  [node]
+-  (let [n (str (if (printable-only? node)
+-                 (pr-str (string node))
+-                 (string node)))
+-        n' (if (re-find #"\n" n)
+-             (->> (string/replace n #"\r?\n" "\n  ")
+-                  (format "%n  %s%n"))
+-             (str " " n))]
+-    (format "<%s:%s>" (name (tag node)) n')))
+-
+-(defn ^:no-doc write-node
+-  [^java.io.Writer writer node]
+-  (.write writer (node->string node)))
+-
+-(defmacro ^:no-doc make-printable!
+-  [class]
+-  `(defmethod print-method ~class
+-     [node# w#]
+-     (write-node w# node#)))
+-
+-;; ## Helpers
+-
++(defmacro make-printable! [_] nil)
+ (defn ^:no-doc assert-sexpr-count
+   [nodes c]
+   (assert
+@@ -116,39 +59,3 @@
+ (defn ^:no-doc assert-single-sexpr
+   [nodes]
+   (assert-sexpr-count nodes 1))
+-
+-(defn ^:no-doc extent
+-  "A node's extent is how far it moves the \"cursor\".
+-
+-  Rows are simple - if we have x newlines in the string representation, we
+-  will always move the \"cursor\" x rows.
+-
+-  Columns are strange.  If we have *any* newlines at all in the textual
+-  representation of a node, following nodes' column positions are not
+-  affected by our startting column position at all.  So the second number
+-  in the pair we return is interpreted as a relative column adjustment
+-  when the first number in the pair (rows) is zero, and as an absolute
+-  column position when rows is non-zero."
+-  [node]
+-  (let [{:keys [row col next-row next-col]} (meta node)]
+-    (if (and row col next-row next-col)
+-      [(- next-row row)
+-       (if (= row next-row row)
+-         (- next-col col)
+-         next-col)]
+-      (let [s (string node)
+-            rows (->> s (filter (partial = \newline)) count)
+-            cols (if (zero? rows)
+-                   (count s)
+-                   (->> s
+-                     reverse
+-                     (take-while (complement (partial = \newline)))
+-                     count
+-                     inc))]
+-        [rows cols]))))
+-
+-(defn ^:no-doc +extent
+-  [[row col] [row-extent col-extent]]
+-  [(+ row row-extent)
+-   (cond-> col-extent (zero? row-extent) (+ col))])
+-
+--- a/parser/clj_kondo/impl/rewrite_clj/node/seq.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/node/seq.clj
+@@ -4,7 +4,6 @@
+
+ ;; ## Nodes
+
+-(set! *warn-on-reflection* true)
+
+ (defrecord SeqNode [tag
+                     format-string
+--- a/parser/clj_kondo/impl/rewrite_clj/node/token.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/node/token.clj
+@@ -2,7 +2,6 @@
+   (:require [clj-kondo.impl.rewrite-clj.node.protocols :as node]
+             [clojure.string :as str]))
+
+-(set! *warn-on-reflection* true)
+
+ (def ^:dynamic *syntax-quote-imports*
+   "When bound to a map of class name to package, QuoteNode's `string` method
+@@ -39,7 +38,7 @@
+   node/Node
+   (tag [_] :token)
+   (printable-only? [_] false)
+-  (sexpr [this] (if (instance? clojure.lang.IObj value)
++  (sexpr [this] (if (symbol? value)
+                   (if-some [mta (meta this)]
+                     (with-meta value
+                                (reduce #(conj %1 (->meta (node/sexpr %2))) mta (:meta this)))
+--- a/parser/clj_kondo/impl/rewrite_clj/node/string.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/node/string.clj
+@@ -1,6 +1,6 @@
+ (ns ^{:no-doc true} clj-kondo.impl.rewrite-clj.node.string
+   (:require [clj-kondo.impl.rewrite-clj.node.protocols :as node]
+-            [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.edn :as edn]
++            [clojure.edn :as edn]
+             [clojure.string :as string]))
+
+ ;; ## Node
+--- a/parser/clj_kondo/impl/rewrite_clj/node/fn.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/node/fn.clj
+@@ -1,63 +1,5 @@
+ (ns ^{:no-doc true} clj-kondo.impl.rewrite-clj.node.fn
+-  (:require [clj-kondo.impl.rewrite-clj.node.protocols :as node]
+-            [clojure.walk :as w]))
+-
+-;; ## Conversion
+-
+-(defn- construct-fn
+-  "Construct function form."
+-  [syms vararg body]
+-  (list
+-    'fn*
+-    (vec
+-      (concat
+-        syms
+-        (if vararg
+-          (list '& vararg))))
+-    body))
+-
+-(defn- sym-index
+-  "Get index based on the substring following the parameter's `%`.
+-   Zero means vararg."
+-  [^String n]
+-  (cond (= n "&") 0
+-        (= n "") 1
+-        (re-matches #"\d+" n) (Long/parseLong n)
+-        :else (throw (Exception. "arg literal must be %, %& or %integer."))))
+-
+-(defn- symbol->gensym
+-  "If symbol starting with `%`, convert to respective gensym."
+-  [sym-seq vararg? max-n sym]
+-  (if (symbol? sym)
+-    (let [nm (name sym)]
+-      (if (.startsWith nm "%")
+-        (let [i (sym-index (subs nm 1))]
+-          (if (and (= i 0) (not (realized? vararg?)))
+-            (deliver vararg? true))
+-          (swap! max-n max i)
+-          (nth sym-seq i))))))
+-
+-(defn- fn-walk
+-  "Walk the form and create an expand function form."
+-  [form]
+-  (let [syms (for [i (range)
+-                   :let [base (if (= i 0)
+-                                "rest__"
+-                                (str "p" i "__"))
+-                         s (name (gensym base))]]
+-               (symbol (str s "#")))
+-        vararg? (promise)
+-        max-n (atom 0)
+-        body (w/prewalk
+-               #(or (symbol->gensym syms vararg? max-n %) %)
+-               form)]
+-    (construct-fn
+-      (take @max-n (rest syms))
+-      (if (deref vararg? 0 nil)
+-        (first syms))
+-      body)))
+-
+-;; ## Node
++  (:require [clj-kondo.impl.rewrite-clj.node.protocols :as node]))
+
+ (defrecord FnNode [children]
+   node/Node
+@@ -65,7 +7,7 @@
+   (printable-only? [_]
+     false)
+   (sexpr [_]
+-    (fn-walk (node/sexprs children)))
++    (throw (ex-info "Anonymous function conversion is unavailable" {})))
+   (length [_]
+     (+ 3 (node/sum-lengths children)))
+   (string [_]
+--- a/parser/clj_kondo/impl/rewrite_clj/node/reader_macro.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/node/reader_macro.clj
+@@ -1,7 +1,5 @@
+ (ns ^{:no-doc true} clj-kondo.impl.rewrite-clj.node.reader-macro
+-  (:require [clj-kondo.impl.rewrite-clj.node
+-             [protocols :as node]
+-             [whitespace :as ws]]))
++  (:require [clj-kondo.impl.rewrite-clj.node.protocols :as node]))
+
+ ;; ## Node
+
+@@ -15,7 +13,7 @@
+   (sexpr [_]
+     (if sexpr-fn
+       (sexpr-fn (node/sexprs children))
+-      (throw (UnsupportedOperationException.))))
++      (throw (ex-info "Unsupported" {}))))
+   (length [_]
+     (-> (node/sum-lengths children)
+         (+ 1 (count prefix) (count suffix))))
+@@ -130,7 +128,7 @@
+   ([children]
+    (->ReaderMacroNode children))
+   ([macro-node form-node]
+-   (->ReaderMacroNode [macro-node (ws/spaces 1) form-node])))
++   (->ReaderMacroNode [macro-node form-node])))
+
+ (defn deref-node
+   "Create node representing the dereferencing of a form. (`@...`)
+--- a/parser/clj_kondo/impl/rewrite_clj/parser/utils.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/parser/utils.clj
+@@ -3,17 +3,17 @@
+
+ (defn whitespace?
+   "Check if a given character is a whitespace."
+-  [^java.lang.Character c]
+-  (and c (or (= c \,) (Character/isWhitespace c))))
++  [c]
++  (and c (or (= c \,) (clojure.string/blank? (str c)))))
+
+ (defn linebreak?
+   "Check if a given character is a linebreak."
+-  [^java.lang.Character c]
++  [c]
+   (and c (or (= c \newline) (= c \return))))
+
+ (defn space?
+   "Check if a given character is a non-linebreak whitespace."
+-  [^java.lang.Character c]
++  [c]
+   (and (not (linebreak? c)) (whitespace? c)))
+
+ (defn ignore
+@@ -42,16 +42,5 @@
+ (defn read-string-data
+   [reader]
+   (ignore reader)
+-  (loop [escape? false, lines [], buf (StringBuilder.)]
+-    (if-let [c (r/read-char reader)]
+-      (cond (and (not escape?) (= c \"))
+-            (conj lines (str buf))
+-
+-            (= c \newline)
+-            (recur escape? (conj lines (str buf)) (StringBuilder.))
+-
+-            :else
+-            (do
+-              (.append buf (char c))
+-              (recur (and (not escape?) (= c \\)) lines buf)))
+-      (throw-reader reader "Unexpected EOF while reading string."))))
++  (or (r/string-lines reader)
++      (throw-reader reader "Unexpected EOF while reading string.")))
+--- a/parser/clj_kondo/impl/rewrite_clj/parser/string.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/parser/string.clj
+@@ -1,8 +1,7 @@
+ (ns ^{:no-doc true} clj-kondo.impl.rewrite-clj.parser.string
+   (:require
+    [clj-kondo.impl.rewrite-clj.node :as node]
+-   [clj-kondo.impl.rewrite-clj.parser
+-             [utils :as u]]
++   [clj-kondo.impl.rewrite-clj.parser.utils :as u]
+    [clojure.string :as string]))
+
+ (defn parse-string
+--- a/parser/clj_kondo/impl/rewrite_clj/reader.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/reader.clj
+@@ -1,16 +1,10 @@
+-(ns ^{:no-doc true} clj-kondo.impl.rewrite-clj.reader
+-  (:refer-clojure :exclude [peek next])
+-  (:require [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader
+-             [edn :as edn]
+-             [reader-types :as r]]
+-            [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.impl.errors
+-             :as err]
+-            [clj-kondo.impl.rewrite-clj.parser
+-             [utils :as u]]
+-            [clojure.java.io :as io]
+-            [clojure.string :as str])
+-  (:import [java.io PushbackReader]))
+-
++(ns clj-kondo.impl.rewrite-clj.reader
++  (:require [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.reader-types :as r]
++            [clj-kondo.impl.rewrite-clj.parser.utils :as u]
++            [clojure.edn :as edn] [clojure.string :as str]))
++(def string-reader r/input)
++(def ^:dynamic *depth* 0)
++(defn digit? [c] (<= 48 (int c) 57))
+ (def ^:dynamic *reader-exceptions* nil)
+ (def ^:dynamic *reader-features* nil)
+
+@@ -19,27 +13,26 @@
+ (defn boundary?
+   "Check whether a given char is a token boundary."
+   [c]
+-  ;; Note: indexOf here is more efficient that a hashset of characters.
+-  (or (nil? c) (> (.indexOf "\":;'@^`~()[]{}\\" (int c)) -1)))
++  (or (nil? c) (str/includes? "\":;'@^`~()[]{}\\" (str c))))
+
+ (defn comma?
+-  [^java.lang.Character c]
++  [c]
+   (identical? \, c))
+
+ (defn whitespace?
+-  [^java.lang.Character c]
++  [c]
+   (cond (nil? c) false
+         (identical? \, c) true
+-        :else (Character/isWhitespace c)))
++        :else (str/blank? (str c))))
+
+ (defn linebreak?
+-  [^java.lang.Character c]
++  [c]
+   (or (identical? c \newline) (identical? c \return)))
+
+ (defn space?
+-  [^java.lang.Character c]
++  [c]
+   (and c
+-       (Character/isWhitespace c)
++       (str/blank? (str c))
+        (not (identical? c \newline))
+        (not (identical? c \return))
+        (not (identical? c \,))))
+@@ -53,7 +46,7 @@
+ (defn read-into-buffer-while
+   "Read while the chars fulfill the given condition. Ignores
+    the unmatching char."
+-  [reader ^StringBuilder buf p? eof?]
++  [reader buf p? eof?]
+   (let [eof? (if (nil? eof?)
+                (not (p? nil))
+                eof?)]
+@@ -61,7 +54,7 @@
+       (if-let [c (r/read-char reader)]
+         (if (p? c)
+           (do
+-            (.append buf (char c))
++            (vswap! buf str c)
+             (recur))
+           (r/unread reader c))
+         (when-not eof?
+@@ -72,9 +65,9 @@
+   ([reader p?]
+    (read-while reader p? nil))
+   ([reader p? eof?]
+-   (let [buf (StringBuilder.)]
++   (let [buf (volatile! "")]
+      (read-into-buffer-while reader buf p? eof?)
+-     (.toString buf))))
++     @buf)))
+
+ (defn read-until
+   "Read until a char fulfills the given condition. Ignores the
+@@ -97,7 +90,13 @@
+ (defn string->edn
+   "Convert string to EDN value."
+   [^String s]
+-  (edn/read-string s))
++  (try (edn/read-string s)
++       (catch Exception e
++         (let [msg (ex-message e)]
++           (throw (ex-info (if (and msg (str/includes? msg "Invalid numeric literal"))
++                             (str "Invalid number: " s ".")
++                             msg)
++                           {:type :reader-exception :ex-kind :reader-error} e))))))
+
+ (defn ignore
+   "Ignore the next character."
+@@ -129,10 +128,13 @@
+ (defn read-with-meta
+   "Use the given function to read value, then attach row/col metadata."
+   [reader read-fn context]
++  ;; Reader prefixes and discarded forms recurse even without delimiters.
++  (when (>= *depth* 64)
++    (throw (ex-info "Reader depth limit exceeded" {})))
+   (loop []
+     (let [start-row (r/get-line-number reader)
+           start-col (r/get-column-number reader)]
+-      (when-let [entry (read-fn reader context)]
++      (when-let [entry (binding [*depth* (inc *depth*)] (read-fn reader context))]
+         (if (identical? reader entry)
+           (recur)
+           ;; conj is more efficient here than into because it doesn't perform
+@@ -173,6 +175,11 @@
+           (if (= 1 n) "" "s")))
+       vs)))
+
++(defn- slash-at [s]
++  (loop [i 0]
++    (when (< i (count s))
++      (if (= \/ (nth s i)) i (recur (inc i))))))
++
+ (defn- parse-symbol
+   "Parses a string into an unqualified or namespaced symbol.
+   Supports array class symbols such as `foobar/3`."
+@@ -180,17 +187,17 @@
+   (when-not (or (= token "")
+                 (str/ends-with? token ":")
+                 (str/starts-with? token "::"))
+-    (if-let [ns-idx (str/index-of token "/")]
++    (if-let [ns-idx (slash-at token)]
+       (let [ns (subs token 0 ns-idx)
+             ns-idx (inc ns-idx)]
+         (when-not (== ns-idx (count token))
+           (let [sym (subs token ns-idx)]
+             (when (or (contains? #{"1" "2" "3" "4" "5" "6" "7" "8" "9"} sym)
+-                      (and (not (Character/isDigit (char (nth sym 0))))
++                      (and (not (digit? (char (nth sym 0))))
+                            (not (= "" sym))
+                            (not (str/ends-with? ns ":"))
+                            (or (= sym "/")
+-                               (nil? (str/index-of sym "/")))))
++                               (nil? (slash-at sym)))))
+               (symbol ns sym)))))
+       (symbol token))))
+
+@@ -206,22 +213,4 @@
+
+     (or (parse-symbol token)
+         ;; Match tools.reader exceptions because clojure-lsp parses their messages.
+-        (err/throw-invalid nil :symbol token))))
+-
+-;; ## Reader Types
+-
+-(defn string-reader
+-  "Create reader for strings."
+-  ^clj_kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.reader_types.IndexingPushbackReader
+-  [s]
+-  (r/indexing-push-back-reader
+-    (r/string-push-back-reader s)))
+-
+-(defn file-reader
+-  "Create reader for files."
+-  ^clj_kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.reader_types.IndexingPushbackReader
+-  [f]
+-  (-> (io/file f)
+-      (io/reader)
+-      (PushbackReader. 2)
+-      (r/indexing-push-back-reader 2)))
++        (throw (ex-info (str "Invalid symbol: " token ".") {:type :reader-exception})))))
+--- a/parser/clj_kondo/impl/rewrite_clj/parser/token.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/parser/token.clj
+@@ -1,43 +1,19 @@
+-(ns ^{:no-doc true} clj-kondo.impl.rewrite-clj.parser.token
+-  (:require [clj-kondo.impl.rewrite-clj
+-             [node :as node]
+-             [reader :as r]]
++(ns clj-kondo.impl.rewrite-clj.parser.token
++  (:require [clj-kondo.impl.rewrite-clj.node :as node]
++            [clj-kondo.impl.rewrite-clj.reader :as r]
+             [clj-kondo.impl.rewrite-clj.parser.utils :as u]
+             [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.reader-types :as rt]))
+
+-(set! *warn-on-reflection* true)
+-
+-;; The next two functions are extracted to avoid allocating fn objects at reference sites.
+-
+-(defn- not-boundary? [c] (not (r/whitespace-or-boundary? c)))
+-
+-(defn- not-boundary-allow-extra? [c]
+-  (or (#{\' \:} c)
+-      (not (r/whitespace-or-boundary? c))))
+-
+-(defn- read-to-boundary
+-  [reader buf f]
+-  (r/read-into-buffer-while reader buf f true))
+-
+-(defn- read-to-char-boundary
+-  [reader ^StringBuilder buf]
++(defn- char-tail [reader]
+   (if-let [c (r/next reader)]
+-    (do (.append buf (char c))
+-        (when-not (= c \\)
+-          (read-to-boundary reader buf not-boundary?)))
+-    ;; At least one char must be present after \
++    (if (= c \\) (str c) (str c (rt/token-tail reader false)))
+     (u/throw-reader reader "Unexpected EOF")))
+
+-(defn- symbol-node
+-  "Symbols allow for certain boundary characters that have
+-   to be handled explicitly."
+-  [reader value value-string ^StringBuilder buf]
+-  (let [length-before (.length buf)
+-        _ (read-to-boundary reader buf not-boundary-allow-extra?)
+-        length-after (.length buf)]
+-    (if (= length-before length-after)
+-      (node/token-node value value-string)
+-      (let [s (str buf)]
++(defn- symbol-node [reader value spelling]
++  (let [tail (rt/token-tail reader true)]
++    (if (empty? tail)
++      (node/token-node value spelling)
++      (let [s (str spelling tail)]
+         (node/token-node (r/read-symbol s) s)))))
+
+ (defn- number-literal?
+@@ -45,11 +21,11 @@
+
+   Cribbed and adapted from clojure.tools.reader.impl.commons"
+   [^String s]
+-  (let [c1 (.charAt s 0)]
+-    (or (Character/isDigit c1)
+-        (and (> (.length s) 1)
++  (let [c1 (nth s 0)]
++    (or (r/digit? c1)
++        (and (> (count s) 1)
+              (or (identical? \+ c1) (identical? \- c1))
+-             (Character/isDigit (.charAt s 1))))))
++             (r/digit? (nth s 1))))))
+
+ (defn parse-token
+   "Parse a single token."
+@@ -57,20 +33,17 @@
+   (let [token-row (rt/get-line-number reader)
+         token-col (rt/get-column-number reader)]
+     (try
+-      (let [buf (StringBuilder.)
+-            first-char (r/next reader)
+-            _ (.append buf (char first-char))
+-            _ (if (= \\ first-char)
+-                (read-to-char-boundary reader buf)
+-                (read-to-boundary reader buf not-boundary?))
+-            s (str buf)
++      (let [first-char (r/next reader)
++            s (str first-char (if (= \\ first-char)
++                                (char-tail reader)
++                                (rt/token-tail reader false)))
+             v (if (or (= first-char \\) ;; character like \n or \newline
+                       (= first-char \#) ;; something like ##Inf, ##Nan
+                       (number-literal? s))
+                 (r/string->edn s)
+                 (r/read-symbol s))]
+         (if (symbol? v)
+-          (symbol-node reader v s buf)
++          (symbol-node reader v s)
+           (node/token-node v s)))
+       (catch Exception e
+         (if (and r/*reader-exceptions*
+--- a/parser/clj_kondo/impl/rewrite_clj/parser/keyword.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/parser/keyword.clj
+@@ -1,35 +1,13 @@
+-(ns ^{:no-doc true} clj-kondo.impl.rewrite-clj.parser.keyword
+-  (:require
+-   [clj-kondo.impl.rewrite-clj.node :as node]
+-   [clj-kondo.impl.rewrite-clj.parser.utils :as u]
+-   [clj-kondo.impl.rewrite-clj.reader :refer [*reader-exceptions*]]
+-   [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader]
+-   [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.edn :as edn]
+-   [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.impl.commons :as rc]
+-   [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.impl.errors :as err]
+-   [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.impl.utils :as ru]
+-   [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.reader-types :as rt]))
+-
+-(set! *warn-on-reflection* true)
+-
+-;; modified version of tools.reader.edn/read-keyword, less strict
+-(def read-token @#'edn/read-token)
+-
+-(defn read-keyword
+-  [reader]
+-  (let [ch (rt/read-char reader)]
+-    (if-not (ru/whitespace? ch)
+-      (let [^String token (read-token reader :keyword ch)
+-            s (rc/parse-symbol token)]
+-        (if (and s (not (zero? (.indexOf token "::"))))
+-          (let [^String ns (s 0)
+-                ^String name (s 1)]
+-            (if (identical? \: (nth token 0))
+-              (err/throw-invalid reader :keyword token) ; No ::kw in edn.
+-              (keyword ns name)))
+-          (err/throw-invalid reader :keyword token)))
+-      (err/throw-single-colon reader))))
+-
++(ns clj-kondo.impl.rewrite-clj.parser.keyword
++  (:require [clj-kondo.impl.rewrite-clj.node :as node]
++            [clj-kondo.impl.rewrite-clj.parser.utils :as u]
++            [clj-kondo.impl.rewrite-clj.reader :refer [*reader-exceptions*]]
++            [clj-kondo.impl.toolsreader.v1v2v2.clojure.tools.reader.reader-types :as rt]))
++(defn read-keyword [reader]
++  (let [s (rt/token-tail reader true)]
++    (if (empty? s)
++      (u/throw-reader reader "Missing keyword")
++      (keyword s))))
+ (defn parse-keyword
+   [reader]
+   (let [token-row (rt/get-line-number reader)
+@@ -54,18 +32,8 @@
+                              (= :reader-error ex-kind))
+                     (let [f {:row token-row
+                              :col token-col
+-                             :message (.getMessage e)}]
++                             :message (ex-message e)}]
+                       (swap! *reader-exceptions* conj (ex-info "Syntax error" {:findings [f]})))
+                     (throw e))))
+               reader)
+           (throw e))))))
+-
+-;;;; Scratch
+-
+-(comment
+-  (parse-keyword (rt/string-push-back-reader "::foo"))
+-  (parse-keyword (rt/string-push-back-reader "::a/foo"))
+-  (parse-keyword (rt/string-push-back-reader ":a/foo"))
+-  (parse-keyword (rt/string-push-back-reader ":foo"))
+-  (parse-keyword (rt/string-push-back-reader ":&::before"))
+-  )
+--- a/parser/clj_kondo/impl/rewrite_clj/parser/core.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/parser/core.clj
+@@ -20,18 +20,21 @@
+ ;; - The fourth item is the column on which the opening bracket was found.
+ (defrecord ReaderContext [open-delim close-delim row col])
+
++;; Build the character table once across all tokens and documents.
++(def ^:private dispatch-tags
++  {\^ :meta      \# :sharp
++   \( :list      \[ :vector    \{ :map
++   \} :unmatched \] :unmatched \) :unmatched
++   \~ :unquote   \' :quote     \` :syntax-quote
++   \; :comment   \@ :deref     \" :string
++   \: :keyword})
++
+ (defn- dispatch
+   [c context]
+   (cond (nil? c)                     :eof
+         (reader/whitespace? c)       :whitespace
+         (= c (:close-delim context)) :delimiter
+-        :else (get {\^ :meta      \# :sharp
+-                    \( :list      \[ :vector    \{ :map
+-                    \} :unmatched \] :unmatched \) :unmatched
+-                    \~ :unquote   \' :quote     \` :syntax-quote
+-                    \; :comment   \@ :deref     \" :string
+-                    \: :keyword}
+-                   c :token)))
++        :else (get dispatch-tags c :token)))
+
+ (defmulti ^:private parse-next*
+   (fn [reader context] (dispatch (reader/peek reader) context)))
+--- a/parser/clj_kondo/impl/rewrite_clj/parser.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/parser.clj
+@@ -31,17 +31,3 @@
+   "Parse all forms in the given string."
+   [s]
+   (parse-all (reader/string-reader s)))
+-
+-(defn parse-file
+-  "Parse first form from the given file."
+-  [f]
+-  (let [r (reader/file-reader f)]
+-    (with-open [_ ^java.io.Closeable (.-rdr r)]
+-      (parse r))))
+-
+-(defn parse-file-all
+-  "Parse all forms from the given file."
+-  [f]
+-  (let [r (reader/file-reader f)]
+-    (with-open [_ ^java.io.Closeable (.-rdr r)]
+-      (parse-all r))))

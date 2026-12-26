@@ -1,8 +1,9 @@
-;;;; Read-only Var and special form information shared by editor libraries.
+;;;; Namespace, Var and special form information shared by editor libraries.
 (defpackage #:miriclj.editor
   (:use #:cl)
   (:export #:*special-forms* #:stored-meta-fields #:stored-var-meta
            #:var-display-fields #:registry-vars #:var-kind #:var-visible-p
+           #:record-namespace-source #:namespace-source
            #:alias-target #:local-aliases #:local-refers #:map-keywords))
 (in-package #:miriclj.editor)
 
@@ -91,6 +92,28 @@
             when (and (miriclj::clj-var-p var)
                       (or (not prefix) (prefix-p (miriclj::clj-var-qualified-name var) prefix)))
               collect var))))
+
+;; nREPL sees the written ns form even in a file without definitions.
+;; Ordinary evaluation and compiled libraries can retain paths on Vars.
+(defvar *namespace-sources* (make-hash-table :test 'equal))
+
+(defun source-name-p (name)
+  (and (stringp name) (plusp (length name)) (char/= #\< (char name 0))))
+
+(defun record-namespace-source (form)
+  (let ((source (miriclj::form-file form)))
+    (when (and (equal "ns" (miriclj::operator-name form)) (source-name-p source))
+      (setf (gethash miriclj::*current-namespace* *namespace-sources*) source))))
+
+(defun namespace-source (ns &optional hint (search t))
+  "Return the recorded path and the Var supplying it, if any. Try HINT before any registry search."
+  (or (gethash ns *namespace-sources*)
+      (flet ((try (var)
+               (let ((file (gethash "file" (stored-var-meta var 1024))))
+                 (when (source-name-p file) (return-from namespace-source (values file var))))))
+        (when hint (try hint))
+        (when search
+          (dolist (var (registry-vars ns)) (unless (eq var hint) (try var)))))))
 
 (defun var-kind (var meta)
   "Classify VAR for display as a macro, function or ordinary Var."

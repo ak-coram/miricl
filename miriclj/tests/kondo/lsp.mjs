@@ -1,0 +1,46 @@
+import {readFileSync} from 'node:fs';
+import {openBrowser} from '../../../tests/editor-browser.mjs';
+import {roundtrip} from './roundtrip.mjs';
+import {testAnalysis} from './analysis.mjs';
+
+const [host = 'node', library = 'miriclj-lsp.wasm'] = process.argv.slice(2);
+const read = (file, encoding) => readFileSync(new URL(file, import.meta.url), encoding);
+const fixture = file => read('fixtures/' + file + '.clj', 'utf8').replace(/\r?\n/g, '\r\n');
+const files = {
+  connect: read('../../../repl/connect.lisp', 'utf8'),
+  lint: fixture('lint'), clear: fixture('clear'), incomplete: fixture('incomplete'),
+  readerError: fixture('reader-error'), oddMap: fixture('odd-map'),
+  analysis: fixture('analysis'), analysisClear: fixture('analysis-clear'),
+  region: fixture('region'), head: fixture('head'), tail: fixture('tail'),
+  shadow: fixture('shadow'), identity: fixture('identity'),
+  duplicate: fixture('duplicate'), repaired: fixture('repaired'),
+  setup: read('fixtures/setup.lisp', 'utf8'), check: read('fixtures/check.lisp', 'utf8'),
+  loaded: fixture('loaded'), recorded: fixture('recorded'), unreadable: fixture('unreadable'),
+  saved: fixture('on-disk'), savedNs: fixture('recorded-on-disk'),
+  caller: fixture('caller'), alternate: fixture('alternate'), other: fixture('other'),
+};
+const site = '../../../build/miriclj/site/';
+const image = read(site + 'miriclj-image.wasm.gz');
+const lsp = readFileSync(library);
+const cases = [[false, 'utf-16'], [true, 'utf-8'], [true, 'utf-32']];
+
+if (host === 'node') {
+  const {loadMiricl} = await import(site + 'miricl-loader.mjs');
+  for (const args of cases) console.log(await roundtrip(loadMiricl, image, lsp, files, ...args, testAnalysis));
+} else if (host === 'browser') {
+  const browser = await openBrowser();
+  try {
+    const page = await browser.open('about:blank');
+    const url = file => 'data:text/javascript;base64,' + read(file).toString('base64');
+    await page.evaluate(`(async () => {
+      const {loadMiricl} = await import('${url(site + 'miricl-loader.mjs')}');
+      const {roundtrip} = await import('${url('roundtrip.mjs')}');
+      const {testAnalysis} = await import('${url('analysis.mjs')}');
+      const image = Uint8Array.fromBase64('${image.toString('base64')}');
+      const lsp = Uint8Array.fromBase64('${lsp.toString('base64')}');
+      globalThis.run = args => roundtrip(loadMiricl, image, lsp, ${JSON.stringify(files)}, ...args, testAnalysis);
+    })()`);
+    for (const args of cases) console.log(await page.evaluate('run(' + JSON.stringify(args) + ')'));
+    if (browser.errors.length) throw Error(JSON.stringify(browser.errors).slice(0, 500));
+  } finally {await browser.close();}
+} else throw Error('Expected node or browser.');

@@ -16,6 +16,7 @@ for (const key of manifest.nrepl) delete images[key];
 images.editors = Buffer.from(JSON.stringify({lsp: manifest.lsp.filter(key => images[key])}));
 const notices = await Promise.all(['LICENSE', 'DEPENDENCY-LICENSES.txt'].map(
   name => readFile(path.join(site, name), 'utf8')));
+notices.push(await readFile(new URL('../editor/lsp/kondo/NOTICE', import.meta.url), 'utf8'));
 await writeLauncher(output, 'miriclj', {
   main: await readFile(path.join(runtime, 'miricl.js')),
   language: Buffer.from('miriclj'),

@@ -146,6 +146,14 @@ test-miricl-lsp: _lspdev
 test-miriclj-lsp: _lspdev
     {{ lsp_check }} --workspace goclj --include '*.clj' -- {{ lsp_launcher }}miriclj --lsp
 
+# Run the pinned clj-kondo subset and exercise the built LSP in Node.
+test-miriclj-kondo:
+    {{ quote(node) }} miriclj/tests/kondo/upstream.mjs {{ quote(build_dir / 'miriclj-lsp.wasm') }}
+    {{ quote(node) }} miriclj/tests/kondo/lsp.mjs node {{ quote(build_dir / 'miriclj-lsp.wasm') }}
+
+test-miriclj-kondo-browser:
+    {{ quote(node) }} miriclj/tests/kondo/lsp.mjs browser {{ quote(build_dir / 'miriclj-lsp.wasm') }}
+
 # Test actual distribution commands. The browser cases require Chromium.
 test-editor-transport runtime='node':
     {{ editor_node }} tests/dev-status.mjs {{ quote(precompiled) }} {{ quote(wasi_repl) }} {{ quote(runtime) }}
@@ -197,7 +205,7 @@ build-html:
 
 build-miriclj-html:
     cp {{ quote(build_dir) }}/miriclj-lsp.wasm {{ quote(clojure_dir) }}/site/{miricl-loader.mjs,miriclj-image.wasm.gz,DEPENDENCY-LICENSES.txt} repl/
-    cp editor/NOTICE repl/editor-NOTICE.txt
+    cp editor/lsp/kondo/NOTICE repl/editor-NOTICE.txt
     {{quote(just_executable())}} _worksheet miriclj-repl
     cp repl/build/miriclj/{index.html,build.json} {{ quote(clojure_dir) }}/site/
 

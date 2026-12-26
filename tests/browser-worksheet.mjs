@@ -1,5 +1,6 @@
 // Exercise CodeMirror against the actual in-worker language server.
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
@@ -39,6 +40,15 @@ try {
     await key('p', 'KeyP', 80);
     await key('e', 'KeyE', 69);
     assert.equal(await js(source + '.selectionStart'), 5, 'Emacs previous line and end of line');
+
+    if (clj) {
+      const fixture = name => readFileSync(new URL('../miriclj/tests/kondo/fixtures/' + name + '.clj',
+        import.meta.url), 'utf8');
+      await set(fixture('duplicate'));
+      await wait('document.querySelector("#source .cm-lintRange-error")?.textContent === ":duplicate"');
+      await set(fixture('repaired'));
+      await wait('!document.querySelector("#source .cm-lintRange")');
+    }
 
     const definition = clj ? '(defn worksheet-double "Double the value." [x] (* 2 x))'
       : '(defun worksheet-double (x) "Double the value." (* 2 x))';

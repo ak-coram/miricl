@@ -90,10 +90,25 @@
           (miricl-threads:signal-semaphore (inbox-ready inbox))))
     (and notice (equal method "exit"))))
 
+#+miricl-clj-lsp-build
+(defun await-job (session inbox)
+  ;; Drain already queued edits and queries first. A timeout runs the
+  ;; oldest due publication on this dispatcher, using the current text.
+  (loop for due = (and (eq (session-state session) :ready)
+                       (first (session-pending-diagnostics session)))
+        for timeout = (and due (max 0 (/ (- (cdr due) (get-internal-real-time))
+                                        internal-time-units-per-second)))
+        until (miricl-threads:wait-on-semaphore (inbox-ready inbox) :timeout timeout)
+        do (let ((uri (car due)))
+             (handler-case (publish session uri (gethash uri (session-documents session)))
+               (miricl-net:socket-error (condition) (error condition))
+               (error () (publish session uri nil))))))
+
 (defun process-jobs (session inbox)
   (unwind-protect
        (loop
-         (miricl-threads:wait-on-semaphore (inbox-ready inbox))
+         #+miricl-clj-lsp-build (await-job session inbox)
+         #-miricl-clj-lsp-build (miricl-threads:wait-on-semaphore (inbox-ready inbox))
          (let ((job (miricl-threads:without-interrupts
                       (setf (inbox-active inbox) (pop (inbox-jobs inbox))))))
            (unless job (return))

@@ -1,0 +1,31 @@
+(ns clj-kondo.impl.rewrite-clj.node
+  (:require [clj-kondo.impl.rewrite-clj.node.protocols :as n]
+            [clj-kondo.impl.rewrite-clj.node.keyword :as k]
+            [clj-kondo.impl.rewrite-clj.node.token :as t]
+            [clj-kondo.impl.rewrite-clj.node.seq :as s]
+            [clj-kondo.impl.rewrite-clj.node.fn :as f]
+            [clj-kondo.impl.rewrite-clj.node.quote :as q]
+            [clj-kondo.impl.rewrite-clj.node.string :as st]
+            [clj-kondo.impl.rewrite-clj.node.forms :as forms]
+            [clj-kondo.impl.rewrite-clj.node.regex :as re]
+            [clj-kondo.impl.rewrite-clj.node.reader-macro :as m]))
+(def tag n/tag)
+(def printable-only? n/printable-only?)
+(def keyword-node k/keyword-node)
+(def token-node t/token-node)
+(def list-node s/list-node)
+(def map-node s/map-node)
+(def set-node s/set-node)
+(def vector-node s/vector-node)
+(def fn-node f/fn-node)
+(def quote-node q/quote-node)
+(def syntax-quote-node q/syntax-quote-node)
+(def unquote-node q/unquote-node)
+(def unquote-splicing-node q/unquote-splicing-node)
+(def string-node st/string-node)
+(def forms-node forms/forms-node)
+(def regex-node re/regex-node)
+(def var-node m/var-node)
+(def eval-node m/eval-node)
+(def deref-node m/deref-node)
+(def reader-macro-node m/reader-macro-node)

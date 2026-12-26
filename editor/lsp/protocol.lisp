@@ -31,7 +31,7 @@
                   "definitionProvider" t "documentSymbolProvider" t)))
       (when pull
         (js:define-data-property reply "diagnosticProvider"
-          (js:object "interFileDependencies" nil "workspaceDiagnostics" nil)))
+          (js:object "interFileDependencies" *clojure* "workspaceDiagnostics" nil)))
       (setf (session-encoding session) (field reply "positionEncoding")
             (session-pull session) pull
             (session-publish-version session)
@@ -42,15 +42,47 @@
       (js:object "capabilities" reply "serverInfo"
                  (js:object "name" (if *clojure* "miriclj" "miricl"))))))
 
-(defun publish (session uri doc)
+#+miricl-clj-lsp-build
+(defun forget-publication (session uri)
+  (setf (session-pending-diagnostics session)
+        (delete uri (session-pending-diagnostics session) :key #'car :test #'equal)))
+
+#+miricl-clj-lsp-build
+(defun queue-publication (session uri)
+  ;; Changes to one file must not postpone diagnostics in another.
+  ;; Keep deadlines in insertion order. Never queue a document.
+  (let ((deadline (+ (get-internal-real-time) (ceiling internal-time-units-per-second 8))))
+    (setf (session-pending-diagnostics session)
+          (nconc (session-pending-diagnostics session) (list (cons uri deadline))))))
+
+#+miricl-clj-lsp-build
+(defun refresh-callers (session &optional provider (affected :all))
   (unless (session-pull session)
+    (maphash
+     (lambda (uri doc)
+       (when (and (not (eq provider doc)) (document-lint doc)
+                  (dependencies-changed-p session doc affected))
+         (setf (document-lint doc) nil (document-dependencies doc) nil)
+         (queue-publication session uri)))
+     (session-documents session))))
+
+(defun publish (session uri doc &optional changed)
+  #-miricl-clj-lsp-build (declare (ignore changed))
+  (unless (session-pull session)
+    #+miricl-clj-lsp-build
+    (progn
+      (forget-publication session uri)
+      (when changed
+        (queue-publication session uri)
+        (return-from publish)))
     (let ((params (js:object "uri" uri "diagnostics"
                              (if doc (diagnostics session doc) (js:array)))))
       (when (and doc (session-publish-version session))
         (js:define-data-property params "version" (document-version doc)))
       (send-message session (js:object "jsonrpc" "2.0"
                                       "method" "textDocument/publishDiagnostics"
-                                      "params" params)))))
+                                      "params" params)))
+    #+miricl-clj-lsp-build (refresh-callers session doc (affected-namespaces session uri doc))))
 
 (defun synchronize (session method params)
   (let* ((uri (document-uri-of params))
@@ -65,10 +97,10 @@
               (unwind-protect
                    (let ((doc (if open (snapshot uri version (text-field item "text"))
                                   (apply-edits session old uri version (field params "contentChanges")))))
-                     (analyze-document doc)
+                     #-miricl-clj-lsp-build (analyze-document doc)
                      (set-document session uri doc)
                      (setf committed t)
-                     (publish session uri doc))
+                     (publish session uri doc (not open)))
                 ;; A missing edit makes subsequent offsets meaningless. Keep
                 ;; just a version marker until a full replacement or reopen.
                 (unless committed
@@ -76,12 +108,16 @@
                   (publish session uri nil)))))))))
 
 (defun notification (session method params)
-  ;; didSave needs no refresh. Open documents are owned by the client.
   (cond ((equal method "exit")
          (setf (session-state session)
                (if (eq (session-state session) :shutdown) :exited :aborted)))
         ((and (eq (session-state session) :starting) (equal method "initialized"))
          (setf (session-state session) :ready))
+        #+miricl-clj-lsp-build
+        ((and (eq (session-state session) :ready) (equal method "textDocument/didSave"))
+         ;; A save can update a guest file within the same timestamp tick.
+         (clear-source-cache session)
+         (refresh-callers session))
         ((and (eq (session-state session) :ready)
               (member method '("textDocument/didOpen" "textDocument/didChange"
                                "textDocument/didClose") :test #'equal))

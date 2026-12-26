@@ -7,6 +7,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {loadMiricl} from './miricl-loader.mjs';
 import {renderMetaSpec} from './build-metaspec.mjs';
+import {kondoSources} from '../editor/lsp/kondo/sources.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const pins = {
@@ -39,13 +40,17 @@ export function editorDependencies(kind) {
   };
 }
 
+const kondoManifest = 'editor/lsp/kondo/sources.txt';
+
 export function manifest(kind) {
   const units = Object.values(editorDependencies(kind));
   if (kind === 'lsp' || kind === 'clj-lsp') {
-    const cl = kind === 'lsp';
-    return [...units,
-      ...['documents', 'syntax', cl ? 'common-lisp' : 'clojure', 'queries', 'protocol', 'transport']
-        .map(name => 'editor/lsp/' + name + '.lisp')];
+    const source = name => 'editor/lsp/' + name + '.lisp';
+    return [...units, source('documents'), source('syntax'),
+      source(kind === 'lsp' ? 'common-lisp' : 'clojure'),
+      ...kind === 'clj-lsp' ? [source('kondo/cursor'), kondoManifest,
+        source('kondo/diagnostics'), source('kondo/analysis'), source('kondo/namespaces')] : [],
+      source('queries'), source('protocol'), source('transport')];
   }
   const clojure = kind === 'nrepl';
   if (!clojure && !Object.hasOwn(pins, kind))
@@ -98,7 +103,12 @@ export function editorSources(kind) {
     for (const file of files) {
       const source = path.join(file.startsWith('vendor/') ? work : root, file);
       const target = '/' + file.replace(/^miriclj\/nrepl\//u, 'editor/nrepl/');
-      sources.set(target, fs.readFileSync(source));
+      if (file === kondoManifest) {
+        const clj = kondoSources(work);
+        for (const [name, bytes] of clj) sources.set(name, bytes);
+        sources.set(target, Buffer.from([...clj.keys()].join('\n') + '\n'));
+        sources.set('/miriclj/load-core.lisp', fs.readFileSync(path.join(root, 'miriclj/load-core.lisp')));
+      } else sources.set(target, fs.readFileSync(source));
       names.push(target);
     }
     sources.set('/editor/manifest.txt', Buffer.from(names.join('\n') + '\n'));

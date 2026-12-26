@@ -25,6 +25,14 @@
         (js:invoke results "push" entry)))))
 
 (defun diagnostics (session doc)
+  #+miricl-clj-lsp-build (ensure-analyzed doc)
+  #+miricl-clj-lsp-build
+  (when (null (document-problems doc))
+    (checkpoint)
+    (return-from diagnostics
+      (or (and (document-lint doc) (not (dependencies-changed-p session doc))
+               (document-lint doc))
+          (setf (document-lint doc) (analyze-clojure-lints session doc)))))
   (let ((results (js:array)))
     (loop for (start end message) in (document-problems doc) do
       (checkpoint)
@@ -57,6 +65,7 @@
   (maphash (lambda (uri other)
              (declare (ignore uri))
              (unless (eq doc other)
+               #+miricl-clj-lsp-build (ensure-analyzed other)
                (dolist (item (document-definitions other)) (funcall callback item))))
            (session-documents session)))
 
@@ -208,6 +217,7 @@
     (fail -32601 "Method not found"))
   (let ((doc (gethash (document-uri-of params) (session-documents session))))
     (unless (and doc (document-text doc)) (fail -32801 "Expected a synchronized document"))
+    #+miricl-clj-lsp-build (ensure-analyzed doc)
     (cond ((equal method "textDocument/documentSymbol") (symbols session doc))
           ((equal method "textDocument/diagnostic")
            (js:object "kind" "full" "items" (diagnostics session doc)))

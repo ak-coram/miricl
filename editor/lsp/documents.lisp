@@ -6,9 +6,20 @@
 (in-package #:miricl-lsp)
 
 (defstruct session socket stdio send (state :new) (encoding "utf-16") pull publish-version hierarchy
+  #+miricl-clj-lsp-build pending-diagnostics
+  #+miricl-clj-lsp-build open-namespaces
+  #+miricl-clj-lsp-build (published-namespaces (make-hash-table :test 'equal))
+  #+miricl-clj-lsp-build (sources (make-hash-table :test 'equal))
+  #+miricl-clj-lsp-build (source-size 0)
   (documents (make-hash-table :test 'equal)) (size 0))
 
-(defstruct document uri version text lines columns forms comments definitions problems contexts exports)
+(defstruct document uri version text lines columns forms comments definitions problems contexts exports
+  #+miricl-clj-lsp-build regions
+  #+miricl-clj-lsp-build reuse
+  #+miricl-clj-lsp-build lint-layout
+  #+miricl-clj-lsp-build provides
+  #+miricl-clj-lsp-build dependencies
+  #+miricl-clj-lsp-build lint)
 (defstruct context namespace aliases refers)
 (defstruct binding name owner kind params doc site form document local private)
 (defstruct job message method id size cancelled)
@@ -42,6 +53,7 @@
     (loop for i below size collect (field array i))))
 
 (defconstant +document-limit+ 4194304)
+(defconstant +session-limit+ 16777216)
 
 (defun text-field (object name &optional (limit +document-limit+))
   (let ((value (field object name)))
@@ -57,15 +69,36 @@
     (unless (plusp (length uri)) (invalid))
     uri))
 
-(defun line-starts (text)
-  (let ((starts (make-array 64 :adjustable t :fill-pointer 0)))
-    (vector-push-extend 0 starts)
-    (loop for i from 0 below (length text) for c = (char text i) do
-      (when (char= c #\Return)
-        (when (and (< (1+ i) (length text)) (char= (char text (1+ i)) #\Linefeed))
-          (incf i)))
-      (when (or (char= c #\Return) (char= c #\Linefeed))
-        (vector-push-extend (1+ i) starts)))
+(defun index-before (offsets point)
+  ;; Both line starts and the sparse column offsets begin at zero.
+  (let ((lo 0) (hi (length offsets)))
+    (loop while (> (- hi lo) 1) do
+      (let ((mid (ash (+ lo hi) -1)))
+        (if (> (aref offsets mid) point) (setf hi mid) (setf lo mid))))
+    lo))
+
+(defun line-starts (text &optional previous from)
+  ;; Revisit the preceding line too. Inserting a newline immediately
+  ;; after a carriage return can turn two breaks into a single CRLF.
+  (let* ((old (and previous (document-lines previous)))
+         (line (if old (max 0 (1- (index-before old from))) 0))
+         (start (if old (aref old line) 0))
+         (starts (make-array (+ line 64) :adjustable t :fill-pointer line)))
+    (when old (replace starts old :end2 line))
+    (vector-push-extend start starts)
+    ;; POSITION scans the packed string directly. Keep each search
+    ;; monotone, including on files with mixed LF, CR and CRLF endings.
+    (loop with cr = (position #\Return text :start start)
+          with lf = (position #\Linefeed text :start start)
+          while (or cr lf) do
+      (if (and cr (or (not lf) (< cr lf)))
+          (let* ((pair (eql (1+ cr) lf)) (next (+ cr (if pair 2 1))))
+            (vector-push-extend next starts)
+            (setf cr (position #\Return text :start next))
+            (when pair (setf lf (position #\Linefeed text :start next))))
+          (progn
+            (vector-push-extend (1+ lf) starts)
+            (setf lf (position #\Linefeed text :start (1+ lf))))))
     starts))
 
 (defun line-end (doc line)
@@ -77,14 +110,6 @@
                    (char= (char text end) #\Linefeed)
                    (char= (char text (1- end)) #\Return))
               (1- end) end)))))
-
-(defun index-before (offsets point)
-  ;; Both line starts and the sparse column offsets begin at zero.
-  (let ((lo 0) (hi (length offsets)))
-    (loop while (> (- hi lo) 1) do
-      (let ((mid (ash (+ lo hi) -1)))
-        (if (> (aref offsets mid) point) (setf hi mid) (setf lo mid))))
-    lo))
 
 (defconstant +column-stride+ 256)
 
@@ -143,47 +168,66 @@
 (defun span (session doc start end)
   (js:object "start" (position-at session doc start) "end" (position-at session doc end)))
 
-(defun snapshot (uri version text)
+(defun snapshot (uri version text &optional previous from)
   (when (> (length text) +document-limit+) (invalid))
-  (make-document :uri uri :version version :text text :lines (line-starts text)))
+  (make-document :uri uri :version version :text text :lines (line-starts text previous from)))
 
 (defun apply-edits (session old uri version changes)
   ;; Do not expose an intermediate version, even to another query on this socket.
-  (let ((doc old) (work 0) (items (elements changes 1024)))
+  (let ((doc old) (work 0) (items (elements changes 1024))
+        #+miricl-clj-lsp-build (prefix +document-limit+)
+        #+miricl-clj-lsp-build (suffix +document-limit+))
     (unless items
       ;; An empty change list advances the version of a synchronized buffer.
       (unless (and old (document-text old)) (invalid))
       (return-from apply-edits (snapshot uri version (document-text old))))
     (flet ((charge (size)
              (when (or (> size +document-limit+) (> (incf work size) 33554432)) (invalid))))
-      (dolist (change items doc)
+      (dolist (change items)
         (let ((range (field change "range")) (width (field change "rangeLength"))
-              (insert (text-field change "text")))
+              (insert (text-field change "text")) (start nil))
           ;; rangeLength is deprecated. Use range for both endpoints and
           ;; never interpret a malformed partial edit as a full replacement.
           (unless (or (eq width js:+undefined+)
                       (and (not (eq range js:+undefined+)) (integer-value width 0)))
             (invalid))
           (if (eq range js:+undefined+)
-              (charge (length insert))
+              (progn #+miricl-clj-lsp-build (setf suffix 0) (charge (length insert)))
               (let* ((text (or (and doc (document-text doc)) (invalid)))
                      (from (offset session doc (field range "start")))
                      (to (offset session doc (field range "end")))
                      (size (+ (- (length text) (- to from)) (length insert))))
                 (when (> from to) (invalid))
                 (charge size)
+                (setf start from)
+                #+miricl-clj-lsp-build (setf suffix (min suffix (- (length text) to)))
                 (let ((next (make-string size)))
                   (replace next text :end2 from)
                   (replace next insert :start1 from)
                   (replace next text :start1 (+ from (length insert)) :start2 to)
                   (setf insert next))))
-          (setf doc (snapshot uri version insert)))))))
+          #+miricl-clj-lsp-build
+          (setf prefix (min prefix (or start 0)))
+          (setf doc (snapshot uri version insert (and start doc) start))))
+      #+miricl-clj-lsp-build
+      (when (and old (or (plusp prefix) (plusp suffix)))
+        ;; Sync may advance several versions between queries. Track how
+        ;; much text survives at either end of the last indexed version.
+        (let ((base (document-reuse old)))
+          (setf (document-lint-layout doc) (document-lint-layout old)
+                (document-reuse doc)
+                (cond (base (list (min prefix (first base)) (min suffix (second base))
+                                  (third base) (fourth base)))
+                      ((document-regions old)
+                       (list prefix suffix (length (document-text old)) (document-regions old)))))))
+      doc)))
 
 (defun set-document (session uri doc)
   (let* ((table (session-documents session)) (old (gethash uri table))
          (size (+ (- (session-size session) (if old (length (document-text old)) 0))
                   (if doc (length (document-text doc)) 0))))
-    (when (or (> size 16777216) (and doc (not old) (>= (hash-table-count table) 256)))
+    (when (or (> size +session-limit+) (and doc (not old) (>= (hash-table-count table) 256)))
       (invalid))
+    #+miricl-clj-lsp-build (setf (session-open-namespaces session) nil)
     (setf (session-size session) size)
     (if doc (setf (gethash uri table) doc) (remhash uri table))))

@@ -4,13 +4,41 @@
 
 (defparameter *clojure* #+miricl-clj-lsp-build t #-miricl-clj-lsp-build nil)
 
-(defstruct node start end kind text children metadata incomplete)
+;; The serialized dispatcher transfers ownership of unchanged syntax
+;; regions to the new snapshot after committing all edits. Their nodes
+;; share a displacement cell so moving a region takes constant time.
+#+miricl-clj-lsp-build
+(defstruct region start end count forms comments displacement ignores invalid lint)
+
+(defstruct node begin finish kind text children metadata incomplete
+  #+miricl-clj-lsp-build displacement
+  #+miricl-clj-lsp-build lint-ignore)
+
+(defun node-start (node)
+  #+miricl-clj-lsp-build (+ (node-begin node) (or (car (node-displacement node)) 0))
+  #-miricl-clj-lsp-build (node-begin node))
+
+(defun node-end (node)
+  #+miricl-clj-lsp-build (+ (node-finish node) (or (car (node-displacement node)) 0))
+  #-miricl-clj-lsp-build (node-finish node))
 
 (defun atom-text (node)
   (when (and node (eq (node-kind node) :atom)) (node-text node)))
 
 (defun parts (node)
   (when node (node-children node)))
+
+#+miricl-clj-lsp-build
+(defun ignored-linters (discard)
+  (cond ((equal (atom-text discard) ":clj-kondo/ignore") t)
+        ((and discard (eq (node-kind discard) :map))
+         (loop for (key value) on (parts discard) by #'cddr
+               when (and value (equal (atom-text key) ":clj-kondo/ignore"))
+                 return (cond ((equal (atom-text value) "true") t)
+                              ((eq (node-kind value) :vector)
+                               (loop for item in (parts value) for name = (atom-text item)
+                                     when (and name (eql (char name 0) #\:))
+                                       collect (subseq name 1))))))))
 
 (defun operator-name (node)
   (let ((op (and node (eq (node-kind node) :list) (atom-text (first (parts node))))))
@@ -36,24 +64,73 @@
                 ((equal op "and") (every #'feature-selected-p args))
                 ((equal op "not") (and args (not (cdr args)) (not (feature-selected-p (car args))))))))))
 
+;; One classifier for the two grammars. Non-ASCII characters can
+;; occur in tokens. The syntax punctuation is entirely ASCII.
+(defparameter *scan-classes*
+  (let ((table (make-array 128 :initial-element nil)))
+    (loop for c across (if *clojure* "()[]{}\";@~^`\\" "();\"',`")
+          do (setf (aref table (char-code c)) :delimiter))
+    (dolist (c '(#\Space #\Tab #\Newline #\Return #\Page))
+      (setf (aref table (char-code c)) :space))
+    (when *clojure* (setf (aref table (char-code #\,)) :space))
+    table))
+
 (defun scan-document (doc)
+  (declare (optimize (speed 3) (space 1)))
   (let* ((text (document-text doc)) (size (length text)) (pos 0)
          (openers (if *clojure* "([{" "(")) (closers (if *clojure* ")]}" ")"))
-         (terminators (if *clojure* "()[]{}\";@~^\\" "();\"',"))
-         (forms nil) (remaining 262144) (issues 64))
+         (classes *scan-classes*)
+         (forms nil) (remaining 262144) (issues 64)
+         #+miricl-clj-lsp-build (base (shiftf (document-reuse doc) nil))
+         #+miricl-clj-lsp-build (reuse (fourth base))
+         #+miricl-clj-lsp-build (origin (list 0))
+         #+miricl-clj-lsp-build (ignores nil)
+         #+miricl-clj-lsp-build (invalid nil)
+         #+miricl-clj-lsp-build (saved 0)
+         #+miricl-clj-lsp-build (budget remaining)
+         #+miricl-clj-lsp-build (regions nil))
     (labels
-        ((peek () (when (< pos size) (char text pos)))
+        (#+miricl-clj-lsp-build
+         (finish-region ()
+           (when (> pos saved)
+             (push (make-region :start saved :end pos :count (- budget remaining)
+                                :forms (nreverse forms) :displacement origin
+                                :ignores ignores :invalid invalid
+                                :comments (shiftf (document-comments doc) nil))
+                   regions)
+             (setf saved pos budget remaining forms nil origin (list 0) ignores nil invalid nil)))
+         #+miricl-clj-lsp-build
+         (reuse-region ()
+           ;; Start only at a real scanner boundary in both versions.
+           ;; A token at an edit boundary may absorb the inserted text,
+           ;; so the prefix must include its following delimiter too.
+           (loop while reuse for region = (first reuse)
+                 for delta = (cond ((< (region-end region) (first base)) 0)
+                                   ((>= (region-start region) (- (third base) (second base)))
+                                    (- size (third base))))
+                 for start = (when delta (+ delta (region-start region))) do
+             (when (and start (> start pos)) (return))
+             (pop reuse)
+             (when (and (eql start pos) (<= (region-count region) remaining))
+               (finish-region)
+               (incf (car (region-displacement region)) delta)
+               (incf (region-start region) delta)
+               (incf (region-end region) delta)
+               (decf remaining (region-count region))
+               (push region regions)
+               (setf pos (region-end region) saved pos budget remaining))))
+         (peek () (when (< pos size) (char text pos)))
          (take () (when (< pos size) (prog1 (char text pos) (incf pos))))
          (next-p (c) (and (< (1+ pos) size) (char= (char text (1+ pos)) c)))
          (issue (start message)
+           #+miricl-clj-lsp-build (setf invalid t)
            (when (plusp issues)
              (decf issues)
              (push (list start (min size (1+ start)) message) (document-problems doc))))
-         (space-p (c)
-           (or (member c '(#\Space #\Tab #\Newline #\Return #\Page))
-               (and *clojure* (char= c #\,))))
-         (delimiter-p (c)
-           (or (space-p c) (char= c (code-char 96)) (find c terminators)))
+         (classify (c)
+           (let ((code (char-code c)))
+             (and (< code 128) (aref classes code))))
+         (delimiter-p (c) (classify c))
          (make (start kind &key children incomplete)
            (when (minusp (decf remaining))
              (issue start "Too many forms to analyze")
@@ -63,7 +140,8 @@
            (when (or (and (eq kind :atom) (> (- pos start) 1024))
                      (and (eq kind :string) (> (- pos start) 8192)))
              (setf kind :opaque))
-           (make-node :kind kind :start start :end pos :children children
+           (make-node :kind kind :begin start :finish pos :children children
+                      #+miricl-clj-lsp-build :displacement #+miricl-clj-lsp-build origin
                       :text (when (member kind '(:atom :string)) (subseq text start pos))
                       :incomplete incomplete))
          (skip (start &optional incomplete)
@@ -79,7 +157,10 @@
                      (skip start (plusp level))))
          (trivia ()
            (loop for c = (peek) while c do
-             (cond ((space-p c) (incf pos))
+             (cond ((eq (classify c) :space)
+                    (setf pos (loop for i from (1+ pos) below size
+                                    unless (eq (classify (char text i)) :space) return i
+                                    finally (return size))))
                    ((or (char= c #\;) (and (char= c #\#) (next-p #\!) (or *clojure* (zerop pos))))
                     (let ((start pos))
                       (loop while (and (< pos size) (not (member (peek) '(#\Return #\Newline))))
@@ -89,17 +170,23 @@
                    (t (return)))))
          (token (start &optional (kind :atom))
            ;; Backslash and vertical bars in CL symbols quote delimiters too.
-           (let ((bars nil))
-             (loop for c = (peek) while c do
-               (cond ((and (not *clojure*) (char= c #\\))
-                      (incf pos)
-                      (unless (take) (issue start "Missing escaped character")))
-                     ((and (not *clojure*) (char= c #\|))
-                      (setf bars (not bars)) (incf pos))
-                     ((and (not bars) (delimiter-p c)) (return))
-                     (t (incf pos))))
-             (when bars (issue start "Unterminated escaped symbol"))
-             (make start kind :incomplete bars)))
+           (if *clojure*
+               (let ((end (loop for i from pos below size
+                                when (classify (char text i)) return i
+                                finally (return size))))
+                 (setf pos end)
+                 (make start kind))
+               (let ((bars nil))
+                 (loop for c = (peek) while c do
+                   (cond ((char= c #\\)
+                          (incf pos)
+                          (unless (take) (issue start "Missing escaped character")))
+                         ((char= c #\|)
+                          (setf bars (not bars)) (incf pos))
+                         ((and (not bars) (delimiter-p c)) (return))
+                         (t (incf pos))))
+                 (when bars (issue start "Unterminated escaped symbol"))
+                 (make start kind :incomplete bars))))
          (literal (start kind)
            (loop for c = (take) do
              (cond ((not c) (issue start "Unterminated string")
@@ -159,7 +246,8 @@
              (loop for (key form) on (parts branches) by #'cddr while form do
                (if (and (not selected) (member (atom-text key) '(":miriclj" ":default") :test #'equal))
                    (setf selected form)
-                   (push (make-node :kind :comment :start (node-start form) :end (node-end form))
+                   (push (make-node :kind :comment :begin (node-start form) :finish (node-end form)
+                                    #+miricl-clj-lsp-build :displacement #+miricl-clj-lsp-build origin)
                          (document-comments doc))))
              (if splice (make start :splice :children (parts selected)) selected)))
          (dispatch (start depth)
@@ -172,7 +260,19 @@
                    (*clojure*
                     (case c
                       (#\{ (collection start :set #\} depth))
-                      (#\_ (required start depth) (skip start))
+                      (#\_
+                       (let* ((discard (required start depth))
+                              #+miricl-clj-lsp-build (rules (ignored-linters discard)))
+                         (skip start)
+                         #+miricl-clj-lsp-build
+                         (when rules
+                           (trivia)
+                           (when (and (peek) (not (find (peek) closers)))
+                             (let ((target (required start depth)))
+                               (when target
+                                 (push (cons target rules) ignores)
+                                 (when (eq rules t) (setf (node-lint-ignore target) t)))
+                               target)))))
                       (#\? (conditional start depth))
                       (#\^ (metadata start depth))
                       (#\" (literal start :opaque))
@@ -203,13 +303,26 @@
                    (t (decf pos) (token start))))))
       (catch 'limit
         (loop do
+          #+miricl-clj-lsp-build
+          (progn
+            (when (>= (- pos saved) 1024) (finish-region))
+            (when reuse (reuse-region)))
           (trivia)
           (unless (peek) (return))
           (if (find (peek) closers)
               (progn (issue pos "Unexpected closing delimiter") (incf pos))
-              (let ((form (one 0))) (when form (push form forms)))))))
-    (setf (document-forms doc) (nreverse forms)
-          (document-problems doc) (nreverse (document-problems doc)))))
+              (let ((form (one 0))) (when form (push form forms))))))
+      #+miricl-clj-lsp-build (finish-region))
+    #+miricl-clj-lsp-build
+    (progn
+      (setf regions (nreverse regions)
+            (document-forms doc) (loop for r in regions append (region-forms r))
+            (document-comments doc) (loop for r in (reverse regions) append (region-comments r)))
+      ;; A malformed form need not evict other complete regions while
+      ;; the user is in the middle of typing.
+      (setf (document-regions doc) (delete-if #'region-invalid regions)))
+    #-miricl-clj-lsp-build (setf (document-forms doc) (nreverse forms))
+    (setf (document-problems doc) (nreverse (document-problems doc)))))
 
 (defun at-point-p (node point)
   (and (<= (node-start node) point)
@@ -231,7 +344,7 @@
             (when (and items (> point (node-end (first items)))
                        (or (equal (operator-name node) "quote")
                            (and *clojure* (equal (operator-name node) "comment"))))
-              (push (make-node :kind :quoted :start (node-end (first items)) :end (node-end node)) path)
+              (push (make-node :kind :quoted :begin (node-end (first items)) :finish (node-end node)) path)
               (return)))
     path))
 
@@ -485,8 +598,19 @@
                             (when *clojure* (switch (node-start form) next))))
                         (push binding definitions))))))))
       (mapc #'walk (document-forms doc)))
-    (setf (document-definitions doc) (nreverse definitions)))
+    (setf (document-definitions doc) (nreverse definitions))
+    #+miricl-clj-lsp-build
+    (setf (document-provides doc)
+          (loop for item in (document-definitions doc) when (eq :namespace (binding-kind item))
+                  collect (binding-name item))))
   doc)
+
+#+miricl-clj-lsp-build
+(defun ensure-analyzed (doc)
+  ;; Changes only have to synchronize text and positions. The first
+  ;; query for a version (including a push) builds its syntax and index.
+  (when (and (document-text doc) (null (document-contexts doc)))
+    (analyze-document doc)))
 
 #+miricl-clj-lsp-build
 (defun destructuring-names (pattern add)
