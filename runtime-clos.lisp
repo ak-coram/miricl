@@ -2526,6 +2526,81 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(call $copy-to-cursor (call $unpack-bytes (local.get $bytes) (local.get $length))
     (i32.const 0) (local.get $length)))
 
+(defun bootstrap-symbol-bank-wat (bank)
+  ;; Both initialization and CORE-PRESET need the same records in slot order.
+  ;; Supply the count independently of the compressed data.
+  (multiple-value-bind (segment symbols bytes)
+      (ecase bank
+        (0 (values '$bootstrap-name-data *runtime-symbols* (bootstrap-public-symbol-bytes)))
+        (1 (values '$loop-name-data *loop-library-symbols* (bootstrap-loop-symbol-bytes)))
+        (2 (values '$clos-name-data *clos-library-symbols*
+                   (bootstrap-private-symbol-bytes *clos-library-symbols* *clos-primitives*))))
+    (values
+      `(call $decode-symbol-names
+         (call $unpack-bytes
+           (array.new_data $bootstrap-bytes ,segment (i32.const 0)
+             (i32.const ,(length (compress-runtime-library-bytes bytes))))
+           (i32.const ,(length bytes)))
+         (i32.const ,(length symbols)) (i32.const ,bank))
+      (length bytes))))
+
+(define-runtime-function $decode-symbol-names
+    (($data (ref $bootstrap-names)) ($count i32) ($bank i32)) ((ref $bootstrap-names))
+  (:locals ($records (ref $bootstrap-names)) ($size i32) ($index i32) ($pair i32)
+           ($text i32) ($out i32) ($kind i32) ($previous i32) ($prefix i32) ($end i32) ($byte i32))
+  ;; The entire bank is checked before it can create symbols. OUT never
+  ;; exceeds TEXT, since the remaining headers precede the unread suffixes.
+  #@(block $invalid
+    (local.set $size (array.len (local.get $data)))
+    (br_if $invalid (i32.gt_u (local.get $count) (i32.div_u (local.get $size) (i32.const 3))))
+    (local.set $records (array.new_default $bootstrap-names (local.get $size)))
+    (local.set $text (i32.mul (local.get $count) (i32.const 3)))
+    (local.set $pair (local.get $count))
+    (block $done (loop $next
+      (br_if $done (i32.eq (local.get $index) (local.get $count)))
+      (local.set $kind (array.get_u $bootstrap-names (local.get $data) (local.get $index)))
+      (local.set $prefix (array.get_u $bootstrap-names (local.get $data) (local.get $pair)))
+      (local.set $byte (array.get_u $bootstrap-names (local.get $data)
+        (i32.add (local.get $pair) (i32.const 1))))
+      ;; The public bank carries package and operator flags. Private banks
+      ;; share the primitive ordinals but install disjoint sets of bindings.
+      (if (local.get $bank)
+        (then
+          (br_if $invalid (i32.gt_u (local.get $kind) (i32.const ,(1+ (length *clos-primitives*)))))
+          (br_if $invalid (i32.and (i32.ge_u (local.get $kind) (i32.const 2))
+            (i32.ne (i32.eq (local.get $bank) (i32.const 1))
+              ,(reduce (lambda (a b) `(i32.or ,a ,b)) *loop-primitives*
+                 :key (lambda (symbol)
+                        `(i32.eq (local.get $kind) (i32.const ,(+ 2 (position symbol *clos-primitives*))))))))))
+        (else
+          (br_if $invalid (i32.and (i32.gt_u (local.get $kind) (i32.const 7))
+            (i32.ne (i32.and (local.get $kind) (i32.const -5)) (i32.const 11))))))
+      (br_if $invalid (i32.gt_u (local.get $prefix) (local.get $previous)))
+      (local.set $previous (i32.add (local.get $prefix) (local.get $byte)))
+      (br_if $invalid (i32.gt_u (local.get $previous) (i32.const 255)))
+      (local.set $end (i32.add (local.get $text) (local.get $byte)))
+      (br_if $invalid (i32.gt_u (local.get $end) (local.get $size)))
+      (array.set $bootstrap-names (local.get $records) (local.get $out) (local.get $kind))
+      (array.copy $bootstrap-names $bootstrap-names
+        (local.get $records) (i32.add (local.get $out) (i32.const 1))
+        (local.get $data) (local.get $pair) (i32.const 2))
+      (local.set $out (i32.add (local.get $out) (i32.const 3)))
+      (block $copied (loop $copy
+        (br_if $copied (i32.eq (local.get $text) (local.get $end)))
+        (local.set $byte (array.get_u $bootstrap-names (local.get $data) (local.get $text)))
+        (br_if $invalid (i32.ge_u (local.get $byte) (i32.const 128)))
+        (array.set $bootstrap-names (local.get $records) (local.get $out) (local.get $byte))
+        (local.set $out (i32.add (local.get $out) (i32.const 1)))
+        (local.set $text (i32.add (local.get $text) (i32.const 1)))
+        (br $copy)))
+      (local.set $pair (i32.add (local.get $pair) (i32.const 2)))
+      (local.set $index (i32.add (local.get $index) (i32.const 1)))
+      (br $next)))
+    (br_if $invalid (i32.ne (local.get $text) (local.get $size)))
+    (return (local.get $records)))
+  (wat-fail :malformed-form)
+  #@(unreachable))
+
 (define-runtime-function $read-library-unsigned () (i32)
   (:locals ($position i32) ($value i32) ($shift i32) ($byte i32))
   #@(local.set $position (global.get $cursor))
@@ -2714,11 +2789,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (define-runtime-function $initialize-clos-symbols () ()
   (:locals ($names (ref $bootstrap-names)))
   #@(if (array.len (global.get $clos-library-symbols)) (then (return)))
-  #@(local.set $names (call $unpack-bytes
-    (array.new_data $bootstrap-bytes $clos-name-data (i32.const 0)
-      (i32.const ,(length (compress-runtime-library-bytes
-        (bootstrap-private-symbol-bytes *clos-library-symbols* *clos-primitives*)))))
-    (i32.const ,(length (bootstrap-private-symbol-bytes *clos-library-symbols* *clos-primitives*)))))
+  #@(local.set $names ,(bootstrap-symbol-bank-wat 2))
   #@(data.drop $clos-name-data)
   #@(global.set $clos-library-symbols (call $bootstrap-private-symbols
     (local.get $names) (i32.const ,(length *clos-library-symbols*)))))
@@ -2879,5 +2950,5 @@ Generate only source forms here; the compiler-free guest needs no contract table
   ($put-funcallable-property) ($store-funcallable-property) ($clear-generic-index) ($clear-funcallable-history)
   ($named-class) ($set-named-class) ($class-metaobject-flag) ($require-cpl-class) ($clos-primitive) ($clos-find-class) ($class-subclassp) ($clos-typep)
   ($read-library-byte) ($read-library-code) ($unpack-bytes) ($copy-to-cursor) ($unpack-library-bytes) ($read-library-unsigned) ($read-library-integer) ($reset-library-reader) ($prepare-library-reader) ($read-library-string)
-  ($library-slot) ($library-symbol) ($read-library-literal) ($initialize-clos-symbols)
+  ($library-slot) ($library-symbol) ($read-library-literal) ($decode-symbol-names) ($initialize-clos-symbols)
   ($library-lambda-form) ($bootstrap-defun) ($initialize-clos))

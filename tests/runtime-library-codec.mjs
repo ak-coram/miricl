@@ -75,6 +75,17 @@ try {
       Uint8Array.from(recoveryRaw), 'Name setup recovers after malformed packed bytes.');
   }
 
+  // CORE-PRESET exposes records in slot order, even for equal names.
+  const symbolRecords = ([offset, size, length, count, bank]) =>
+    namesContent(vm.vm['test-bootstrap-symbol-table'](unpackNames(offset, size, length), count, bank));
+  const [validTable, ...invalidTables] = compressionCases.symbolTables;
+  const records = Uint8Array.of(0, 0, 2, 65, 66, 1, 2, 0, 0, 1, 1, 67, 0, 0, 0);
+  assert.deepEqual(symbolRecords(validTable), records);
+  for (const table of invalidTables) {
+    rejection(() => symbolRecords(table));
+    assert.deepEqual(symbolRecords(validTable), records, 'Symbol decoding recovers after rejection.');
+  }
+
   prepare(await fs.readFile(process.argv[3]));
   const sources = [
     '(1 2 3)', '(1 2 3)', '(4 5 6)', '(4 5 6)',

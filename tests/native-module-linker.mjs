@@ -1956,7 +1956,8 @@ if (mode === 'prepare') {
 } else if (mode === 'prepare-linked-slots' || mode === 'verify-linked-slots') {
   // The cheapest short slot has two exports, two reads and one write.
   // The new immutable declaration costs six bytes. Only SMALL's i31
-  // prefixes put it over that threshold. PROTECTED must not help TIE.
+  // prefixes put it over that threshold. Neither PROTECTED nor the
+  // comparison operands in BOUNDS should tip a tie into a global load.
   const slots = Array.from({length: 127}, (_, i) => i + 1);
   const tie = 5 + 6, wide = 16, protectedUses = 24;
   if (mode === 'prepare-linked-slots') {
@@ -1974,6 +1975,10 @@ if (mode === 'prepare') {
       (func (export "wide") (param i64) (result i64)
         local.get 0 ${'i64.const -65 i64.add '.repeat(wide)})
       (func (export "tie") (result i32) i32.const 0 ${'i32.const 101 i32.add '.repeat(tie)})
+      (func (export "bounds") (param i32 i64) (result i32 i32 i64)
+        local.get 0 i32.const 101 i32.lt_u
+        local.get 1 i64.const 101 i64.ge_s
+        local.get 1 ${'i64.const 101 i64.add '.repeat(tie)})
       (func (export "protected") (result i32) i32.const 0 ${'i32.const 101 i32.add '.repeat(protectedUses)}))`);
   } else {
     const original = await fs.readFile(pathname), compact = await fs.readFile(optimizedPath);
@@ -1989,6 +1994,8 @@ if (mode === 'prepare') {
       assert.deepEqual(e.small(13), [13 - 65 * tie, 2 ** 31 - 65, -65]);
       assert.equal(e.wide(13n), 13n - 65n * BigInt(wide));
       assert.equal(e.tie(), 101 * tie);
+      assert.deepEqual(e.bounds(100, 101n), [1, 1, BigInt(101 * (tie + 1))]);
+      assert.deepEqual(e.bounds(-1, -1n), [0, 0, BigInt(101 * tie - 1)]);
       assert.equal(e.protected(), 101 * protectedUses);
     }
   }

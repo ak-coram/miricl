@@ -887,25 +887,28 @@
   #@(i32.const 1))
 
 (defun bootstrap-symbol-name-bytes (&optional (symbols *runtime-symbols*) kind-function)
-  ;; Every bootstrap name is ASCII. Keep the source spelling in one passive
-  ;; byte segment, rather than an I32.CONST instruction for every character.
-  ;; Metadata records share a prefix with the previous name. Name-only callers
-  ;; retain the original length/name format.
-  (let ((bytes (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-        (previous ""))
-    (dolist (symbol symbols bytes)
-      (when kind-function
-        (let ((kind (funcall kind-function symbol)))
-          (assert (typep kind '(unsigned-byte 8)))
-          (vector-push-extend kind bytes)))
-      (let ((name (symbol-name symbol)))
-        (assert (< (length name) 256))
-        (let ((prefix (if kind-function (or (mismatch previous name) (length name)) 0)))
-          (when kind-function (vector-push-extend prefix bytes))
-          (vector-push-extend (- (length name) prefix) bytes)
-          (loop for index from prefix below (length name) for code = (char-code (char name index)) do
-            (assert (< code 128)) (vector-push-extend code bytes)))
-        (setf previous name)))))
+  ;; Group kinds, prefix/suffix length pairs and ASCII suffixes separately
+  ;; so that the range coder sees adjacent letters across record boundaries.
+  ;; Name-only callers still get the length followed by the complete name.
+  (let* ((count (if kind-function (length symbols) 0))
+         (bytes (make-array (* 3 count) :element-type '(unsigned-byte 8)
+                                        :adjustable t :fill-pointer t))
+         (previous ""))
+    (loop for symbol in symbols for slot from 0 for pair from count by 2
+          for name = (symbol-name symbol)
+          for prefix = (if kind-function (or (mismatch previous name) (length name)) 0) do
+      (assert (< (length name) 256))
+      (if kind-function
+          (let ((kind (funcall kind-function symbol)))
+            (assert (typep kind '(unsigned-byte 8)))
+            (setf (aref bytes slot) kind
+                  (aref bytes pair) prefix
+                  (aref bytes (1+ pair)) (- (length name) prefix)))
+          (vector-push-extend (length name) bytes))
+      (loop for index from prefix below (length name) for code = (char-code (char name index)) do
+        (assert (< code 128)) (vector-push-extend code bytes))
+      (setf previous name))
+    bytes))
 
 (defun bootstrap-public-symbol-bytes ()
   (bootstrap-symbol-name-bytes *runtime-symbols*
@@ -1008,10 +1011,7 @@
   #@(global.set $implementation-package (call $make-package ,(wat-text-literal "MIRICL") (ref.null eq)))
   #@(global.set $nil-name ,(wat-text-literal "NIL"))
   #@(global.set $nil-package (global.get $cl-package))
-  #@(local.set $names (call $unpack-bytes
-    (array.new_data $bootstrap-bytes $bootstrap-name-data (i32.const 0)
-      (i32.const ,(length (compress-runtime-library-bytes (bootstrap-public-symbol-bytes)))))
-    (i32.const ,(length (bootstrap-public-symbol-bytes)))))
+  #@(local.set $names ,(bootstrap-symbol-bank-wat 0))
   #@(data.drop $bootstrap-name-data)
   #@(block $done (loop $next
     (br_if $done (i32.eq (local.get $id) (i32.const ,(length *runtime-symbols*))))

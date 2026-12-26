@@ -49,8 +49,8 @@
   ;; The save-capable interpreter already contains all three passive segments.
   ;; Before INITIALIZE drops them the adapter queries the extents, preserves
   ;; that prefix of linear memory, copies each table, then restores the prefix.
-  (flet ((accessor (index segment bytes)
-           (let ((size (length bytes)))
+  (flet ((accessor (index)
+           (multiple-value-bind (records size) (bootstrap-symbol-bank-wat index)
              `(func (export ,(format nil "core-preset:~D" index)) (param $copy i32) (result i32)
                 (local $saved-cursor i32)
                 (if (i32.eqz (ref.is_null (global.get $cl-package)))
@@ -58,17 +58,11 @@
                 (if (local.get $copy)
                     (then
                       (local.set $saved-cursor (global.get $cursor))
-                      (call $unpack-library-bytes
-                        (array.new_data $bootstrap-bytes ,segment (i32.const 0)
-                          (i32.const ,(length (compress-runtime-library-bytes bytes))))
-                        (i32.const ,size))
+                      (global.set $cursor (i32.const 0))
+                      (call $copy-to-cursor ,records (i32.const 0) (i32.const ,size))
                       (global.set $cursor (local.get $saved-cursor))))
                 (i32.const ,size)))))
-    (runtime-wat-forms
-      (list (accessor 0 '$bootstrap-name-data (bootstrap-public-symbol-bytes))
-            (accessor 1 '$loop-name-data (bootstrap-loop-symbol-bytes))
-            (accessor 2 '$clos-name-data
-                      (bootstrap-private-symbol-bytes *clos-library-symbols* *clos-primitives*))))))
+    (runtime-wat-forms (mapcar #'accessor '(0 1 2)))))
 
 (defun build-revision (directory)
   ;; Pin .git so a source snapshot cannot inherit an enclosing checkout's revision.

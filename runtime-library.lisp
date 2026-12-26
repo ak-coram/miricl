@@ -353,22 +353,31 @@ from *RUNTIME-LIBRARY-PREFIXES*."
                      (t (error "Unsupported library literal ~S" form)))))
       (mapc #'emit forms)) bytes))
 
-(defun map-library-matches (bytes position previous mask visit)
+(defun map-library-matches (bytes position previous mask visit &optional suffixes)
   ;; Chains are newest first. An out-of-window link excludes every older
   ;; candidate. Count comparisons even when a hash collision yields no match.
+  (declare (type fixnum position mask) (type simple-vector previous)
+           (type (or null (simple-array (unsigned-byte 32) (*))) suffixes))
   (let ((limit (min 131 (- (length bytes) position))) (work 0))
     (loop repeat 32
-          for candidate = (aref previous (logand position mask))
+          for candidate of-type fixnum = (aref previous (logand position mask))
             then (aref previous (logand candidate mask))
           for distance = (- position candidate)
           while (and (>= candidate 0) (<= distance 65535)) do
-      (let ((count 0))
-        (loop while (and (< count limit)
-                         (= (aref bytes (+ position count)) (aref bytes (+ candidate count))))
-              do (incf count))
-        (incf work (1+ count))
-        (when (and (>= count 4) (funcall visit count distance))
-          (return))))
+      ;; During the backward pass a match at the same distance one byte
+      ;; later supplies the entire suffix. Still compare the leading byte.
+      ;; Only the 256 KiB refinement pass packs a position and 8-bit length.
+      (let ((cached (and suffixes (aref suffixes distance))) (count 0))
+        (incf work)
+        (if (and cached (= (ash cached -8) (1+ position)))
+            (when (= (aref bytes position) (aref bytes candidate))
+              (setf count (min limit (1+ (logand cached 255)))))
+            (loop while (and (< count limit)
+                             (= (aref bytes (+ position count)) (aref bytes (+ candidate count))))
+                  do (incf count) (incf work)))
+        (when (>= count 4)
+          (when suffixes (setf (aref suffixes distance) (+ (* position 256) count)))
+          (when (funcall visit count distance) (return)))))
     work))
 
 (defun runtime-library-tokens (bytes)
@@ -531,8 +540,6 @@ Return reusable match chains for small inputs when the bounded parse succeeds."
 (defconstant +library-high-distance-context+ 4)
 (defconstant +library-shared-literal-context+ 5)
 (defconstant +library-literal-context+ 6)
-;; Keep the parse cost estimate coarse even when coding with more contexts.
-(defconstant +library-price-contexts+ (+ +library-literal-context+ 16))
 ;; Give each preceding ASCII byte its own tree to retain letter pairs
 ;; in names and text. Higher bytes share trees in aligned groups of eight.
 (defconstant +library-literal-split+ 128)
@@ -546,14 +553,13 @@ Return reusable match chains for small inputs when the bounded parse succeeds."
 (defconstant +library-count-mask+ #x1ff1ff)
 (defconstant +library-count-step+ 192)
 
-(defun library-literal-context (bytes position pricing-p)
+(defun library-literal-context (bytes position)
   (let ((previous (if (zerop position) 0 (aref bytes (1- position)))))
     (+ +library-literal-context+
-       (cond (pricing-p (ash previous -4))
-             ((< previous +library-literal-split+) previous)
-             (t (+ +library-group-offset+ (ash previous -3)))))))
+       (if (< previous +library-literal-split+) previous
+           (+ +library-group-offset+ (ash previous -3))))))
 
-(defun map-library-symbols (tokens bytes visit &key pricing-p)
+(defun map-library-symbols (tokens bytes visit &optional predict)
   (let ((input 0) (position 0) (previous-token 0))
     (flet ((next () (prog1 (aref tokens input) (incf input))))
       (loop while (< input (length tokens)) for token = (next) do
@@ -561,12 +567,35 @@ Return reusable match chains for small inputs when the bounded parse succeeds."
         (setf previous-token token)
         (if (< token 64)
             (loop repeat (1+ token) do
-              (funcall visit (library-literal-context bytes position pricing-p) (next))
+              (funcall visit (library-literal-context bytes position) (next))
               (incf position))
             (let ((wide (>= token 128)))
               (funcall visit (if wide 1 0) (next))
               (when wide (funcall visit +library-high-distance-context+ (next)))
-              (incf position (- token (if wide 124 60)))))))))
+              (let ((count (- token (if wide 124 60))))
+                (when predict
+                  (loop for i from position below (+ position count) do
+                    (funcall predict (library-literal-context bytes i) (aref bytes i))))
+                (incf position count))))))))
+
+(defun make-library-model ()
+  (let ((model (make-array (library-model-size) :element-type '(unsigned-byte 32) :initial-element 0)))
+    (fill model 1024 :end (* 256 +library-literal-context+))))
+
+(declaim (inline library-literal-probability))
+(defun library-literal-probability (model index node one update)
+  (declare (type (simple-array (unsigned-byte 32) (*)) model) (type fixnum index node))
+  (let* ((shared (+ (* +library-shared-literal-context+ 256) node))
+         (prior (aref model shared))
+         (counts (aref model index))
+         (zeros (logand counts #xfff))
+         (ones (ash counts -12)))
+    (when update
+      (setf (aref model shared) (+ (- prior (ash prior -2)) (if one 10 500))
+            (aref model index)
+            (+ (- counts (logand (ash counts -3) +library-count-mask+))
+               (if one (ash +library-count-step+ 12) +library-count-step+))))
+    (+ zeros (ash (* (- 2048 zeros ones) prior) -11))))
 
 (defun range-encode-library-tokens (tokens bytes)
   "Encode the LZ parse using adaptive binary range coding. Each context has
@@ -574,11 +603,11 @@ a byte-prefix tree of 11-bit probabilities. Tokens follow either a literal
 run or a match. Literal counts selected by the preceding output byte
 supplement a prior shared by all literals. Short distance,
 wide distance low and wide distance high are distinct."
-  (let ((model (make-array (library-model-size)
-                           :element-type '(unsigned-byte 32) :initial-element 0))
+  (let ((model (make-library-model))
         (output (make-array 0 :element-type '(unsigned-byte 8)
                               :adjustable t :fill-pointer 0))
         (low 0) (range #xffffffff) (cache 0) (pending 1))
+    (declare (type (unsigned-byte 33) low) (type (unsigned-byte 32) range))
     (labels ((shift-low ()
                ;; Cache a leading byte until a carry into it can be ruled out.
                ;; Intervening FF bytes become zero if the carry arrives.
@@ -595,27 +624,18 @@ wide distance low and wide distance high are distinct."
                (let ((p (aref model index)))
                  (if one
                      (decf (aref model index) (ash p shift))
-                     (incf (aref model index) (ash (- 2048 p) shift)))))
-             (literal (index counts node one)
-               (let* ((shared (+ (* +library-shared-literal-context+ 256) node))
-                      (prior (aref model shared))
-                      (zeros (logand counts #xfff))
-                      (ones (ash counts -12)))
-                 (setf (aref model shared) (+ (- prior (ash prior -2)) (if one 10 500))
-                       (aref model index)
-                       (+ (- counts (logand (ash counts -3) +library-count-mask+))
-                          (if one (ash +library-count-step+ 12) +library-count-step+)))
-                 (+ zeros (ash (* (- 2048 zeros ones) prior) -11))))
+                     (incf (aref model index) (ash (- 2048 p) shift)))
+                 p))
              (encode (context value)
+               (declare (type fixnum context value))
                (loop with node = 1
                      with shift = (if (< context +library-token-context+) -6 -4)
                      for bit downfrom 7 to 0
                      for one = (logbitp bit value)
                      for index = (+ (* context 256) node)
-                     for p = (aref model index)
                      for probability = (if (>= context +library-literal-context+)
-                                           (literal index p node one)
-                                           (prog1 p (adapt index shift one)))
+                                           (library-literal-probability model index node one t)
+                                           (adapt index shift one))
                      for bound = (* (ash range -11) probability) do
                  (setf node (* node 2))
                  (if one
@@ -630,7 +650,6 @@ wide distance low and wide distance high are distinct."
       (unless (< (length bytes) #x1000000) (error "Bootstrap byte stream exceeds 24-bit length."))
       (vector-push-extend (ldb (byte 8 16) (length bytes)) output)
       (vector-push-extend (ldb (byte 8 8) (length bytes)) output)
-      (fill model 1024 :end (* 256 +library-literal-context+))
       (map-library-symbols tokens bytes #'encode)
       ;; Select the lower endpoint. The reader finishes with zero residual
       ;; code and exactly consumed input. The leading carry byte is always
@@ -653,70 +672,113 @@ wide distance low and wide distance high are distinct."
           (setf x (ash x -1))))
       (ash (1+ bits) -1))))
 
+(defparameter *library-bit-prices*
+  (let ((table (make-array 2049 :element-type '(unsigned-byte 16))))
+    (loop for p from 1 to 2048 do (setf (aref table p) (library-symbol-price (/ p 2048))))
+    table))
+
+;; Prices for token and distance contexts precede one price per input byte.
+(defconstant +library-literal-price-offset+ (* +library-shared-literal-context+ 256))
+
 (defun library-symbol-prices (tokens bytes)
-  ;; Half a prior observation per symbol. Estimate the literal mixture
-  ;; per byte, leaving the actual adaptive bit model to decide the winner.
-  (let ((counts (make-array (* +library-price-contexts+ 256) :initial-element 1))
-        (totals (make-array +library-price-contexts+ :initial-element 256))
-        (prices (make-array (* +library-price-contexts+ 256) :element-type '(unsigned-byte 16))))
-    (labels ((record (context value)
-               (incf (aref counts (+ (* context 256) value)) 2)
-               (incf (aref totals context) 2))
+  ;; Estimate the literal price at each byte using the preceding parse's
+  ;; adaptive model. Price bytes in matches without training on them.
+  ;; Token and distance frequencies include a half observation per symbol.
+  (let* ((base +library-literal-price-offset+)
+         (counts (make-array base :initial-element 1))
+         (totals (make-array +library-shared-literal-context+ :initial-element 256))
+         (model (make-library-model))
+         (bits *library-bit-prices*)
+         (prices (make-array (+ base (length bytes)) :element-type '(unsigned-byte 16)))
+         (position base))
+    (declare (type (simple-array (unsigned-byte 16) (*)) bits))
+    (labels ((literal (context value &optional update)
+               (declare (type fixnum context value))
+               ;; Charge half a bit per literal for its extra decoder work.
+               ;; Final selection still compares actual packed lengths.
+               (loop with node = 1 with price of-type fixnum = 32
+                     for bit downfrom 7 to 0
+                     for one = (logbitp bit value)
+                     for index = (+ (* context 256) node)
+                     for p = (library-literal-probability model index node one update) do
+                 (incf price (aref bits (if one (- 2048 p) p)))
+                 (setf node (+ (* node 2) (if one 1 0)))
+                 finally (setf (aref prices position) price))
+               (incf position))
              (observe (context value)
-               (record context value)
-               (when (>= context +library-literal-context+)
-                 (record +library-shared-literal-context+ value)))
-             (probability (context value)
-               (/ (aref counts (+ (* context 256) value)) (aref totals context))))
-      (map-library-symbols tokens bytes #'observe :pricing-p t)
-      (dotimes (context +library-price-contexts+)
-        (dotimes (value 256)
-          (let ((p (probability context value)))
-            (when (>= context +library-literal-context+)
-              (setf p (/ (+ (* 3 p) (probability +library-shared-literal-context+ value)) 4)))
-            (setf (aref prices (+ (* context 256) value)) (library-symbol-price p))))))
+               (if (>= context +library-literal-context+)
+                   (literal context value t)
+                   (progn
+                     (incf (aref counts (+ (* context 256) value)) 2)
+                     (incf (aref totals context) 2)))))
+      (map-library-symbols tokens bytes #'observe #'literal)
+      (dotimes (index base)
+        (setf (aref prices index)
+              (library-symbol-price (/ (aref counts index) (aref totals (ash index -8)))))))
     prices))
 
 (defun refine-library-tokens (bytes previous prices)
   ;; Minimize estimated suffix cost for both preceding token kinds.
-  ;; The 256 KiB cap and smoothed prices (< 2048 per byte) keep even
-  ;; the all-literal path well within 32 bits.
+  ;; The 256 KiB cap and bounded literal prices (at most eight bits per
+  ;; binary decision plus half a bit per byte) keep the suffix cost in 32 bits.
   (declare (type (simple-array (unsigned-byte 16) (*)) prices))
   (let* ((size (length bytes))
          (costs (make-array (* 2 (1+ size)) :element-type '(unsigned-byte 32)
                                              :initial-element #xffffffff))
          (choices (make-array (* 2 size) :element-type '(unsigned-byte 32)))
+         (suffixes (make-array (min size 65536) :element-type '(unsigned-byte 32) :initial-element 0))
+         (distances (make-array 256 :element-type '(unsigned-byte 32) :initial-element #xffffffff))
          (work-left #x2000000))
     (setf (aref costs (* 2 size)) 0 (aref costs (1+ (* 2 size))) 0)
     (loop for position downfrom (1- size) to 0 for at = (* 2 position) do
-      (labels ((offer (token distance rest)
-                 (dotimes (state 2)
-                   (let ((cost (+ rest (aref prices (+ (* 256 (+ +library-token-context+ state)) token))))
-                         (index (+ at state)))
-                     (when (< cost (aref costs index))
-                       (setf (aref costs index) cost
-                             (aref choices index) (+ token (* 256 distance)))))))
-               (consider (count distance)
-                 ;; Different distances now have different prices. Try
-                 ;; every matching prefix even after a full-length hit.
-                 (decf work-left (* 2 (- count 3)))
-                 (let ((wide (+ (aref prices (+ 256 (logand distance 255)))
-                                (aref prices (+ (* 256 +library-high-distance-context+)
-                                                (ash distance -8))))))
-                   (loop for length from 4 to count
-                         for rest = (aref costs (1+ (* 2 (+ position length)))) do
-                     (if (and (< distance 256) (<= length 67))
-                         (offer (+ 60 length) distance (+ rest (aref prices distance)))
-                         (offer (+ 124 length) distance (+ rest wide)))))
-                 nil))
-        (declare (inline offer))
-        (loop with sum = 0 for end from (1+ position) to (min size (+ position 64))
-              for context = (library-literal-context bytes (1- end) t) do
-          (incf sum (aref prices (+ (* 256 context) (aref bytes (1- end)))))
-          (offer (- end position 1) 0 (+ sum (aref costs (* 2 end)))))
-        (let ((search-work (map-library-matches bytes position previous -1 #'consider)))
-          (decf work-left (+ search-work (min 64 (- size position)))))
-        (when (minusp work-left) (return-from refine-library-tokens nil))))
+      (let ((short 3) (wide 3))
+        (declare (type fixnum short wide))
+        (labels ((offer (token distance rest)
+                   (declare (type fixnum token distance) (type (unsigned-byte 32) rest))
+                   (dotimes (state 2)
+                     (let ((cost (+ rest (aref prices (+ (* 256 (+ +library-token-context+ state)) token))))
+                           (index (+ at state)))
+                       (when (< cost (aref costs index))
+                         (setf (aref costs index) cost
+                               (aref choices index) (+ token (* 256 distance)))))))
+                 (record (token price distance)
+                   ;; Order by price, breaking ties in favor of nearer copies.
+                   (decf work-left)
+                   (setf (aref distances token)
+                         (min (aref distances token) (+ (* price 65536) distance))))
+                 (consider (count distance)
+                   (declare (type fixnum count distance))
+                   ;; A near copy is legal at either width, with distinct prices.
+                   (when (< distance 256)
+                     (let ((length (min count 67)))
+                       (record (+ 60 length) (aref prices distance) distance)
+                       (setf short (max short length))))
+                   (record (+ 124 count)
+                           (+ (aref prices (+ 256 (logand distance 255)))
+                              (aref prices (+ (* 256 +library-high-distance-context+) (ash distance -8))))
+                           distance)
+                   (setf wide (max wide count))
+                   nil)
+                 (matches (maximum base)
+                   ;; Every match covers all shorter prefixes of this width.
+                   ;; Sweep from longest to shortest to offer the cheapest
+                   ;; distance for each token once in each preceding state.
+                   (decf work-left (* 2 (- maximum 3)))
+                   (loop with best = #xffffffff for length downfrom maximum to 4
+                         for token = (+ base length) do
+                     (setf best (min best (aref distances token))
+                           (aref distances token) #xffffffff)
+                     (offer token (logand best #xffff)
+                            (+ (ash best -16) (aref costs (1+ (* 2 (+ position length)))))))))
+          (declare (inline offer record) (dynamic-extent #'consider))
+          (loop with sum of-type fixnum = 0 for end from (1+ position) to (min size (+ position 64)) do
+            (incf sum (aref prices (+ +library-literal-price-offset+ (1- end))))
+            (offer (- end position 1) 0 (+ sum (aref costs (* 2 end)))))
+          (let ((search-work (map-library-matches bytes position previous -1 #'consider suffixes)))
+            (decf work-left (+ search-work (min 64 (- size position)))))
+          (matches short 60)
+          (matches wide 124)
+          (when (minusp work-left) (return-from refine-library-tokens nil)))))
     (let ((output (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
           (position 0) (state 0))
       (loop while (< position size)

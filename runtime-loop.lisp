@@ -463,10 +463,7 @@
 (define-runtime-function $initialize-loop-symbols () ()
   (:locals ($names (ref $bootstrap-names)))
   #@(if (array.len (global.get $loop-library-symbols)) (then (return)))
-  #@(local.set $names (call $unpack-bytes
-    (array.new_data $bootstrap-bytes $loop-name-data (i32.const 0)
-      (i32.const ,(length (compress-runtime-library-bytes (bootstrap-loop-symbol-bytes)))))
-    (i32.const ,(length (bootstrap-loop-symbol-bytes)))))
+  #@(local.set $names ,(bootstrap-symbol-bank-wat 1))
   #@(data.drop $loop-name-data)
   #@(global.set $loop-library-symbols (call $bootstrap-private-symbols
     (local.get $names) (i32.const ,(length *loop-library-symbols*)))))

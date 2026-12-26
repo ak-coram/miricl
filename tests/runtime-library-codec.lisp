@@ -38,7 +38,19 @@
              bytes))
          (check (bytes)
            (let ((packed (miricl::runtime-library-tokens bytes)))
-             (assert (equalp bytes (unpack-bytes packed (length bytes)))))))
+             (assert (equalp bytes (unpack-bytes packed (length bytes))))))
+         (check-refinement (bytes)
+           ;; Check the estimated-cost parse independently, even if the
+           ;; adaptive coder ultimately prefers the original.
+           (multiple-value-bind (tokens links) (miricl::runtime-library-tokens bytes)
+             (assert links)
+             (let* ((prices (miricl::library-symbol-prices tokens bytes))
+                    (candidate (miricl::refine-library-tokens bytes links prices))
+                    (packed (miricl::compress-runtime-library-bytes bytes)))
+               (assert (equalp bytes (unpack-bytes candidate (length bytes))))
+               (dolist (parse (list tokens candidate))
+                 (assert (<= (length packed)
+                             (length (miricl::range-encode-library-tokens parse bytes)))))))))
   ;; Cross literal and match token boundaries, exercise overlapping matches,
   ;; and move older matches outside the 16-bit distance window.
   (dolist (size '(0 1 3 4 63 64 65 68 69 70 127 128 129 131 132 256 512 65535 65536 65700))
@@ -58,8 +70,12 @@
     (check (make-array size :element-type '(unsigned-byte 8) :initial-element 42)))
   (let ((repeated (make-array 1024 :element-type '(unsigned-byte 8) :initial-element 17)))
     (assert (< (length (miricl::compress-runtime-library-bytes repeated)) (length repeated))))
-  ;; Check the estimated-cost parse independently, even if the adaptive
-  ;; coder ultimately prefers the original. Include both near and far copies.
+  ;; Many distances cover the same prefixes. Interrupt overlapping copies
+  ;; to exercise reuse of a suffix only at the immediately preceding byte.
+  (let ((bytes (make-array 8192 :element-type '(unsigned-byte 8) :initial-element 17)))
+    (loop for index from 0 below (length bytes) by 257 do (setf (aref bytes index) 42))
+    (check-refinement bytes))
+  ;; Include both near and far copies.
   (let ((bytes (make-array 2048 :element-type '(unsigned-byte 8)
                                 :adjustable t :fill-pointer 0)))
     (dotimes (index 512)
@@ -68,15 +84,7 @@
       (vector-push (mod index 7) bytes))
     (dotimes (index 512)
       (vector-push (aref bytes index) bytes))
-    (multiple-value-bind (tokens links) (miricl::runtime-library-tokens bytes)
-      (assert links)
-      (let* ((prices (miricl::library-symbol-prices tokens bytes))
-             (candidate (miricl::refine-library-tokens bytes links prices))
-             (packed (miricl::compress-runtime-library-bytes bytes)))
-        (assert (equalp bytes (unpack-bytes candidate (length bytes))))
-        (dolist (parse (list tokens candidate))
-          (assert (<= (length packed)
-                      (length (miricl::range-encode-library-tokens parse bytes))))))))
+    (check-refinement bytes))
   ;; Six literals and a four-byte match take nine bytes. Taking the first
   ;; available match leaves two separate literal runs and costs more.
   (let* ((bytes (make-array 10 :element-type '(unsigned-byte 8)
@@ -233,7 +241,9 @@
                                        append (cons (- end start 1) (subseq prefix start end)))
                   collect (list (append prefix (subseq prefix 0 4))
                                 (coerce (append literals match) 'vector)))
-            (list (list (make-list 68 :initial-element 42) #(0 42 127 1)))))
+            ;; Refinement can choose a two-byte distance even for a near copy.
+            (list (list (make-list 5 :initial-element 42) #(0 42 128 1 0))
+                  (list (make-list 68 :initial-element 42) #(0 42 127 1)))))
          ;; Bypass the LZ parser to send invalid instructions to the production
          ;; entropy decoder. Supply the intended length independently of tokens.
          (malformed
@@ -283,6 +293,27 @@
         (unless first (write-char #\, out))
         (format out "[~D,~D,~D]" (length compression-bytes) (length bytes) length)
         (loop for byte across bytes do (vector-push-extend byte compression-bytes)))
+      ;; The first table has duplicate spellings in different namespaces.
+      ;; The others have valid entropy coding but malformed symbol records.
+      (write-string "],\"symbolTables\":[" out)
+      (let ((symbols (list (make-symbol "AB") :ab (make-symbol "AC") (make-symbol "")))
+            (loop-kind (+ 2 (miricl::clos-primitive-op (first miricl::*loop-primitives*)))))
+        (loop for (bytes count bank) in
+                `((,(miricl::bootstrap-private-symbol-bytes symbols) ,(length symbols) 2)
+                  (#(0 0) 1 0) (#(0 0 0) #xffffffff 0) ; Incomplete headers.
+                  (#(0 1 0) 1 0) ; Prefix without a previous name.
+                  (#(0 0 1) 1 0) (#(0 0 0 65) 1 0) ; Missing or trailing text.
+                  (#(0 0 1 128) 1 0) ; Non-ASCII suffix.
+                  (,(concatenate 'vector #(0 0 0 1 1 255)
+                      (make-array 256 :initial-element 65)) 2 0) ; Name exceeds 255.
+                  (#(8 0 0) 1 0) ; Invalid public flags.
+                  (#(,loop-kind 0 0) 1 2)) ; LOOP primitive in the CLOS bank.
+              for packed = (miricl::compress-runtime-library-bytes bytes)
+              for first = t then nil do
+          (unless first (write-char #\, out))
+          (format out "[~D,~D,~D,~D,~D]" (length compression-bytes) (length packed)
+                  (length bytes) count bank)
+          (loop for byte across packed do (vector-push-extend byte compression-bytes))))
       (format out "],\"messages\":[~{[~{~D~^,~}]~^,~}]}"
               (map 'list (lambda (message) (map 'list #'char-code message)) miricl::*guest-errors*))))
   ;; A separate first-string encoding makes the writer's size decision visible
@@ -352,6 +383,10 @@
 (func (export ~S) (param $names externref) (result i32)
   (array.len (ref.cast (ref $bootstrap-names) (any.convert_extern (local.get $names)))))
 (func (export ~S) (result i32 i32) (global.get $cursor) (global.get $limit))
+(func (export ~S) (param $data externref) (param $count i32) (param $bank i32) (result externref)
+  (extern.convert_any (call $decode-symbol-names
+    (ref.cast (ref $bootstrap-names) (any.convert_extern (local.get $data)))
+    (local.get $count) (local.get $bank))))
 (func (export ~S) (param $code i32) (result i32 i32)
   (global.set $cursor (i32.const 1))
   (call $emit-guest-error (local.get $code))
@@ -363,7 +398,7 @@
                     "test-library-cdr" "test-library-exhaust" "test-library-unpack"
                     "test-bootstrap-names-unpack" "test-bootstrap-names-byte"
                     "test-bootstrap-names-length" "test-bootstrap-names-state"
-                    "test-guest-error"
+                    "test-bootstrap-symbol-table" "test-guest-error"
                     (format nil "(data $test-library-packed-data \"~{\\~2,'0X~}\")"
                             (coerce compression-bytes 'list)))))
     (with-open-file (out image :direction :output :element-type '(unsigned-byte 8))

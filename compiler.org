@@ -1658,8 +1658,12 @@ Singleton modules retain live calls outside their scope.
 Host reachability counts symbolic references from retained definitions
 and module fields. Numeric references constrain pruning and relocation.
 Compact import-free layouts favor frequent functions and globals while
-preserving observable indices, exported aliases and table order. Moving
-globals requires independent initializers and complete reference analysis.
+preserving observable indices, exported aliases and table order. Before
+ranking calls, the packager can bypass a generated helper that forwards
+all arguments in order to another helper of identical type. The caller
+keeps its handlers and call kind. A tail call can bypass only a tail
+transfer. References to the helper keep its identity. Moving globals
+requires independent initializers and complete reference analysis.
 After assigning short indices, the packager groups movable functions
 with recent bodies sharing short byte sequences. Matches in the nearest
 2 KiB receive extra weight for their shorter gzip distance codes. A
@@ -1674,7 +1678,10 @@ repeated expressions and adjacent runtime calls. Exact encodings preserve
 reference nullability, concrete heap types, signed zero and NaN payloads.
 Frequent integer constants can use a short global index when the saving
 pays for the immutable definition and wider references to displaced
-globals, including export aliases. The packager compares the resulting
+globals, including export aliases. When the saving is one byte, the
+packager keeps the right operand of an integer comparison immediate.
+This avoids a global load in hot bounds checks. Other uses of the same
+constant can still share storage. The packager compares the resulting
 module with ordinary layout before accepting the pool.
 
 Within a function, repeated reference tests and casts can reuse the
@@ -2217,7 +2224,16 @@ Bootstrap source, character properties, static tables, text and symbol
 names use bounded LZ and adaptive range coding. Each stream has independent
 models. The preceding output byte selects a literal model. ASCII bytes
 have individual models to capture common letter pairs, while higher bytes
-share models in groups of eight to limit temporary storage.
+share models in groups of eight to limit temporary storage. The host
+refines a parse by replaying the adaptive model to estimate literal
+costs, with a small penalty for decoding each literal. Among matches
+of the same length and distance width, only the cheapest distance
+matters. The builder keeps the smallest encoded stream it completes
+within the work budget.
+
+Symbol tables group kinds, pairs of prefix and suffix lengths, and
+ASCII suffix text into separate runs. Startup and image restoration
+validate the runs and reconstruct records in their original slot order.
 Decoding validates extents, backward distances, output length and
 code termination before publication. Source encoding can replay complete
 forms or strings while creating fresh objects where the reader would.

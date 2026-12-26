@@ -3072,6 +3072,30 @@ helpers but cannot establish their semantics for arbitrary linked modules."
                 do (setf (aref indices low) high (aref indices high) low)))))
     indices))
 
+(defun module-helper-forwarders (bodies functions types first-helper policies)
+  ;; A later round of outlining can leave an earlier helper doing nothing
+  ;; but forwarding its own parameters. Only bypass generated helpers, never
+  ;; a source entry, its argument checks, or an out-of-line user call.
+  (let ((targets (make-array (length bodies) :initial-element nil)))
+    (flet ((helper-p (index)
+             (and (>= index first-helper)
+                  ;; Later helpers were appended after recording policies.
+                  (or (>= index (length policies)) (module-packaging-policy policies index)))))
+      (loop for i from first-helper below (length bodies) when (helper-p i) do
+        (let* ((body (aref bodies i)) (input (wasm-input body))
+               (type (aref functions i)) (arity (aref (aref types type) 4)))
+          (when (and (zerop (module-byte input))
+                     (loop for j below arity
+                           always (and (= (module-byte input) #x20) (= (module-uleb input) j))))
+            (let ((opcode (module-byte input)))
+              (when (member opcode '(#x10 #x12))
+                (let ((target (module-uleb input)))
+                  (when (and (= (1+ (wasm-input-position input)) (length body))
+                             (= (module-byte input) #x0b)
+                             (helper-p target) (= type (aref functions target)))
+                    (setf (aref targets i) (cons opcode target)))))))))
+      targets)))
+
 (defun module-short-constants (pool counts globals)
   ;; In the ordinary layout each incumbent would pay one byte per
   ;; reference to leave the first 128 slots. Fill unused slots for free,
@@ -3159,9 +3183,10 @@ helpers but cannot establish their semantics for arbitrary linked modules."
   (let ((start 0))
     (loop for (from end kind argument operand-end) in edits do
       (ecase kind
-        ((:call :global :constant)
+        ((:call :forward :global :constant)
          (let ((index (case kind
                         (:call (and indices (aref indices argument)))
+                        (:forward (or (aref indices argument) argument))
                         (:global (and globals (aref globals argument)))
                         (:constant (module-pooled-constant-index argument)))))
            (when index
@@ -3188,6 +3213,7 @@ If short indices enable constant pooling, return the ordinary layout as a fallba
                (types (module-types (cdr (assoc 1 sections))))
                (functions (make-array count))
                (bodies (make-array count))
+               (forwarders nil)
                (edits (make-array count :initial-element nil))
                (counts (make-array count :initial-element 0))
                (changed nil)
@@ -3210,23 +3236,43 @@ If short indices enable constant pooling, return the ordinary layout as a fallba
               (module-layout-check-end function-input)
               (unless (= (module-uleb code) count) (unsupported-wasm-optimization))
               (dotimes (i count)
-                (let* ((body (module-span code (module-uleb code)))
+                (setf (aref bodies i) (module-span code (module-uleb code))))
+              (module-layout-check-end code)
+              (when (and first-helper policies (<= first-helper (length policies)))
+                (setf forwarders (module-helper-forwarders bodies functions types first-helper policies)))
+              (dotimes (i count)
+                (let* ((body (aref bodies i))
                        (pool-p (and pool (funcall eligible-p i (length body))))
+                       (forward-p (and forwarders (or (>= i (length policies))
+                                                      (module-packaging-policy policies i))))
                        (local nil) (test-start nil) (branch-operand nil) (branch-end nil))
-                  (setf (aref bodies i) body)
                   (module-read-body body (aref types (aref functions i)) types functions nil
                     (when first-helper
                       (lambda (opcode index start end)
-                        (declare (ignore opcode))
-                        (incf (aref counts index))
-                        (push (list (1+ start) end :call index) (aref edits i))))
+                        ;; REF.FUNC (#xd2) always names the original wrapper.
+                        ;; Skip chains and cycles. An ordinary call keeps the
+                        ;; caller's handlers. A tail site must not lose a
+                        ;; non-tail edge of a potentially recursive path.
+                        (let* ((edge (and forward-p (member opcode '(#x10 #x12))
+                                          (aref forwarders index)))
+                               (target (and edge (or (= opcode #x10) (= (car edge) #x12))
+                                            (not (aref forwarders (cdr edge))) (cdr edge))))
+                          (when target (setf changed t))
+                          (incf (aref counts (or target index)))
+                          (push (list (1+ start) end (if target :forward :call) (or target index))
+                                (aref edits i)))))
                     (lambda (opcode argument start end)
                       (when (and global-counts (member opcode '(#x23 #x24)))
                         (incf (aref global-counts argument))
                         (push (list (1+ start) end :global argument) (aref edits i)))
-                      ;; Only the integer instruction changes, even when
-                      ;; followed by REF.I31 or another conversion.
-                      (when (and pool-p (member opcode '(#x41 #x42)) (= (- end start) 3))
+                      ;; Keep binary comparisons' right operands immediate.
+                      ;; Saving one byte here can add a global load to a hot
+                      ;; test. Other uses, including REF.I31, can still pool.
+                      (when (and pool-p (member opcode '(#x41 #x42)) (= (- end start) 3)
+                                 (not (and (< end (length body))
+                                           (if (= opcode #x41)
+                                               (<= #x46 (aref body end) #x4f)
+                                               (<= #x51 (aref body end) #x5a)))))
                         (let ((entry (module-record-constant pool body start end
                                        (if (= opcode #x41) '(#x7f) '(#x7e)))))
                           (push (list start end :constant entry) (aref edits i))))
@@ -3246,7 +3292,6 @@ If short indices enable constant pooling, return the ordinary layout as a fallba
                          (setf local (when (member opcode '(#x20 #x22)) argument)
                                test-start nil branch-end nil)))))
                   (setf (aref edits i) (nreverse (aref edits i)))))
-              (module-layout-check-end code)
               (let* ((indices (when first-helper (module-short-index-swaps counts pinned)))
                      (order (if (and indices layout-globals)
                                 (module-layout-neighbors bodies pinned indices)

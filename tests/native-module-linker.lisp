@@ -105,6 +105,75 @@
                    (assert (equal (mixed 0 11) '(34 11 34 1)))))
             (wasmtime::wasmtime-module-delete module)))))))
 
+;; Exercise direct and tail sites with and without index pressure. Pin the
+;; target and wrappers so a short call cannot come from relocating a wrapper.
+(dolist (padding '(0 128))
+  (let* ((miricl-compiler::*wasm-outline-policies* (make-hash-table :test 'equal))
+         (wat (format nil "(module
+                  (tag $fail (param i32))
+                  (global $n (mut i32) (i32.const 0))
+                  (global funcref (ref.func $target))
+                  (global funcref (ref.func $forward))
+                  (global funcref (ref.func $tail))
+                  (func (export \"run\") (param i32 i32) (result i32 i32 i32 i32 i32)
+                    local.get 0 local.get 1 call $forward
+                    local.get 0 local.get 1 call $swap
+                    local.get 0 local.get 1 call $effect drop drop global.get $n)
+                  (func (export \"caught\") (param i32) (result i32)
+                    block $caught (result i32)
+                      try_table (catch $fail $caught)
+                        local.get 0 i32.const 0 call $forward drop drop
+                      end
+                      i32.const -1
+                    end)
+                  (func (export \"tail\") (param i32 i32) (result i32 i32)
+                    local.get 0 local.get 1 return_call $tail)
+                  (func $target (param i32 i32) (result i32 i32)
+                    local.get 1 i32.eqz if local.get 0 throw $fail end
+                    local.get 0 local.get 1)
+                  ~{~A~}
+                  (func $forward (param i32 i32) (result i32 i32)
+                    local.get 0 local.get 1 call $target)
+                  (func $tail (param i32 i32) (result i32 i32)
+                    local.get 0 local.get 1 return_call $target)
+                  (func $swap (param i32 i32) (result i32 i32)
+                    local.get 1 local.get 0 call $target)
+                  (func $effect (param i32 i32) (result i32 i32)
+                    global.get $n i32.const 1 i32.add global.set $n
+                    local.get 0 local.get 1 call $target)
+                  (func $a call $b) (func $b return_call $a))"
+                  (make-list padding :initial-element "(func)")))
+         (named (wasmtime:wat-to-wasm wat))
+         (bytes (miricl::wasm-without-debug-names named))
+         (first-helper 3)
+         (policies (miricl-compiler::linked-module-function-policies named)))
+    (wasmtime:with-engine (engine)
+      (miricl::native-link-validate engine bytes)
+      (flet ((layout (table)
+               (miricl-compiler::compact-linked-wasm-code bytes first-helper :policies table)))
+        (let ((ordinary (layout nil))
+              (compact (layout (subseq policies 0 first-helper))))
+          (when (plusp padding) (assert (< (length compact) (length ordinary))))
+          (assert (equalp compact (layout policies)))
+          (dolist (policy '(0 25 31))
+            (fill policies policy :end first-helper)
+            (assert (equalp ordinary (layout policies)))
+            (fill policies nil :end first-helper)
+            (setf (aref policies first-helper) policy)
+            (assert (equalp ordinary (layout policies)))
+            (setf (aref policies first-helper) nil))
+          (wasmtime:with-store ((store context) engine)
+            (let ((module (wasmtime:compile-module engine compact)))
+              (unwind-protect
+                   (wasmtime:with-instance (instance context module)
+                     (flet ((invoke (name &rest args)
+                              (multiple-value-list
+                                (apply #'wasmtime:instance-call context instance name args))))
+                       (assert (equal (invoke "run" 3 7) '(3 7 7 3 1)))
+                       (assert (equal (invoke "caught" 23) '(23)))
+                       (assert (equal (invoke "tail" 9 2) '(9 2)))))
+                (wasmtime::wasmtime-module-delete module)))))))))
+
 (let* ((root (asdf:system-source-directory :miricl))
        (directory (merge-pathnames
                    (format nil "miricl-native-linker-~D-~D/" (get-universal-time)
@@ -380,12 +449,13 @@
                                 (assert (equalp ordinary (layout (fill policies policy)))))
                               (assert (equalp ordinary (layout #())))
                               (assert (equalp ordinary (layout (enable "tie"))))
+                              (assert (equalp ordinary (layout (enable "tie" "bounds"))))
                               (assert (equalp ordinary (layout (enable "small" "wide") :budget 1)))
                               (dolist (name '("small" "wide"))
                                 (let ((candidate (layout (enable name))))
                                   (miricl::native-link-validate engine candidate)
                                   (assert (< (length candidate) (length ordinary)))))
-                              (enable "small" "wide" "tie")
+                              (enable "small" "wide" "tie" "bounds")
                               (setf packaged (miricl::compact-runtime-code engine bytes nil
                                                :compact-storage-p t :policies policies))
                               (layout policies))))
@@ -540,7 +610,8 @@
                  (if eligible-p
                      (assert (< (length candidate) (length stripped)))
                      (assert (equalp candidate stripped)))))))
-  (let* ((original (merge-pathnames "helper-layout-original.wasm" directory))
+  (let* ((miricl-compiler::*wasm-outline-policies* (make-hash-table :test 'equal))
+         (original (merge-pathnames "helper-layout-original.wasm" directory))
          (compact (merge-pathnames "helper-layout-compact.wasm" directory))
          (combined (merge-pathnames "helper-layout-combined.wasm" directory))
          (first-helper 128)
@@ -567,6 +638,7 @@
                   (length explicit-entries) (first padding) explicit-entries
                   ;; The aliases alone justify moving $minimum to a short slot.
                   (loop for i below (1- first-helper) collect i))
+                (write-string " call $taken drop" out)
                 (dotimes (i 8) (write-string " local.get 0 call $helper drop" out))
                 ;; Both vectors carry opcode-looking bytes. Their shuffled
                 ;; first lane contributes to the input of the relocated call.
@@ -580,7 +652,8 @@
                 (dolist (name padding) (format out " (func ~A)" name))
                 (write-string "
                   (func $helper (param i32) (result i32) local.get 0 i32.const 3 i32.add)
-                  (func $taken (export \"taken\") (result i32) i32.const 99)
+                  (func $taken (export \"taken\") (result i32) call $value)
+                  (func $value (result i32) i32.const 99)
                   (func (export \"reference\") (result funcref) ref.func $taken)
                   (func $keep (param externref) (result externref) local.get 0)
                   (func (export \"nullGet\") (param $ref externref) (result i32 externref)
@@ -634,12 +707,14 @@
                       i32.const 53
                     end
                     local.get $kept))" out)))
-         (bytes (miricl::wasm-without-debug-names (wasmtime:wat-to-wasm wat))))
+         (named (wasmtime:wat-to-wasm wat))
+         (bytes (miricl::wasm-without-debug-names named)))
     (wasmtime:with-engine (engine)
       (miricl::native-link-validate engine bytes)
       (let* ((result (miricl::compact-runtime-code engine bytes first-helper :compact-storage-p t))
              (branches (miricl-compiler::compact-linked-wasm-code bytes nil))
-             (layout (miricl-compiler::compact-linked-wasm-code bytes first-helper))
+             (layout (miricl-compiler::compact-linked-wasm-code bytes first-helper
+                       :policies (miricl-compiler::linked-module-function-policies named)))
              (custom (coerce (miricl::wasm-with-custom-section bytes "unknown.fixture" #(0))
                              '(simple-array (unsigned-byte 8) (*)))))
         (miricl::native-link-validate engine result)
