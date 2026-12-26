@@ -1812,11 +1812,13 @@ match.
 Fixed reads and predicates can omit the application frame for bounded
 sequence access, exact class matches and a complete walk of a short,
 finalized class precedence list. Predicates can also reject disjoint
-types. Dense reads check the hinted slot or search a short descriptor
-by name. The runtime validates the result and requires enough work
-budget to finish without service. Finalization and unbound slots keep
-their ordinary call path. When service is due, dispatch keeps the
-selected function and checks the receiver again after service.
+types. Dense reads and writes check the hinted slot or search a short
+descriptor by name. A frameless read requires a bound, valid value.
+A frameless write requires proof of the current effective type without
+calling Lisp. For inherited slots this uses the child's live layout and
+declaration. The runtime requires enough work budget to finish without
+service. When service is due, dispatch keeps the selected function and
+checks the receiver again after service.
 
 Positional BOA constructors share a worker for required and trailing
 optional lexical parameters. Fixed calls with up to four arguments pass
@@ -1832,10 +1834,11 @@ names recover current descriptors after finalization.
 
 Constructors recognize the usual order of DEFSTRUCT class and slot
 properties by checking every pair and the end of the list. Other
-layouts use a checked search. Keyword constructors take the leftmost
-supplied value, including NIL. Before calling Lisp they preserve any
-arguments needed by later slots. They read each slot after earlier
-type predicates and recheck its type after running a default.
+layouts use a checked search. Fixed keyword calls can pass up to two
+pairs directly. All keyword constructors take the leftmost supplied
+value, including NIL. Before calling Lisp they preserve any arguments
+needed by later slots. They read each slot after earlier type predicates
+and recheck its type after running a default.
 
 A private marker represents unbound storage. EQUALP compares effective
 slots of same-class structures. Ordinary copies own independent storage
@@ -1922,13 +1925,14 @@ generic function. Keyword and method checks still apply.
 Standard adapters can consume a packet. Custom effective methods receive
 the public list. Positional bodies share literal defaults and bindings
 between public and selected calls. For short keyword suffixes the binder
-selects the leftmost supplied value for each name. Wider workers receive
-the bound values in a separate packet so continuations retain the
-original arguments. Fixed native methods take the lexical
-context in the first slot. After the live method lookup, fixed calls
-can forward up to four checked operands directly. The runtime builds
-the lexical packet on commitment only when needed and pads unused
-positions with NIL. A continuation can still supply its argument
+selects the leftmost supplied value for each name. After the live
+method lookup, fixed calls and simple optional or keyword binders can
+forward up to four checked operands directly. Wider bindings use a
+separate packet. A continuation retains the original arguments,
+including duplicate keys and their order. Fixed native methods take
+the lexical context in the first slot. The runtime can defer building
+that context until it verifies the selected worker needs it. Unused
+positions receive NIL. A continuation can still supply its argument
 packet to a worker that needs no new lexical context.
 Packet calls can supply up to fifteen arguments after the context.
 If the entry checkpoint can run Lisp, ordinary application takes a
@@ -1986,9 +1990,11 @@ Direct =SLOT-VALUE= reads and writes share a bounded cache keyed by
 actual class and slot name. A plan for an owned instance slot requires
 standard reader and writer protocols for every receiver of that class
 and every incoming value. Protocol changes invalidate the cache. Each
-access checks the current layout and storage. Writes can initialize
-unbound slots. A proven value can be stored immediately. If a type
-check calls Lisp, the selected setter rechecks the location afterward.
+access checks the current layout and storage. After the application
+checkpoint, fixed calls can complete a bound read or proven write at
+the cached location without a frame. Writes can initialize unbound
+slots. If a type check calls Lisp, the selected setter rechecks the
+location afterward.
 Shared slots and custom protocols use ordinary dispatch.
 
 *** Instance initialization

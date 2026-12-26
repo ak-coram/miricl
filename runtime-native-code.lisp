@@ -5205,6 +5205,35 @@
                 (:full `((return_call ,@(cdr call))))
                 (:external `((return (extern.convert_any ,call))))))))))
 
+(defun short-slot-access-wat ()
+  ;; Fixed operands only, after APPLY service and the exact arity check.
+  ;; Keep padding and selector conversion in sync with the framed recipes.
+  (dolist (entry '((%%slot-value 2 $instance-slot-operation ((:constant 0) 0 1 (:null)))
+                   (%%set-slot-value 3 $instance-slot-operation ((:constant 1) 1 2 0))
+                   (%%slot-operation 4 $instance-slot-operation ((:index 0) 1 2 3))))
+    (assert (equal entry (assoc (first entry) (short-primitive-entries)))))
+  (wat-fragment #@(block $framed
+    (block $slot (result (ref null eq) i32)
+      (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%slot-value)))
+        (then
+          (br_if $framed (i32.eqz (i32.and (ref.is_null (local.get $c)) (ref.is_null (local.get $d)))))
+          (br $slot (call $cached-instance-slot (i32.const 0) (local.get $a) (local.get $b) (ref.null eq)))))
+      (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%set-slot-value)))
+        (then
+          (br_if $framed (i32.eqz (ref.is_null (local.get $d))))
+          (br $slot (call $cached-instance-slot (i32.const 1) (local.get $b) (local.get $c) (local.get $a)))))
+      (br_if $framed (i32.ne (local.get $op) (i32.const ,(clos-primitive-op '%%slot-operation))))
+      ;; Only physical 0 and 1 satisfy the checked index conversion here.
+      ;; An unused fourth operand still requires validation after service.
+      (if (ref.eq (local.get $a) (ref.i31 (i32.const 0)))
+        (then (br_if $framed (i32.eqz (call $lisp-value-p (local.get $d)))))
+        (else (br_if $framed (i32.eqz (ref.eq (local.get $a) (ref.i31 (i32.const 1)))))))
+      (call $cached-instance-slot (i31.get_u (ref.cast (ref i31) (local.get $a)))
+        (local.get $b) (local.get $c) (local.get $d)))
+    (br_if $framed (i32.eqz))
+    (call $clear-values)
+    (return))))
+
 (define-runtime-function $short-primitive-apply
     (($name :nullable-object) ($count i32) ($a :nullable-object) ($b :nullable-object)
      ($c :nullable-object) ($d :nullable-object) ($ready i32)) (:nullable-object)
@@ -5251,6 +5280,7 @@
         (br_if $framed (i32.eqz (i32.and (ref.is_null (local.get $b))
           (i32.and (ref.is_null (local.get $c)) (ref.is_null (local.get $d))))))
         (return (br_on_null $framed (call $package-iterator-step (local.get $a) (i32.const 1)))))))
+    ,(short-slot-access-wat)
     (return ,(wat-apply-frame #@(block $primitive-result (result (ref null eq))
       (if (global.get $thread-active)
         (then (call $native-check-scalar-inputs (local.get $count)
@@ -7851,12 +7881,6 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
           (return_call $bound-structure-sequence (local.get $name) (local.get $object) (local.get $units))))
       (local.set $instance (br_on_cast_fail $other (ref null eq) (ref $obj) (local.get $object)))
       (br_if $miss (i32.ne ,(wat-header-kind '(local.get $instance)) (i32.const 23)))
-      (if (i32.eqz (ref.eq (struct.get $obj $a (local.get $instance)) (struct.get $direct-function $owner (local.get $name))))
-        (then
-          ;; A child can narrow the inherited declaration.
-          (br_if $miss (local.get $mode))
-          (br_if $miss (i32.ne (call $bounded-class-match (struct.get $obj $a (local.get $instance))
-            (struct.get $direct-function $owner (local.get $name))) (i32.const 1)))))
       (local.set $descriptor (br_on_cast_fail $other (ref null eq) (ref $objects) (struct.get $obj $b (local.get $instance))))
       ;; Children can relocate inherited slots. Search a short descriptor
       ;; by name on a wrong hint, never a borrowed property list.
@@ -7866,10 +7890,16 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (br_if $miss (i32.eqz (local.get $index)))
       (local.set $values (br_on_null $miss (call $dense-storage-values
         (local.get $descriptor) (struct.get $obj $c (local.get $instance)))))
-      (if (local.get $mode)
-        (then (br_if $miss (i32.eqz (call $structure-write-proven-p
-          (struct.get $direct-function $slot (local.get $name)) (local.get $value)))))
-        (else
+      (if (ref.eq (struct.get $obj $a (local.get $instance)) (struct.get $direct-function $owner (local.get $name)))
+        (then
+          (if (local.get $mode)
+            (then (br_if $miss (i32.eqz (call $structure-write-proven-p
+              (struct.get $direct-function $slot (local.get $name)) (local.get $value)))))))
+        (else (br_if $miss (i32.eqz (call $included-structure-access-proven-p
+          (struct.get $obj $a (local.get $instance)) (local.get $name) (local.get $value)
+          (local.get $mode) (array.len (local.get $descriptor)))))))
+      (if (i32.eqz (local.get $mode))
+        (then
           (local.set $value (array.get $objects (local.get $values) (local.get $index)))
           (br_if $miss (ref.eq (local.get $value) ,(clos-library-reference '%slot-unbound-marker)))
           (br_if $miss (i32.eqz (call $lisp-value-p (local.get $value))))))
@@ -7914,9 +7944,12 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     ;; A prior checkpoint can change an admitted operand's representation.
     ;; BOA arity depends on the live plan and is checked inside its frame.
     (block $framed
-      (if (i32.eq (local.get $mode) (i32.const 20))
+      (if (i32.or (i32.eq (local.get $mode) (i32.const 20))
+                  (i32.eq (local.get $mode) (i32.const 2)))
         (then
           (br_if $miss (i32.gt_u (local.get $count) (i32.const 4)))
+          ;; Leave an unpaired keyword to ordinary APPLY for diagnostics.
+          (br_if $miss (i32.and (i32.eq (local.get $mode) (i32.const 2)) (local.get $count)))
           ,@(loop for arg in '($b $c $d) collect
               `(br_if $miss (i32.eqz (call $lisp-value-p (local.get ,arg)))))
           (br $framed)))
@@ -7943,6 +7976,10 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       #@(block $done (result (ref null eq))
         (if (i32.eq (local.get $mode) (i32.const 20))
           (then (br $done (call $boa-constructor-call (local.get $name) (ref.null eq)
+            (local.get $count) (local.get $a) (local.get $b) (local.get $c) (local.get $d)))))
+        (if (i32.eq (local.get $mode) (i32.const 2))
+          (then (br $done (call $structure-keywords (struct.get $direct-function $owner (local.get $name))
+            (ref.null eq) (ref.null eq) (i32.const 1)
             (local.get $count) (local.get $a) (local.get $b) (local.get $c) (local.get $d)))))
         (if (i32.eqz (local.get $mode))
           (then (br $done (call $structure-accessor-call (local.get $name) (local.get $a) (ref.null eq)))))

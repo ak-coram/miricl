@@ -380,6 +380,23 @@
       (struct.get $initialization-check $adapter (local.get $proof)))))
   #@(i32.const 0))
 
+;; In a complete bundle, INITIALIZATION-BINDING has proved every adapter
+;; has N = 0. Property readers are their own body. Forwarders also need
+;; the live builtin opcode. OR the mismatches without calling Lisp or
+;; servicing work between reads of these private, typed proofs.
+(defun initialization-bundle-mismatch-wat ()
+  (reduce (lambda (a b) `(i32.or ,a ,b))
+    (loop for (nil nil operation) in *initialization-slot-protocol*
+          for index from 0
+          for entry = `(array.get $initialization-bundle (local.get $bundle) (i32.const ,index))
+          collect
+          (if (keywordp operation)
+              `(struct.get $obj $n (struct.get $initialization-check $adapter ,entry))
+              `(i32.or
+                 (struct.get $obj $n (struct.get $initialization-check $adapter (local.tee $proof ,entry)))
+                 (i32.xor (struct.get $obj $n (struct.get $initialization-check $body (local.get $proof)))
+                          (struct.get $initialization-check $opcode (local.get $proof))))))))
+
 (define-runtime-function $initialization-protocol-p (($needed i32) ($class :nullable-object)) (i32)
   (:locals ($headers (ref $objects)) ($scoped (ref null $objects)) ($mask i32) ($dispatch i32)
            ($proof (ref $initialization-check)) ($bundle (ref $initialization-bundle)) ($i i32))
@@ -435,6 +452,10 @@
   #@(if (i32.eq (local.get $needed) (global.get $initialization-standard))
     (then (if (i32.eqz (ref.is_null (global.get $initialization-bundle))) (then
       (local.set $bundle (ref.as_non_null (global.get $initialization-bundle)))
+      (if (i32.eqz (local.get $dispatch)) (then
+        (if (i32.eqz ,(initialization-bundle-mismatch-wat)) (then (return (i32.const 1))))
+        (global.set $initialization-headers (ref.null $objects))
+        (return (i32.const 0))))
       (loop $check
         (if (i32.eqz (call $initialization-current-p (array.get $initialization-bundle (local.get $bundle) (local.get $i)) (local.get $dispatch)))
           (then (global.set $initialization-headers (ref.null $objects)) (return (i32.const 0))))
@@ -1210,8 +1231,7 @@
 ;; and CPL before either answer. -1 leaves finalization and errors to the
 ;; ordinary protocol and never grants a dispatch permission.
 (define-runtime-function $bounded-class-match (($class :nullable-object) ($specializer :nullable-object)) (i32)
-  (:locals ($scan :nullable-object) ($cell (ref $cons)) ($header (ref $obj))
-           ($remaining i32) ($found i32))
+  (:locals ($scan :nullable-object) ($header (ref $obj)))
   #@(block $unknown
     (br_if $unknown (ref.is_null (call $instance-header (local.get $specializer))))
     (local.set $header (br_on_null $unknown (call $instance-header (local.get $class))))
@@ -1219,6 +1239,16 @@
       ,(clos-library-reference :finalized) ,(clos-library-reference :cpl) (i32.const 1))
     (local.set $scan)
     (br_if $unknown (ref.is_null))
+    (return_call $bounded-cpl-match (local.get $header) (local.get $specializer) (local.get $scan)))
+  #@(i32.const -1))
+
+;; The caller has checked both class headers and the live :FINALIZED flag.
+;; DEFSTRUCT can obtain the layout and this CPL in the same class walk.
+(define-runtime-function $bounded-cpl-match
+    (($class (ref $obj)) ($specializer :nullable-object) ($scan :nullable-object)) (i32)
+  (:locals ($cell (ref $cons)) ($header (ref $obj)) ($remaining i32) ($found i32))
+  #@(local.set $header (local.get $class))
+  #@(block $unknown
     (block $invalid (result (ref null eq))
       (local.set $cell (br_on_cast_fail $invalid (ref null eq) (ref $cons) (local.get $scan)))
       (br_if $unknown (i32.eqz (ref.eq (local.get $class) (struct.get $cons $car (local.get $cell)))))
@@ -1816,6 +1846,47 @@
 ;; discard the complete table, so old layouts cannot accumulate without bound.
 (defparameter *slot-access-cache-size* 1024)
 
+(defun slot-access-index-wat (tag id)
+  (assert (and (<= 1 *slot-access-cache-size* 4096)
+               (zerop (logand *slot-access-cache-size* (1- *slot-access-cache-size*)))))
+  `(i32.and (i32.xor (i32.shr_u ,tag (i32.const 6)) ,id)
+     (i32.const ,(1- *slot-access-cache-size*))))
+
+;; Only the framed operation below can populate this private cache. Its
+;; positive entries cover both directions and exclude shared slots. Check
+;; the requested key here. The accessor checks the actual class, epoch,
+;; owner, layout, slot name and value without running Lisp or servicing work.
+(define-runtime-function $cached-instance-slot
+    (($writer i32) ($object :nullable-object) ($name :nullable-object) ($value :nullable-object))
+    (:nullable-object i32)
+  (:locals ($cache (ref $objects)) ($class :nullable-object) ($tag i32) ($kind i32) ($id i32)
+           ($entry :nullable-object) ($function (ref $direct-function)))
+  #@(block $miss
+    (br_if $miss (global.get $debug-evaluating))
+    (local.set $cache (br_on_null $miss (global.get $slot-access-cache)))
+    (br_if $miss (i32.eqz (ref.eq (global.get $slot-cache-epoch) (global.get $slot-access-token))))
+    (local.set $class (struct.get $obj $a (br_on_null $miss (call $instance-header (local.get $object)))))
+    (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $class))))
+    (local.set $tag (struct.get $obj $tag (ref.cast (ref $obj) (local.get $class))))
+    (local.set $kind (i32.and (local.get $tag) (i32.const 63)))
+    (br_if $miss (i32.and (i32.ne (local.get $kind) (i32.const 17))
+                          (i32.ne (local.get $kind) (i32.const 23))))
+    ;; NIL has ID zero. Leave malformed operands to framed validation.
+    (if (i32.eqz (ref.is_null (local.get $name)))
+      (then
+        (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $name))))
+        (br_if $miss (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $name))) (i32.const 6)))
+        (local.set $id (struct.get $obj $n (ref.cast (ref $obj) (local.get $name))))))
+    (local.set $entry (array.get $objects (local.get $cache)
+      ,(slot-access-index-wat '(local.get $tag) '(local.get $id))))
+    (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $entry))))
+    (local.set $function (ref.cast (ref $direct-function) (local.get $entry)))
+    (br_if $miss (i32.eqz (ref.eq (local.get $name) (array.get $objects
+      (ref.cast (ref $objects) (struct.get $direct-function $slot (local.get $function))) (i32.const 3)))))
+    (return_call $bound-specialized-access (local.get $function) (local.get $object)
+      (local.get $value) (local.get $writer) (i32.const 0)))
+  #@(ref.null eq) #@(i32.const 0))
+
 (define-runtime-function $slot-access-probe-permitted () (i32)
   (:locals ($scan :nullable-object) ($entry :nullable-object) ($name :nullable-object)
            ($function :nullable-object))
@@ -1842,10 +1913,6 @@
     (($mode i32) ($object :nullable-object) ($name :nullable-object) ($value :nullable-object)) (:nullable-object)
   (:locals ($class :nullable-object) ($entry :nullable-object) ($function :nullable-object)
            ($plan (ref null $objects)) ($index i32) ($cache (ref null $objects)) ($proof-token :nullable-object))
-  (progn
-    (assert (and (<= 1 *slot-access-cache-size* 4096)
-                 (zerop (logand *slot-access-cache-size* (1- *slot-access-cache-size*)))))
-    (wat-fragment ""))
   #@(block $general
     (br_if $general (i32.gt_u (local.get $mode) (i32.const 1)))
     (br_if $general (i32.ne (call $tag (local.get $object)) (i32.const 23)))
@@ -1859,9 +1926,8 @@
         (global.set $slot-access-cache (array.new_default $objects (i32.const ,*slot-access-cache-size*)))
         (global.set $slot-cache-epoch (global.get $slot-access-token))))
     (local.set $cache (global.get $slot-access-cache))
-    (local.set $index (i32.and (i32.xor
-      (i32.shr_u (struct.get $obj $tag (ref.cast (ref $obj) (local.get $class))) (i32.const 6))
-      (call $id (local.get $name))) (i32.const ,(1- *slot-access-cache-size*))))
+    (local.set $index ,(slot-access-index-wat
+      '(struct.get $obj $tag (ref.cast (ref $obj) (local.get $class))) '(call $id (local.get $name))))
     (local.set $entry (array.get $objects (local.get $cache) (local.get $index)))
     (block $miss
       (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $entry))))
@@ -2896,7 +2962,7 @@
   #@(global $slot-cache-epoch (mut (ref null eq)) (ref.null eq))
   #@(global $slot-access-probe-epoch (mut (ref null eq)) (ref.null eq))
   #@(global $slot-access-probe-allowed (mut i32) (i32.const -1))
-  ($slot-access-probe-permitted) ($instance-slot-operation)
+  ($slot-access-probe-permitted) ($cached-instance-slot) ($instance-slot-operation)
   ($invalidate-slot-access) ($slot-protocols-standard-p) ($specialize-accessor) ($specialized-slot-call) ($specialized-slot-operation)
   ($raw-instance-access)
   ($clos-meta-value) ($instance-slot-storage) ($standard-slot-cell) ($standard-slot-call)

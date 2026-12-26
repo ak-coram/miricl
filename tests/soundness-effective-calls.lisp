@@ -58,6 +58,14 @@
     (when (zerop (decf n)) (return-from conditional-next #'call-next-method))
     (and available (call-next-method))))
 
+;; A warmed keyword method binds the first match, but its escaped
+;; continuation must retain both pairs across image restoration.
+(defvar *keyword-next* nil)
+(defgeneric keyword-next (n tag &key))
+(defmethod keyword-next ((n t) tag &rest pairs) (values n tag pairs))
+(defmethod keyword-next ((n integer) tag &key (a :default) ((alias b) :absent))
+  (values #'call-next-method b a))
+
 ;; Retain the short combination's continuation across image restoration.
 ;; Its last primary contributes the keyword even when skipped at runtime.
 (defvar *resume* nil)
@@ -117,6 +125,10 @@
   (check-stage-change)
   (assert (eq (conditional-next -1) :skipped))
   (setq *saved-next* (conditional-next 1))
+  (dotimes (i 3)
+    (multiple-value-bind (next b a) (keyword-next 12 :tag 'alias nil 'alias :later)
+      (assert (and (eq a :default) (null b)))
+      (setq *keyword-next* next)))
   (setq *resume* (gate 12 :marker :original))
   ;; Reject non-symbol operators before they can become executable forms.
   (let ((invalid '(lambda (&rest args) args)))
@@ -128,6 +140,8 @@
 (defun check-held ()
   (assert (equal (multiple-value-list (conditional-next 2)) '(2 :base)))
   (assert (equal (multiple-value-list (funcall *saved-next*)) '(1 :base)))
+  (assert (equal (multiple-value-list (funcall *keyword-next*))
+                 '(12 :tag (alias nil alias :later))))
   (let ((*events* nil))
     ;; An escaped auxiliary call remains forbidden after image restoration.
     (assert (functionp *auxiliary-next*))

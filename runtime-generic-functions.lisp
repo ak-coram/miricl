@@ -755,13 +755,33 @@
        (then (br $value (local.get $right))))
      ,default))
 
+(defun method-activation-wat ()
+  (wat-fragment
+    #@(struct.new $method-context (call $allocate-object-tag (i32.const 53))
+        (i32.eq (struct.get $direct-function $mode (local.get $step)) (i32.const 24))
+        (f64.const 0) (ref.null $digits) (struct.get $direct-function $owner (local.get $step))
+        (local.get $method) (local.get $rest) (local.get $packet) (local.get $next))))
+
+;; Only a prepared method step can defer its activation. Public calls
+;; carry their own context, which can be a list. A deferred activation
+;; always captures the original arguments, including the keyword names.
+(defun method-bound-context-wat ()
+  (wat-fragment
+    #@(if (result (ref null eq)) (ref.is_null (local.get $pending))
+      (then (local.get $context))
+      (else (local.set $step (ref.as_non_null (local.get $pending)))
+        ,(method-activation-wat)))))
+
 (define-runtime-function $method-bound-call
-    (($binder (ref $direct-function)) ($context :nullable-object) ($packet (ref $objects))) (:nullable-object)
+    (($binder (ref $direct-function)) ($context :nullable-object) ($packet (ref $objects))
+     ($pending (ref null $direct-function)) ($method :nullable-object)
+     ($rest :nullable-object) ($next :nullable-object)) (:nullable-object)
   (:locals ($count i32) ($required i32) ($bound i32) ($pairs i32) ($keyed i32)
            ($plan (ref $method-binding)) ($first :nullable-object) ($second :nullable-object)
            ($left :nullable-object) ($right :nullable-object) ($position i32)
            ($arguments (ref $objects)) ($layout (ref $vector)) ($index i32) ($key :nullable-object)
-           ($x :nullable-object) ($y :nullable-object) ($z :nullable-object))
+           ($step (ref $direct-function)) ($direct (ref null $native-function)) ($entry (ref null $native-wide-entry))
+           ($x :nullable-object) ($y :nullable-object) ($z :nullable-object) ($w :nullable-object))
   #@(local.set $plan (ref.cast (ref $method-binding) (call $method-program-data (local.get $binder))))
   #@(block $general
     (local.set $count (array.len (local.get $packet)))
@@ -785,10 +805,10 @@
     ;; prefix is contiguous. Keep the original packet for CALL-NEXT-METHOD
     ;; and validate all projected slots, including defaults, before entry.
     (local.set $position (select (local.get $required) (local.get $count) (local.get $keyed)))
-    (if (i32.gt_u (local.get $bound) (i32.const 3))
+    (if (i32.gt_u (local.get $bound) (i32.const 4))
       (then
         (local.set $arguments (array.new_default $objects (i32.add (local.get $bound) (i32.const 1))))
-        (array.set $objects (local.get $arguments) (i32.const 0) (local.get $context))
+        (array.set $objects (local.get $arguments) (i32.const 0) ,(method-bound-context-wat))
         (array.copy $objects $objects (local.get $arguments) (i32.const 1)
           (local.get $packet) (i32.const 0) (local.get $position))
         (local.set $layout (struct.get $method-binding $layout (local.get $plan)))
@@ -814,9 +834,44 @@
                (else ,(method-bound-value-wat `(struct.get $method-binding ,name (local.get $plan))
                         `(struct.get $method-binding ,default (local.get $plan))))))
              (br_if $general (i32.eqz (call $lisp-value-p (local.get ,arg)))))))
+    ;; For a fourth bound variable use the same checked descriptor as
+    ;; the wide suffix loop. The index is 2 + 2 * (3 - required).
+    (if (i32.eq (local.get $bound) (i32.const 4))
+      (then
+        (local.set $w (if (result (ref null eq)) (i32.eq (local.get $position) (i32.const 4))
+          (then (array.get $objects (local.get $packet) (i32.const 3)))
+          (else
+            (local.set $layout (struct.get $method-binding $layout (local.get $plan)))
+            (local.set $index (i32.shl (i32.sub (i32.const 4) (local.get $required)) (i32.const 1)))
+            (local.set $key (array.get $vector (local.get $layout) (local.get $index)))
+            ,(method-bound-value-wat '(local.get $key)
+              '(array.get $vector (local.get $layout) (i32.add (local.get $index) (i32.const 1)))))))
+        (br_if $general (i32.eqz (call $lisp-value-p (local.get $w))))))
+    ;; Select the actual positional closure at its bound arity. Its
+    ;; checkpoint must be unable to service before using either the
+    ;; attachment or its loader proof about the hidden operand.
+    (block $miss
+      (br_if $miss (i32.eqz (ref.test (ref null $method-context) (local.get $context))))
+      (local.set $direct (br_on_null $miss (call $callback-entry
+        (struct.get $direct-function $slot (local.get $binder)) (i32.add (local.get $bound) (i32.const 1)))))
+      (if (i32.eq (local.get $bound) (i32.const 4))
+        (then (local.set $entry ,(method-wide-entry-wat))))
+      ,(native-bounded-work-debit-wat '(i32.const 1))
+      (if (call $method-needs-context-p (local.get $direct) (ref.null $native-scalar-function) (local.get $bound))
+        (then (local.set $context ,(method-bound-context-wat))))
+      (return_call $method-bound-fixed (ref.cast (ref null $method-context) (local.get $context))
+        (local.get $entry) (ref.as_non_null (local.get $direct)) (local.get $bound)
+        ,@(loop for arg in '($x $y $z $w) collect `(extern.convert_any (local.get ,arg)))))
+    ;; A servicing checkpoint can replace the attachment. Supply the
+    ;; concrete activation and let the ordinary call select again.
+    (local.set $context ,(method-bound-context-wat))
+    (if (i32.eq (local.get $bound) (i32.const 4))
+      (then (return_call $method-bound-wide (struct.get $direct-function $slot (local.get $binder))
+        (array.new_fixed $objects 5 (local.get $context) (local.get $x) (local.get $y) (local.get $z) (local.get $w)))))
     (return_call $method-bound-invoke (local.get $binder) (local.get $context) (local.get $bound)
       (local.get $x) (local.get $y) (local.get $z)))
-  #@(return_call $method-bound-general (local.get $binder) (local.get $context) (local.get $packet) (local.get $plan)))
+  #@(return_call $method-bound-general (local.get $binder) ,(method-bound-context-wat)
+    (local.get $packet) (local.get $plan)))
 
 (define-runtime-function $method-bound-public
     (($binder (ref $direct-function)) ($arguments :nullable-object)) (:nullable-object)
@@ -824,8 +879,10 @@
   #@(local.set $packet (ref.cast (ref $objects) (call $argument-context-arguments (call $argument-context (local.get $arguments)))))
   #@(call $arity-count (array.len (local.get $packet)) (i32.const 1) (i32.const 2147483647))
   #@(local.set $context (array.get $objects (local.get $packet) (i32.const 0)))
+  (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $context))) :malformed-form)
   #@(return_call $method-bound-call (local.get $binder) (local.get $context)
-    (ref.cast (ref $objects) (call $native-packet-tail (local.get $packet) (i32.const 1)))))
+    (ref.cast (ref $objects) (call $native-packet-tail (local.get $packet) (i32.const 1)))
+    (ref.null $direct-function) (ref.null eq) (ref.null eq) (ref.null eq)))
 
 ;; Compare the actual symbol in the current bank, including after restore.
 (defun method-key-wat (key)
@@ -1097,13 +1154,16 @@
         (if (ref.is_null (local.get $packet))
           (then (local.set $packet (call $generic-recent-small-packet (local.get $count)
             (local.get $a) (local.get $b) (local.get $c) (local.get $d)))))
+        ;; A binder needs the original packet. Its positional worker
+        ;; decides whether the lexical activation is also needed.
+        (if (ref.test (ref $direct-function) (local.get $body))
+          (then (return_call $method-bound-call (ref.cast (ref $direct-function) (local.get $body))
+            (ref.null eq) (ref.as_non_null (local.get $packet))
+            (local.get $entry) (local.get $method) (local.get $rest) (local.get $next))))
         (local.set $context (struct.new $method-context (call $allocate-object-tag (i32.const 53))
           (i32.eq (local.get $mode) (i32.const 24)) (f64.const 0) (ref.null $digits)
           (struct.get $direct-function $owner (local.get $entry)) (local.get $method)
           (local.get $rest) (local.get $packet) (local.get $next)))))
-    (if (ref.test (ref $direct-function) (local.get $body))
-      (then (return_call $method-bound-call (ref.cast (ref $direct-function) (local.get $body)) (local.get $context)
-        (ref.as_non_null (local.get $packet)))))
     (if (i32.eqz (ref.is_null (local.get $direct)))
       (then (return_call $native-direct-full
         (ref.as_non_null (local.get $direct)) (local.get $context) (local.get $a) (local.get $b) (local.get $c))))
@@ -1572,6 +1632,7 @@
 (define-method-worker $method-next-fixed :external :paired t)
 (define-method-worker $method-next-captured :capture :paired t)
 (define-method-worker $method-wide-worker :full)
+(define-method-worker $method-bound-fixed :full :fixed t)
 (define-method-worker $method-fixed :external :fixed t)
 (define-method-worker $method-captured :capture :fixed t)
 
@@ -1698,13 +1759,6 @@
         (local.get $method) (local.get $rest) (local.get $next) (local.get $cell)
         (ref.as_non_null (local.get $direct)) (local.get $code)
         (local.get $entry) (local.get $bits)))))
-
-(defun method-activation-wat ()
-  (wat-fragment
-    #@(struct.new $method-context (call $allocate-object-tag (i32.const 53))
-        (i32.eq (struct.get $direct-function $mode (local.get $step)) (i32.const 24))
-        (f64.const 0) (ref.null $digits) (struct.get $direct-function $owner (local.get $step))
-        (local.get $method) (local.get $rest) (local.get $packet) (local.get $next))))
 
 ;; The generic selector or a lexical continuation supplies the committed
 ;; method program. Validate operands, descriptor and the live :FUNCTION
@@ -1903,7 +1957,8 @@
     (then (if (i32.and (i32.eqz (struct.get $obj $n (ref.cast (ref $obj) (local.get $body))))
                 (i32.eq (struct.get $direct-function $mode (ref.cast (ref $direct-function) (local.get $body))) (i32.const 26)))
       (then (call $native-validate-packet (local.get $args))
-        (return_call $method-bound-call (ref.cast (ref $direct-function) (local.get $body)) (local.get $context) (local.get $args))))))
+        (return_call $method-bound-call (ref.cast (ref $direct-function) (local.get $body))
+          (local.get $context) (local.get $args) (ref.null $direct-function) (ref.null eq) (ref.null eq) (ref.null eq))))))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (local.set $count (array.len (local.get $args)))
@@ -5826,7 +5881,7 @@
   ($method-sequence-step) ($method-sequence) ($method-worker-call) ($prepare-method-worker) ($method-wide-worker)
   ($method-select) ($method-select-next) ($method-selected-body) ($method-short-body) ($generic-checked-primary)
   ($method-next-worker) ($method-next-fixed) ($method-next-captured)
-  ($method-fixed) ($method-captured)
+  ($method-fixed) ($method-captured) ($method-bound-fixed)
   ($standard-method-function-cell) ($checked-method-triple)
   ($method-bound-call) ($method-bound-general) ($method-bound-wide) ($method-bound-invoke) ($method-binding)
   ($method-bound-public) ($method-program-snapshot) ($method-program-data) ($checked-method-step) ($checked-method-operand)

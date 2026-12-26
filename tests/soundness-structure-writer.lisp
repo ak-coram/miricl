@@ -31,6 +31,27 @@
             (:include soundness-write-parent
                       (checked 0 :type (satisfies soundness-slot-integer-p)))))
 
+;; A valid inherited write must not justify using a later malformed layout.
+;; The matching slot precedes the cycle. Check that the failed write did
+;; not reach storage, then reuse the very same compiled writer.
+(defstruct (soundness-write-narrow
+            (:include soundness-write-parent (checked 0 :type fixnum))))
+(let* ((object (make-soundness-write-narrow))
+       (write (miricl-compiler:compile-native
+               '(lambda (x value) (setf (soundness-write-parent-checked x) value))))
+       (get (symbol-function (miricl-compiler::compiler-primitive 10 1 "%GET")))
+       (slots (funcall get (class-of object) :slots))
+       (tail (last slots)))
+  (dotimes (i 3) (funcall write object i))
+  (assert (unwind-protect
+              (progn (setf (cdr tail) slots)
+                     (handler-case (progn (funcall write object 42) nil)
+                       (type-error (condition) (eq slots (type-error-datum condition)))))
+            (setf (cdr tail) nil)))
+  (assert (eql (soundness-write-narrow-checked object) 2))
+  (assert (eql (funcall write object 17) 17))
+  (assert (eql (soundness-write-narrow-checked object) 17)))
+
 (let ((object (make-soundness-write-child)) (calls 0))
   ;; Finalizing the child during a parent write rebuilds its effective slots.
   (let ((*structure-write-hook*
