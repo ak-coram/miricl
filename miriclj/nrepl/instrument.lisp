@@ -175,6 +175,8 @@
                             (if (or restarts
                                     (and miriclj::*recurrence*
                                          (member op '("if" "let*" "letfn*" "do" "recur"
+                                                      "miriclj.internal/last-storage-or"
+                                                      "miriclj.internal/lazy-walk-or"
                                                       "miriclj.internal/reduce-storage-or"
                                                       "miriclj.internal/mapped-sequence-or")
                                                  :test #'equal)))

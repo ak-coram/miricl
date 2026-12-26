@@ -375,8 +375,7 @@
 
 (defun regex-seq-step (matcher)
   (when (regex-advance matcher)
-    (sequence-cons (regex-groups matcher)
-                   (lazy-sequence (lambda () (regex-seq-step matcher))))))
+    (pull-link (regex-groups matcher) #'regex-seq-step matcher)))
 
 (defcore-forward "re-pattern" (1 1) compile-pattern)
 (defcore-forward "re-matcher" (2 2) regex-matcher)
@@ -386,7 +385,7 @@
 (defcore "re-find" (1 2) (pattern &optional (s nil supplied))
   (let ((m (if supplied (regex-matcher pattern s) pattern)))
     (when (regex-advance m) (regex-groups m))))
-(defcore "re-seq" (2 2) (p s) (regex-seq-step (regex-matcher p s)))
+(defcore "re-seq" (2 2) (p s) (public-pull-result (regex-seq-step (regex-matcher p s))))
 
 (defun regex-split (text pattern limit)
   (let* ((m (regex-matcher pattern text)) (subject (clj-matcher-text m))

@@ -1,11 +1,21 @@
 (assert (= (range 1 71) (conj (pop saved-queue) 70)))
 (assert (= (range 70) saved-queue))
+(assert (= -15 (get held-map 15N)))
+(assert (= :missing (get held-sibling 15 :missing)))
+(assert (= :one (get held-sibling '(1))))
+(assert (identical? held-next (next held-entries)))
+(assert (= held-entries (drop 13 (seq held-sibling)) (reduce conj [] held-entries)))
+
 (assert (= 42 (a/poll! saved-channel)))
 (assert (a/offer! saved-channel 41))
 (assert (= 42 (saved-linked-increment 41)))
 (assert (= held-instant #inst "2023-11-14T22:13:20.123456789Z"))
 (assert (= 1700000000123456789N (.-epochNanoseconds held-instant)))
 (assert (= [:before :after] [(linked-user-result) (user-result)]))
+;; A restored recursive closure must still read the live root.
+(with-redefs [saved-walk vector]
+  (assert (= [2] (held-walk 3))))
+(assert (= :done (held-walk 3)))
 (assert (= 9 (.detail (failure 9))))
 (assert (try (throw saved-error)
              (catch RuntimeException e
@@ -17,8 +27,21 @@
   (assert (and (realized? saved-prefix) (identical? saved-cursor (seq saved-prefix))))
   (assert (identical? saved-tail (rest saved-cursor)))
   (assert (and (not (realized? saved-view)) (not (realized? saved-tail))))
+  (assert (and (empty? @steps) (not (realized? pending-alias))))
   (assert (= [:head] @saved-pulls))
+  (assert (and (realized? pulled-part) (not (realized? pulled-tail)) (= [10] @pulled-steps)))
   (when (> offset 1)
+    (let [head (seq pulled-view)]
+      (assert (and (identical? head (seq pulled-part)) (identical? head (next pulled-source))))
+      (assert (identical? pulled-tail (rest head)))
+      (assert (= [10] @pulled-steps))
+      (assert (= 13 (first (rest mapped-view))))
+      (assert (and (= 12 (first pulled-tail)) (= [10 11] @pulled-steps)))
+      (assert (identical? (seq pulled-tail) (next pulled-view))))
+    (assert (= 6 (first pending-alias) (first pending-walk)))
+    (with-redefs [clojure.core/iterate (fn [f x] [:changed x])]
+      (assert (= [6 :changed 7] (vec pending-walk) (vec pending-alias))))
+    (assert (= [5 6] @steps))
     (assert (false? (first saved-view)))
     (assert (and (realized? saved-tail) (nil? (meta saved-tail)) (:saved (meta saved-view))))
     (assert (= [:now false nil] (reduce conj [] saved-prefix)))

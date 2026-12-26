@@ -4,9 +4,6 @@
 (defun lookup-generated-class (name)
   (or (gethash name *generated-class-names*) (raise-clj :resolution "Unknown class ~A" name)))
 
-(defun builtin-class-entry (value)
-  (and (keywordp value) (find value *builtin-type-names* :key #'third)))
-
 (defun language-class-p (value)
   (or (builtin-class-entry value) (protocol-interface-p value) (typep value 'class)))
 
@@ -41,9 +38,10 @@
         ((named-value-p value) (if (eq (named-value-kind value) :keyword) :keyword-class :symbol-class))
         ((collection-p value)
          (case (collection-kind value)
-           (:set (if (sorted-collection-p value) :tree-set-class :hash-set-class))
-           (:map (cond ((simple-vector-p (collection-storage value)) :array-map-class)
-                       ((sorted-collection-p value) :tree-map-class) (t :hash-map-class)))
+           (:set (if (sorted-storage-p (collection-storage value)) :tree-set-class :hash-set-class))
+           (:map (let ((storage (collection-storage value)))
+                   (cond ((simple-vector-p storage) :array-map-class)
+                         ((sorted-storage-p storage) :tree-map-class) (t :hash-map-class))))
            (:vector (cond ((map-entry-p value) :entry-class) ((subvector-p value) :subvector-class)
                           (t :vector-class)))
            (:list :list-class)
@@ -67,17 +65,26 @@
         (t (class-of value))))
 
 (defun nominal-bases (class)
-  (let ((type (gethash class *concrete-types*)))
-    (cond (type
-           (remove-duplicates
-             (cons (concrete-type-superclass type)
-                   (append (when (eq (concrete-type-kind type) :record) '(:record-interface :map-interface))
-                           (loop for owner in (concrete-type-owners type)
-                                 for base = (or (clj-protocol-interface owner)
-                                                (builtin-class-key (clj-protocol-name owner)))
-                                 when (and base (not (eq base :object-class))) collect base)))))
-          ((typep class 'class) (list :object-class))
-          (t (cdddr (builtin-class-entry class))))))
+  (if (keywordp class) (cdddr (builtin-class-entry class))
+      (let ((type (gethash class *concrete-types*)))
+        (cond (type (concrete-type-bases type))
+              ((typep class 'class) '(:object-class))))))
+
+(defun initialize-nominal-type (type)
+  ;; A generated class captures the declared interface identities. Only
+  ;; a superclass outside the built-in graph needs a live registry walk.
+  (let* ((superclass (concrete-type-superclass type))
+         (interfaces (loop for owner in (concrete-type-owners type)
+                           for base = (or (clj-protocol-interface owner)
+                                          (builtin-class-key (clj-protocol-name owner)))
+                           when (and base (not (eq base :object-class))) collect base))
+         (bases (remove-duplicates
+                  (cons superclass (if (eq (concrete-type-kind type) :record)
+                                       (list* :record-interface :map-interface interfaces)
+                                       interfaces)))))
+    (setf (concrete-type-bases type) bases)
+    (when (builtin-class-entry superclass)
+      (setf (concrete-type-supers type) (collect-nominal-supers bases #'nominal-bases)))))
 
 (defun nominal-superclass (class)
   ;; Interface base lists contain only interfaces. A concrete class's first
@@ -86,11 +93,11 @@
     (and base (or (eq base :object-class) (nominal-superclass base)) base)))
 
 (defun nominal-supers (class)
-  (loop with pending = (copy-list (nominal-bases class)) with seen = nil
-        while pending for item = (pop pending)
-        unless (member item seen) do
-          (push item seen) (setf pending (append (nominal-bases item) pending))
-        finally (return seen)))
+  (if (keywordp class) (cdr (gethash class (car *builtin-type-index*)))
+      (let ((type (gethash class *concrete-types*)))
+        (cond (type (or (concrete-type-supers type)
+                        (collect-nominal-supers (concrete-type-bases type) #'nominal-bases)))
+              ((typep class 'class) '(:object-class))))))
 
 (defun nominal-subclass-p (child parent)
   (and child (or (eq child parent) (eq parent :object-class) (member parent (nominal-supers child)))))
@@ -248,13 +255,16 @@
   ;; hierarchy. Read the current ancestry once for the whole method walk.
   ;; NIL rules out every candidate. T requests ordinary ISA? for classes,
   ;; vectors, custom comparators and arbitrary user hierarchy maps.
-  (when (and (named-value-p dispatch) (kindp hierarchy :map)
-             (not (sorted-collection-p hierarchy)))
-    (let ((relations (map-lookup hierarchy *ancestors-key*)))
-      (when (and (kindp relations :map) (not (sorted-collection-p relations)))
-        (let ((parents (map-lookup relations dispatch)))
-          (when (or (null parents) (and (kindp parents :set) (not (sorted-collection-p parents))))
-            (return-from dispatch-ancestors (and parents (plusp (value-count parents)) parents)))))))
+  (macrolet ((unsorted-p (value kind)
+               ;; VALUE is a local. Keep this guard beside each read
+               ;; without constructing a predicate on every miss.
+               `(and (kindp ,value ,kind) (not (sorted-storage-p (collection-storage ,value))))))
+    (when (and (named-value-p dispatch) (unsorted-p hierarchy :map))
+      (let ((relations (map-get hierarchy *ancestors-key* nil)))
+        (when (unsorted-p relations :map)
+          (let ((parents (map-get relations dispatch nil)))
+            (when (or (null parents) (unsorted-p parents :set))
+              (return-from dispatch-ancestors (and parents (plusp (value-count parents)) parents))))))))
   t)
 
 (defun find-derived-method (multi dispatch tables hierarchy)
@@ -273,7 +283,7 @@
                       (raise-clj :argument "Ambiguous methods ~A and ~A for ~A dispatch value ~A"
                                  (pr-value best) (pr-value key) (clj-multifn-name multi) (pr-value dispatch)))))))
             selected))
-        (map-lookup methods (clj-multifn-default multi)))))
+        (map-get methods (clj-multifn-default multi) nil))))
 
 (defun find-multimethod (multi dispatch)
   (require-multifn multi)
@@ -281,11 +291,11 @@
     ;; Key comparisons may run user code. A writer can itself be comparing
     ;; a key and waiting on this reader, so never take its lock. Retry only
     ;; the reference reads until the same tables span the hierarchy read.
-    (or (map-lookup methods dispatch)
+    (or (map-get methods dispatch nil)
         (loop for graph = (multimethod-hierarchy multi)
               for current = (clj-multifn-tables multi)
               when (eq tables current)
-                return (or (and (not (eq methods (car tables))) (map-lookup (car tables) dispatch))
+                return (or (and (not (eq methods (car tables))) (map-get (car tables) dispatch nil))
                            (find-derived-method multi dispatch tables graph))
               do (setf tables current)))))
 

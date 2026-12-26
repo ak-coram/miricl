@@ -12,7 +12,7 @@ const session = {...newSession(), name: 'Notebook λ 🙂 <script>literal</scrip
   {source: '(loop)', mode: 'expression', outputs: [], state: 'running'},
 ]};
 const href = 'https://ak-coram.github.io/miricl/coalton/?view=worksheet#old';
-const url = await sharedSessionURL(session, href, application);
+const url = await sharedSessionURL(session, href, application, {modes});
 assert.match(url, /\/miricl\/coalton\/\?view=worksheet#session=[A-Za-z0-9_-]+$/u);
 const compressed = Buffer.from(new URL(url).hash.slice('#session='.length), 'base64url');
 assert.deepEqual([...compressed.subarray(0, 3)], [31, 139, 8], 'New links contain native gzip data.');
@@ -38,6 +38,16 @@ const payloadURL = value => new URL('#session=' + Buffer.from(JSON.stringify(val
 const bytesURL = bytes => new URL('#session=' + Buffer.from(bytes).toString('base64url'), href).href;
 const compressedURL = value => bytesURL(gzipSync(JSON.stringify(value)));
 const payload = {version: 1, application, session};
+await assert.rejects(sessionFromURL(compressedURL({...payload, draft: []}), application, modes), /Invalid shared session/u);
+const draft = '(unfinished λ 🙂\n';
+const clj = 'miricl.miriclj.sessions.v1';
+const cljModes = ['hir', 'native'];
+const transcript = {...newSession(), entries: cljModes.map(mode => ({...first, mode}))};
+const withDraft = await sharedSessionURL(transcript, href, clj, {modes: cljModes, draft});
+const imported = await sessionFromURL(withDraft, clj, cljModes);
+assert.equal(imported.draft, draft);
+assert.deepEqual(imported.entries, transcript.entries);
+await assert.rejects(sharedSessionURL(transcript, href, application, {modes}), /Invalid shared session/u);
 await assert.rejects(sessionFromURL(compressedURL({...payload, version: 2}), application, modes), /version/u);
 for (const name of [null, 42, {}])
   await assert.rejects(sessionFromURL(compressedURL({...payload, session: {...session, name}}), application, modes), /Invalid shared session/u);

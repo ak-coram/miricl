@@ -67,6 +67,9 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
     if (!pull) send('textDocument/didSave', {textDocument: {uri}});
     const installed = await diagnostics(1);
     check(!installed.length, installed);
+    // The source is unavailable. Completion must read the live Var's :arglists.
+    const liveItems = await complete('by-value', 'by-', files.pending);
+    check(liveItems['by-value']?.detail?.includes('[x & args]'), liveItems);
     await close(uri);
     send('textDocument/didOpen', {textDocument: {uri, version: 1, languageId: 'clojure', text: files.lint}});
     const first = await diagnostics(1);

@@ -176,18 +176,23 @@ try {
       await waitFor('document.querySelector("#save-status").textContent === "Session link copied."');
       return js('navigator.clipboard.readText()');
     };
+    const draft = '(unfinished λ 🙂\n';
+    await js(`document.querySelector('#source').value = ${JSON.stringify(draft)}`);
     const link = await copy('document.querySelector("#share")');
     assert.ok(link.startsWith(base + '#session='));
     assert.deepEqual([...Buffer.from(new URL(link).hash.slice('#session='.length), 'base64url').subarray(0, 3)],
       [31, 139, 8], 'Browser clipboard links use native gzip.');
     const decoded = await sessionFromURL(link, key, modes);
     assert.equal(decoded.name, name);
+    assert.equal(decoded.draft, app === 'lisp' ? draft : undefined);
     assert.deepEqual(decoded.entries, original.entries.map(({recorded, ...entry}) => entry));
     await js('document.querySelector("#new").click()');
     await waitFor('!document.querySelector("#evaluate").disabled');
     await run('different notebook');
     const savedLink = await copy('document.querySelector("#sessions li:last-child .session-copy")');
-    assert.equal((await sessionFromURL(savedLink, key, modes)).name, name);
+    const saved = await sessionFromURL(savedLink, key, modes);
+    assert.equal(saved.name, name);
+    assert.equal(saved.draft, undefined, 'A saved session must not include the active editor.');
     assert.equal(await js('document.querySelector("#session-name").value'), 'Untitled session', 'Copying a saved session must not open it.');
     const evaluationCount = await js('evaluations.length');
     // This changes only the fragment, exercising import without a page reload.
@@ -250,10 +255,12 @@ try {
     await waitFor('document.querySelector("#save-status").textContent.includes("storage is unavailable")');
     assert.equal(await js('document.querySelector("#session-name").value'), name);
     assert.ok((await js('location.hash')).startsWith('#session='));
+    if (app === 'lisp') assert.equal(await js('document.querySelector("#source").value'), draft);
     assert.equal(await js('evaluations.length'), 0);
     await command('Page.reload');
     await waitFor('document.querySelector("#resume")?.disabled === false && location.hash === ""');
     assert.equal(await js('document.querySelector("#session-name").value'), name, 'A shared URL imports on a fresh page load.');
+    if (app === 'lisp') assert.equal(await js('document.querySelector("#source").value'), draft);
     assert.equal(await js('evaluations.length'), 0);
     assert.equal(await js(`JSON.parse(localStorage.getItem(${JSON.stringify(key)})).sessions.length`), 4);
     const starts = await js('workerStarts');

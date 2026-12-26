@@ -50,6 +50,22 @@ try {
     await wait(markers + '.includes("sdasdasds")');
     assert.deepEqual(await js(markers), ['asdasda', 'sdasdasds']);
 
+    // Sharing a lint example must work without ever submitting it.
+    await js(`Object.defineProperty(navigator, 'clipboard', {configurable: true,
+      value: {writeText: url => {window.sharedLink = url;}}});
+      document.querySelector('#share').click()`);
+    await wait('!!window.sharedLink');
+    const linked = await browser.open(await js('window.sharedLink'));
+    try {
+      await linked.wait('document.querySelector("#source")?.dataset.lsp === "ready"');
+      assert.equal(await linked.evaluate(source + '.value'), example);
+      await linked.wait(markers + '.includes("sdasdasds")');
+      assert.deepEqual(await linked.evaluate(markers), ['asdasda', 'sdasdasds']);
+      assert.equal(await linked.evaluate('document.querySelector("#history").childElementCount'), 0);
+      assert.equal(await linked.evaluate('document.querySelector("#resume-bar").hidden'), true);
+      assert.equal(await linked.evaluate('document.querySelector("#evaluate").disabled'), false);
+    } finally {await linked.close();}
+
     if (clj) {
       assert.equal(await js('document.getElementById("reindent") === null'), true);
       const fixture = name => readFileSync(new URL('../miriclj/tests/kondo/fixtures/' + name + '.clj',

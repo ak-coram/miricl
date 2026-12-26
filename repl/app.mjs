@@ -388,9 +388,9 @@ $('#export').onclick = () => {
   const link = document.createElement('a'); link.href = url; link.download = `${current.name.replace(/[^\p{L}\p{N}_-]+/gu, '-').slice(0, 80) || `${config.name.toLowerCase()}-session`}.json`;
   link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
-async function copySessionLink(session) {
+async function copySessionLink(session, draft) {
   let url;
-  try {url = await sharedSessionURL(session, location.href, config.storageKey);}
+  try {url = await sharedSessionURL(session, location.href, config.storageKey, {modes: config.modes, draft});}
   catch (error) {$('#save-status').textContent = error.message; return;}
   try {
     await navigator.clipboard.writeText(url);
@@ -406,7 +406,7 @@ async function copySessionLink(session) {
     $('#save-status').textContent = 'Select and copy this session link.';
   }
 }
-$('#share').onclick = () => copySessionLink(current);
+$('#share').onclick = () => copySessionLink(current, config.shareInput ? source.value : undefined);
 async function importSharedSession() {
   const request = ++sharedImport, href = location.href;
   let session;
@@ -419,7 +419,17 @@ async function importSharedSession() {
   // session the user has opened while decompression was in progress.
   if (request !== sharedImport || href !== location.href) return true;
   if (!session) return false;
-  cancel(); current = session; viewing = true;
+  const {draft, ...transcript} = session;
+  cancel(); current = transcript; viewing = current.entries.length > 0;
+  if (config.shareInput && draft !== undefined) {
+    restoreInput({source: draft});
+    // A standalone example has no recording to save or resume. Keep its
+    // fragment so a reload can reopen the example, even without storage.
+    if (!viewing) {
+      $('#save-status').textContent = 'Shared input loaded.';
+      render(); prepareSession(); return true;
+    }
+  }
   const saved = store.save(current);
   render();
   if (saved) {

@@ -3,12 +3,13 @@
 
 (defvar *inactive-site* nil)
 (defvar *ordinary-debug-level* 1)
+(defvar *private-capture-reads* nil)
 
 (defun function-body (parent name parameters emitter)
   (let* ((*hir-function* (miricl-compiler::make-hir-function-record
                            name parent parameters nil nil nil nil nil nil 0 0 *hir-debug-level*
                            miricl-compiler::*hir-size-policy*))
-         (*hir-origin* nil) (*inactive-site* nil)
+         (*hir-origin* nil) (*inactive-site* nil) (*private-capture-reads* nil)
          (miricl-compiler::*hir-location* (miriclj::clojure-location :definition (null name)))
          (*hir-block* (hir-new-block))
          (*hir-dynamic* (hir-new-value :dynamic *hir-function*)))
@@ -59,13 +60,23 @@
 (defun call-named (name arguments)
   (invoke (hir-function-reference name nil) arguments))
 
+(defun read-private-capture (scope)
+  ;; Only the call binders' private cells, initialized once before the
+  ;; closure escapes. Keep the first read at its original use site.
+  (or (cdr (assoc scope *private-capture-reads*))
+      (let ((value (hir-read-variable (caar scope) scope)))
+        (push (cons scope value) *private-capture-reads*)
+        value)))
+
 (defun conditional (test then else)
   (let ((yes (hir-new-block)) (no (hir-new-block)) (join (hir-new-block :multiple))
         (reachable nil))
     (hir-terminate :branch (list test) (list yes no))
     (flet ((arm (block emitter)
              (setq *hir-block* block)
-             (let ((result (funcall emitter)))
+             ;; Only incoming reads dominate both arms and the join.
+             (let* ((*private-capture-reads* *private-capture-reads*)
+                    (result (funcall emitter)))
                (unless (hir-block-terminator *hir-block*)
                  (setq reachable t)
                  (hir-terminate :jump (list (hir-multiple result)) (list join))))))

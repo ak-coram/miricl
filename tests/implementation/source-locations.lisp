@@ -542,6 +542,51 @@
   (declare (notinline visit-charges))
   (visit-charges 4 0 (lambda (x) (if (= x 3) (car x) (1+ x)))))
 
+;;; charge-choice
+(defvar *missing-charge*)
+(defun request-charge (pair)
+  (js:callback #'identity)
+  (values pair :ignored))
+;; Use one macro origin for the comparisons, callback, unbound read
+;; and CAR after the join. Keep the condition handler in the caller.
+(defmacro charge-choice (key expected pair)
+  (let ((item (gensym)))
+    `(let ((,item (if (eql ,key ,expected)
+                      ,pair
+                      (if (eql ,key #\?) *missing-charge* (request-charge ,pair)))))
+       (values (car ,item) nil (cdr ,item) :tail))))
+
+;;; charge-parts
+(defun charge-parts (key expected pair)
+  (declare (optimize (debug 1)) (notinline request-charge))
+  (charge-choice key expected pair))
+
+;;; resolve-charge
+(defun resolve-charge (key pair fallback)
+  (declare (optimize (debug 2)) (notinline charge-parts))
+  (handler-bind
+      ((unbound-variable
+         (lambda (c)
+           (when (eq (cell-error-name c) '*missing-charge*)
+             (js:callback #'identity)
+             (invoke-restart 'use-value fallback)))))
+    (multiple-value-list (charge-parts key 1 pair))))
+
+;;; capture-parts
+(progn (js:callback #'charge-parts) (values))
+;;; local-choice
+(resolve-charge 1 '(11 . 22) nil)
+;;; bad-local-choice
+(resolve-charge 1 7 nil)
+;;; callback-choice
+(handler-case (resolve-charge 1d0 '(11 . 22) nil) (program-error () :rejected))
+;;; bad-callback-choice
+(handler-case (resolve-charge 1d0 7 nil) (program-error () :rejected))
+;;; restart-choice
+(handler-case (resolve-charge #\? nil '(11 . 22)) (program-error () :rejected))
+;;; bad-restart-choice
+(handler-case (resolve-charge #\? nil 7) (program-error () :rejected))
+
 ;;; capture
 (progn (js:callback #'invoice) (values))
 

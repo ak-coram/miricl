@@ -30,12 +30,16 @@ Both worksheets pretty-print results by default. In Common Lisp, use
 =(setq *print-pretty* nil)= to switch to compact printing. In Clojure,
 =pprint= accepts formatting options such as =:width= and =:length=.
 
-Opening a worksheet starts a blank session. *Sessions* lets you open,
-copy a link to or delete a recording. A shared link opens a transcript.
-*Resume session* executes the completed inputs again, so review them
-first. Deleting the recording of a live session pauses recording and
-keeps your definitions available. *Examples* fills the editor without
-running the example.
+Opening a worksheet starts a blank session. *Copy link* shares the
+entire editor input and the transcript. You can share unfinished code
+to show a lint warning without evaluating it. Opening the link loads
+the text into the editor and runs the linter. If there is a transcript,
+*Resume session* replays only the completed inputs. Review them first.
+
+*Sessions* lets you open, share or delete a recording. Copying a link
+from this list shares only the recorded transcript. Deleting the
+recording of a live session pauses recording and keeps your definitions
+available. *Examples* fills the editor without running the example.
 
 * Build from this directory
 

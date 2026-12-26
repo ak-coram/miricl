@@ -256,7 +256,10 @@ costly
       capture (fn [] (this-as self (fn [] (.-id self))))
       repeated (fn [n] (if (pos? n) (recur (dec n)) (this-as self (.-id self))))
       guarded (fn [] (try (this-as self (.-id self)) (catch :default _ false)))
-      multiple (fn ([] (detached)) ([x & more] (this-as self (+ (.-id self) x (count more)))))
+      ;; The fixed arity wins the tie. Only the variadic body requests a receiver.
+      multiple (fn ([x & more] (this-as self (+ (.-id self) x (count more))))
+                   ([] (detached))
+                   ([x] (and (detached) (clojure.core/inc x))))
       broken (fn [] (this-as self (throw (js/Error. (.-id self)))))
       host #js {:id 40 :current current :nested nested :capture capture
                 :again repeated :guarded guarded :multiple multiple :broken broken}
@@ -267,7 +270,7 @@ costly
    (.nested host other)
    (= 40 ((.capture host)) (.again host 2) (.guarded host))
    (.multiple host)
-   (= 42 (.multiple host 1 7))
+   (= 42 (.multiple host 41) (.multiple host 1 7))
    (try (.broken host) false (catch :default _ (detached)))
    (undefined? (this-as self self))])
 

@@ -219,7 +219,8 @@
 (defn reduce
   ([f coll]
    (if-let [s (seq coll)]
-     (reduce f (first s) (rest s))
+     (miriclj.internal/reduce-storage-or f s
+       (reduce f (first s) (rest s)))
      (f)))
   ([f init coll]
    (miriclj.internal/reduce-storage-or f init coll
@@ -268,18 +269,22 @@
                 value (if (pos? before) (rf result input) result)]
             (if (pos? after) value (ensure-reduced value))))))))
   ([n coll]
-   (lazy-seq
-     (when (pos? n)
-       (when-let [s (seq coll)]
-         (cons (first s) (take (dec n) (rest s))))))))
+   (miriclj.internal/lazy-walk-or take n coll
+     (lazy-seq
+       (when (pos? n)
+         (when-let [s (seq coll)]
+           (cons (first s) (take (dec n) (rest s)))))))))
 
 (defn repeat
-  ([x] (cons x (lazy-seq (repeat x))))
+  ([x]
+   (miriclj.internal/lazy-walk-or repeat x
+     (cons x (lazy-seq (repeat x)))))
   ([n x]
-   (let [n (long n)]
-     (if (pos? n)
-       (cons x (lazy-seq (repeat (dec n) x)))
-       '()))))
+   (miriclj.internal/lazy-walk-or repeat n x
+     (let [n (long n)]
+       (if (pos? n)
+         (cons x (lazy-seq (repeat (dec n) x)))
+         '())))))
 
 (defn ffirst [coll] (first (first coll)))
 (defn nfirst [coll] (next (first coll)))
@@ -291,8 +296,10 @@
 (defn not-empty [coll] (when (seq coll) coll))
 
 (defn last [coll]
-  (let [more (next coll)]
-    (if more (recur more) (first coll))))
+  (miriclj.internal/last-storage-or coll
+    (loop [s coll]
+      (let [more (next s)]
+        (if more (recur more) (first s))))))
 
 (defn butlast [coll]
   (loop [s (seq coll) result []]
@@ -482,11 +489,12 @@
        (fn ([] (rf)) ([result] (rf result))
          ([result x] (rf result (f (vswap! index inc) x)))))))
   ([f coll]
-   (let [walk (fn walk [index coll]
-                (lazy-seq
-                  (when-let [s (seq coll)]
-                    (cons (f index (first s)) (walk (inc index) (rest s))))))]
-     (walk 0 coll))))
+   (miriclj.internal/lazy-walk-or map-indexed f coll
+     (let [walk (fn walk [index coll]
+                  (lazy-seq
+                    (when-let [s (seq coll)]
+                      (cons (f index (first s)) (walk (inc index) (rest s))))))]
+       (walk 0 coll)))))
 
 (defn keep-indexed
   ([f] (comp (map-indexed f) (filter some?)))
@@ -516,9 +524,10 @@
      (fn ([] (rf)) ([result] (rf result))
        ([result x] (if (pred x) (rf result x) (reduced result))))))
   ([pred coll]
-   (lazy-seq
-     (when-let [s (seq coll)]
-       (let [x (first s)] (when (pred x) (cons x (take-while pred (rest s)))))))))
+   (miriclj.internal/lazy-walk-or take-while pred coll
+     (lazy-seq
+       (when-let [s (seq coll)]
+         (let [x (first s)] (when (pred x) (cons x (take-while pred (rest s))))))))))
 
 (defn drop
   ([n]
@@ -582,17 +591,22 @@
 (defn split-with [pred coll] [(take-while pred coll) (drop-while pred coll)])
 
 (defn cycle [coll]
-  (if-let [start (seq coll)]
-    (let [walk (fn walk [s]
-                 (cons (first s) (lazy-seq (walk (or (next s) start)))))]
-      (walk start))
-    '()))
+  (miriclj.internal/lazy-walk-or cycle coll
+    (if-let [start (seq coll)]
+      (let [walk (fn walk [s]
+                   (cons (first s) (lazy-seq (walk (or (next s) start)))))]
+        (walk start))
+      '())))
 
 (defn repeatedly
-  ([f] (lazy-seq (cons (f) (repeatedly f))))
+  ([f]
+   (miriclj.internal/lazy-walk-or repeatedly f
+     (lazy-seq (cons (f) (repeatedly f)))))
   ([n f] (take n (repeatedly f))))
 
-(defn iterate [f x] (cons x (lazy-seq (iterate f (f x)))))
+(defn iterate [f x]
+  (miriclj.internal/lazy-walk-or iterate f x
+    (cons x (lazy-seq (iterate f (f x))))))
 
 (defn interpose
   ([sep]
@@ -688,9 +702,10 @@
    (lazy-seq
      (if-let [s (seq coll)] (reductions f (first s) (rest s)) (list (f)))))
   ([f init coll]
-   (if (reduced? init) (list (deref init))
-     (cons init (lazy-seq
-                  (when-let [s (seq coll)] (reductions f (f init (first s)) (rest s))))))))
+   (miriclj.internal/lazy-walk-or reductions f init coll
+     (if (reduced? init) (list (deref init))
+       (cons init (lazy-seq
+                    (when-let [s (seq coll)] (reductions f (f init (first s)) (rest s)))))))))
 
 (defn sequence
   ([coll] (if (seq? coll) coll (or (seq coll) '())))

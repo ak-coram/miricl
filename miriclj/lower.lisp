@@ -2,8 +2,17 @@
 (in-package :miriclj)
 
 (defstruct unbound-root qualified-name)
-(defstruct clj-var qualified-name root macro-p dynamic-p ever-bound-p inline-arities
+(defstruct clj-var qualified-name root-cell macro-p dynamic-p inline-arities
   (state (make-reference-state)))
+;; CAR holds the live root even after unmap. CDR points back to the
+;; owner until the first thread binding. Keep the cycle out of printing.
+(defmethod print-object ((var clj-var) stream)
+  (print-unreadable-object (var stream :type t)
+    (write (clj-var-qualified-name var) :stream stream))
+  var)
+
+(defun clj-var-root (var) (car (clj-var-root-cell var)))
+(defun (setf clj-var-root) (value var) (setf (car (clj-var-root-cell var)) value))
 (defvar *var-bindings* nil)
 (defvar *conveyed-bindings* nil)
 (defstruct (clj-namespace (:constructor new-namespace (name))) name (state (make-reference-state)))
@@ -76,8 +85,9 @@
 
 (defun intern-var (qualified)
   (or (find-var qualified)
-      (let ((new (make-clj-var :qualified-name qualified
-                               :root (make-unbound-root :qualified-name qualified))))
+      (let* ((cell (cons (make-unbound-root :qualified-name qualified) nil))
+             (new (make-clj-var :qualified-name qualified :root-cell cell)))
+        (setf (cdr cell) new)
         (intern-namespace (subseq qualified 0 (position #\/ qualified)))
         ;; A competing intern may have published while we prepared the Var.
         ;; Defer interrupts across the recheck and both registry writes.
@@ -221,9 +231,10 @@
   value)
 
 (defmacro current-var-value (form)
-  (let ((var (gensym)))
+  (let ((var (gensym)) (cell (gensym)))
     `(let* ((,var ,form)
-            (bindings (and (or (clj-var-ever-bound-p ,var) (not (eq *vars* *primary-vars*)))
+            (,cell (clj-var-root-cell ,var))
+            (bindings (and (or (not (cdr ,cell)) (not (eq *vars* *primary-vars*)))
                            *var-bindings*))
             ;; Check the most recent binding before searching the rest.
             (binding (when bindings
@@ -231,13 +242,20 @@
                          (if (eq ,var (car first)) first
                              (let ((rest (cdr bindings)))
                                (when rest (assoc ,var rest :test #'eq))))))))
-       (if binding (cdr binding) (clj-var-root ,var)))))
+       (if binding (cdr binding) (car ,cell)))))
 
 (defun var-value (var) (current-var-value var))
 
 (defun read-var (qualified) (var-value (var-at qualified)))
 
 (defun read-var-key (key) (current-var-value (lookup-var-key key)))
+
+(defun pending-var-location (key)
+  ;; A forward reference can be absent, even forever in an untaken branch.
+  ;; Neither intern nor signal until the actual read.
+  (when (eq *vars* *primary-vars*)
+    (let ((var (gethash key *vars*)))
+      (when var (clj-var-root-cell var)))))
 
 ;; The ordinary compiled path retains the Var, never a copy of its root.
 ;; A separately bound registry (e.g. an isolated test suite) owns its
@@ -246,12 +264,13 @@
   (if (eq *vars* *primary-vars*) var (var-at (clj-var-qualified-name var))))
 
 (defun linked-root (var)
-  (if (eq *vars* *primary-vars*) (clj-var-root var)
-      (var-value (var-at (clj-var-qualified-name var)))))
+  (values (if (eq *vars* *primary-vars*)
+              (car (clj-var-root-cell var))
+              (var-value (var-at (clj-var-qualified-name var))))))
 
 (defun mark-var-bound (var)
   ;; Monotone even after unwind. A conveyed binding can outlive its creator.
-  (setf (clj-var-ever-bound-p var) t)
+  (setf (cdr (clj-var-root-cell var)) nil)
   var)
 
 (defun current-math-context ()
@@ -492,6 +511,31 @@
 (defun constant-hir (value) (miriclj.hir::hir-constant value))
 (defun named-hir (name &rest args) (miriclj.hir::call-named name args))
 
+(defun lower-var-read (operand location linked)
+  (let* ((binder (unless *debug-region*
+                   (or *bind-loop-call* (unless linked *bind-captured-call*))))
+         (held (when binder
+                 (funcall binder operand (if linked 'clj-var-root-cell 'pending-var-location) t))))
+    (flet ((ordinary () (named-hir (if linked 'linked-root 'read-var-key) location))
+           (miss () (constant-hir nil)))
+      (unless held (return-from lower-var-read (ordinary)))
+      ;; A pending reference must still follow the key. Read the candidate
+      ;; before checking eligibility and the live mapping, so an unmapped
+      ;; Var cannot supply a subsequently changed root. Require a live
+      ;; owner so a bound or absent location skips the speculative lookup
+      ;; and cannot match NIL from a missing key.
+      (let* ((value (unless linked (named-hir 'car held)))
+             (registry (miriclj.hir::hir-read-variable '*vars* nil))
+             (primary (named-hir 'eq registry (miriclj.hir::hir-read-variable '*primary-vars* nil)))
+             (owner (unless linked
+                      (miriclj.hir::conditional primary (lambda () (named-hir 'cdr held)) #'miss))))
+        (miriclj.hir::conditional
+          (if linked primary
+              (miriclj.hir::conditional owner
+                (lambda () (named-hir 'eq owner (named-hir 'gethash location registry)))
+                #'miss))
+          (lambda () (if linked (named-hir 'car held) value)) #'ordinary)))))
+
 (defun lower-var-reference (key var &optional quoted)
   ;; Observe the actual operand. A pending name follows future mappings,
   ;; whereas a linked Var keeps its identity even after ns-unmap.
@@ -500,18 +544,9 @@
          (operand (if linked var key))
          (location (constant-hir operand)))
     (when *xref-hook* (funcall *xref-hook* :var operand))
-    (cond ((not linked) (named-hir (if quoted 'var-at-key 'read-var-key) location))
-          (quoted (named-hir 'linked-var location))
-          ((clj-var-dynamic-p var) (named-hir 'var-value (named-hir 'linked-var location)))
-          ((and *bind-loop-call* (not *debug-region*) (funcall *bind-loop-call*))
-           ;; The literal holds the Var, never its root or registry. Observe
-           ;; the current tables here, before evaluating any call operands.
-           (miriclj.hir::conditional
-             (named-hir 'eq (miriclj.hir::hir-read-variable '*vars* nil)
-                            (miriclj.hir::hir-read-variable '*primary-vars* nil))
-             (lambda () (named-hir 'clj-var-root location))
-             (lambda () (named-hir 'linked-root location))))
-          (t (named-hir 'linked-root location)))))
+    (cond (quoted (named-hir (if linked 'linked-var 'var-at-key) location))
+          ((and linked (clj-var-dynamic-p var)) (named-hir 'var-value (named-hir 'linked-var location)))
+          (t (lower-var-read operand location linked)))))
 
 (defun lower-var-object (form &optional quoted)
   (multiple-value-bind (key var) (known-var-key form quoted)
@@ -527,7 +562,11 @@
     (if forms result (constant-hir nil))))
 
 (defun emit-data (kind values)
-  (named-hir 'make-data (constant-hir kind) (miriclj.hir::call-named 'list values)))
+  (case kind
+    (:list (if values (named-hir 'list-wrapper (miriclj.hir::call-named 'list values))
+               (miriclj.hir::hir-read-variable '*empty-list* nil)))
+    (:vector (named-hir 'fresh-vector (miriclj.hir::call-named 'vector values)))
+    (otherwise (named-hir 'make-data (constant-hir kind) (miriclj.hir::call-named 'list values)))))
 
 (defun seq-to-map-for-destructuring (value)
   (let* ((items (flat-list-items value)) (size (and items (length items))))
@@ -679,18 +718,34 @@
     (plusp (miricl-compiler::hir-inline-limit :priority))))
 
 (defun loop-call-binder (entry)
-  (let ((function miriclj.hir::*hir-function*)
-        (reads (if (speed-priority-p) 4 1)) (sites 4))
-    (lambda (&optional owner worker)
-      ;; A Var read reserves only expansion space. Positional calls get
-      ;; their own budget and private locals in this loop's preheader.
+  (let* ((function miriclj.hir::*hir-function*)
+         (dynamic miriclj.hir::*hir-dynamic*) (location miricl-compiler::*hir-location*)
+         (speed (speed-priority-p))
+         (reads (if speed 4 1)) (locations nil) (sites 4))
+    (lambda (owner worker &optional var-read)
+      ;; Charge the open preheader once per location. Every use still
+      ;; reads the root and checks the live registry in its own block.
+      ;; Positional calls have their own budget and private locals.
       (when (and *recurrence* (eq function miriclj.hir::*hir-function*))
-        (cond ((null owner) (when (plusp reads) (decf reads) t))
-              ((plusp sites)
-               (decf sites)
-               (let ((miriclj.hir::*hir-block* entry))
-                 (miriclj.hir::bind-value owner (constant-hir nil)
-                   (miriclj.hir::bind-value worker (constant-hir nil) nil)))))))))
+        (let ((miriclj.hir::*hir-block* entry))
+          (if var-read
+              (or (loop for item in locations
+                        when (and (eq owner (first item)) (eq worker (second item)))
+                          return (cddr item))
+                  (when (plusp reads)
+                    (let* ((miriclj.hir::*hir-dynamic* dynamic) (miriclj.hir::*hir-origin* nil)
+                           (miricl-compiler::*hir-location* location)
+                           (cell (named-hir worker (constant-hir owner))))
+                      ;; Reusing a pending key duplicates its full mapping
+                      ;; guard at each read, even after the first binding.
+                      (when (or speed (eq worker 'clj-var-root-cell))
+                        (push (list* owner worker cell) locations))
+                      (decf reads)
+                      cell)))
+              (when (plusp sites)
+                (decf sites)
+                (miriclj.hir::bind-value owner (constant-hir nil)
+                  (miriclj.hir::bind-value worker (constant-hir nil) nil)))))))))
 
 (defun recurrent-body (patterns values environment emitter &optional loop-p)
   (let* ((entry miriclj.hir::*hir-block*)
@@ -701,6 +756,7 @@
                   (miriclj.hir::bind-value (gensym) value nil)))
          (*recurrence-site* miriclj.hir::*hir-origin*)
          (*recurrence* (cons block slots))
+         (miriclj.hir::*private-capture-reads* miriclj.hir::*private-capture-reads*)
          (*bind-loop-call*
            (when (and loop-p (not *debug-region*)) (loop-call-binder entry))))
     (setq miriclj.hir::*hir-block* block)
@@ -776,18 +832,19 @@
 
 (defun captured-call-binder (environment)
   ;; Select once where FN* creates the closure. Its arities can share a
-  ;; worker for the same lexical binding and call arity.
-  (when (and environment (not *debug-region*))
+  ;; lexical worker or a pending Var location, never a pending Var's value.
+  (unless *debug-region*
     (let* ((outer miriclj.hir::*hir-function*) (block miriclj.hir::*hir-block*)
            (dynamic miriclj.hir::*hir-dynamic*) (location miricl-compiler::*hir-location*)
            (room (if (speed-priority-p) 6 3))
            (entries nil))
-      (lambda (binding selector)
+      (lambda (binding selector &optional var-read)
         ;; Exclude helper closures, parameters and shadowing bindings.
         (when (and (eq outer (miricl-compiler::hir-function-parent miriclj.hir::*hir-function*))
-                   (eq binding (assoc (car binding) environment))
-                   (not (miricl-compiler::hir-binding-special-p (cdr binding)))
-                   (not (miricl-compiler::hir-binding-assigned-p (cdr binding))))
+                   (or var-read
+                       (and (eq binding (assoc (car binding) environment))
+                            (not (miricl-compiler::hir-binding-special-p (cdr binding)))
+                            (not (miricl-compiler::hir-binding-assigned-p (cdr binding))))))
           (let ((scope (loop for entry in entries
                              when (and (eq binding (first entry)) (eq selector (second entry)))
                                return (cddr entry))))
@@ -796,11 +853,12 @@
               (let* ((miriclj.hir::*hir-function* outer) (miriclj.hir::*hir-block* block)
                      (miriclj.hir::*hir-dynamic* dynamic) (miriclj.hir::*hir-origin* nil)
                      (miricl-compiler::*hir-location* location)
-                     (value (miriclj.hir::hir-read-variable (car binding) environment)))
+                     (value (if var-read (constant-hir binding)
+                                (miriclj.hir::hir-read-variable (car binding) environment))))
                 (setf scope (miriclj.hir::bind-value (gensym) (named-hir selector value) nil))
                 (push (list* binding selector scope) entries)
                 (decf room)))
-            (when scope (miriclj.hir::hir-read-variable (caar scope) scope))))))))
+            (when scope (miriclj.hir::read-private-capture scope))))))))
 
 (defun async-hint-p (form)
   (and form (form-meta form) (truthy-p (value-get (form-meta form) (keyword-value "async")))))
@@ -862,25 +920,23 @@
       ;; Wrap each entry before installing it so direct, variadic and Var
       ;; calls use the same async boundary. RECUR stays inside the worker.
       (when *async-function* (setq worker (named-hir 'async-worker worker)))
-      ;; Only a multi-arity function needs an entry list for DISPATCH-FUNCTION.
-      (values (if single-name
-                  (let ((flag (constant-hir (not (null receiver)))))
+      (let ((uses-receiver (not (null receiver))))
+        (values (if single-name
                     (if callback
-                        (named-hir 'private-callback callback single-name worker flag)
+                        (funcall callback single-name worker uses-receiver)
                         (named-hir (if rest 'variadic-clj-function 'fixed-clj-function)
-                                   single-name (constant-hir count) worker flag)))
-                  (apply #'named-hir 'list (constant-hir count) (constant-hir (if rest t nil)) worker
-                         (when receiver (list (constant-hir t)))))
-              worker))))
+                                   single-name (constant-hir count) worker (constant-hir uses-receiver)))
+                    worker)
+                worker uses-receiver)))))
 
-(defun name-clj-worker (name worker)
-  #-miricl (declare (ignore name))
-  ;; Resolve the private operator during expansion, once for all closures.
-  #+miricl
-  (macrolet ((attach-name (fn symbol)
-               (list (miricl-compiler::compiler-primitive 10 1 "%%DEBUGGER") 31 fn symbol)))
-    (when name (attach-name worker name)))
-  worker)
+(defmacro name-clj-worker (name worker)
+  ;; Attach the same debug name at creation without a separate worker call.
+  (let ((label (gensym)) (entry (gensym)))
+    `(let ((,label ,name) (,entry ,worker))
+       #-miricl (declare (ignore ,label))
+       #+miricl
+       (when ,label (,(miricl-compiler::compiler-primitive 10 1 "%%DEBUGGER") 31 ,entry ,label))
+       ,entry)))
 
 (defun fixed-clj-function (name count worker receiver)
   (name-clj-worker name worker)
@@ -890,21 +946,164 @@
   (name-clj-worker name worker)
   (make-clj-function name nil worker count nil (when receiver (list :variadic))))
 
-(defun dispatch-function (name &rest entries)
-  (let ((fixed nil) (variadic nil) (limit 0) (receiver-arities nil))
-    (dolist (entry entries)
-      (destructuring-bind (count rest worker &optional receiver) entry
-        (name-clj-worker name worker)
-        (setf limit (max limit count))
-        (when receiver (push (if rest :variadic count) receiver-arities))
-        (if rest (setf variadic worker) (push (cons count worker) fixed))))
+(defun dispatch-function (layout &rest workers)
+  ;; LOWER-FN records (name limit . keys) in source order. A singleton
+  ;; around a key marks an arity using THIS-AS. Only the local cursor
+  ;; advances. The workers bound the walk even for a circular layout.
+  (unless (consp layout) (raise-clj :compile "Missing function arity header"))
+  (let* ((name (pop layout)) (limit (and (consp layout) (pop layout)))
+         (fixed nil) (variadic nil) (receiver-arities nil))
+    (unless (symbolp name) (raise-clj :compile "Expected a symbol in the function arity header"))
+    (unless (typep limit '(integer 0 20))
+      (raise-clj :compile "Expected an arity limit from 0 to 20 for ~A" name))
+    (dolist (worker workers)
+      (unless (consp layout) (raise-clj :compile "Missing arity key for ~A" name))
+      (let ((key (pop layout)))
+        (unless (functionp worker) (raise-clj :compile "Invalid arity worker for ~A" name))
+        (when (consp key)
+          (when (cdr key) (raise-clj :compile "Invalid receiver arity for ~A" name))
+          (setf key (car key))
+          (push key receiver-arities))
+        (cond ((and (eq key :variadic) (null variadic)) (setf variadic worker))
+              ((and (typep key '(integer 0 20)) (<= key limit) (not (assoc key fixed)))
+               (push (cons key worker) fixed))
+              (t (raise-clj :compile "Invalid or duplicate arity for ~A" name)))
+        (name-clj-worker name worker)))
+    (when layout (raise-clj :compile "Extra data after the arity keys for ~A" name))
+    (unless (or variadic (assoc limit fixed))
+      (raise-clj :compile "Missing worker at arity ~D for ~A" limit name))
     (make-clj-function name fixed variadic limit nil receiver-arities)))
 
-(defun private-callback (callable name worker receiver)
+(defun private-lazy-sequence (callable name worker receiver)
   ;; A replaced constructor may expose the thunk as an ordinary Clojure function.
   (if (eq callable #'lazy-sequence)
-      (name-clj-worker name worker)
-      (fixed-clj-function name 0 worker receiver)))
+      (deferred-sequence (name-clj-worker name worker))
+      (invoke-value-1 callable (fixed-clj-function name 0 worker receiver))))
+
+(defun private-lazy-link (head callable name worker)
+  ;; Only the original constructor guarantees a raw sequence tail.
+  (if (eq callable #'lazy-sequence)
+      (sequence-cons head (deferred-sequence (name-clj-worker name worker)))
+      (cons-value head (invoke-value-1 callable (fixed-clj-function name 0 worker nil)))))
+
+;; A walk retains its constructor Var and the source thunk's name. Each
+;; application reads the constructor anew. Only the original constructor
+;; gets the private pair. A replacement can retain and reinvoke a fresh
+;; zero-argument Clojure function over exactly this turn's state.
+(defun walk-sequence (context pull state)
+  (let ((ctor (linked-root (car context))))
+    (if (eq ctor #'lazy-sequence)
+        (deferred-pull pull state)
+        (private-lazy-sequence ctor (cdr context)
+                               (lambda () (public-pull-result (funcall pull state))) nil))))
+
+(defun walk-link (head context pull state)
+  (let ((ctor (linked-root (car context))))
+    (if (eq ctor #'lazy-sequence)
+        (pull-link head pull state)
+        (private-lazy-link head ctor (cdr context)
+                           (lambda () (public-pull-result (funcall pull state)))))))
+
+(defmacro with-sequence-pull ((pull state context) turn &body start)
+  `(let ((,pull nil))
+     (setf ,pull (name-clj-worker (cdr ,context) (lambda (,state) ,turn)))
+     ,@start))
+
+(defun repeated-sequence (context owner key item)
+  (with-sequence-pull (pull x context)
+    (let ((op (read-var-key key)))
+      (if (eq op owner) (walk-link x context pull x) (ordinary-pull-result (invoke-value-1 op x))))
+    (public-pull-result (walk-link item context pull item))))
+
+(defun finite-repeated-sequence (context owner key count item)
+  (labels ((start (pull n)
+             (let ((n (checked-long-argument n)))
+               (if (plusp n) (walk-link item context pull n) *empty-list*))))
+    (with-sequence-pull (pull n context)
+      (let ((op (read-var-key key)) (next (clj-decrement n)))
+        (if (eq op owner) (start pull next) (ordinary-pull-result (invoke-value-2 op next item))))
+      (public-pull-result (start pull count)))))
+
+(defun iterated-sequence (context owner key f initial)
+  (let ((step (unary-callable f)))
+    (with-sequence-pull (pull x context)
+      ;; ITERATE reads its operator before the callback.
+      (let ((op (read-var-key key)) (y (funcall step x)))
+        (if (eq op owner) (walk-link y context pull y) (ordinary-pull-result (invoke-value-2 op f y))))
+      (public-pull-result (walk-link initial context pull initial)))))
+
+(defun generated-sequence (context owner key f)
+  (let ((step (nullary-callable f)))
+    (with-sequence-pull (pull callback context)
+      ;; REPEATEDLY reads its operator after the callback.
+      (let ((x (funcall step)) (op (read-var-key key)))
+        (if (eq op owner) (walk-link x context pull callback)
+            (cons-value x (invoke-value-1 op callback))))
+      (walk-sequence context pull f))))
+
+(defun cycling-sequence (context coll)
+  (let ((start (seq-value coll)))
+    (if (truthy-p start)
+        (with-sequence-pull (pull s context)
+          (let* ((tail (clj-next s)) (next (if (truthy-p tail) tail start)))
+            (walk-link (clj-first next) context pull next))
+          (public-pull-result (walk-link (clj-first start) context pull start)))
+        *empty-list*)))
+
+(defun taken-sequence (context owner key count input)
+  (with-sequence-pull (pull pair context)
+    (let ((n (car pair)))
+      (when (eq t (clj-positive n))
+        (with-projected-cursor (s state packet) (cdr pair)
+          ;; Read the live operator between FIRST and REST. A replacement
+          ;; receives the actual tail, even at count one.
+          (let* ((x (walk-first s state packet))
+                 (op (read-var-key key))
+                 (next (clj-decrement n))
+                 (tail (walk-rest s state packet)))
+            (if (eq op owner) (walk-link x context pull (cons next tail))
+                (cons-value x (invoke-value-2 op next (public-walk-rest packet tail))))))))
+    (walk-sequence context pull (cons count (ordinary-pull-result input)))))
+
+(defun indexed-map-sequence (context f input)
+  ;; The lexical WALK takes one item per demand even on chunked inputs.
+  (let ((step (binary-callable f)))
+    (with-sequence-pull (pull pair context)
+      (with-projected-cursor (s state packet) (cdr pair)
+        (let* ((index (car pair))
+               (item (funcall step index (walk-first s state packet)))
+               (next (clj-increment index))
+               (tail (walk-rest s state packet)))
+          (walk-link item context pull (cons next tail))))
+      (walk-sequence context pull (cons 0 (ordinary-pull-result input))))))
+
+(defun take-while-sequence (context owner key pred input)
+  (let ((test (unary-callable pred)))
+    (with-sequence-pull (pull source context)
+      (with-projected-cursor (s state packet) source
+        (let ((x (walk-first s state packet)))
+          (when (truthy-p (funcall test x))
+            (let ((op (read-var-key key)) (tail (walk-rest s state packet)))
+              (if (eq op owner) (walk-link x context pull tail)
+                  (cons-value x (invoke-value-2 op pred (public-walk-rest packet tail))))))))
+      (walk-sequence context pull (ordinary-pull-result input)))))
+
+(defun reductions-sequence (context owner key f initial input)
+  (when (clj-reduced-p initial)
+    (return-from reductions-sequence (list-wrapper (list (clj-reduced-value initial)))))
+  (let ((step (binary-callable f)))
+    (with-sequence-pull (pull pair context)
+      (with-projected-cursor (s state packet) (cdr pair)
+        ;; Capture REDUCTIONS before FIRST. Even a Reduced result is an
+        ;; argument to that operator, so REST still runs before its test.
+        (let* ((op (read-var-key key))
+               (next (funcall step (car pair) (walk-first s state packet)))
+               (tail (walk-rest s state packet)))
+          (cond ((not (eq op owner))
+                 (ordinary-pull-result (invoke-value-3 op f next (public-walk-rest packet tail))))
+                ((clj-reduced-p next) (list-wrapper (list (clj-reduced-value next))))
+                (t (walk-link next context pull (cons next tail))))))
+      (public-pull-result (walk-link initial context pull (cons initial (ordinary-pull-result input)))))))
 
 (defun bind-function-cell (name environment &optional source)
   ;; A named FN* or LETFN* may close over an uninitialized function cell.
@@ -913,15 +1112,14 @@
     (setf (miricl-compiler::hir-binding-assigned-p (cdar scope)) t)
     scope))
 
-(defun invoke-recursive-worker (worker rest arguments)
+(defun invoke-positional-worker (worker rest arguments)
   ;; Arguments are already evaluated. Build the suffix only on the hit,
   ;; with the same empty rest convention as POSITIONAL-REST-CALL.
   (miriclj.hir::invoke worker
     (if rest
         (let ((tail (nthcdr rest arguments)))
           (append (subseq arguments 0 rest)
-                  (list (if tail (named-hir 'list-wrapper (apply #'named-hir 'list tail))
-                            (constant-hir nil)))))
+                  (list (if tail (emit-data :list tail) (constant-hir nil)))))
         arguments)))
 
 (defun recursive-call-binder (name self environment signatures)
@@ -937,17 +1135,24 @@
                    (miriclj.hir::*hir-dynamic* dynamic) (miriclj.hir::*hir-origin* nil)
                    (miricl-compiler::*hir-location* location))
                (bind-function-cell (gensym) nil)))
-           (fetch (scope) (miriclj.hir::hir-read-variable (caar scope) scope))
+           (fetch (scope) (miriclj.hir::read-private-capture scope))
            (initialize (scope value) (miricl-compiler::hir-write-variable (caar scope) value scope)))
-      (lambda (operator scope arity)
+      (lambda (operator scope arity &optional (site miriclj.hir::*hir-function*))
         (cond
           ;; Publish the exact wrapped entries and owner of this creation.
           ((null operator)
            (when owner (initialize owner scope))
            (dolist (pair entries)
              (initialize (cdr pair) (cdr (assoc (car pair) arity)))))
+          ;; The packaged producer needs this creation's public callable
+          ;; even when no ordinary recursive site requests a worker.
+          ((eq arity :owner)
+           (when (and (not self) (eq outer (miricl-compiler::hir-function-parent site))
+                      (equal operator short) (not (lexical-binding operator scope)))
+             (unless owner (setf owner (cell)))
+             (fetch owner)))
           ((and (plusp sites)
-                (eq outer (miricl-compiler::hir-function-parent miriclj.hir::*hir-function*))
+                (eq outer (miricl-compiler::hir-function-parent site))
                 (or (equal operator short) (and (not self) (equal operator qualified)))
                 (eq local (lexical-binding operator scope))
                 (not (and local (miricl-compiler::hir-binding-special-p (cdr local)))))
@@ -965,10 +1170,19 @@
                (lambda (callable arguments ordinary)
                  ;; Defer the worker read until a hit. Misses only read
                  ;; the owner and retain the original positional dispatch.
-                 (flet ((invoke () (invoke-recursive-worker (fetch worker) (second signature) arguments)))
+                 (flet ((invoke () (invoke-positional-worker (fetch worker) (second signature) arguments)))
                    (if local (invoke)
                        (miriclj.hir::conditional (named-hir 'eq callable (fetch owner))
                          #'invoke ordinary))))))))))))
+
+(defun lazy-recursive-binder (binder)
+  ;; A lazy thunk may call its enclosing function long after creation.
+  ;; Cross just this closure boundary, retaining the original binding and
+  ;; live operator checks even if a replacement constructor saves the thunk.
+  (let ((parent miriclj.hir::*hir-function*))
+    (lambda (operator scope arity &optional (site miriclj.hir::*hir-function*))
+      (when (eq parent (miricl-compiler::hir-function-parent site))
+        (funcall binder operator scope arity parent)))))
 
 (defun lower-fn (form args environment &optional callback definition initializer)
   (when (async-hint-p form)
@@ -990,26 +1204,33 @@
                                (anonymous-name "<fn>" form))))
          ;; Native workers and HIR frames share this symbol even without a site.
          (entry-name (make-symbol *diagnostic-name*))
-         (debug-name (constant-hir entry-name))
          (*definition-name* nil)
          (environment (if self (bind-function-cell self environment) environment))
          (*bind-captured-call* (captured-call-binder environment))
          (signatures (function-signatures form args))
          (single (null (cdr signatures)))
-         (*bind-recursive-call*
+         (single-name (and single (constant-hir entry-name)))
+         (own-binder
            (when (and (or definition self initializer) (not callback) (not *debug-region*))
              (recursive-call-binder name (or self (eq initializer :lexical)) environment signatures)))
-         (workers nil)
+         (*bind-recursive-call*
+           (or own-binder (and callback *bind-recursive-call* (lazy-recursive-binder *bind-recursive-call*))))
+         (workers nil) (keys nil) (limit 0)
          (entries (loop for signature in signatures collect
-                    (multiple-value-bind (entry worker)
-                        (lower-arity entry-name signature environment (and single debug-name) callback)
-                      (when *bind-recursive-call* (push (cons signature worker) workers))
+                    (multiple-value-bind (entry worker receiver)
+                        (lower-arity entry-name signature environment single-name callback)
+                      (when own-binder (push (cons signature worker) workers))
+                      (unless single
+                        (let ((key (if (second signature) :variadic (first signature))))
+                          (setf limit (max limit (first signature)))
+                          (push (if receiver (list key) key) keys)))
                       entry)))
          (function (if single (car entries)
-                       (apply #'named-hir 'dispatch-function debug-name entries))))
+                       (apply #'named-hir 'dispatch-function
+                              (constant-hir (list* entry-name limit (nreverse keys))) entries))))
     ;; Even a constant function with no Var references can be a method.
     (when *xref-hook* (funcall *xref-hook* :function entry-name))
-    (when *bind-recursive-call* (funcall *bind-recursive-call* nil function workers))
+    (when own-binder (funcall own-binder nil function workers))
     (when self (miricl-compiler::hir-write-variable self function environment))
     function))
 
@@ -1405,6 +1626,13 @@
                                               (form-value form) spec arity))
          (member arity spec)))))
 
+(defun matching-rest-worker (callable arity prefix)
+  ;; A hint predicts the split only. The captured function supplies the
+  ;; actual wrapped entry, and an exact fixed arity always takes priority.
+  (and (clj-function-p callable) (eql prefix (clj-function-limit callable))
+       (<= prefix arity) (not (assoc arity (clj-function-fixed callable)))
+       (clj-function-variadic callable)))
+
 (defun named-call-target (operator environment arity &optional form)
   ;; Values and quoted Vars still follow the live registry. Only a resolved
   ;; operator in function position is eligible for linking.
@@ -1418,7 +1646,11 @@
            (entry (and link (symbol-value link)))
            (same (and entry (eq root (if (simple-vector-p entry) (svref entry 0) entry))))
            (meta (and var (reference-state-meta (clj-var-state var))))
-           (plan (gethash qualified *core-call-workers*)))
+           (plan (gethash qualified *core-call-workers*))
+           (rest (and form *bind-loop-call* (not *debug-region*) (not *expand-hook*)
+                      (not (form-meta form)) (clj-function-p root)
+                      (let ((prefix (clj-function-limit root)))
+                        (and (matching-rest-worker root arity prefix) prefix)))))
       (when (and form core var (eq core link) (functionp entry)
                  (not (clj-var-macro-p var)) (not (clj-var-dynamic-p var))
                  (not (member qualified *pending-names* :test #'equal))
@@ -1444,11 +1676,11 @@
                              slot))))
             (values slot index (or (functionp root) fixed)
                     (and canonical (eq root (car plan)) (core-call-worker plan arity))
-                    (and canonical (functionp root) core)))
+                    (and canonical (functionp root) core) nil rest))
           (values nil nil nil
                   (and (second plan) core (eq (symbol-value core) (car plan))
                        (core-call-worker plan arity))
-                  core)))))
+                  core nil rest)))))
 
 (defun original-core-function-p (callable key)
   ;; A primitive link holds its registering callable. Clojure definitions
@@ -1539,7 +1771,7 @@
            ;; Distinct wrappers can denote the same JavaScript object.
            (miriclj.hir::conditional (miriclj.hir::call-named 'eq arguments)
              (lambda () (constant-hir t))
-             (lambda () (funcall emit-boolean (miriclj.hir::call-named 'foreign-identical-p arguments)))))
+             (lambda () (funcall emit-boolean (lower-foreign-identical-test arguments)))))
           (clj-nil-test
            (miriclj.hir::conditional (first arguments)
              (lambda () (funcall emit-boolean (named-hir 'eq (first arguments) (constant-hir :js-undefined))))
@@ -1550,7 +1782,7 @@
           (clj-boolean (funcall emit-boolean (lower-test (first arguments))))
           (otherwise (funcall fallback))))))
 
-(defun lower-loop-call (callable arguments ordinary)
+(defun lower-loop-call (callable arguments ordinary &optional rest)
   (let* ((owner (gensym)) (worker (gensym))
          (locals (funcall *bind-loop-call* owner worker)))
     (unless locals (return-from lower-loop-call (funcall ordinary)))
@@ -1558,7 +1790,9 @@
     ;; Cache its positional entry only for that identity. A failed selection
     ;; disables the site without retaining a collection or an unhandled callable.
     (flet ((initialize ()
-             (let ((entry (named-hir 'positional-worker callable (constant-hir (length arguments)))))
+             (let* ((arity (constant-hir (length arguments)))
+                    (entry (if rest (named-hir 'matching-rest-worker callable arity (constant-hir rest))
+                               (named-hir 'positional-worker callable arity))))
                (miricl-compiler::hir-write-variable owner
                  (miriclj.hir::conditional entry (lambda () callable) (lambda () (constant-hir t))) locals)
                (miricl-compiler::hir-write-variable worker entry locals))))
@@ -1569,9 +1803,9 @@
                  (lambda ()
                    (miriclj.hir::conditional previous (lambda () (constant-hir nil)) #'initialize)))))
         (miriclj.hir::conditional selected
-          (lambda () (miriclj.hir::invoke selected arguments)) ordinary)))))
+          (lambda () (invoke-positional-worker selected rest arguments)) ordinary)))))
 
-(defun lower-invocation (items op environment as-test &optional awaited)
+(defun lower-invocation (items op environment as-test &optional awaited lazy-link)
   ;; A plain lexical operator cannot expand. Its private worker observes
   ;; the original argument list and preserves live Vars and error timing.
   (when (and (not awaited) *bind-captured-call* op (not *debug-region*) (not (form-meta (car items)))
@@ -1583,7 +1817,7 @@
                         (funcall *bind-captured-call* binding selector))))
       (when worker
         (return-from lower-invocation (miriclj.hir::invoke worker (exprs (cdr items) environment))))))
-  (multiple-value-bind (slot index direct worker core inline)
+  (multiple-value-bind (slot index direct worker core inline rest)
       (named-call-target op environment (length (cdr items)) (car items))
     ;; Capture the function before evaluating operands, each exactly once.
     (let* ((recursive
@@ -1595,13 +1829,30 @@
            ;; owner is still available when a function escapes as a value.
            (callable (unless (and recursive (lexical-binding op environment))
                        (lower-named-operator (car items) environment slot index worker)))
+           ;; Offer the enclosing operation only to the immediately expanded
+           ;; operand. A miss already lowered that operand, including macros.
+           (private (and (not awaited) (not (form-meta (car items)))
+                         (not *debug-region*) (not *native-disassembly*) (not *expand-hook*)
+                         (< miriclj.hir::*ordinary-debug-level* 2)))
+           (combined nil)
            (arguments
-             (if (and (equal op "miriclj.internal/lazy-sequence") (not worker) (not index)
-                      (cdr items) (null (cddr items)) (not (form-meta (car items)))
-                      (not *debug-region*) (not *native-disassembly*) (not *expand-hook*)
-                      (< miriclj.hir::*ordinary-debug-level* 2))
-                 (list (lower-expression (second items) environment nil nil nil nil callable))
-                 (exprs (cdr items) environment)))
+             (cond
+               ((and private (equal op "miriclj.internal/lazy-sequence") (not worker) (not index)
+                     (cdr items) (null (cddr items)))
+                (list (lower-expression (second items) environment nil nil nil nil
+                        (lambda (name thunk receiver)
+                          (setf combined
+                                (if (and lazy-link (not receiver))
+                                    (funcall lazy-link callable name thunk)
+                                    (named-hir 'private-lazy-sequence callable name thunk
+                                               (constant-hir receiver))))))))
+               ((and private slot (eq worker 'cons-value))
+                (let* ((head (lower-expression (second items) environment nil))
+                       (tail (lower-expression (third items) environment nil nil nil nil nil nil nil
+                               (lambda (constructor name thunk)
+                                 (setf combined (named-hir 'private-lazy-link head constructor name thunk))))))
+                  (list head tail)))
+               (t (exprs (cdr items) environment))))
            (invoker (nth (length arguments)
                          '(invoke-value-0 invoke-value-1 invoke-value-2
                            invoke-value-3 invoke-value-4 invoke-value-5
@@ -1609,9 +1860,16 @@
       (flet ((ordinary ()
                (apply #'named-hir (if awaited 'invoke-for-await (or invoker 'invoke-value)) callable arguments))
              (positional ()
-               (if (or (integerp worker) (eq worker t)) (constant-hir worker)
-                   (miriclj.hir::call-named worker arguments))))
-        (cond ((and inline worker) (lower-inline-worker worker arguments #'positional as-test))
+               (cond ((or (integerp worker) (eq worker t)) (constant-hir worker))
+                     ((eq worker 'core-list) (emit-data :list arguments))
+                     ((eq worker 'core-vector) (emit-data :vector arguments))
+                     (t (miriclj.hir::call-named worker arguments)))))
+        (cond (combined)
+              ((and inline worker) (lower-inline-worker worker arguments #'positional as-test))
+              ;; Both a live Var and a direct link deliver the public
+              ;; function here. Keep wide calls on the same guarded path.
+              ((and rest (not awaited) (not direct) (not worker))
+               (lower-loop-call callable arguments #'ordinary rest))
               (slot (cond (worker (positional))
                           (direct (miriclj.hir::invoke callable arguments))
                           (t (ordinary))))
@@ -1635,10 +1893,100 @@
               (recursive (funcall recursive callable arguments #'ordinary))
               (t (ordinary)))))))
 
-(defun lower-storage-call (form args environment tail mapping)
-  (check-arity form args (if mapping 3 4))
-  (let ((f (first args)) (init (unless mapping (second args)))
-        (coll (if mapping (second args) (third args))) (fallback (car (last args))))
+(defun checked-walk-target (form args)
+  ;; The worker slots cover consecutive local counts, starting at the
+  ;; first non-NIL slot. The marker and fallback are two more operands.
+  (let* ((marker (first args))
+         (row (and marker (eq (form-kind marker) :symbol)
+                   (assoc (form-value marker)
+                          '(("repeat" repeated-sequence finite-repeated-sequence)
+                            ("iterate" nil iterated-sequence)
+                            ("repeatedly" generated-sequence)
+                            ("take" nil taken-sequence)
+                            ("map-indexed" nil indexed-map-sequence)
+                            ("take-while" nil take-while-sequence)
+                            ("reductions" nil nil reductions-sequence)
+                            ("cycle" cycling-sequence)) :test #'equal))))
+    (if row
+        (check-arity form args (+ 2 (position-if #'identity row :start 1)) (1+ (length row)))
+        ;; Unrecognized hints retain the ordinary fallback syntax.
+        (check-arity form args 3 4))
+    (when row (nth (- (length args) 2) row))))
+
+(defun lower-lazy-walk (target marker args environment)
+  ;; Only the packaged definition opts in. Keep its unresolved self key
+  ;; and exactly the linked, non-dynamic constructor Var its source reads.
+  (let* ((name (form-value marker))
+         (ctor "miriclj.internal/lazy-sequence")
+         (var (find-var ctor))
+         (key (resolve-qualified name)))
+    (labels ((lazy-form (node)
+               (when (and (consp (form-value node)) (not (eq (form-kind node) :literal)))
+                 (if (equal (operator-name node) "lazy-seq") node
+                     (some #'lazy-form (form-value node))))))
+      (let ((lazy (lazy-form (car (last args)))))
+        (when (and lazy var (eq *vars* *primary-vars*) *bind-recursive-call*
+                   (not *async-function*) (not *native-disassembly*) (< (source-debug-level) 2)
+                   (not *xref-hook*) (not *debug-expression-hook*)
+                   (not (form-meta marker))
+                   (equal key (qualified-name "clojure.core" name))
+                   (member key *pending-names* :test #'equal)
+                   (not (language-macro-var name))
+                   (equal (resolve-qualified ctor) ctor) (not (member ctor *pending-names* :test #'equal))
+                   (not (clj-var-dynamic-p var)) (not (clj-var-macro-p var))
+                   (not (named-call-target ctor environment 1)))
+          (let* ((local (member target '(cycling-sequence indexed-map-sequence)))
+                 (owner (unless local (funcall *bind-recursive-call* name environment :owner))))
+            (when (or local owner)
+              (let* ((label (qualified-name (if local "clojure.core/walk" *diagnostic-name*)
+                                            (anonymous-name "<fn>" lazy)))
+                     (context (named-hir 'cons (constant-hir var) (constant-hir (make-symbol label)))))
+                (apply #'named-hir target context
+                       (append (unless local (list owner (constant-hir (symbol-key key))))
+                               (exprs (butlast args) environment)))))))))))
+
+(defun lower-reduce-suffix (args environment)
+  ;; The binder identifies the owner and arity. Only packaged core.clj
+  ;; guarantees that the seeded entry is just REDUCE-STORAGE-OR.
+  ;; The nonempty branch has already called SEQ. Read its
+  ;; pending operator once before FIRST, including on the fallback path.
+  (let* ((body (third args)) (name (operator-name body)) (parts (form-value body)))
+    (flet ((projection-p (form op)
+             (and (equal (operator-name form) op) (= (length (form-value form)) 2)
+                  (token-is (second (form-value form)) :symbol (form-value (second args))))))
+      (unless (and *building-core-library* (equal *current-namespace* "clojure.core")
+                   (eq *vars* *primary-vars*) *bind-recursive-call* (not *bind-loop-call*)
+                   (not *async-function*) (not *native-disassembly*) (< (source-debug-level) 2)
+                   (not *xref-hook*) (not *debug-expression-hook*)
+                   (equal name "reduce") (not (language-macro-var name))
+                   (member "clojure.core/reduce" *pending-names* :test #'equal)
+                   (= (length parts) 4) (token-is (second parts) :symbol (form-value (first args)))
+                   (projection-p (third parts) "first") (projection-p (fourth parts) "rest"))
+        (return-from lower-reduce-suffix nil)))
+    (let* ((owner (funcall *bind-recursive-call* name environment :owner))
+           (recur (and owner (funcall *bind-recursive-call* name environment 3))))
+      (when recur
+        (let* ((op (lower-expression (first parts) environment nil))
+               (f (lower-expression (second parts) environment nil))
+               (seed (lower-expression (third parts) environment nil))
+               (s (lower-expression (second args) environment nil))
+               (suffix (named-hir 'suffix-reducer op owner s)))
+          (miriclj.hir::conditional suffix
+            (lambda () (named-hir 'reduce-storage f seed s suffix))
+            (lambda ()
+              (let ((tail (lower-expression (fourth parts) environment nil)))
+                (funcall recur op (list f seed tail)
+                  (lambda () (named-hir 'invoke-value-3 op f seed tail)))))))))))
+
+(defun lower-storage-call (form args environment tail operation)
+  (let* ((target (ecase operation
+                   (:walk (checked-walk-target form args))
+                   (:reduce (check-arity form args 3 4))
+                   (:last (check-arity form args 2))
+                   (:map (check-arity form args 3))))
+         (marker (when (eq operation :walk) (pop args)))
+         (operation (if (and (eq operation :reduce) (null (fourth args))) :suffix operation))
+         (coll (car (last args 2))) (fallback (car (last args))))
     (flet ((original-call-p (name)
              (multiple-value-bind (slot index direct worker canonical)
                  (named-call-target name environment (if (equal name "cons") 2 1))
@@ -1664,23 +2012,43 @@
         (if (and *direct-linking* (not *debug-region*) (not *expand-hook*)
                  (not (some #'annotated-p args))
                  (bootstrap-macro-p "let" "let*")
-                 (if mapping
-                     ;; The packaged source owns the lazy-seq and when-let
-                     ;; macros. Interactive redefinitions retain their body.
-                     (and *building-core-library* (equal *current-namespace* "clojure.core")
-                          (bootstrap-macro-p "fn" "fn*")
-                          (every #'original-call-p '("seq" "first" "rest" "cons")))
-                     (and (bootstrap-macro-p "loop" "loop*")
-                          (every #'original-call-p '("seq" "first" "reduced?" "deref" "next")))))
-            (if mapping
-                (named-hir 'mapped-sequence (lower-expression f environment nil)
-                           (lower-expression coll environment nil))
+                 (ecase operation
+                   (:last (and (< (source-debug-level) 2) (bootstrap-macro-p "loop" "loop*")
+                               (every #'original-call-p '("first" "next"))))
+                   ;; The packaged source owns the lazy-seq and when-let
+                   ;; macros. Interactive redefinitions retain their body.
+                   (:map (and *building-core-library* (equal *current-namespace* "clojure.core")
+                              (bootstrap-macro-p "fn" "fn*")
+                              (every #'original-call-p '("seq" "first" "rest" "cons"))))
+                   (:walk (and target *building-core-library* (equal *current-namespace* "clojure.core")
+                               (bootstrap-macro-p "fn" "fn*")
+                               (every #'original-call-p '("seq" "first" "rest" "cons"))
+                               (case target
+                                 (reductions-sequence (every #'original-call-p '("reduced?" "list" "deref")))
+                                 (indexed-map-sequence (original-call-p "inc"))
+                                 (take-while-sequence t)
+                                 (otherwise (every #'original-call-p '("next" "pos?" "dec" "long"))))))
+                   ((:reduce :suffix)
+                    (and (bootstrap-macro-p "loop" "loop*")
+                         (every #'original-call-p '("seq" "first" "reduced?" "deref" "next"))
+                         (or (eq operation :reduce)
+                             (and (not (form-meta form)) (not (form-meta (car (form-value form))))
+                                  (original-call-p "rest")))))))
+            (case operation
+              (:walk (or (lower-lazy-walk target marker args environment) (source-body)))
+              (:suffix (or (lower-reduce-suffix args environment) (source-body)))
+              (:map (named-hir 'mapped-sequence (lower-expression (first args) environment nil)
+                               (lower-expression coll environment nil)))
+              (otherwise
                 (let* ((receiver (lower-expression coll environment nil))
-                       (storage (named-hir 'reducible-storage receiver)))
+                       (lastp (eq operation :last))
+                       (storage (named-hir (if lastp 'last-storage 'reducible-storage) receiver)))
                   (miriclj.hir::conditional storage
-                    (lambda () (named-hir 'reduce-storage (lower-expression f environment nil)
-                                          (lower-expression init environment nil) receiver storage))
-                    #'source-body)))
+                    (lambda ()
+                      (if lastp (named-hir 'last-storage-item storage)
+                          (named-hir 'reduce-storage (lower-expression (first args) environment nil)
+                                     (lower-expression (second args) environment nil) receiver storage)))
+                    #'source-body))))
             (source-body))))))
 
 (defun lower-test (value)
@@ -1700,7 +2068,7 @@
                   (lambda (test) (setq normalized t) test))))
     (if normalized value (lower-test value))))
 
-(defun lower-call (form environment tail &optional restarts as-test awaited)
+(defun lower-call (form environment tail &optional restarts as-test awaited lazy-link)
   (let* ((items (form-value form)) (args (cdr items)) (op (operator-name form)))
     (cond
       ((null items) (emit-data :list nil))
@@ -1746,8 +2114,10 @@
       ((equal op "miriclj.internal/reify") (lower-reify form args environment))
       ((equal op "miriclj.internal/extend-type") (lower-extend-type form args environment))
       ((equal op "miriclj.internal/extend-protocol") (lower-extend-protocol form args environment))
-      ((equal op "miriclj.internal/reduce-storage-or") (lower-storage-call form args environment tail nil))
-      ((equal op "miriclj.internal/mapped-sequence-or") (lower-storage-call form args environment tail t))
+      ((equal op "miriclj.internal/reduce-storage-or") (lower-storage-call form args environment tail :reduce))
+      ((equal op "miriclj.internal/mapped-sequence-or") (lower-storage-call form args environment tail :map))
+      ((equal op "miriclj.internal/lazy-walk-or") (lower-storage-call form args environment tail :walk))
+      ((equal op "miriclj.internal/last-storage-or") (lower-storage-call form args environment tail :last))
       ((equal op "var") (check-arity form args 1) (lower-var-object (first args) t))
       ((equal op "miriclj.internal/ns") (lower-ns form args))
       ((equal op "throw")
@@ -1786,7 +2156,7 @@
                (t (lower-foreign-set form args environment)))))
       ((js-name-p op) (lower-foreign-global-call form op args environment awaited))
       ((direct-index-chain-p op args environment) (lower-index-chain form op args environment))
-      (t (lower-invocation items op environment as-test awaited)))))
+      (t (lower-invocation items op environment as-test awaited lazy-link)))))
 
 (defun expanded-expression (form environment)
   ;; Preserve the actual condition and its restarts. LANGUAGE-EXPAND binds
@@ -1870,7 +2240,7 @@
           emitter)
       *native-disassembly*)))
 
-(defun lower-expression (form environment tail &optional expanded restarts as-test callback awaited initializer)
+(defun lower-expression (form environment tail &optional expanded restarts as-test callback awaited initializer lazy-link)
   (when (>= *expansion-depth* 128) (compile-error-at form "Expression nesting limit exceeded"))
   (let* ((*expansion-depth* (1+ *expansion-depth*))
          (*diagnostic-steps* *diagnostic-steps*)
@@ -1920,7 +2290,8 @@
                        (not (form-meta (second value)))
                        (null (form-value (second value))))
                   (lower-fn expanded (cdr value) environment callback))
-                 (t (lower-call expanded environment tail restarts (unless *debug-region* as-test) awaited))))
+                 (t (lower-call expanded environment tail restarts (unless *debug-region* as-test) awaited
+                                (unless (or (form-meta form) (form-meta expanded)) lazy-link)))))
           ((:js-array :js-object) (lower-js-literal expanded environment nil))
           ((:vector :map :set :queue)
            (let ((collection (emit-data kind (exprs value environment))))

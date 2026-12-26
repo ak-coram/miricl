@@ -7,7 +7,7 @@
 (defun generated-class-name (qualified)
   (substitute #\. #\/ (substitute #\_ #\- qualified)))
 (defstruct protocol-method name doc arities entries)
-(defstruct concrete-type fields owners kind hints mutable methods (superclass :object-class))
+(defstruct concrete-type fields owners kind hints mutable methods (superclass :object-class) bases supers)
 (defvar *concrete-types* (make-hash-table :test 'eq))
 
 (defun find-protocol-method (protocol name)
@@ -90,7 +90,11 @@
 
 (defun directly-implements-p (type protocol)
   (and type protocol
-       (member (protocol-identity protocol) (concrete-type-owners type) :key #'protocol-identity)))
+       ;; EXTEND keeps the interface, while a new definition replaces it.
+       ;; Built-in method owners have no separate protocol interface.
+       (let ((interface (clj-protocol-interface protocol)))
+         (if interface (member interface (concrete-type-bases type))
+             (member protocol (concrete-type-owners type))))))
 
 (defun method-object (receiver)
   ;; A proxy of Exception is itself a throwable condition. Its reified
@@ -347,6 +351,7 @@
                 (or (direct-method type method arity)
                     (lambda (&rest args) (declare (ignore args))
                       (missing-method *lookup-interface* method arity))))))))
+      (initialize-nominal-type type)
       (setf (gethash class *concrete-types*) type)
       (values class type))))
 
@@ -572,10 +577,31 @@
     ("clojure.lang.FutureTask" nil :future-class :object-class :deref-interface :blocking-deref-interface :pending-interface :future-interface)
     ("clojure.lang.Atom" nil :atom-class :object-class :deref-interface)))
 
+(defun collect-nominal-supers (bases bases-of)
+  (loop with pending = (copy-list bases) with seen = nil
+        while pending for item = (pop pending)
+        unless (member item seen) do
+          (push item seen) (setf pending (append (funcall bases-of item) pending))
+        finally (return seen)))
+
+(defparameter *builtin-type-index*
+  ;; Build both indexes before publication. Each class key maps to the
+  ;; original row paired with its proper ancestors, including interfaces.
+  (let ((classes (make-hash-table :test 'eq)) (names (make-hash-table :test 'equal)))
+    (dolist (entry *builtin-type-names*)
+      (setf (gethash (third entry) classes) (list entry)
+            (gethash (first entry) names) entry)
+      (dolist (alias (second entry)) (setf (gethash alias names) entry)))
+    (flet ((bases (class) (cdddr (car (gethash class classes)))))
+      (dolist (entry *builtin-type-names*)
+        (setf (cdr (gethash (third entry) classes)) (collect-nominal-supers (cdddr entry) #'bases))))
+    (cons classes names)))
+
 (defun builtin-type-entry (name)
-  (find-if (lambda (entry)
-             (or (equal name (first entry)) (member name (second entry) :test #'equal)))
-           *builtin-type-names*))
+  (and (stringp name) (values (gethash name (cdr *builtin-type-index*)))))
+
+(defun builtin-class-entry (value)
+  (and (keywordp value) (car (gethash value (car *builtin-type-index*)))))
 
 (defun builtin-class-key (name)
   (third (builtin-type-entry name)))

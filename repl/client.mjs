@@ -13,6 +13,7 @@ export function setup(config, examples, syntax, {inspector, debuggerOptions, lsp
   const namespace = document.getElementById('namespace');
   const source = installEditor(config, syntax, clojure, lspExtensions);
   config.freshStart = true;
+  config.shareInput = true;
   config.createDebugger = options => createReplDebugger({...options, ...debuggerOptions});
   config.diagnosticUI = diagnosticUI;
   config.createWorker = () => {

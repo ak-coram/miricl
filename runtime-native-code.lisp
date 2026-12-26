@@ -418,7 +418,7 @@
   #@(local.set $slot ,(backtrace-slot-wat))
   #@(local.set $frame (array.get $objects (global.get $backtrace-frames) (local.get $slot))))
 
-(define-runtime-section write-frame-location-wat (source)
+(define-runtime-section write-frame-location-wat (source &key native)
   ;; A frameless entry cannot borrow its caller's site. A previously saved
   ;; frame can cross the host boundary. Always resolve the live map.
   #@(if (i32.eqz (ref.eq (local.get $frame) (local.get $function)))
@@ -434,7 +434,33 @@
         (then (local.set $index (i32.const 0)))
         (else
           ,(wat-fail-when #@(i32.ne (array.len (local.get $map)) (i32.const 5)) :malformed-form)
-          (local.set $count (call $natural-count (array.get $vector (local.get $map) (i32.const 3))))
+          ,(wat-fragment (if native
+               ;; Native workers can reuse a publication over a quiet interval.
+               ;; Only accept a count that NATURAL-COUNT will validate without
+               ;; servicing work. A positive count through 4096 fits one limb.
+               ;; Updating a materialized frame must not change its own count.
+               #@(block
+                 (local.set $raw (array.get $vector (local.get $map) (i32.const 3)))
+                 (block $quiet
+                   (block $bad
+                     (br_if $bad (ref.eq (local.get $raw) (local.get $frame)))
+                     (if (ref.test (ref i31) (local.get $raw))
+                       (then
+                         (br_if $quiet (i32.ge_s (i31.get_s (ref.cast (ref i31) (local.get $raw))) (i32.const 0)))
+                         (br $bad)))
+                     (br_if $bad (i32.eqz (ref.test (ref $obj) (local.get $raw))))
+                     (br_if $bad (i32.ne (i32.and (struct.get $obj $tag
+                       (ref.cast (ref $obj) (local.get $raw))) (i32.const 63)) (i32.const 1)))
+                     (br_if $bad (i32.ne (struct.get $obj $n
+                       (ref.cast (ref $obj) (local.get $raw))) (i32.const 1)))
+                     (br_if $quiet (ref.test (ref $fixnum) (local.get $raw)))
+                     (br_if $quiet (i32.eq (array.len (br_on_null $bad
+                       (struct.get $obj $digits (ref.cast (ref $obj) (local.get $raw))))) (i32.const 1))))
+                   ;; Keep the ordinary diagnostics and limb checks on errors.
+                   (drop (call $natural-count (local.get $raw)))
+                   ,(wat-fail :malformed-form))
+                 (local.set $count (call $natural-count (local.get $raw))))
+               #@(local.set $count (call $natural-count (array.get $vector (local.get $map) (i32.const 3))))))
           ,(wat-fail-when #@(i32.or (i32.gt_u (local.get $index) (local.get $count))
                                     (i32.gt_u (local.get $count) (i32.const 4096))) :malformed-form)))))
   #@(if (ref.eq (local.get $frame) (local.get $function))
@@ -454,14 +480,14 @@
 
 (define-runtime-function $native-site-slow
     (($function (ref $native-located-function)) ($index i32) ($slot i32) ($frame :nullable-object)) ()
-  (:locals ($map (ref null $vector)) ($count i32))
+  (:locals ($map (ref null $vector)) ($count i32) ($raw :nullable-object))
   ;; The general count decoder can service work before the packet's
   ;; first arity check. Fall back to an ordinary slot scan there.
   #@(global.set $native-arity-transfer (ref.null $objects))
   (write-frame-location-wat
     '(block (result (ref null $vector))
        (call $native-location-map (local.get $function))
-       (drop))))
+       (drop)) :native t))
 
 ;; The caller has checked the extent. Inline the remaining test from
 ;; $vector-shape-length so the live links need not spill across a call.

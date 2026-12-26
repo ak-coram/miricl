@@ -165,6 +165,21 @@
                (f :a nil) @calls])"
            "[1 true nil 3]")
     (reject "((fn [& {:as opts}] opts) :a 1 :bad)")
+    ;; A loop can retain a variadic worker. Changing the selected
+    ;; function in an operand affects the next call, including its
+    ;; required prefix. A fixed tie still wins on the first iteration.
+    (evaluate "(defn ^:dynamic *emit-rest* [x & xs] [:old x xs])
+               (defn drive-rest [arg]
+                 (loop [i 0 out []]
+                   (if (= i 3) out
+                     (recur (inc i) (conj out (*emit-rest* i (arg i) false))))))")
+    (check "(binding [*emit-rest* *emit-rest*]
+              (drive-rest (fn [i]
+                            (when (= i 1) (var-set #'*emit-rest* (fn [x y & xs] [:new x y xs])))
+                            nil)))"
+           "[[:old 0 (nil false)] [:old 1 (nil false)] [:new 2 nil (false)]]")
+    (check "(binding [*emit-rest* (fn ([x y z] x) ([x y z & xs] xs))]
+              (drive-rest identity))" "[0 1 2]")
     (check "(do (defmacro top-level-value [] 17) (top-level-value))" "17")
     (evaluate "(defn f [x] (inc x)) (def old f) (defn caller [] (f 2))")
     (check "(caller)" "3")
@@ -233,6 +248,14 @@
             (current-op (do (def current-op dec) 4))" "5")
     (check "(def current-op inc)
             (#'current-op (do (def current-op dec) 4))" "3")
+    ;; Resolve the operator before its arguments. The next invocation
+    ;; observes the new root, including for transient update workers.
+    (check "(with-redefs [clojure.core/assoc assoc clojure.core/assoc! vector
+                          clojure.core/conj! vector clojure.core/dissoc! vector
+                          clojure.core/disj! vector]
+              [(assoc (do (alter-var-root #'clojure.core/assoc (constantly vector)) {}) :k 17)
+               (assoc {} :k 17) (assoc! 1 2 3) (conj! 1 2) (dissoc! 1 2) (disj! 1 2)])"
+           "[{:k 17} [{} :k 17] [1 2 3] [1 2] [1 2] [1 2]]")
     ;; Two closures from the same definition. The first recursive call
     ;; keeps its operator across the change. The second sees the new one.
     (check "(defn publish-step [tag]
@@ -301,10 +324,23 @@
               (loop [again true x nil] (if again (recur false raw) x)))
             (def ^:dynamic raw 2)
             (binding [raw 3] [(fetch-raw) (loop-raw) raw @#'raw])" "[2 2 3 3]")
+    ;; Repeated linked reads can share a location. Each read must
+    ;; observe changes made between uses and across the backedge.
+    (check "(def slot :initial)
+            (defn ^{:miriclj/debug false} read-twice [change]
+              (loop [prior nil]
+                (let [row [slot (change prior) slot]]
+                  (if prior [prior row] (recur row)))))
+            (read-twice (fn [prior] (alter-var-root #'slot (constantly (when prior false)))))"
+           "[[:initial nil nil] [nil false false]]")
     (let ((*current-namespace* (symbol-name (gensym "rejected."))))
       (reject "(if false (do (def pending 1) missing-name) nil)")
       (check "(resolve 'pending)" "nil"))
-    (let* ((original (evaluate "(def location-probe 12)"))
+    (let* ((make-reader (evaluate "^{:miriclj/debug false}
+                                  (let [_ (def location-probe 12)]
+                                    (fn [x] (fn [read] (if read location-probe x))))"))
+           (pending (invoke-value-1 make-reader 7))
+           (original (evaluate "#'location-probe"))
            (locate (evaluate "(fn [] #'location-probe)"))
            (fetch (evaluate "(fn [] location-probe)"))
            (read-loop (evaluate "^{:miriclj/debug false}
@@ -320,7 +356,23 @@
           (let ((*var-bindings* (acons replacement nil *var-bindings*)))
             (assert (null (invoke-value fetch)))
             (assert (null (invoke-value read-loop))))))
-      (assert (= 12 (invoke-value fetch) (invoke-value read-loop))))
+      (assert (= 12 (invoke-value fetch) (invoke-value read-loop) (invoke-value-1 pending t)))
+      ;; Removing and re-interning in the same registry affects pending
+      ;; reads. Previously linked code keeps the original Var.
+      (let* ((name (clj-var-qualified-name original)) (key (gethash name *vars*)))
+        (unwind-protect
+            (progn
+              (remhash key *vars*)
+              (remhash name *vars*)
+              (let ((late (invoke-value-1 make-reader 8)))
+                (assert (null (find-var name)))
+                (assert (= 8 (invoke-value-1 late nil)))
+                (assert (handler-case (progn (invoke-value-1 pending t) nil)
+                          (clj-error (e) (eq :resolution (clj-error-category e)))))
+                (install-qualified-var name 56)
+                (assert (= 12 (invoke-value read-loop)))
+                (assert (= 56 (invoke-value-1 pending t) (invoke-value-1 late t)))))
+          (setf (gethash name *vars*) key (gethash key *vars*) original))))
     (check "(let [f (fn ([x] :fixed) ([x & xs] [x (first xs)]))]
               [(f 9) (apply f [9]) (apply f 9 (range)) (apply f (range))])"
            "[:fixed :fixed [9 0] [0 1]]")

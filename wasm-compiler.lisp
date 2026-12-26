@@ -583,54 +583,84 @@ Bind to NIL to interpret forms, including forms without native lowering.")
         (let* ((rows (coerce imports 'simple-vector))
                (indices (make-hash-table :test 'equal))
                (effects (make-array (length rows)))
-               (value-effects (and default (make-array (length rows) :initial-element nil))))
+               (value-effects (and default (make-array (length rows) :initial-element nil)))
+               (keeps-site (and default (make-array (length rows) :initial-element nil))))
           (loop for import across rows for index from 0 do
             (unless (gethash (first import) indices)
               (setf (gethash (first import) indices) index))
             (setf (svref effects index) (native-signature-stack-effect (cdr import))))
-          ;; Result state on normal return, independent of stack effects.
+          ;; Independent effects on normal return, separate from stack effects.
           ;; T preserves a count of one with all secondary slots empty.
           ;; 1 establishes that state even from an arbitrary incoming group.
           ;; A returning poll restores every slot. Unbound symbol restarts
           ;; and the SVREF slow primary path clear them before returning.
-          (when value-effects
-            (dolist (name '("native-literal" "native-literal-symbol-read" "native-global-read"
-                            "native-function-reference" "native-standard-function-reference"
-                            "native-literal-function" "native-literal-standard-function"
-                            "native-capture" "native-capture-cell" "native-cell"
-                            "native-cell-read" "native-cell-write" "native-primary"
-                            "native-cons" "native-cons2" "native-list2"
-                            "native-cdr-inline-checked" "native-car-list-inline" "native-cdr-list-inline"
-                            "native-boolean" "native-eq-inline" "native-eq-test"
-                            "native-eql-inline" "native-eql-test" "native-consp-test" "native-consp-inline"
-                            "native-simple-vector-p-inline" "native-vector-p-inline" "native-string-p-inline"
-                            "native-integer-p-inline" "native-character-p-inline"
-                            "native-length-inline" "native-list-length-inline" "native-vector-length-inline"
-                            "native-svref" "native-set-svref" "native-svref64" "native-set-svref64"
-                            "native-vector-ref" "native-vector-ref-constant" "native-vector-ref64"
-                            "native-vector-set" "native-vector-set-constant" "native-vector-set64"
-                            "native-vector-value" "native-make-vector-inline"
-                            "native-character-code-inline" "native-code-character-inline"
-                            "native-int64" "native-unbox-int64" "native-check-int64" "native-integer-flow-box"
-                            "native-add-int64" "native-sub-int64" "native-mul-int64"
-                            "native-lt-int64" "native-gt-int64" "native-le-int64"
-                            "native-ge-int64" "native-eq-int64" "native-ne-int64"
-                            "native-arguments" "native-argument-set" "native-argument-fill4"
-                            "native-args0" "native-args1" "native-args2" "native-args3" "native-args4"
-                            "native-args-prefix" "native-args16" "native-args32" "native-prepare32"
-                            "native-poll" "native-poll-token" "native-site-current"))
-              (let ((index (gethash name indices)))
-                (when index (setf (svref value-effects index) t))))
-            (dolist (name '("native-return1" "native-apply-checkpoints" "native-bit-checkpoints"
-                            "native-logand-int64" "native-logior-int64" "native-logxor-int64"
-                            "native-list-path" "native-set-list-path"
-                            "native-call" "native-call-captured" "native-frame-captured" "native-ieee-captured"
-                            "native-prepared-call" "native-prepared-captured"
-                            "native-primary-call" "native-restart-signal"))
-              (let ((index (gethash name indices)))
-                (when index (setf (svref value-effects index) 1)))))
+          ;; KEEPS-SITE requires no service, change to a live frame or map,
+          ;; or new arity transfer. A check may fail and leave the function.
+          (when default
+            (flet ((record (value site names)
+                     (dolist (name names)
+                       (let ((index (gethash name indices)))
+                         (when index
+                           (setf (svref value-effects index) value
+                                 (svref keeps-site index) site))))))
+              (record t t
+                '("native-literal" "native-capture" "native-capture-cell" "native-cell"
+                  "native-function-reference" "native-standard-function-reference"
+                  "native-literal-function" "native-literal-standard-function"
+                  ;; REQUIRE-CELL checks the three-slot vector. Its payload
+                  ;; cannot be a slot of the five-slot map or the frame ring.
+                  "native-cell-read" "native-cell-write"
+                  "native-primary" "native-cons" "native-cons2" "native-list2"
+                  "native-cdr-inline-checked" "native-car-list-inline" "native-cdr-list-inline"
+                  ;; Both EQL entries use synchronous comparisons, even for
+                  ;; bignums, ratio cross products and complex components.
+                  "native-boolean" "native-eq-inline" "native-eq-test" "native-eql-inline" "native-eql-test"
+                  "native-consp-test" "native-consp-inline"
+                  "native-simple-vector-p-inline" "native-vector-p-inline" "native-string-p-inline"
+                  "native-integer-p-inline" "native-character-p-inline"
+                  "native-vector-length-inline" "native-vector-value"
+                  "native-vector-ref" "native-vector-ref-constant" "native-vector-ref64"
+                  "native-int64" "native-unbox-int64" "native-check-int64" "native-integer-flow-box"
+                  "native-add-int64" "native-sub-int64" "native-mul-int64"
+                  "native-lt-int64" "native-gt-int64" "native-le-int64"
+                  "native-ge-int64" "native-eq-int64" "native-ne-int64"
+                  "native-arguments" "native-args0" "native-args1" "native-args2" "native-args3" "native-args4"
+                  "native-args-prefix" "native-args16" "native-args32" "native-prepare32"
+                  "native-site-current"))
+              (record t nil
+                '("native-literal-symbol-read" "native-global-read"
+                  "native-length-inline" "native-list-length-inline"
+                  "native-svref" "native-set-svref" "native-svref64" "native-set-svref64"
+                  "native-vector-set" "native-vector-set-constant" "native-vector-set64"
+                  "native-make-vector-inline" "native-character-code-inline" "native-code-character-inline"
+                  "native-argument-set" "native-argument-fill4"
+                  "native-poll" "native-poll-token"))
+              (record 1 t '("native-return1"))
+              (record 1 nil
+                '("native-apply-checkpoints" "native-bit-checkpoints"
+                  "native-logand-int64" "native-logior-int64" "native-logxor-int64"
+                  "native-list-path" "native-set-list-path"
+                  "native-call" "native-call-captured" "native-frame-captured" "native-ieee-captured"
+                  "native-prepared-call" "native-prepared-captured"
+                  "native-primary-call" "native-restart-signal"))
+              (record nil t
+                '("native-sites-valid" "native-arity-count" "native-environment"
+                  "native-restore-environment" "native-check-apply-list" "native-check-apply-arguments"
+                  "native-captured-extra-list" "native-walk-finish"
+                  ;; The checkpoint declines before service. Both ranges
+                  ;; charge at most their own uninterrupted loop grant.
+                  "native-float-checkpoint" "native-i31-range" "native-float-range"
+                  ;; These checks and probes never enter a servicing fallback.
+                  ;; A miss leaves that to a separate call in the worker.
+                  "native-zero-inline" "native-i31-bit-mask" "native-float-source"
+                  "native-keyword-layout" "native-scalar-key-lookup" "native-scalar-literal-lookup"
+                  "native-loop-read" "native-special-input" "native-reference-span" "native-walk-item"
+                  "native-packed-index-layout" "native-packed-loop-limit" "native-packed-loop-rows"
+                  "native-packed-loop-data"
+                  "native-close1" "native-close2" "native-close3" "native-scalar-box"
+                  "native-return" "native-return2" "native-return3" "native-return-counted8"))))
           (let ((layout (vector rows indices effects
-                                (and default (native-import-signature-count imports)) value-effects)))
+                                (and default (native-import-signature-count imports)) value-effects keeps-site)))
             (when default (setf (cdr cache) layout))
             layout)))))
 
@@ -17554,6 +17584,56 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                         (native-value-effect (native-op-argument op)))))
              (not (find #x1f body)) ret)))))
 
+(defun native-drop-repeated-sites (body site keeps-site)
+  ;; On normal return SITE is idempotent for the same owner and number,
+  ;; including a clear. Keep the first call and all intervening checks.
+  ;; Never propagate normal-return facts to a handler. All other backedges
+  ;; enter loop bodies, whose initial state is always unknown.
+  (declare (type vector body) (type simple-vector keeps-site) (type (unsigned-byte 32) site))
+  (let ((ops (native-read-ops body)))
+    (declare (type simple-vector ops))
+    (when (native-op-flow ops) (return-from native-drop-repeated-sites body))
+    (let ((incoming (make-array (length ops) :initial-element :unseen))
+          (removed nil) (cursor 0))
+      (declare (type simple-vector incoming) (type list removed) (type (unsigned-byte 32) cursor))
+      (setf (svref incoming 0) nil)
+      (loop for op across ops for i from 0 for current = (svref incoming i)
+            for code = (native-op-code op) for arg = (native-op-argument op)
+            unless (eq current :unseen) do
+        (cond
+          ((and (= code #x10) (eql arg site))
+           (let ((id (native-location-immediate ops i site)))
+             (unless (and id (<= 0 id)) (return-from native-drop-repeated-sites body))
+             (when (eql current id)
+               (push (cons (native-op-start (svref ops (- i 2))) (native-op-end op)) removed))
+             (setq current id)))
+          ((or (null current) (member code '(#x02 #x04 #x05 #x0b #x0c #x0d #x0e))))
+          ((= code #x10)
+           (unless (and (< arg (length keeps-site)) (svref keeps-site arg))
+             (setq current nil)))
+          ;; These operations stay in place. A trap has no normal successor,
+          ;; and a mutable read leaves the site intact. Poll motion needs
+          ;; stronger guarantees. Keep the owner local and exclude stores.
+          ((or (<= #x41 code #xc4)
+               (member code '(#x01 #x1a #x20 #x23 #xd0 #xd1 #xd2 #xd3))
+               (and (member code '(#x21 #x22)) (plusp arg))
+               (and (= code #xfb)
+                    (member arg '(#x02 #x0b #x0f #x14 #x15 #x16 #x17 #x1a #x1b #x1c #x1d)))
+               (and (= code #xfd)
+                    (member arg '(#x0d #x0e #x11 #x1b #x1c #x1f #x20 #x21 #x22 #x50 #x51 #xab #xad #xae)))))
+          (t (setq current nil)))
+        (dolist (next (native-op-successors op))
+          (let ((prior (svref incoming next)))
+            (unless (eql prior current)
+              (setf (svref incoming next) (and (eq prior :unseen) current))))))
+      (if removed
+          (with-wasm-bytes
+            (dolist (span (nreverse removed))
+              (wasm-append-range body cursor (car span))
+              (setq cursor (cdr span)))
+            (wasm-append body cursor))
+          body))))
+
 (defun native-prune-module (bodies entries &optional (prune-functions t))
   ;; RemoveUnusedModuleElements after branch/DCE cleanup. No calls or closure
   ;; entries are renumbered until body sharing and function layout are final.
@@ -17620,6 +17700,20 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (when (aref live i)
         (setf (aref live i) (aref functions i) (aref functions i) function-count)
         (incf function-count)))
+    ;; Recheck executable workers after poll planning and body sharing.
+    ;; Each distinct marker keeps at least one call, so liveness and the
+    ;; import set stand. Rebuild offsets before pricing adjacent fusions.
+    (let ((site (and *wasm-location-builders* (not *wasm-debug*) (not *wasm-resume-worker*)
+                     (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)
+                     (native-import-position "native-site")))
+          (keeps-site (svref *native-import-layout* 5)))
+      (when (and site keeps-site (aref used site))
+        (loop for tail on bodies for i from 0 for refs across decoded
+              when (and (aref live i)
+                        (> (loop for op across refs count (eql (native-op-argument op) site)) 1)) do
+          (let ((new (native-drop-repeated-sites (car tail) site keeps-site)))
+            (unless (eq new (car tail))
+              (setf (car tail) new (aref decoded i) (native-read-ops new t)))))))
     (setq fused-p (native-fuse-runtime-calls bodies decoded live functions used entries))
     (when (native-fuse-vector-indices bodies decoded live functions used entries) (setq fused-p t))
     (when (and packets (plusp returns))

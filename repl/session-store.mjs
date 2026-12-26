@@ -41,8 +41,9 @@ export function newSession() {
   return {id: crypto.randomUUID(), name: 'Untitled session', created: Date.now(), updated: Date.now(), entries: []};
 }
 
-// Only transcript data belongs in a share link. Local IDs and recording flags
-// must not overwrite an existing session or hide inputs when the link is saved.
+// Local IDs and recording flags must not overwrite an existing session or
+// hide inputs when the link is saved. The editor draft is separate from the
+// transcript so it can never become an input to replay.
 function sharedTranscript(session, modes) {
   const invalid = () => {throw new Error('Invalid shared session.');};
   if (!session || typeof session.name !== 'string' || !Array.isArray(session.entries)) invalid();
@@ -100,9 +101,8 @@ async function readSharedSession(stream) {
   return bytes;
 }
 
-export async function sharedSessionURL(session, href, application) {
-  const payload = JSON.stringify({version: 1, application,
-    session: sharedTranscript(session, ['lisp', 'expression', 'definitions'])});
+export async function sharedSessionURL(session, href, application, {modes = [], draft} = {}) {
+  const payload = JSON.stringify({version: 1, application, draft, session: sharedTranscript(session, modes)});
   const bytes = new TextEncoder().encode(payload);
   if (bytes.length > sharedSessionLimit) throw new SharedSessionSizeError();
   if (typeof CompressionStream !== 'function') throw new Error('This browser cannot compress shared sessions.');
@@ -136,5 +136,10 @@ export async function sessionFromURL(href, application, modes = []) {
   }
   if (payload?.version !== 1) throw new Error('Unsupported shared session version.');
   if (payload.application !== application) throw new Error('This shared session belongs to another application.');
-  return {...newSession(), ...sharedTranscript(payload.session, modes)};
+  const session = {...newSession(), ...sharedTranscript(payload.session, modes)};
+  if (payload.draft !== undefined) {
+    if (typeof payload.draft !== 'string') throw new Error('Invalid shared session.');
+    session.draft = payload.draft;
+  }
+  return session;
 }

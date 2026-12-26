@@ -22,11 +22,27 @@
   #+sbcl (and (fboundp 'js:valuep) (js:valuep value))
   #-sbcl (js:valuep value))
 
+(defun lower-foreign-value-test (value)
+  ;; Emit the wrapper test directly on the target. Keep the host's
+  ;; FBOUNDP guard when the JavaScript service is absent.
+  (named-hir #+sbcl 'foreign-value-p #-sbcl 'js:valuep value))
+
 (defun foreign-function-p (value)
   (and (foreign-value-p value) (eq :function (js-ffi:typeof value))))
 
 (defun foreign-identical-p (a b)
   (and (foreign-value-p a) (foreign-value-p b) (js-ffi:strict-equal a b)))
+
+(defun lower-foreign-identical-test (arguments)
+  ;; Mirror FOREIGN-IDENTICAL-P on the two evaluated operands. Only
+  ;; physical JavaScript wrappers can reach the strict comparison.
+  (flet ((miss () (constant-hir nil)))
+    (miriclj.hir::conditional (lower-foreign-value-test (first arguments))
+      (lambda ()
+        (miriclj.hir::conditional (lower-foreign-value-test (second arguments))
+          (lambda () (miriclj.hir::call-named 'js-ffi:strict-equal arguments))
+          #'miss))
+      #'miss)))
 
 (defun foreign-instance-p (constructor value)
   ;; Test references in the current realm without converting a Clojure
@@ -637,7 +653,7 @@
            (writep (equal name "aset"))
            (callable (lower-named-operator (car (form-value form)) environment slot index))
            (receiver (lower-expression (first args) environment nil))
-           (active (if (and slot canonical) (named-hir 'foreign-value-p receiver)
+           (active (if (and slot canonical) (lower-foreign-value-test receiver)
                        (named-hir 'foreign-index-chain-p (constant-hir (symbol-key qualified))
                                   callable receiver)))
            (original (list receiver)) (target receiver) (key nil) (value nil))

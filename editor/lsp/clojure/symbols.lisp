@@ -20,12 +20,11 @@
   ;; Never ask a :seq to realize its next item, even if it is the tail
   ;; of a malformed list. Cap the spine before walking any nested data.
   (cond ((miriclj::kindp args :list)
-         (loop with cursor = args
-               for storage = (and (miriclj::kindp cursor :list) (miriclj::collection-storage cursor))
-               for count from 0 while storage do
-               (when (>= count 64) (return nil))
-               (setf cursor (miriclj::list-storage-next storage))
-               collect (miriclj::list-storage-first storage)))
+         (loop for cursor = args then (miriclj::seq-next cursor)
+               for count from 0
+               while (and (miriclj::kindp cursor :list) (miriclj::collection-storage cursor))
+               do (when (>= count 64) (return nil))
+               collect (miriclj::seq-first cursor)))
         ((miriclj::kindp args :vector)
          (let ((count (miriclj::value-count args)))
            (when (<= count 64)

@@ -27,7 +27,7 @@
     ((invoke-value invoke-value-0 invoke-value-1 invoke-value-2 invoke-value-3
       invoke-value-4 invoke-value-5 invoke-value-6 invoke-value-7 invoke-value-8
       invoke-clj-function invoke-clj-variadic invoke-other-value apply-values
-      apply-prefix apply-values-2 apply-values-3 apply-values-4 apply-values-5
+      apply-prefix apply-list-prefix apply-values-2 apply-values-3 apply-values-4 apply-values-5
       signal-condition-value throw-value invoke-protected-signaller
       invoke-condition-clauses raise-clj dispatch-protocol dispatch-protocol-fallback
       wrong-function-arity

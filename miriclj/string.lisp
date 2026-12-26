@@ -24,7 +24,7 @@
                  (sequence-position (- (length snapshot) index)
                    (char snapshot index)
                    (step-at (1+ index))
-                   index 1))))
+                   :index index :stride 1 :fixed-extent t))))
       (step-at 0))))
 
 (defun scalar-text-value (value)

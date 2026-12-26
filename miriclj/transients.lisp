@@ -75,20 +75,19 @@
   ;; Return pairs with their occupied length and matching index, or the
   ;; editable table. Array maps continue to support arbitrary keys.
   (cond ((consp backing)
-         (let* ((pairs (flat-hash-pairs backing t)) (used (car backing))
-                (i (flat-hash-index pairs used key)))
-           (cond (i (values pairs used i))
-                 ((cadr backing)
-                  ;; A previous opaque lookup can have opened an empty
-                  ;; spill. Keep filling this block until it is full.
-                  (if (and (< used +flat-hash-slots+) (flat-hash-key-p key)
-                           (zerop (fset2:size (cdadr backing))))
-                      (values pairs used nil)
-                      (values (cdadr backing) nil nil)))
-                 ((flat-hash-key-p key) (values pairs used nil))
-                 (t (values (open-hash-spill edit backing) nil nil)))))
+         (let* ((pairs (checked-hash-root backing t)) (used (car backing)))
+           (multiple-value-bind (i opaque) (map-key-index pairs key used t)
+             (cond (i (values pairs used i))
+                   ;; A previous opaque lookup can have opened an empty
+                   ;; spill. Keep filling this block until it is full.
+                   ((and (not opaque)
+                         (or (not (cadr backing))
+                             (and (< used +flat-hash-slots+) (zerop (fset2:size (cdadr backing))))))
+                    (values pairs used nil))
+                   ((cadr backing) (values (cdadr backing) nil nil))
+                   (t (values (open-hash-spill edit backing) nil nil))))))
         (t (let ((used (clj-transient-used edit)))
-             (values backing used (and used (array-map-index backing key used)))))))
+             (values backing used (and used (map-key-index backing key used nil)))))))
 
 (defun make-transient-value (value)
   (unless (and (collection-p value) (member (collection-kind value) '(:vector :set :map))
@@ -102,20 +101,46 @@
           ((eq kind :vector)
            ;; Detach live object arrays now, even for an unedited handle.
            (%transient kind (vector-buffer (vector-storage-for-update value))))
-          ;; Each handle gets a private block and an independent edit of
-          ;; the persistent spill. No transient mutates a snapshot.
+          ;; Trees are already immutable. Share all their branches and
+          ;; spill until the handle replaces its private collection.
           ((consp storage)
-           (let* ((pairs (flat-hash-pairs storage nil)) (used (car storage))
+           (let* ((pairs (checked-hash-root storage nil)) (used (car storage))
                   (spill (cadr storage)))
              (%transient kind
-               (list* used (and spill (cons (car spill) (fset2:make-transient (cdr spill))))
-                      (hash-buffer pairs used)))))
+               (if (hash-branch-p pairs) (%collection kind storage)
+                   (list* used (and spill (cons (car spill) (fset2:make-transient (cdr spill))))
+                          (hash-buffer pairs used))))))
           (t (%transient kind (fset2:make-transient storage))))))
+
+(defun transient-version-storage (edit version)
+  ;; Only tree edits hold a private, metadata-free collection. Pruning
+  ;; can leave just the persistent spill or restart with a flat block.
+  ;; The hash operations below check a cons root as they use it.
+  (let ((kind (clj-transient-kind edit)) (storage (collection-storage version)))
+    (unless (and (or (eq kind :map) (eq kind :set))
+                 (eq (collection-kind version) kind)
+                 (not (or (clj-transient-used edit) (clj-transient-pending-table-update edit)
+                          (collection-meta version) (ordered-collection-p version)
+                          (map-entry-p version) (subvector-p version)))
+                 (or (consp storage) (typep storage 'fset:ch-map)))
+      (raise-clj :bounds "Invalid transient hash collection version"))
+    storage))
+
+(defun checked-transient-version (edit version)
+  ;; Freezing and consuming a source of map entries may skip a hash
+  ;; operation entirely. Check the root before either can proceed.
+  (let ((storage (transient-version-storage edit version)))
+    (when (consp storage) (checked-hash-root storage nil)))
+  version)
 
 (defun transient-count (edit)
   (let ((backing (editable-backing edit)) (used (clj-transient-used edit)))
-    (cond (used (ash used -1)) ((eq :vector (clj-transient-kind edit)) (car backing))
-          ((consp backing) (flat-hash-size backing t))
+    (cond ((eq :vector (clj-transient-kind edit)) (car backing))
+          ((consp backing) (hash-storage-size backing t))
+          ((collection-p backing)
+           (let ((storage (transient-version-storage edit backing)))
+             (if (consp storage) (hash-storage-size storage nil) (fset2:size storage))))
+          (used (ash used -1))
           (t (fset2:size backing)))))
 
 (defun transient-lookup (edit key)
@@ -124,10 +149,13 @@
         (let ((i (and (clj-integer-p key) (number-int-value key))))
           (if (and i (<= 0 i) (< i (car backing)))
               (values (vector-item (cdr backing) i) t) (values nil nil)))
-        (multiple-value-bind (data used i) (transient-map-storage edit backing key)
-          (if used
-              (if i (values (svref data (1+ i)) t) (values nil nil))
-              (stored-map-lookup data key))))))
+        (if (collection-p backing)
+            (let ((storage (transient-version-storage edit backing)))
+              (if (consp storage) (hash-storage-lookup storage key) (stored-map-lookup storage key)))
+            (multiple-value-bind (data used i) (transient-map-storage edit backing key)
+              (if used
+                  (if i (values (svref data (1+ i)) t) (values nil nil))
+                  (stored-map-lookup data key)))))))
 
 (defun transient-invoke (edit args)
   (let ((vector-p (eq :vector (clj-transient-kind edit))))
@@ -155,7 +183,7 @@
         for spill = (and (consp backing) (cadr backing))
         for table = (if spill (cdr spill) backing)
         for moved = (and (plusp attempt) spill
-                         (flat-hash-index (cddr backing) (car backing) key)) do
+                         (map-key-index (cddr backing) key (car backing) t)) do
     ;; A nested edit can empty the spill and insert this key in the block.
     (when moved
       (if put (setf (svref (cddr backing) (1+ moved)) val)
@@ -193,7 +221,28 @@
           (add-stored-pair table pairs (- used 2) t)
           (transient-block-delete edit backing pairs (- used 2) used))))))
 
+(defun update-transient-tree (edit key &optional (val nil put))
+  ;; Follow UPDATE-TRANSIENT-TABLE's retry rule. An immutable backing
+  ;; identifies a complete version, including every edit to its spill.
+  ;; A callback may replace it or freeze the handle before publication.
+  (loop for attempt below 2
+        for old = (editable-backing edit)
+        for kind = (clj-transient-kind edit)
+        for storage = (transient-version-storage edit old)
+        ;; A nested no-op must leave the outer version current. Even
+        ;; an unchanged result still needs the live check below.
+        for next = (if put
+                       (let ((new (hash-assoc storage key val :replace)))
+                         (if (eq storage new) old (%collection kind new)))
+                       (without-key old key kind)) do
+    (#+sbcl sb-sys:without-interrupts #-sbcl miricl-threads:without-interrupts
+      (when (eq old (live-transient-backing edit))
+        (setf (clj-transient-backing edit) next)
+        (return edit)))
+    finally (raise-clj :transient-access "Transient changed repeatedly during update")))
+
 (defun transient-put (edit backing key val)
+  (when (collection-p backing) (return-from transient-put (update-transient-tree edit key val)))
   (multiple-value-bind (data used i) (transient-map-storage edit backing key)
     (cond (i (unless (and (consp backing) (keep-hash-value-p (svref data (1+ i)) val))
                (setf (svref data (1+ i)) val)))
@@ -231,6 +280,7 @@
 (defun transient-without (edit key kind)
   (let ((backing (editable-backing edit)))
     (unless (eq kind (clj-transient-kind edit)) (raise-clj :type "Expected a transient ~A" kind))
+    (when (collection-p backing) (return-from transient-without (update-transient-tree edit key)))
     (multiple-value-bind (data used i) (transient-map-storage edit backing key)
       (cond (i (transient-block-delete edit backing data i used))
             ((not used)
@@ -244,6 +294,7 @@
   (let ((backing (editable-backing edit)))
     (cond ((eq :vector (clj-transient-kind edit)) (transient-vector-push edit backing item))
           ((eq :map (clj-transient-kind edit))
+           (when (collection-p backing) (checked-transient-version edit backing))
            (if (kindp item :vector)
                (progn (unless (= 2 (value-count item)) (raise-clj :argument "Map conj! requires a pair"))
                       (transient-assoc edit (value-get item 0) (value-get item 1)))
@@ -257,10 +308,11 @@
 (defcore "persistent!" (1 1) (edit)
   (let* ((backing (editable-backing edit)) (used (clj-transient-used edit))
          (kind (clj-transient-kind edit))
-         (result (cond (used (%collection :map (subseq backing 0 used)))
-                       ((eq kind :vector) (%collection :vector (vector-buffer-storage backing)))
+         (result (cond ((eq kind :vector) (%collection :vector (vector-buffer-storage backing)))
+                       ((collection-p backing) (checked-transient-version edit backing))
+                       (used (%collection :map (subseq backing 0 used)))
                        ((consp backing)
-                        (let* ((pairs (flat-hash-pairs backing t)) (n (car backing))
+                        (let* ((pairs (checked-hash-root backing t)) (n (car backing))
                                (spill (cadr backing)))
                           (%collection kind
                             (hash-storage (subseq pairs 0 n)
@@ -281,10 +333,10 @@
   (dolist (k keys edit) (transient-without edit k :set)))
 (defun transient-dissoc (edit key) (transient-without edit key :map))
 (defun transient-disj (edit key) (transient-without edit key :set))
-(register-core-workers "assoc!" (core-function "assoc!") nil nil '(nil nil nil transient-assoc))
-(register-core-workers "conj!" (core-function "conj!") nil nil '(nil nil transient-conj))
-(register-core-workers "dissoc!" (core-function "dissoc!") nil nil '(nil nil transient-dissoc))
-(register-core-workers "disj!" (core-function "disj!") nil nil '(nil nil transient-disj))
+(register-core-workers "assoc!" (core-function "assoc!") t nil '(nil nil nil transient-assoc))
+(register-core-workers "conj!" (core-function "conj!") t nil '(nil nil transient-conj))
+(register-core-workers "dissoc!" (core-function "dissoc!") t nil '(nil nil transient-dissoc))
+(register-core-workers "disj!" (core-function "disj!") t nil '(nil nil transient-disj))
 (defcore "pop!" (1 1) (edit)
   (let ((backing (editable-backing edit)))
     (unless (eq (clj-transient-kind edit) :vector) (raise-clj :type "pop! requires a transient vector"))
@@ -312,7 +364,7 @@
     (when (plusp size)
       (let ((start (or offset 0)) (step (if reverse-p -1 1)))
         (indexed-position (if reverse-p (1- (+ start size)) start)
-                          size (sequence-vector step storage (not (or reverse-p offset))) nil)))))
+                          size (sequence-vector step storage (not (or reverse-p offset))))))))
 
 (defun subvector-assoc (v index item size)
   (let ((start (subvector-start v)) (end (subvector-end v)))
@@ -349,32 +401,72 @@
                     (incf init x)))))
     (if (< first stop) (scan >= 1+) (scan <= 1-))))
 
+(defun collect-vector-item (acc item)
+  ;; The initial persistent vector can wrap a live array. Detach only
+  ;; once the first item has actually been observed.
+  (vector-buffer-push (if (consp acc) acc (vector-buffer (vector-storage-for-update acc))) item))
+
+(defun vector-collector-p (step)
+  (or (eq step #'collect-vector-item) (eq step #'transient-vector-conj)))
+
+(defun collect-vector-block (acc block at stride n)
+  ;; The first append handles both detaching and rolling over. The rest
+  ;; of this checked interval can fill the same tail without another push.
+  (let* ((buffer (collect-vector-item acc (if block (svref block at) at)))
+         (tail (vector-buffer-tail (cdr buffer)))
+         (used (1+ (logand (1- (car buffer)) 31)))
+         (more (min (1- n) (- 32 used))) (stop (+ used more)))
+    (cond ((null block)
+           (do ((j used (1+ j))) ((= j stop))
+             (setf (svref tail j) (incf at stride))))
+          ((eql stride 1)
+           (replace tail block :start1 used :end1 stop :start2 (1+ at)))
+          (t (do ((j used (1+ j))) ((= j stop))
+               (setf (svref tail j) (svref block (decf at))))))
+    (incf (car buffer) more)
+    (values buffer (1+ more))))
+
+(defun collect-transient-block (edit block at stride n)
+  ;; Publish one tail at a time. No user calls or further source pulls
+  ;; occur here. Reacquire the live backing after every scheduling point.
+  (#+sbcl sb-sys:without-interrupts #-sbcl miricl-threads:without-interrupts
+    (multiple-value-bind (next width)
+        (collect-vector-block (live-transient-backing edit) block at stride n)
+      (setf (clj-transient-backing edit) next)
+      width)))
+
+(defun collect-vector-interval (step acc block at stride n)
+  (loop
+    (multiple-value-bind (next width)
+        (if (eq step #'transient-vector-conj)
+            (values acc (collect-transient-block acc block at stride n))
+            (collect-vector-block acc block at stride n))
+      (when (= n width) (return next))
+      (setf acc next)
+      (decf n width)
+      (incf at (* stride width)))))
+
 (defun reduce-vector-storage (step init coll keyed)
   ;; A direct vector, subvector or checked indexed suffix selects [start,end).
   ;; Keep traversal local, even when a nested callback reuses the cursor.
   (let* ((source (when (consp coll) (position-source coll)))
          (storage (if source (sequence-vector-storage source) (vector-base-storage coll)))
          (flat (simple-vector-p storage))
-         (size (cond (flat (length storage)) ((vector-tree-p storage) (vector-tree-size storage))))
+         (size (unless source (if flat (length storage) (vector-tree-size storage))))
          (start 0) (end size) (stride 1))
     (cond (source
-           (let ((i (position-index coll)) (n (position-count coll)))
-             (setf stride (sequence-vector-step source))
-             (unless (or (eql stride 1) (eql stride -1))
-               (raise-clj :bounds "Invalid vector reduction stride"))
-             (setf start (if (eql stride 1) i (- (1+ i) n))
-                   end (+ start n))))
+           (setf stride (sequence-vector-step source))
+           (multiple-value-setq (start end size)
+             (checked-vector-interval storage (position-index coll) (position-count coll) stride)))
           ((subvector-p coll)
            (setf start (subvector-start coll) end (subvector-end coll))))
-    (unless (and (integerp start) (integerp end) (integerp size)
-                 (or flat (> size 32)) (<= 0 start end size))
-      (raise-clj :bounds "Invalid vector reduction range"))
     (when (= start end) (return-from reduce-vector-storage init))
     ;; Cache the checked tree layout, never a later leaf or element.
     (multiple-value-bind (shift root tail)
         (unless flat (checked-vector-shift storage))
       (let* ((cutoff (and tail (- size (length tail))))
              (backward (eql stride -1)) (origin start)
+             (collect (and (not keyed) (vector-collector-p step)))
              (subtract (eq step #'clj-subtract))
              (bounded (and (not keyed) (or subtract (eq step #'clj-add))
                            (typep init '(signed-byte 63)) (<= (- end start) #x7fffffff))))
@@ -393,6 +485,9 @@
                  (base (when keyed (- at first origin))))
             (unless (plusp n)
               (raise-clj :bounds "No vector elements at index ~D in block of length ~D" at (length block)))
+            (when collect
+              (setf init (collect-vector-interval step init block first stride n)
+                    first stop))
             (when bounded
               (multiple-value-bind (sum i item) (reduce-interval block first stop init)
                 (setf first i init sum)
@@ -414,36 +509,33 @@
 (defun reduce-indexed-position (step acc state)
   ;; An indexed position has no continuation. Check its coordinates once
   ;; without forcing or following its cached successor.
-  (unless (and (consp (cdr state)) (consp (cadr state)))
-    (raise-clj :bounds "Invalid indexed reduction position"))
-  (let ((source (position-source state)) (start (position-index state)) (n (position-count state)))
-    (unless (and (integerp start) (integerp n) (plusp n))
-      (raise-clj :bounds "Invalid reduction index or count"))
-    (cond ((and (integerp source) (not (zerop source)) (<= n #x7fffffff))
-           ;; Compare the captured binary workers shared by +, +' and -, -'.
-           ;; A held Var must still look up its binding on each call.
-           (let ((subtract (eq step #'clj-subtract)))
-             ;; Bound the stride before computing the last term. All terms
-             ;; lie between the endpoints, so every prefix has magnitude
-             ;; at most 2^62 + n*2^31 < 2^63 and cannot promote to BigInt.
-             (when (and (or subtract (eq step #'clj-add))
-                        (typep acc '(signed-byte 63)) (typep start '(signed-byte 32))
-                        (typep source '(signed-byte 33))
-                        (typep (+ start (* (1- n) source)) '(signed-byte 32)))
-               (when subtract (setf start (- start) source (- source)))
-               (do ((left n (1- left)) (x start (+ x source)))
-                   ((<= left 0) (return-from reduce-indexed-position acc))
-                 (setf acc (+ acc x)))))
-           (do ((left n (1- left)) (i start (+ i source))) (nil)
-             (advance-reduction acc (funcall step acc i))
-             (when (eql left 1) (return acc))))
-          ((sequence-vector-p source) (reduce-vector-storage step acc state nil))
-          (t (raise-clj :bounds "Invalid indexed reduction source")))))
+  (multiple-value-bind (source start n) (checked-indexed-position state)
+    (unless (integerp source)
+      (return-from reduce-indexed-position (reduce-vector-storage step acc state nil)))
+    (when (vector-collector-p step)
+      (return-from reduce-indexed-position (collect-vector-interval step acc nil start source n)))
+    ;; Compare the captured binary workers shared by +, +' and -, -'.
+    ;; A held Var must still look up its binding on each call.
+    (let ((subtract (eq step #'clj-subtract)))
+      (when (and (or subtract (eq step #'clj-add))
+                 (typep acc '(signed-byte 63)) (typep start '(signed-byte 32))
+                 (typep source '(signed-byte 33)))
+        (let ((end (+ start (* (1- n) source))))
+          ;; Every prefix has magnitude at most 2^62 + n*2^31 < 2^63.
+          ;; The product is even since odd N implies like-parity endpoints.
+          (when (typep end '(signed-byte 32))
+            (let ((sum (ash (* n (+ start end)) -1)))
+              (return-from reduce-indexed-position (if subtract (- acc sum) (+ acc sum))))))))
+    (do ((left n (1- left)) (i start (+ i source))) (nil)
+      (advance-reduction acc (funcall step acc i))
+      (when (eql left 1) (return acc)))))
 
-(defun collect-vector-item (acc item)
-  ;; The initial persistent vector can wrap a live array. Detach only
-  ;; once the first item has actually been observed.
-  (vector-buffer-push (if (consp acc) acc (vector-buffer (vector-storage-for-update acc))) item))
+(defun suffix-reducer (operator owner cursor)
+  ;; Only the captured recursive definition can consume REST privately.
+  ;; A delegated seq can still be deferred after FIRST. Leave its REST live.
+  (when (eq operator owner)
+    (let ((state (concrete-cursor-state cursor)))
+      (when (functionp state) (funcall state :suffix-reducer)))))
 
 (defun reduce-storage (f init coll storage)
   (let* ((cursor (when (eq storage :cursor) (seq-value coll)))
@@ -486,17 +578,22 @@
 (defun reduce-pairs (step result storage kind)
   ;; Sets expose the original key, maps a fresh entry. Keyed reduction
   ;; can pass the two slots directly. Consume no further pair on REDUCED.
-  (let* ((pairs (if (consp storage) (flat-hash-pairs storage nil) storage))
+  (let* ((pairs (if (consp storage) (checked-hash-root storage nil) storage))
+         (path (and (consp storage) (hash-block-path pairs)))
          (spill (and (consp storage) (cadr storage))))
-    (unless (evenp (length pairs)) (raise-clj :bounds "Incomplete map entry"))
-    (loop for i from 0 below (length pairs) by 2
-          for key = (svref pairs i) do
-            (advance-reduction result
-              (case kind
-                (:set (funcall step result key))
-                (:map (funcall step result (entry-value key (svref pairs (1+ i)))))
-                (t (funcall step result key (svref pairs (1+ i))))))
-          finally (return (if spill (reduce-table step result (cdr spill) kind) result)))))
+    (when path (multiple-value-setq (pairs path) (next-hash-block path)))
+    (loop while pairs do
+      (unless (evenp (length pairs)) (raise-clj :bounds "Incomplete map entry"))
+      (loop for i from 0 below (length pairs) by 2
+            for key = (svref pairs i) do
+              (advance-reduction result
+                (case kind
+                  (:set (funcall step result key))
+                  (:map (funcall step result (entry-value key (svref pairs (1+ i)))))
+                  (t (funcall step result key (svref pairs (1+ i))))) reduce-pairs))
+      (unless path (return))
+      (multiple-value-setq (pairs path) (next-hash-block path)))
+    (if spill (reduce-table step result (cdr spill) kind) result)))
 
 (defun reduce-queue (step acc state)
   ;; Walk batches directly. A reduced result must stop before forcing
@@ -512,33 +609,47 @@
 
 (defun reduce-storage-steps (step init coll storage cursor)
   (cond ((eq storage :cursor)
-         (loop while (truthy-p cursor) do
-           (let ((state (concrete-cursor-state cursor)))
-             (cond ((consp state)
+         ;; The initial cursor and NEXT results have already gone through
+         ;; SEQ. Only link tails and completed blocks need normalization.
+         (loop with raw = nil do
+           (let* ((packet nil)
+                  (state (when raw
+                           (with-pull-storage (cursor body packet)
+                             (progn (unless body (return-from reduce-storage-steps init)) nil)
+                             (progn (setf cursor (seq-from-collection cursor)) nil)))))
+             ;; A delegated projection may itself be lazy. Leave it for
+             ;; the independent FIRST and NEXT calls below.
+             (unless state
+               (unless (truthy-p cursor) (return init))
+               (setf state (concrete-cursor-state cursor)))
+             (cond (packet
+                    (advance-reduction init (funcall step init (car state)))
+                    (setf cursor (cdr state) raw t))
+                   ((consp state)
                     (unless (sequence-link-p state) (return (reduce-indexed-position step init state)))
                     ;; Do not even ask for a sequence until the step has
                     ;; returned and declined early termination.
                     (let ((pair (sequence-link-data state)))
                       (advance-reduction init (funcall step init (car pair)))
-                      (setf cursor (seq-value (cdr pair)))))
+                      (setf cursor (ordinary-pull-result (cdr pair)) raw t)))
                    (state
                     (let ((reducer (funcall state :reducer)))
                       (if reducer
                           ;; Only a fully consumed block can supply a raw tail.
                           (multiple-value-bind (result more) (funcall reducer step init)
-                            (setf init result cursor (and more (seq-value more))))
+                            (setf init result cursor (ordinary-pull-result more) raw more))
                           (progn
                             (advance-reduction init (funcall step init (funcall state :first)))
-                            (setf cursor (funcall state :next))))))
+                            (setf cursor (funcall state :next) raw nil)))))
                    (t
-                    ;; FIRST and NEXT each normalize a delegated lazy cursor.
                     (advance-reduction init (funcall step init (clj-first cursor)))
-                    (setf cursor (clj-next cursor)))))
-               finally (return init)))
+                    (setf cursor (clj-next cursor) raw nil))))))
         ((eq storage :queue) (reduce-queue step init (collection-storage coll)))
         ((eq storage :vector) (reduce-vector-storage step init coll nil))
         ((or (simple-vector-p storage) (consp storage))
          (reduce-pairs step init storage (collection-kind coll)))
+        ;; A suffix reducer owns the entire interval, with no raw tail.
+        ((functionp storage) (funcall storage step init))
         (t (reduce-table step init storage (collection-kind coll)))))
 
 (defcore "reduce-kv" (3 3) (f result coll)

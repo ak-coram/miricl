@@ -668,13 +668,14 @@ Use :ALLOW to select reader conditional branches or :PRESERVE to retain the cond
   (when cursor
     (setf value (if (kindp cursor :list) (seq-tail cursor) (cursor-read :peek-rest cursor))))
   (loop while (kindp value :seq) do
-    (let ((state (collection-storage value)))
-      (unless (deferred-sequence-p state) (return-from cached-print-seq value))
-      (when (deferred-sequence-thunk state) (return-from cached-print-seq :pending))
-      (setf value (deferred-sequence-value state))))
-  (if (or (null value) (collection-p value) (record-value-p value) (vectorp (array-elements value)))
-      (seq-value value)
-      :pending))
+    (let ((cell (deferred-sequence-cell (collection-storage value))))
+      (unless cell (return value))
+      (when (car cell) (return :pending))
+      (project-pull-result (value cell :seq) (cdr cell)))
+    finally (return (if (or (null value) (collection-p value) (record-value-p value)
+                            (vectorp (array-elements value)))
+                        (seq-value value)
+                        :pending))))
 
 (defun write-clj-items (value s kind readably preview depth layout)
   (let ((map-p (eq kind :map))

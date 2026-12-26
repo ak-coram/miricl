@@ -96,6 +96,21 @@
               [pending @method-events (contains? #{:before :after} choice)
                ((get-method classify-item arg) arg) (classify-item arg)])"
            "[true [:dispatch :published] true :after :after]")
+    ;; Replacing a method during dispatch affects that call, even when
+    ;; the loop holds the original multimethod across a Var redefinition.
+    (check "(defmulti visit-item (fn [publish i] (publish i) :item))
+            (defmethod visit-item :item [_ i] [:old i])
+            (defn ^{:miriclj/debug false} visit-items [held publish]
+              (loop [i 0 out []]
+                (if (= i 3) out
+                  (recur (inc i) (conj out (held publish i))))))
+            (let [held visit-item seen (atom [])
+                  publish (fn [i]
+                            (swap! seen conj i)
+                            (when (= i 1) (defmethod held :item [_ x] [:new x])))]
+              (with-redefs [visit-item (constantly :replaced)]
+                [(visit-items held publish) @seen]))"
+           "[[[:old 0] [:new 1] [:new 2]] [0 1 2]]")
     (evaluate "(deftype DistinctLookup [v] clojure.lang.ILookup (valAt [_ k] [:two k v]) (valAt [_ k d] [:three k d v]))")
     (check "(let [x (->DistinctLookup 7)] [(get x :k) (get x :k nil) (:k x) (:k x nil) ('k x)])"
            "[[:two :k 7] [:three :k nil 7] [:two :k 7] [:three :k nil 7] [:two k 7]]")
@@ -153,6 +168,7 @@
            "[false false :new]")
     (evaluate "(defprotocol Probe :extend-via-metadata true (probe-value [x] [x k]))
                (def old-probe probe-value) (def OriginalProbe Probe)
+               (def original-interface user.Probe)
                (defn make-probe [v] (reify Probe (probe-value [_] v)))
                (def first-probe (with-meta (make-probe :first)
                                   {`probe-value (fn [& _] :meta)}))")
@@ -175,6 +191,12 @@
     (check "(defprotocol Probe (probe-value [x]))
             [(probe-value first-probe) (old-probe first-probe) (probe-value (make-probe :new))]"
            "[:external :first :new]")
+    (check "(let [fresh (make-probe :new)]
+              [(instance? original-interface first-probe) (instance? user.Probe first-probe)
+               (instance? original-interface fresh) (instance? user.Probe fresh)
+               (extends? OriginalProbe Single) (extends? Probe Single)
+               (contains? (parents Single) original-interface)])"
+           "[true false false true true false true]")
     (evaluate "(defprotocol SideA (side [x])) (def side-a side)
                (defprotocol SideB (side [x])) (def side-b side)
                (def XSide SideA) (def YSide SideB)")

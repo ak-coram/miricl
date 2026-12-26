@@ -15,9 +15,39 @@
                                     (clj-error (e) (clj-error-category e)))))))
     (dolist (xs (list (%map-entry #()) (%subvector (%collection :map #(1 2)) 0 1)
                       (%collection :seq (cons :pending :bad))
-                      (indexed-position 0 2 (sequence-vector -1 #(1 2) nil) nil)
-                      (indexed-position 0 1 (sequence-vector 0 #(1) nil) nil)))
-      (reject xs))
+                      (indexed-position 0 1 0)
+                      (indexed-position 0 1 (sequence-vector 1 nil nil))
+                      (indexed-position 0 2 (sequence-vector -1 #(1 2) nil))
+                      (indexed-position 0 1 (sequence-vector 0 #(1) nil))))
+      (reject xs)
+      (assert (handler-case (progn (checked-nth xs 0) nil)
+                (clj-error (e) (eq :bounds (clj-error-category e)))))
+      (assert (handler-case (progn (last-storage-item (last-storage xs)) nil)
+                (clj-error (e) (eq :bounds (clj-error-category e))))))
+    ;; A new REST observes the current fill pointer. A previously shared
+    ;; tail keeps the extent it had when it was first taken.
+    (let* ((a (make-array 4 :adjustable t :fill-pointer 2 :initial-element 1))
+           (fresh (seq-value a)) (held (seq-value a)) (tail (clj-rest held))
+           (fold (read-var "clojure.core/reduce")) (add (read-var "clojure.core/+")))
+      (assert (null (clj-next tail)))
+      (setf (fill-pointer a) 4)
+      (assert (= 4 (invoke-value-2 fold add fresh)))
+      (assert (= 2 (invoke-value-2 fold add held)))
+      (assert (eq tail (clj-rest held))))
+    ;; An editable destination must keep the valid prefix when the next
+    ;; source leaf is damaged. Repairing the source permits further edits.
+    (let* ((xs (vector-value (loop for i below 66 collect i)))
+           (root (vector-tree-root (collection-storage xs))) (leaf (svref root 1))
+           (edit (make-transient-value (vector-value nil))) (push (core-function "conj!")))
+      (setf (svref root 1) #())
+      (assert (handler-case (progn (reduce-storage push edit xs :vector) nil)
+                (clj-error (e) (eq :bounds (clj-error-category e)))))
+      (assert (= 32 (transient-count edit)))
+      (dotimes (i 32) (assert (= i (transient-lookup edit i))))
+      (setf (svref root 1) leaf)
+      (assert (eq edit (reduce-storage push edit xs :vector)))
+      (assert (= 98 (transient-count edit)))
+      (dotimes (i 66) (assert (= i (transient-lookup edit (+ i 32))))))
     ;; Stop at the last valid slot before a damaged block, then demand
     ;; that block and replay the same reverse cursor after repair.
     (let* ((items (loop for i below 34 collect i))
@@ -108,6 +138,23 @@
                                    0 xs)))
                    (assert (plusp calls))))))
         (define-var "clojure.core/reduce" metadata original)))
+    ;; LAST must respect the calls selected when its definition is compiled.
+    (let* ((*current-namespace* (symbol-name (gensym "last.shadow.")))
+           (definition (read-sequence-definition source "last"))
+           (var (var-at "clojure.core/next")) (next (var-value var)))
+      (flet ((build (policy)
+               (let ((*default-direct-linking* policy))
+                 (var-value (eval-form definition mode nil)))))
+        (let ((linked (build t)) (live (build nil)) (captured nil))
+          (unwind-protect
+               (progn
+                 (bind-var-root var (constantly nil) nil)
+                 (assert (= 8 (invoke-value-1 linked xs)))
+                 (assert (= 4 (invoke-value-1 live xs)))
+                 (setf captured (build t)))
+            (bind-var-root var next nil))
+          (assert (= 4 (invoke-value-1 captured xs)))
+          (assert (= 8 (invoke-value-1 live xs))))))
     ;; Recompile MAP with live linking. Replacing REST after constructing
     ;; the mapped list must affect its still-pending scalar traversal.
     (let* ((definition (read-sequence-definition source "map"))

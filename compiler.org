@@ -2505,10 +2505,13 @@ Var marked =^:redef= keeps its live call.
 The caller evaluates operands in source order under each policy.
 
 An ordinary linked reference reads the original Var's current root
-in the primary registry. An isolated registry resolves the qualified
-name and supplies its own bindings. Loop code can inline a bounded
-number of ordinary reads, checking the registry at each use. Dynamic
-references and explicit Var calls observe active bindings.
+in the primary registry. A loop or closure can share the root cell
+across uses. Each use checks the registry and reads the current value.
+For a forward reference it also checks that the name still maps to
+the cell's owner and the Var has never been dynamically bound. A miss
+resolves the name and active bindings at use, so an untaken branch
+can refer to a name that never becomes bound. An isolated registry
+always supplies its own mappings and bindings.
 
 During nREPL evaluation the frontend reports Var operands and function
 definitions to the editor. Each function's private name carries its source
@@ -2525,25 +2528,42 @@ callable. Missing or ambiguous workers use the captured public function
 with ordinary arity checks. A fixed worker distinguishes a supplied
 =nil= default in three-argument =get= from two-argument lookup.
 
+Nominal type queries use indexes of built-in names, classes and their
+ancestors. A generated type retains its declared interface identities.
+It can share its computed ancestry when the superclass is built in.
+Other superclass chains follow the live type registry. Protocol
+extensions and multimethod hierarchies still use the current tables.
+
 When a closure calls an immutable lexical binding with one to three
 arguments, its arities can share a callback selected at closure creation.
 Selection never invokes the callback or reads an uninitialized recursive
-binding. A held Var still reads its binding after argument evaluation.
-Mutable fields and calls under source debugging keep ordinary dispatch.
+binding. A read of a private capture initialized once before publication
+can supply later uses that it dominates in the same function. A held Var
+still reads its binding after argument evaluation. Mutable fields and
+calls under source debugging keep ordinary dispatch.
 
 A named function can retain its own workers for recursion. A call through
 a live Var can use one only when the operator captured for that call is
 the same closure. Otherwise it invokes the captured value even if an
 operand restores the original binding.
 
-For a single signature the frontend constructs a fixed or variadic
-function directly. Multiple signatures share a dispatch table.
-Fixed arities take precedence over a variadic entry with the same
-required arguments. A selected variadic call passes the required
-arguments and a rest sequence, or =nil= for an empty rest. =apply= can
-share a list suffix without modifying it. With one to three explicit
-arguments it reads a held Var or Ref before pulling a lazy final
-operand. Other arities sequence that operand first.
+For a function with multiple signatures, the frontend records the
+arities and their JavaScript receiver requirements once. Each closure
+checks that layout and builds its own dispatch table from its workers.
+Fixed arities take precedence over a variadic entry. The latter takes
+the required arguments and a rest sequence, or =nil= for an empty rest.
+A loop can reuse the worker selected for its first callable while
+the identity matches. A predicted rest split must agree with the
+captured function's actual signature. For a multimethod, loops
+and closures can retain its dispatcher for the selected arity.
+Each invocation runs the dispatcher once, then resolves the method
+against the current tables. A change during dispatch can therefore
+affect the same call.
+
+For a fixed arity, =apply= can pass a short list directly in native
+argument slots. Variadic calls can share the original list suffix.
+With one to three explicit arguments =apply= reads a held Var or Ref
+before pulling a lazy final operand. Other arities sequence it first.
 
 For an anonymous zero-argument function passed to the built-in lazy
 sequence constructor, the frontend can pass the worker directly.
@@ -2578,11 +2598,20 @@ identity. Other callbacks can retain intermediate vectors.
 Counted integer ranges and vector sequences memoize one successor per
 position. Metadata aliases share that position. A range stores the
 current value and stride. Vector positions share a descriptor that
-caches the last checked leaf of a persistent tree. Reduction walks
+caches the last checked leaf of a persistent tree. Given a checked
+position and remaining count, =nth= and =last= can read an element
+without realizing the intervening suffixes. Reduction walks
 vector blocks in either direction with a private index. Subvectors
 and saved positions bound the walk to the remaining slice. Keys in
 =reduce-kv= start at zero for each view. The loop reads each flat
 array slot after the previous callback so writes remain visible.
+
+Persistent queues keep a front list and a reversed rear list.
+A nested queue holds batches between them. An edit that would
+make the rear larger than the rest of the queue transfers it to
+the middle. A batch shares its reversal across versions. Removing
+an item from the front shares the entire suffix until a transfer
+or refill is due.
 
 Array maps store alternating keys and values. Lookup selects the key
 comparison once per search and returns the first matching entry. Map
@@ -2591,17 +2620,30 @@ destructuring keep the first key and the last value.
 =keys= and =vals= traverse the corresponding slots in insertion order.
 The cursor can bound a reduction privately while remaining uncounted.
 Keyword, symbol and map calls share lookup with =get=. Built-in
-collections and =nil= handle it directly. Records and user types dispatch through
-the current =ILookup= method for the requested arity.
+collections and =nil= handle it directly. Records and user types
+dispatch through the current =ILookup= method for the requested arity.
 
-Hash maps and sets can keep up to 16 scalar keys and their values in
-a flat block. Other entries use an FSet hash map. Each new scalar key
-added to the table moves one pair from the block until it empties.
-Transfers stop if the table can contain keys whose hashing runs user
-code. Set traversal retains the original member even when =conj!=
-replaces the value returned by lookup. A transient copies the block
-and publishes its editable table before hashing can run a callback.
-Freezing copies the live pairs and invalidates the handle and its aliases.
+Hash maps and sets keep scalar keys and values in blocks of up to
+16 pairs. Persistent growth can split a full block into a tree using
+successive groups of five hash bits. A keyed search checks each branch
+count against its parent's count and the capacity of the remaining
+hash bits. An edit copies only the affected path and updates counts
+along it. Sequence tails share immutable traversal state. Reductions
+check block extents as they visit them and stop before reading the
+next block on early return.
+
+An FSet hash map handles other keys and full hash collisions. Once
+present it receives new keys, keeping the two stores disjoint. A flat
+scalar block can drain into a scalar-only table as it grows. Set
+traversal retains the original member even when =conj!= replaces the
+value returned by lookup.
+
+A transient copies a flat block and publishes its editable table
+before hashing can run a callback. For a tree it holds an immutable
+version. An edit checks that the version is still current before
+publication. Repeating the same write at a stable scalar key can
+retain the version even in a hash collision. Independently boxed
+NaNs remain distinct. Freezing invalidates the handle and its aliases.
 
 Miriclj uses miricl strings and characters. String positions count
 Unicode scalar values. Length and lookup use =length= and =char=.
@@ -2613,11 +2655,18 @@ codes in unsigned 32-bit slots to distinguish them from strings. Numeric
 A lazy sequence and its metadata aliases share one cell. A successful
 pull stores the result and releases the thunk. A failed pull leaves
 the thunk available for retry. Conversion of the result to a sequence
-can run user code again.
+can run user code again. A linked producer can share a worker across
+cells while each cell holds its own input. Recursive calls still
+capture the operator at the source evaluation point. A replacement
+constructor receives a fresh callable for that turn.
 
 Given a sequence tail, =cons= stores the head and tail directly.
-=rest= returns that tail without forcing it. =next= asks for its
-sequence on each observation, even if the tail has already been realized.
+A private traversal can keep a head and a pending tail cell together
+without allocating either sequence object. It retains that pair across
+callbacks. =first= can read the stored head directly. Exposing the
+cursor or its tail publishes shared wrappers over the same cells, even
+if a callback requests the tail during traversal. =rest= leaves the
+tail unforced. =next= asks for its sequence on each observation.
 
 Single-input =map= and =filter= defer work until a caller requests a
 result. A counted integer range or forward vector cursor supplies up
@@ -2627,15 +2676,27 @@ failed chunk from the start. A filter may produce a shorter chunk or
 skip an empty one. Lists, unbounded ranges and raw arrays yield one
 element at a time.
 
-Three-argument =clojure.core/reduce= follows sequence order through
+With no initial value, =clojure.core/reduce= calls the reducer with
+no arguments for an empty sequence. Otherwise it takes the first
+item as the seed. A cursor with a fixed extent and indexed reducer
+can start at the next slot without constructing a tail. A replacement
+for the seeded call receives the ordinary, shared =rest=.
+
+Seeded =reduce= follows sequence order through
 vector blocks, maps, sets and cursors over ranges, arrays, text or
 lazy results. The exact built-in addition and subtraction workers can
-accumulate integer ranges and vector prefixes directly when every
-partial result fits a Long. A vector miss resumes ordinary reduction
-with the item already read. Callback loops unwrap the first Reduced
-result before reading the next item. Only a fully consumed chunk
-supplies a continuation. FSet owns its traversal loop, so its callbacks
-use a nonlocal exit to stop early.
+use the arithmetic series sum for a counted range when bounds on
+the seed, count and endpoints prove every partial result fits a Long.
+They can also accumulate bounded integer vector prefixes directly.
+When the next item falls outside the bound, ordinary reduction
+resumes with that item, without reading its slot again.
+Vector collectors fill the available tail a block at a time, checking
+the current transient backing before each batch.
+
+Callback loops unwrap the first =Reduced= result before reading the
+next item. Only a fully consumed chunk supplies a continuation. FSet
+owns its traversal loop, so its callbacks use a nonlocal exit to stop
+early.
 Direct traversal in =map= and =reduce= requires links to the original
 operations. Live dependencies and source debugging keep the Clojure
 implementation.
@@ -2738,8 +2799,21 @@ the site import, and the final module decoder finds surviving markers
 after rewriting and relocation. A shared directory supplies the initial
 map for each native function. Installed functions hold their live maps
 directly. Recording a site checks the owning function, its current map
-and the marker range. Each thread keeps the owner, map and marker
-number together in a ring. New worker threads start with eight slots.
+and the marker range. A zero marker or missing map clears the matching
+frame's site. A native marker accepts a map's count only when validation
+completes without thread service and writing the frame leaves the count
+unchanged.
+
+After body sharing, the linker can omit a repeated marker when every
+incoming path has issued the same number for the current owner.
+On normal return, intervening operations must leave the active frame,
+map identity and marker range unchanged. Checks can still signal or
+trap at their original sites. Loop entry, possible thread service,
+callbacks, returning restarts and uncertain writes end the proof.
+This pass skips bodies with handlers, retained listings or custom imports.
+
+Each thread keeps the owner, map and marker number together in a ring.
+New worker threads start with eight slots.
 The ring grows on demand to 512 activations without changing slot
 offsets. Workers allocate the two 64-entry diagnostic buffers on
 first capture. Reports show at most 64 frames. Inspection, displacement

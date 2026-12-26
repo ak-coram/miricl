@@ -16,7 +16,10 @@
       (sequence-position remaining
         (array-language-value array index)
         (array-language-seq array (1+ index))
-        index 1))))
+        :index index :stride 1
+        ;; REST can observe a different length on an adjustable array
+        ;; or a vector with a fill pointer, including through a held seq.
+        :fixed-extent (typep array 'simple-array)))))
 
 (defun array-long-value (value)
   (checked-number value)

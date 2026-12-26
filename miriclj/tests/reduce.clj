@@ -47,7 +47,13 @@
                                      (swap! seen conj x)
                                      (when (= x -1) (reduced stop))) nil xs)))
   (assert (= [-9223372036854775808 -1] @seen))
+  ;; The offset times the stride is wider than a Long.
+  (assert (= 9223372036854775806 (nth xs 2) (last xs)))
   (assert (= [-9223372036854775808 -1 9223372036854775806] (reduce conj [] xs))))
+
+(let [xs (range -2147483648 2147483648 4294967295)]
+  (assert (= 4611686018427387902 (reduce + 4611686018427387903 xs)))
+  (assert (= -4611686018427387903 (reduce - -4611686018427387904 xs))))
 
 (let [xs (range 7 -8 -3) plus +]
   (with-redefs [clojure.core/+ -]
@@ -116,28 +122,81 @@
   (assert (identical? original
             (reduce (fn [acc x] (if (= x replacement) (reduced x) acc)) nil members))))
 
+;; Equal low hash bits can exhaust the scalar index. Compare both build
+;; directions, an opaque key added later, and edits through an alias.
+(doseq [stride [1 33554432 536870912]]
+  (let [ks (mapv #(* stride %) (range 50))
+        root (reduce (fn [m k] (assoc m k k)) {} ks)
+        mixed (assoc root [1] :one)
+        same (persistent! (reduce (fn [m k] (assoc! m k k))
+                                  (transient {[1] :one}) (reverse ks)))
+        edit (transient mixed)
+        alias (assoc! edit (first ks) false)
+        entries (vec (seq mixed))]
+    (assert (= mixed same))
+    (assert (= (hash mixed) (hash same)))
+    (assert (= entries (reduce conj [] mixed)
+               (reduce-kv (fn [xs k v] (conj xs [k v])) [] mixed)))
+    (assert (= :one (get mixed '(1))))
+    (assert (identical? edit alias))
+    (assert (false? (get edit 0N)))
+    (assert (= {[1] :one} (persistent! (reduce dissoc! alias ks))))
+    (assert (= (count ks) (count root)))
+    (doseq [k ks] (assert (= k (get root k) (get mixed k))))))
+
 ;; Hashing a key during removal can grow or freeze the same transient.
-(doseq [members? [false true]]
+(doseq [members? [false true] size [16 64]]
   (let [build (fn [ks]
                 (if members? (apply hash-set ks)
                     (apply hash-map (reduce (fn [xs k] (conj xs k k)) [] ks))))
         put! (if members? conj! (fn [m k] (assoc! m k k)))
         remove! (if members? disj! dissoc!)
         closed? (fn [edit] (try (count edit) false (catch IllegalAccessError _ true)))]
-    (let [ks (vec (range 16)) source (build ks) edit (transient source)
+    (let [ks (vec (range size)) source (build ks) edit (transient source)
           missing (lazy-seq (put! edit :new) (list :missing))
           result (persistent! (remove! edit missing))]
       (assert (and (realized? missing) (closed? edit)))
       (assert (= (build ks) source))
       (assert (= (build (conj ks :new)) result)))
-    (let [source (build [:initial])
+    ;; Rehashing the missing key can repeat the same nested write.
+    ;; The first write replaces the lookup value. Later ones change nothing.
+    (let [original (with-meta 'item {:old true})
+          replacement (with-meta original {:new true})
+          source (build (cons original (range 1 size)))
+          edit (transient source)
+          missing (lazy-seq
+                    (reify clojure.lang.Seqable
+                      (seq [_] (put! edit replacement) (list :missing))))
+          result (persistent! (remove! edit missing))]
+      (assert (identical? original (get source replacement)))
+      (assert (identical? replacement (get result original))))
+    (let [ks (if (= size 16) [:initial] (vec (range size)))
+          source (build ks)
           edit (-> (transient source) (put! [1]) (put! [2]))
           saved (atom nil)
           present (lazy-seq (reset! saved (persistent! edit)) (list 1))]
       (try (remove! edit present) (catch IllegalAccessError _ nil))
       (assert (and (realized? present) (closed? edit)))
-      (assert (= (build [:initial]) source))
-      (assert (= (build [:initial [1] [2]]) @saved)))))
+      (assert (= (build ks) source))
+      (assert (= (build (conj ks [1] [2])) @saved)))))
+
+;; Repeat the same replacement during removal, both at a scalar key
+;; and in a hash collision. Distinct NaNs must still replace one another.
+(doseq [k [1 "Aa" 0.0 0M]]
+  (let [a (parse-double "NaN") b (parse-double "NaN")
+        source (assoc (reduce (fn [m i] (assoc m i i)) {} (range 1 18))
+                      [:victim] true "BB" :keep 0 :integer k a)
+        edit (transient source)
+        victim (lazy-seq
+                 (reify clojure.lang.Seqable
+                   (seq [_] (assoc! edit k b) (list :victim))))
+        result (persistent! (dissoc! edit victim))]
+    (assert (and (= (hash "Aa") (hash "BB")) (not (identical? a b))))
+    (assert (and (get source [:victim]) (identical? a (get source k))))
+    (assert (not (contains? result [:victim])))
+    (assert (identical? b (get result k)))
+    (assert (= :keep (get result "BB")))
+    (assert (= :integer (get result 0)))))
 
 (let [x ##NaN]
   (assert (reduce (fn [_ v] (NaN? v)) nil (hash-set x)))
@@ -164,6 +223,7 @@
   (assert (identical? stop (reduce 17 stop [])))
   (assert (identical? stop (reduce 17 stop nil)))
   (assert (identical? stop (reduce 17 [stop])))
+  (assert (identical? stop (reduce 17 (vals (array-map :only stop)))))
   (assert (identical? stop (reduce (fn [] stop) [])))
   (assert (= [:init :only] (reduce vector :init [:only])))
   (doseq [inputs [[nil false :stop :unused] (vals (array-map :a nil :b false :c :stop :d :unused))]]
@@ -238,7 +298,32 @@
   (assert (= [3 42 1] (reduce (fn [items x]
                                  (when (= x 3) (aset a 2 42))
                                  (conj items x)) [] xs)))
-  (assert (= 42 (first tail))))
+  (assert (= 42 (first tail)))
+  (assert (nil? (nth tail 1 (do (aset a 1 nil) :miss))))
+  (assert (nil? (last xs)))
+  (aset a 1 false)
+  (assert (false? (last tail)))
+  (assert (= :miss (nth tail 2 :miss))))
+
+;; Fill a partial tail and cross a tree level in both directions. Keep
+;; the original vector and every intermediate result persistent.
+(let [seed (with-meta (vec (range -31 0)) {:keep true})
+      window (subvec (assoc (vec (range 1100)) 31 false 32 nil) 5 1082)]
+  (doseq [xs [window (next (rseq window)) (cons :start (range 3090 -109 -3))]]
+    (let [expected (loop [s (seq xs) v seed]
+                     (if s (recur (next s) (conj v (first s))) v))
+          out (reduce conj seed xs)
+          edit (transient seed)]
+      (assert (identical? edit (reduce conj! edit xs)))
+      (assert (= expected out (persistent! edit)))
+      (assert (= (meta seed) (meta out)))))
+  (assert (= (range -31 0) seed)))
+
+;; A deferred prefix can freeze the destination before an indexed suffix.
+(let [edit (transient [:a]) saved (atom nil)
+      xs (cons :b (lazy-seq (reset! saved (persistent! edit)) (range 40)))]
+  (assert (try (reduce conj! edit xs) false (catch IllegalAccessError _ true)))
+  (assert (= [:a :b] @saved)))
 
 ;; The first append detaches the live destination. Later pulls can
 ;; change the original array without changing the new vector.
@@ -273,6 +358,36 @@
   (assert (= 12 (reduce + 0 xs)))
   (assert (= 1 @calls)))
 
+;; Force closures from separate iterations out of order. Each recursive
+;; call must reenter the function that captured its own tag.
+(let [tails (loop [tags [:a :b] out []]
+              (if (seq tags)
+                (let [tag (first tags)
+                      walk (fn walk [n]
+                             (cons [tag n] (lazy-seq (when (< n 2) (walk (inc n))))))]
+                  (recur (next tags) (conj out (rest (walk 0)))))
+                out))]
+  (assert (= [[:b 1] [:b 2]] (vec (second tails))))
+  (assert (= [[:a 1] [:a 2]] (vec (first tails)))))
+
+;; A pull that succeeds before a failed seq conversion stays realized.
+;; Each traversal must still ask the returned Seqable for its current view.
+(let [events (atom [])
+      source (reify clojure.lang.Seqable
+               (seq [_] (swap! events conj :seq)
+                 (case (count @events)
+                   2 (throw (ex-info "retry" {}))
+                   3 (list nil)
+                   4 (list false)
+                   nil)))
+      xs (cons :start (lazy-seq (swap! events conj :pull) source))]
+  (assert (try (reduce conj [] xs) false (catch ExceptionInfo _ true)))
+  (assert (realized? (rest xs)))
+  (assert (= [:start nil] (reduce conj [] xs)))
+  (assert (= [false] (next xs)))
+  (assert (= [:start] (reduce conj [] xs)))
+  (assert (= [:pull :seq :seq :seq :seq] @events)))
+
 ;; A replacement constructor can return its argument to the caller.
 (let [calls (atom 0)
       make (fn [] (lazy-seq [(swap! calls inc)]))
@@ -284,6 +399,113 @@
   (assert (= [1] (f)))
   (assert (= [2] (reduce conj [] xs)))
   (assert (= 2 (first xs) @calls)))
+
+;; A constructor inside cons may expose the thunk and return an arbitrary
+;; Seqable. The returned tail must still pass through ordinary cons.
+(let [seen (atom [])
+      source (reify clojure.lang.Seqable
+               (seq [_] (swap! seen conj :seq) (seq [false nil])))
+      make repeat
+      xs (with-redefs [miriclj.internal/lazy-sequence
+                       (fn [f] (swap! seen conj f) source)]
+           (make 2 :head))
+      f (first @seen)]
+  (assert (= [:head false nil] (reduce conj [] xs)))
+  (assert (and (fn? f) (= [f :seq] @seen)))
+  (assert (try (f :wrong) false (catch :default _ true)))
+  (assert (= :head (first (f)))))
+
+;; Iterate captures its operator before evaluating the callback. A later
+;; pull must observe the replacement with the same callback argument.
+(let [old iterate seen (atom [])
+      replacement (fn [f x] (swap! seen conj f) [:changed x])
+      step (fn [x] (alter-var-root #'clojure.core/iterate (constantly replacement)) (inc x))
+      xs (old step 1)]
+  (with-redefs [clojure.core/iterate old]
+    (assert (= 2 (second xs)))
+    (assert (empty? @seen))
+    (assert (= [1 2 :changed 3] (reduce conj [] (take 5 xs))))
+    (assert (= [step] @seen))))
+
+;; Repeatedly selects its recursive operator after calling the producer.
+(let [seen (atom [])
+      replacement (fn [f] (swap! seen conj f) [nil :done])
+      step (fn []
+             (alter-var-root #'clojure.core/repeatedly (constantly replacement))
+             false)
+      xs (repeatedly step)]
+  (with-redefs [clojure.core/repeatedly repeatedly]
+    (assert (= [false nil :done] (vec xs) (vec xs)))
+    (assert (= [step] @seen))))
+
+;; Reductions selects the recursive operator before the step. A replacement
+;; receives the unmodified Reduced result and the pending input tail.
+(let [old reductions stop (reduced false) pending (lazy-seq (list :unused))
+      step (fn [a x]
+             (assert (= [3 nil] [a x]))
+             (alter-var-root #'clojure.core/reductions (constantly old))
+             stop)
+      xs (old step 3 (cons nil pending))
+      chosen (fn [f result more]
+               (assert (identical? old (var-get #'clojure.core/reductions)))
+               (assert (and (identical? f step) (identical? result stop) (identical? more pending)))
+               [:changed])]
+  (assert (and (= 3 (first xs)) (not (realized? (rest xs)))))
+  (with-redefs [clojure.core/reductions chosen]
+    (assert (= [3 :changed] (reduce conj [] xs) (vec xs))))
+  (assert (identical? stop (first (old nil (reduced stop) pending))))
+  (assert (not (realized? pending))))
+
+;; Take-while selects its operator after the predicate. Map-indexed
+;; retains its lexical recursion and maps only the requested items.
+(let [seen (atom []) saved (atom nil)
+      input (map-indexed (fn [i x] (swap! seen conj [i x]) x) [false nil :unused])
+      chosen (fn [f more] (reset! saved [f more]) [:changed])
+      pred (fn [_] (alter-var-root #'clojure.core/take-while (constantly chosen)) 0)
+      xs (take-while pred input)]
+  (with-redefs [clojure.core/take-while vector clojure.core/map-indexed vector]
+    (assert (empty? @seen))
+    (assert (= [false :changed] (vec xs)))
+    (let [[f more] @saved]
+      (assert (and (identical? f pred) (identical? more (rest input)) (not (realized? more))))
+      (assert (= [[0 false]] @seen))
+      (assert (nil? (first more)))
+      (assert (= [[0 false] [1 nil]] @seen)))))
+
+;; Expose the input tail during the indexed callback. A failed pull
+;; through the consumer must leave that same tail pending for retry.
+(let [seen (atom []) saved (atom nil)
+      input (map (fn [x]
+                   (swap! seen conj x)
+                   (when (= [:head :tail] @seen) (throw (ex-info "retry" {})))
+                   x) (list :head :tail :unused))
+      alias (with-meta input {:alias true})
+      xs (map-indexed (fn [i x] (when (zero? i) (reset! saved (rest alias))) x) input)]
+  (assert (= :head (first xs)))
+  (let [tail @saved more (rest xs)]
+    (assert (and (identical? tail (rest input)) (not (realized? tail)) (= [:head] @seen)))
+    (assert (try (first more) false (catch ExceptionInfo _ true)))
+    (assert (and (not (realized? more)) (not (realized? tail)) (= [:head :tail] @seen)))
+    (assert (= :tail (first more)))
+    (assert (and (realized? tail) (identical? (seq tail) (next alias))
+                 (= [:head :tail :tail] @seen)))))
+
+;; The constructor can retain individual turns. Reentering an older
+;; thunk must leave the other turns' inputs intact.
+(let [saved (atom []) events (atom [])
+      step (fn [x]
+             (swap! events conj x)
+             (when (= [3 4] @events)
+               (assert (= [4] (vec ((first @saved))))))
+             (inc x))]
+  (with-redefs [miriclj.internal/lazy-sequence (fn [k] (swap! saved conj k) nil)]
+    (assert (= [3] (vec (iterate step 3))))
+    (assert (= [4] (vec ((first @saved)))))
+    (assert (= [5] (vec ((second @saved))))))
+  (with-redefs [clojure.core/iterate vector]
+    (assert (= [step 5] ((nth @saved 2))))
+    (assert (= [step 6] ((nth @saved 3)))))
+  (assert (= [3 4 3 4 5] @events)))
 
 ;; Stop on the last item of the first chunk. Only a full replay should
 ;; realize its pending tail, even when the reduced payload is itself reduced.
@@ -297,6 +519,28 @@
     (assert (= n @mapped)))
   (assert (= inputs (reduce conj [] xs)))
   (assert (= (count inputs) @mapped)))
+
+;; A private reduction can realize a link before any caller asks for
+;; its sequence. The shared cursor must still project a live tail.
+(let [events (atom [])
+      source (iterate (fn [x] (swap! events conj x) (inc x)) 4)
+      part (rest source)
+      alias (with-meta part {:alias true})
+      view (lazy-seq (swap! events conj :view) alias)
+      current (reify clojure.lang.Seqable
+                (seq [_] (swap! events conj :project) (list (count @events))))
+      replacement (fn [_ x] (swap! events conj [:replace x]) current)]
+  (assert (= 5 (reduce (fn [_ x] (when (number? x) (reduced x))) nil (cons :start view))))
+  (let [tail (rest alias)]
+    (assert (and (realized? view) (realized? part) (not (realized? tail))))
+    (assert (= [:view 4] @events))
+    (with-redefs [clojure.core/iterate replacement]
+      (assert (= 5 (first (next alias)))))
+    (let [head (seq view)]
+      (assert (and (identical? head (seq part)) (identical? head (next source))))
+      (assert (and (identical? tail (rest head)) (realized? tail)))
+      (assert (= 6 (first (next head)))))
+    (assert (= [:view 4 5 [:replace 6] :project :project] @events))))
 
 ;; The lazy tail can succeed before its Seqable conversion fails. Retry
 ;; the projection, share the successful result, and keep the raw tail live.
@@ -349,6 +593,20 @@
              (cons 4 (lazy-seq (swap! events conj :tail) '(8)))))]
   (assert (= 4 (reduce (fn [_ x] (swap! events conj x) (reduced x)) nil xs)))
   (assert (= [:seq 4] @events)))
+
+;; A nested call to a held reduce must pass the shared tail to the current
+;; definition. The outer reduction still reads each live slot in turn.
+(let [held reduce a (object-array [1 2 3]) xs (seq a) tail (rest xs)
+      saved (atom nil)
+      step (fn [acc x]
+             (when (= x 2)
+               (aset a 2 30)
+               (with-redefs [clojure.core/reduce vector]
+                 (reset! saved (held + xs))))
+             (+ acc x))]
+  (assert (= 33 (held step xs)))
+  (let [[f seed more] @saved]
+    (assert (and (identical? + f) (= 1 seed) (identical? tail more)))))
 
 ;; The two-argument arity obtains the current reduce before evaluating the
 ;; seed and tail for its three-argument handoff.

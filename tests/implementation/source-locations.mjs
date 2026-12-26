@@ -212,23 +212,26 @@ function checkLoopMarkers(vm) {
   assert.equal(submit(vm, 'swap-integer'), expected);
 }
 
-// The callback changes the live map on its first return. Compare a small
-// limit with a wide one, stopping both at the fourth call. A shortened
-// map must reject before the same next observable effect in either path.
-function checkCallbackMarkers(vm) {
-  submit(vm, 'visit-charges', 'visits.lisp');
-  const {replace, table, at, set, copy} = locationTable(vm, 'capture-visits');
+// Change the live map during the first callback. When replacing it,
+// invalidate only the old copy and keep it invalid through diagnostics.
+function callbackMarkers(vm, capture) {
+  const {replace, table, at, set, copy} = locationTable(vm, capture);
   const count = at(table, 3), replacement = copy();
-  function run(name, change) {
+  const shorten = i => () => set(table, 3, i);
+  const replaceMap = () => {
+    replace(replacement);
+    set(table, 3, 0);
+  };
+  function run(name, change, check = submit) {
     const callback = vm.javascript.callback;
     let calls = 0;
     vm.javascript.callback = function (value) {
-      if (++calls === 1) change();
+      if (++calls === 1) change?.();
       return callback.call(this, value);
     };
     try {
-      const result = submit(vm, name);
-      assert.ok(calls > 0);
+      const result = check(vm, name);
+      if (change) assert.ok(calls > 0, name);
       return [result, calls];
     } finally {
       vm.javascript.callback = callback;
@@ -236,23 +239,57 @@ function checkCallbackMarkers(vm) {
       replace(table);
     }
   }
+  return {count, shorten, replaceMap, run};
+}
+
+// Compare a small limit with a wide one, stopping both at the fourth
+// call. A shortened map must reject before the same next observable
+// effect in either path.
+function checkCallbackMarkers(vm) {
+  submit(vm, 'visit-charges', 'visits.lisp');
+  const {count, shorten, replaceMap, run} = callbackMarkers(vm, 'capture-visits');
   const done = ['(3 NIL :DONE :TAIL)\n', 4];
-  assert.deepEqual(run('short-visits', () => {}), done);
+  assert.deepEqual(run('short-visits'), done);
   for (let i = 0; i <= count; i++) {
-    const shorten = () => set(table, 3, i);
-    const ordinary = run('wide-visits', shorten);
+    const ordinary = run('wide-visits', shorten(i));
     if (!i) assert.deepEqual(ordinary, [':REJECTED\n', 1]);
-    assert.deepEqual(run('short-visits', shorten), ordinary, 'Changed map count ' + i);
+    assert.deepEqual(run('short-visits', shorten(i)), ordinary, 'Changed map count ' + i);
   }
-  assert.deepEqual(run('short-visits', () => {
-    replace(replacement);
-    set(table, 3, 0);
-  }), done);
+  assert.deepEqual(run('short-visits', replaceMap), done);
   const report = failure(vm, 'failed-visit');
   const site = report.frames.find(row => row.site?.source === 'visits.lisp')?.site;
   assert.ok(site, report.text);
   assert.equal(programs.get('visit-charges').slice(site.start, site.end), '(funcall callback x)');
-  assert.deepEqual(run('short-visits', () => {}), done);
+  assert.deepEqual(run('short-visits'), done);
+}
+
+// Either a callback or a returning USE-VALUE restart can change the map.
+// The first CAR after the join must see that change even when its source
+// is identical to the comparison on the quiet path.
+function checkChoiceMarkers(vm) {
+  for (const unit of ['charge-choice', 'charge-parts', 'resolve-charge'])
+    submit(vm, unit, unit + '.lisp');
+  const {shorten, replaceMap, run} = callbackMarkers(vm, 'capture-parts');
+  for (const [name, calls] of [['local-choice', 0], ['callback-choice', 1], ['restart-choice', 1]]) {
+    const bad = 'bad-' + name, done = ['(11 NIL 22 :TAIL)\n', calls];
+    assert.deepEqual(run(name), done, name);
+    if (calls) {
+      // Rejection must precede even a type error in CAR.
+      assert.deepEqual(run(name, shorten(0)), [':REJECTED\n', 1], name);
+      assert.deepEqual(run(bad, shorten(0)), [':REJECTED\n', 1], bad);
+      assert.deepEqual(run(name, replaceMap), done, name);
+    }
+    const [report, hits] = run(bad, calls ? replaceMap : undefined, failure);
+    assert.equal(hits, calls, bad);
+    assert.equal(report.primary?.source, 'charge-parts.lisp', report.text);
+    for (const [unit, text] of [['charge-parts', '(charge-choice key expected pair)'],
+                                ['resolve-charge', '(charge-parts key 1 pair)']]) {
+      const site = report.frames.find(row => row.site?.source === unit + '.lisp')?.site;
+      assert.ok(site, report.text);
+      assert.equal(programs.get(unit).slice(site.start, site.end), text, report.text);
+    }
+    assert.deepEqual(run(name), done, name);
+  }
 }
 
 async function rejectImages(vm, {at, set}, invalid) {
@@ -504,6 +541,7 @@ async function checkSession(image, native) {
       checkLoopMarkers(vm);
       checkMethodMarkers(vm);
       checkCallbackMarkers(vm);
+      checkChoiceMarkers(vm);
     }
   } finally {vm.close();}
 }
