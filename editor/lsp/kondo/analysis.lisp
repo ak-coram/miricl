@@ -16,14 +16,24 @@
   (imports (make-hash-table :test 'equal))
   (namespace "user") ambiguous)
 
+(defun lint-report (rule name &optional detail fixed minimum)
+  (checkpoint)
+  (let ((report (miriclj::invoke-value-1
+                 *kondo-check* (miriclj::vector-value (list rule name detail fixed minimum)))))
+    (when (and (miriclj::kindp report :vector) (= (miriclj::value-count report) 3))
+      (miriclj::data-items report))))
+
 (defun lint-check (scope site rule name &optional detail fixed minimum)
   (when (and site (not (node-lint-ignore site)))
-    (checkpoint)
-    (let ((report (miriclj::invoke-value-1
-                   *kondo-check* (miriclj::vector-value (list rule name detail fixed minimum)))))
-      (when (and (miriclj::kindp report :vector) (= (miriclj::value-count report) 3))
-        (push (list* (node-start site) (node-end site) (miriclj::data-items report))
-              (lint-scope-results scope))))))
+    (let ((report (lint-report rule name detail fixed minimum)))
+      (when report
+        (push (list* (node-start site) (node-end site) report) (lint-scope-results scope))))))
+
+(defun lint-unresolved (scope head rule)
+  ;; The default rules report only the first occurrence. Defer that
+  ;; decision until findings from all regions and ignores are merged.
+  (push (list (node-start head) (node-end head) :unresolved rule (atom-text head))
+        (lint-scope-results scope)))
 
 (defun lint-unused (scope entry)
   (let ((name (lint-name-name entry)) (rule (lint-name-rule entry)))
@@ -67,7 +77,7 @@
            (lint-use scope (or alias (gethash prefix (lint-scope-requires scope))
                                (gethash prefix (lint-scope-imports scope))))
            ;; A qualified Var bypasses lexical shadowing.
-           (when (equal (if alias (lint-name-name alias) prefix) (lint-scope-namespace scope))
+           (when (equal (if alias (atom-text (lint-name-site alias)) prefix) (lint-scope-namespace scope))
              (lint-use scope (gethash (subseq name (1+ slash)) (lint-scope-vars scope))))))
         (t
          (let ((entry (gethash name (lint-scope-names scope))))
@@ -75,7 +85,11 @@
              (let ((class (if (char= (char name (1- (length name))) #\.)
                               (subseq name 0 (1- (length name))) name)))
                (lint-use scope (gethash class (lint-scope-imports scope)))))
-           (lint-use scope entry)))))))
+           ;; A bare JS alias denotes the namespace object, including
+           ;; when passed to a dynamic property or method lookup.
+           (lint-use scope (or entry
+                               (let ((alias (gethash name (lint-scope-aliases scope))))
+                                 (when (and alias (not (atom-text (lint-name-site alias)))) alias))))))))))
 
 (defun lint-references (scope node &optional quoted)
   ;; Unknown macros may introduce bindings and rearrange their arguments.
@@ -98,20 +112,23 @@
   (dolist (child (parts node)) (lint-references scope child quoted)))
 
 (defun lint-require (scope spec)
-  (let* ((items (parts (unquote-node spec))) (head (first items))
-         (name (or (atom-text head) (source-string head))))
+  (let* ((lib (unquote-node spec)) (items (parts lib)) (head (or (first items) lib))
+         (module (source-string head)) (name (or (atom-text head) module)))
     (when (and name (not (node-lint-ignore spec)) (not (node-lint-ignore head)))
       (let* ((required (lint-scope-requires scope))
-             (previous (gethash name required))
+             ;; A string module and a Clojure namespace with the same
+             ;; spelling have independent exports and aliases.
+             (lookup (if module (cons :module name) name))
+             (previous (gethash lookup required))
              (entry (or previous (make-lint-name :name name :site head :rule "require")))
              (simple t))
         (if previous
             (lint-check scope head "duplicate" name (lint-name-name previous))
-            (progn (push entry (lint-scope-pending scope)) (setf (gethash name required) entry)))
+            (progn (push entry (lint-scope-pending scope)) (setf (gethash lookup required) entry)))
         (loop for (key value) on (rest items) by #'cddr
               for option = (atom-text key) for alias = (atom-text value) while value do
           (cond
-            ((and alias (member option '(":as" ":as-alias") :test #'equal))
+            ((and alias (or (equal option ":as") (and (not module) (equal option ":as-alias"))))
              (let ((old (gethash alias (lint-scope-aliases scope))))
                (when old (lint-check scope value "alias" alias name (lint-name-name old)))
                (setf (gethash alias (lint-scope-aliases scope)) entry))
@@ -133,7 +150,7 @@
                         (push var (lint-scope-pending scope)))))))))
             ;; Unsupported options can rename or implicitly use a Var.
             (t (setf (lint-scope-ambiguous scope) t))))
-        (when (or simple (equal name "clojure.core") (equal name (lint-scope-namespace scope)))
+        (when (or simple (and (not module) (or (equal name "clojure.core") (equal name (lint-scope-namespace scope)))))
           (lint-use scope entry))))))
 
 (defun lint-import (scope spec)
@@ -212,15 +229,18 @@
               (t (push n fixed)))))
     (when params (cons minimum fixed))))
 
+(defun accepts-arity-p (signature count)
+  (or (member count (cdr signature)) (and (car signature) (>= count (car signature)))))
+
 (defun lint-call-arity (scope node name signature count &optional owner)
-  (when (and signature (not (member count (cdr signature)))
-             (not (and (car signature) (>= count (car signature)))))
+  (when (and signature (not (accepts-arity-p signature count)))
     (lint-check scope node "arity" (if owner (concatenate 'string owner "/" name) name)
                 count (miriclj::vector-value (cdr signature)) (car signature))))
 
 ;; NIL means no enclosing function or loop. Leave the arity unknown for
 ;; macros which introduce their own recursion target.
 (defvar *lint-recur-arity* nil)
+(defvar *lint-anonymous* nil)
 
 (defun lint-body (scope body &optional parent)
   (loop with size = (and parent (length body))
@@ -246,6 +266,9 @@
                       (amp (position "&" args :key #'atom-text :test #'equal))
                       (*lint-recur-arity* (cond ((equal op "defmacro") :unknown)
                                                 (amp (1+ amp)) (t (length args)))))
+                 (when (equal op "defmacro")
+                   (lint-bind scope nil "&env" nil t)
+                   (lint-bind scope nil "&form" nil t))
                  (dolist (param args) (lint-pattern scope param nil names (node-lint-ignore params)))
                  (lint-body scope (rest items) op))
                (lint-unbind scope marker)))))
@@ -267,10 +290,7 @@
                    ((and comprehension (member name '(":when" ":while") :test #'equal))
                     (lint-walk scope value))
                    (t (let ((sig (lint-walk scope value)))
-                        (lint-pattern scope pattern (and (not comprehension)
-                                                         (not (member op '("loop" "loop*" "when-first" "dotimes")
-                                                                      :test #'equal))
-                                                         sig))))))))))
+                        (lint-pattern scope pattern (and (binding-keeps-signature-p op) sig))))))))))
 
 (defun lint-let (scope op args)
   (let ((marker (lint-scope-stack scope)) (bindings (first args)) (body (cdr args)))
@@ -341,6 +361,17 @@
       (visit node))
     (if rest (list required) (list nil required))))
 
+(defun function-value-signature (doc node)
+  ;; Do not expand arbitrary initializers. Anonymous #() forms have
+  ;; no parameter vector, so use the linter's placeholder check.
+  (when (and node (eq (node-kind node) :list))
+    (cond ((char= (char (document-text doc) (node-start node)) #\#)
+           (lint-anonymous-signature node))
+          ((member (operator-name node) '("fn" "fn*") :test #'equal)
+           (let* ((args (rest (parts node)))
+                  (tail (if (atom-text (first args)) (rest args) args)))
+             (values (lint-signature nil tail) (parameter-forms tail)))))))
+
 ;; The callback position and argument count follow analyzer/analyze-hof.
 ;; map and mapcat can also create transducers, where input arity is open.
 (defparameter *lint-callbacks*
@@ -355,16 +386,69 @@
       (register 2 :update '("update" "update-in" "send-via")))
     table))
 
+(defun callback-arity (spec following)
+  (case (cdr spec)
+    (:collections (when following (length following)))
+    (:update (1+ (length following)))
+    (otherwise (cdr spec))))
+
+(defun call-site (node)
+  ;; A callback position points directly at the name. An ordinary
+  ;; application keeps the enclosing list for the arity diagnostic.
+  (if (eq (node-kind node) :list) (first (parts node)) node))
+
+(defun record-function-use (scope node name entry count)
+  ;; Retain facts to look up, never a transient negative result. Live
+  ;; Vars can appear between pulls, and a declaration can move across an
+  ;; unchanged region without changing the document-wide name inventory.
+  (when (and name (< 0 (length name) 1024) (not (lint-scope-ambiguous scope))
+             (not (node-lint-ignore (call-site node)))
+             (not (char= (char name 0) #\:))
+             (not (and *lint-anonymous* (char= (char name 0) #\%)))
+             (not (or (numeric-token-p name) (miriclj::js-name-p name)
+                      (miriclj::dot-name-p name) (miriclj::constructor-name-p name)
+                      (member name '("nil" "true" "false") :test #'equal))))
+    (let* ((slash (miriclj::namespace-separator name))
+           (prefix (and slash (subseq name 0 slash)))
+           (key (if slash (subseq name (1+ slash)) name))
+           (requirement (if prefix (gethash prefix (lint-scope-aliases scope))
+                            (and entry (lint-name-parent entry))))
+           (owner (if requirement (atom-text (lint-name-site requirement)) prefix))
+           (mode
+             (cond
+               ;; Check only direct exports. A :default local can have
+               ;; an arbitrary name which need not be an export key.
+               ((and requirement (not owner))
+                (let ((module (lint-name-name requirement)))
+                  (when (and (< 0 (length module) 1024) (plusp (length key))
+                             (or prefix (equal (lint-name-rule entry) "refer")))
+                    (cons :module module))))
+               ((equal owner "clojure.core") :core)
+               ((equal owner (lint-scope-namespace scope)) :current)
+               (owner (unless (or (zerop (length key)) (gethash prefix (lint-scope-imports scope)))
+                        owner))
+               ((and entry (or (not (lint-name-owner entry)) (lint-name-arities entry)
+                               (eq entry (lint-scope-definition scope)))) nil)
+               ((or (gethash name (lint-scope-imports scope))
+                    (gethash name (lint-scope-aliases scope))) nil)
+               ((gethash name (lint-scope-excluded scope)) :excluded)
+               (t :bare))))
+      (when (and mode
+                 (not (and (member mode '(:bare :core))
+                           (or (gethash key *kondo-arities*) (miriclj::core-function key)
+                               (miriclj::special-form-name-p key)
+                               (member key '("ns" "require" "import" "declare" "in-ns") :test #'equal)))))
+        (push (list mode key node count) (lint-scope-calls scope))
+        mode))))
+
 (defun lint-callback (scope spec args)
   (loop for tail on args for i from 0 for arg = (first tail)
         for signature = (lint-walk scope arg)
         when (= i (car spec)) do
           (let* ((name (atom-text arg))
                  (entry (and name (gethash name (lint-scope-names scope))))
-                 (count (case (cdr spec)
-                          (:collections (when (cdr tail) (length (cdr tail))))
-                          (:update (length tail))
-                          (otherwise (cdr spec)))))
+                 (count (callback-arity spec (cdr tail))))
+            (when name (record-function-use scope arg name entry count))
             (when count
               (cond (signature
                      (let ((fn (if (char= (char (document-text (lint-scope-doc scope)) (node-start arg)) #\#)
@@ -426,21 +510,6 @@
                  (name (setf (gethash name seen) name))))))
          (lint-walk scope branch))))))
 
-(defun record-required-call (scope node name slash entry count)
-  ;; Preserve unresolved uses too. The dependency can be opened or loaded
-  ;; after this region has been scanned. A lexical binding hides a :refer.
-  (let* ((prefix (and slash (subseq name 0 slash)))
-         (requirement (if prefix
-                          (or (gethash prefix (lint-scope-aliases scope))
-                              (gethash prefix (lint-scope-requires scope)))
-                          (and entry (equal (lint-name-rule entry) "refer") (lint-name-parent entry))))
-         (owner (and requirement (atom-text (lint-name-site requirement)))))
-    ;; String libspecs denote JavaScript modules.
-    (when (and owner (< (length owner) 1024) (not (equal owner "clojure.core"))
-               (not (equal owner (lint-scope-namespace scope))))
-      (push (list owner (if slash (subseq name (1+ slash)) name) node count)
-            (lint-scope-calls scope)))))
-
 (defun lint-list (scope node parent position)
   (let* ((items (parts node)) (head (first items)) (args (cdr items))
          (name (atom-text head)) (slash (and name (miriclj::namespace-separator name)))
@@ -449,14 +518,13 @@
                (slash
                 (let* ((prefix (subseq name 0 slash))
                        (alias (gethash prefix (lint-scope-aliases scope))))
-                  (when (equal (if alias (lint-name-name alias) prefix) "clojure.core")
+                  (when (equal (if alias (atom-text (lint-name-site alias)) prefix) "clojure.core")
                     (subseq name (1+ slash)))))
                ((and (not entry) (not (gethash name (lint-scope-excluded scope)))) name)))
          (core (and op (or slash (not (lint-scope-ambiguous scope)))))
-         (signature (and core (gethash op *kondo-arities*))))
-    (when (and (or slash (and entry (lint-name-parent entry)))
-               (not core) (< (length name) 1024) (not (lint-scope-ambiguous scope)))
-      (record-required-call scope node name slash entry (length args)))
+         (signature (and core (gethash op *kondo-arities*)))
+         (lookup (when (and name (not signature))
+                   (record-function-use scope node name entry (length args)))))
     (when (and core (cdr args) (null (cddr args))
                (member op '("if" "if-let" "if-some" "if-not") :test #'equal))
       (lint-check scope node "else" op 3))
@@ -483,6 +551,8 @@
                      (if (eq position :non-tail) "non-tail" *lint-recur-arity*)))))
     (cond
       ((and head (lint-literal-call scope node head name args)))
+      ;; JS exports cannot be Clojure macros. Their operands are code.
+      ((and (consp lookup) (eq (car lookup) :module)) (lint-body scope args))
       (entry
        (let ((signature (lint-name-arities entry)))
          (when signature
@@ -502,9 +572,7 @@
          (lint-function scope args op)
          (lint-unbind scope marker)
          (return-from lint-list signature)))
-      ((and core args
-            (member op '("let" "let*" "loop" "loop*" "if-let" "if-some" "when-let" "when-some"
-                         "when-first" "with-open" "for" "doseq" "dotimes" "letfn") :test #'equal))
+      ((and core args (binding-vector-op-p op))
        (if (eq :vector (node-kind (first args)))
            (lint-let scope op args)
            (progn
@@ -535,7 +603,7 @@
        (let ((sig (lint-walk scope head)))
          (when sig (lint-call-arity scope node "fn" sig (length args)))
          (lint-body scope args)))
-      ((and core (or signature
+      ((and core (or signature (miriclj::core-function op)
                      (member op '("if" "cond" "and" "or" "if-not" "finally" "throw" "recur" "assert")
                              :test #'equal)))
        (lint-body scope args))
@@ -553,7 +621,7 @@
     (:atom (lint-reference scope (atom-text node)) nil)
     (:list
      (if (char= (char (document-text (lint-scope-doc scope)) (node-start node)) #\#)
-         (let ((*lint-recur-arity* :unknown))
+         (let ((*lint-recur-arity* :unknown) (*lint-anonymous* t))
            (lint-list scope node "fn*" :only)
            (lint-anonymous-signature node))
          (lint-list scope node parent position)))
@@ -579,12 +647,11 @@
                  (cond ((equal option ":require") (dolist (spec specs) (lint-require scope spec)))
                        ((equal option ":import") (dolist (spec specs) (lint-import scope spec)))
                        ((equal option ":refer-clojure")
-                        (if (and (equal (atom-text (first specs)) ":exclude")
-                                 (second specs) (eq :vector (node-kind (second specs)))
-                                 (null (cddr specs)) (every #'atom-text (parts (second specs))))
-                            (dolist (site (parts (second specs)))
-                              (setf (gethash (atom-text site) (lint-scope-excluded scope)) t))
-                            (setf (lint-scope-ambiguous scope) t)))
+                        (multiple-value-bind (sites known) (excluded-core-sites specs)
+                          (if known
+                              (dolist (site sites)
+                                (setf (gethash (atom-text site) (lint-scope-excluded scope)) t))
+                              (setf (lint-scope-ambiguous scope) t))))
                        ((equal option ":use") (setf (lint-scope-ambiguous scope) t)))))))
           ((equal op "require") (dolist (spec args) (lint-require scope spec)))
           ((equal op "import") (dolist (spec args) (lint-import scope (unquote-node spec))))
@@ -649,7 +716,7 @@
   ;; findings, including deferred checks on earlier declarations.
   (let* ((hints (loop for region in (document-regions doc) append (region-ignores region)))
          (pending (sort hints #'< :key (lambda (item) (node-start (car item)))))
-         (active nil))
+         (active nil) (reported (make-hash-table :test 'equal)))
     (dolist (entry (stable-sort entries #'< :key #'first))
       (checkpoint)
       (loop while (and pending (<= (node-start (caar pending)) (first entry)))
@@ -658,5 +725,13 @@
       (unless (loop for (node . rules) in active
                     thereis (and (<= (second entry) (node-end node))
                                  (or (eq rules t) (member (fourth entry) rules :test #'equal))))
-        (let ((finding (kondo-diagnostic session doc entry)))
-          (when finding (js:invoke results "push" finding)))))))
+        (when (eq (third entry) :unresolved)
+          (let ((name (fifth entry)))
+            (setf entry
+                  (unless (gethash name reported)
+                    (setf (gethash name reported) t)
+                    (let ((report (lint-report (fourth entry) name)))
+                      (when report (list* (first entry) (second entry) report)))))))
+        (when entry
+          (let ((finding (kondo-diagnostic session doc entry)))
+            (when finding (js:invoke results "push" finding))))))))

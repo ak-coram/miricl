@@ -187,6 +187,7 @@
         (then (return_call $copy-package-local-names-cl
           (array.get $objects (global.get $package-local-names) (local.get $id)))))
       (local.set $meta (call $copy-package-local-names-cl (local.get $index)))
+      (call $check-package-write (local.get $node) ,(wat-text-literal "LOCAL-NICKNAMES"))
       (array.set $objects (global.get $package-local-names) (local.get $id) (local.get $meta))
       (return (local.get $node))))
   ;; Canonical saved PACKAGE-NAME and PACKAGE-NICKNAMES semantics, including
@@ -454,6 +455,8 @@
   #@(local.set $name (call $string-contents (local.get $name)))
   #@(local.set $symbol (call $find-symbol (local.get $name) (local.get $p)))
   #@(if (i32.eqz (ref.is_null (call $secondary-value))) (then (return (local.get $symbol))))
+  ;; Reading an existing name in a locked package is always permitted.
+  #@(call $check-package-write (local.get $p) (local.get $name))
   #@(local.set $symbol (call $new-symbol (local.get $name) (local.get $p)))
   #@(call $add-entry (local.get $symbol) (local.get $p)
     (select (i32.const 2) (i32.const 1) (ref.eq (local.get $p) (global.get $keyword-package))))
@@ -581,6 +584,7 @@
               (ref.eq (local.get $used) (global.get $keyword-package))) :invalid-package)
   #@(local.set $meta (struct.get $obj $c (ref.cast (ref $obj) (local.get $p))))
   #@(if (call $member-eq (local.get $used) (struct.get $obj $a (ref.cast (ref $obj) (local.get $meta)))) (then (return)))
+  #@(call $check-package-write (local.get $p) ,(wat-text-literal "USE-PACKAGE"))
   ;; A package with neither present nor inherited symbols cannot conflict.
   ;; Recheck on each USE, including the second package in a :USE option.
   #@(if (i32.eqz (i32.and (ref.is_null (struct.get $obj $b (ref.cast (ref $obj) (local.get $p))))
@@ -599,6 +603,7 @@
     ()
   (:locals ($meta :nullable-object))
   #@(local.set $meta (struct.get $obj $c (ref.cast (ref $obj) (local.get $p))))
+  #@(call $check-package-write (local.get $p) ,(wat-text-literal "UNUSE-PACKAGE"))
   #@(global.set $package-visibility (ref.null $objects))
   #@(struct.set $obj $a (ref.cast (ref $obj) (local.get $meta)) (call $remove-eq (local.get $used) (struct.get $obj $a (ref.cast (ref $obj) (local.get $meta))))))
 
@@ -712,6 +717,7 @@
           (call $package-cerror ,(wat-text-literal "Skip this import.") (local.get $p)
             ,(clos-library-reference :symbol-conflict) (call $cons (local.get $name) (local.get $p)))
           (return)))))))
+  #@(call $check-package-write (local.get $p) (local.get $name))
   ;; No callback from the live membership observation through publication.
   #@(if (local.get $shadow) (then
     (local.set $shadows (call $package-node-ref (local.get $p) (i32.const 3) (ref.null eq)))
@@ -791,6 +797,7 @@
     (local.set $token (call $observe-packages))
     (drop (call $inherited (call $symbol-name (local.get $symbol)) (local.get $p)))
     (br_if $retry (i32.eqz (ref.eq (local.get $token) (global.get $package-visibility)))))
+  #@(call $check-package-write (local.get $p) (call $symbol-name (local.get $symbol)))
   #@(call $remove-present (local.get $entry) (local.get $p))
   #@(i32.const 1))
 
@@ -804,6 +811,7 @@
     ()
   (:locals ($entry :nullable-object)
            ($list :nullable-object))
+  #@(call $check-package-write (local.get $p) (call $symbol-name (local.get $symbol)))
   #@(local.set $entry (call $accessible (call $symbol-name (local.get $symbol)) (local.get $p)))
   (wat-fail-when #@(ref.is_null (local.get $entry)) :invalid-package :inaccessible-symbol
                  #@(call $cons (call $symbol-name (local.get $symbol)) (local.get $p)))
@@ -828,6 +836,7 @@
     (($p :nullable-object) ($name :nullable-object) ($nicknames :nullable-object))
     ()
   (:locals ($names :nullable-object))
+  #@(call $check-package-write (local.get $p) ,(wat-text-literal "RENAME-PACKAGE"))
   #@(local.set $names (call $cons (call $string-contents (call $string-designator (local.get $name))) (call $name-list (local.get $nicknames))))
   #@(call $names-available (local.get $names) (local.get $p))
   #@(struct.set $obj $a (ref.cast (ref $obj) (local.get $p)) (local.get $names)))
@@ -838,6 +847,7 @@
   (:locals ($entries :nullable-object) ($users :nullable-object)
            ($names :nullable-object) ($kept :nullable-object) ($id i32))
   #@(if (ref.is_null (struct.get $obj $a (ref.cast (ref $obj) (local.get $p)))) (then (return (i32.const 0))))
+  #@(call $check-package-write (local.get $p) ,(wat-text-literal "DELETE-PACKAGE"))
   #@(if (i32.eqz (ref.is_null (call $used-by (local.get $p))))
     (then (call $package-cerror ,(wat-text-literal "Remove dependencies and delete the package.") (local.get $p)
             ,(clos-library-reference :package-in-use) (call $car (struct.get $obj $a (ref.cast (ref $obj) (local.get $p)))))
@@ -1346,6 +1356,7 @@
            ($use-specified i32))
   #@(call $check-defpackage (local.get $options))
   #@(local.set $p (call $find-package (local.get $name)))
+  #@(call $check-package-write (local.get $p) ,(wat-text-literal "DEFPACKAGE"))
   #@(local.set $local-names (call $defpackage-local-names (local.get $options) (local.get $p)))
   #@(if (ref.is_null (local.get $p)) (then (local.set $p (call $make-package (local.get $name) (ref.null eq)))))
   #@(array.set $objects (global.get $package-local-names) (call $value-n (local.get $p)) (local.get $local-names))

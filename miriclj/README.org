@@ -90,10 +90,32 @@ Omit =--nrepl-port 7888= if you only need LSP. The Node.js launcher
 includes the server. In a browser guest, load [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]] and
 authorize the port with =--editor-port 4012= on the [[file:../editor.org][editor relay]].
 The launcher and browser LSP image include [[file:../editor/lsp/kondo/README.org][live clj-kondo diagnostics]].
-Both hosts use the same built-in rules. Calls to required functions
+Both hosts use the same built-in rules. The linter highlights undefined
+functions and missing callbacks. Calls to required functions
 can be checked against unsaved documents in the same LSP session,
 readable guest sources for loaded namespaces and installed functions.
+Completion uses the same definitions for namespace aliases and
+=:refer= lists. In calls and common callbacks, it ranks functions
+whose arities match the arguments already present.
+For [[file:../editor/lsp/kondo/README.org::*JavaScript modules][registered JavaScript modules]], completion offers module names in
+string imports and export names after an alias or inside =:refer=.
+The linter flags calls to missing exports without loading modules
+or reading JavaScript values. Unregistered modules stay unchecked.
 LSP uses the JavaScript host for JSON.
+
+* Lint source files
+
+Use the same checks at the terminal. Supply one or more files or
+directories. The launcher scans directories recursively for =.clj= and
+=.cljc= files and checks calls across the supplied namespaces.
+
+#+begin_src sh
+miriclj --lint src/example/core.clj
+miriclj --lint src test
+#+end_src
+
+Only =--node-arg= flags may precede =--lint=. See
+[[file:../editor.org::*Command-line linting][command-line linting]] for output, exit statuses and directory exclusions.
 
 * Run miriclj in a web page
 

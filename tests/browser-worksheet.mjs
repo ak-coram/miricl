@@ -48,6 +48,11 @@ try {
       await wait('document.querySelector("#source .cm-lintRange-error")?.textContent === ":duplicate"');
       await set(fixture('repaired'));
       await wait('!document.querySelector("#source .cm-lintRange")');
+    } else {
+      await set('(loop :for x :in xs :do (format t "~A"))');
+      await wait('document.querySelector("#source .cm-lintRange-warning")?.textContent === "~A"');
+      await set('(loop :for x :in xs :do (format t "~A" x))');
+      await wait('!document.querySelector("#source .cm-lintRange")');
     }
 
     const definition = clj ? '(defn worksheet-double "Double the value." [x] (* 2 x))'

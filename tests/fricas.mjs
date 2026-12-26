@@ -18,8 +18,9 @@ const start = async () => {
   assert.equal(result.vm.evaluate('miricl-compiler::*compiler-state*').output, ':READY\n');
   assert.equal(result.vm.evaluate('miricl-compiler::*compiler-origin*').output, ':IMAGE\n');
   // The shipped algebra filesystem must load examples without compiling sources.
-  result.vm.evaluate(`(setf (symbol-function 'compile-file)
-    (lambda (&rest args) (error "Unexpected algebra compilation: ~S" args))) (values)`, {eof: true});
+  result.vm.evaluate(`(miricl:with-unlocked-packages (:cl)
+    (setf (symbol-function 'compile-file)
+      (lambda (&rest args) (error "Unexpected algebra compilation: ~S" args)))) (values)`, {eof: true});
   return result;
 };
 let session;

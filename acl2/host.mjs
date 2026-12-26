@@ -27,6 +27,7 @@ export const acl2Adaptations = [
   'EV-FNCALL-W-GUARD1-CACHE-INIT: reuse its composite constant when compiling an already loaded source',
   'OUR-STANDARD-IO: preserve the stream constant when compiling an already loaded source',
   'INITIALIZE-STATE-GLOBALS: identify the host as :MIRICL',
+  'WITH-SUPPRESSION: temporarily unlock COMMON-LISP for ACL2 reader and initialization operations',
   'GETENV$-RAW: explicit guest environment with the pinned ACL2 revision in ACL2_SNAPSHOT_INFO',
   'ACL2-CHARACTERS: transcode its Latin-1 fixture to the UTF-8 guest stream encoding, preserving all 256 characters',
   'COMPILE-ACL2: use the compile-on-load path because MIRICL compiles evaluations to native Wasm',
@@ -175,6 +176,10 @@ export function portAcl2Source(name, bytes, {revision} = {}) {
 
 (defun ld-acl2-customization`, 'standard I/O constant identity');
   } else if (name === 'acl2.lisp') {
+    // ACL2 creates internal CL symbols from other packages under this macro.
+    source = replaceOnce(source, '#-(or sbcl clisp allegro ccl lispworks cmucl)\n    progn',
+      '#+miricl\n    miricl:with-unlocked-packages #+miricl ("COMMON-LISP")\n'
+      + '    #-(or sbcl clisp allegro ccl lispworks cmucl miricl)\n    progn', 'WITH-SUPPRESSION');
     const anchor = '#+lispworks :lispworks\n           #-(or gcl ccl sbcl allegro clisp cmu lispworks)';
     source = replaceOnce(source, anchor,
       '#+lispworks :lispworks\n           #+miricl :miricl\n           #-(or gcl ccl sbcl allegro clisp cmu lispworks miricl)',

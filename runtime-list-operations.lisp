@@ -1447,6 +1447,8 @@
         (%%fasl-builtin-function-code 1 $fasl-builtin-function-code (0))
         (%%fasl-builtin-function 1 $fasl-builtin-function (0))
         (%%function-name-symbol 1 $function-name-symbol (0))
+        (%%check-definition 1 $check-definition (0))
+        (%%package-locked-p 1 $package-locked-p (0))
         (%%function-documentation 3 $function-documentation (0 1 (:truth 2)))
         (%%psetq-expander 2 $psetq-expansion (0 1))
         (%prog-expansion 3 $prog-expansion (0 1 2))

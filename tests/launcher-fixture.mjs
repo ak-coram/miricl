@@ -16,6 +16,31 @@ export async function readGzipOutput(filename) {
   return bytes;
 }
 
+export async function testLint(launch, cwd, help, module, suffix, {status, column}) {
+  assert.match(help, /--lint PATH/u);
+  for (const flags of [['--lint'], ['--version', '--lint', '.'], ['--lint', '.', '--lsp'],
+    ['--lint', '.', '--directory', '.'], ['--lint', '.', '--node-arg=--no-warnings']])
+    assert.match(await launch(flags, undefined, 1), /--lint/u);
+  const dir = 'lint sources', nested = path.join(dir, 'sub');
+  await fs.mkdir(path.join(cwd, nested), {recursive: true});
+  const provider = path.join(dir, 'provider' + suffix);
+  const caller = path.join(nested, 'caller' + suffix);
+  for (const [file, name] of [[provider, 'provider'], [caller, 'caller']])
+    await fs.copyFile(new URL('lint-' + name + suffix, module), path.join(cwd, file));
+  await fs.writeFile(path.join(cwd, dir, 'ignored.txt'), ')');
+  assert.match(await launch(['--node-arg=--no-warnings', '--lint', provider]), /errors: 0, warnings: 0/u);
+  const output = await launch(['--lint', dir, caller], undefined, status, {stdout: true});
+  const level = status === 2 ? 'warning' : 'error';
+  assert(output.startsWith(`${caller}:2:${column}: ${level}: `), output);
+  assert.match(output, /\[invalid-arity\]\r?\nlinting took \d+ms, /u);
+  assert(output.includes(status === 2 ? 'errors: 0, warnings: 1' : 'errors: 1, warnings: 0'), output);
+  const malformed = path.join(cwd, dir, 'broken' + suffix);
+  await fs.writeFile(malformed, ')');
+  assert.match(await launch(['--lint', malformed], undefined, 3, {stdout: true}), /:1:1: error:/u);
+  // Later dependency discovery walks this same temporary project.
+  await fs.rm(path.join(cwd, dir), {recursive: true});
+}
+
 // Exercise either a single download or the command installed by npm.
 export async function withLauncher(name, exercise) {
   const [directory = 'build/launchers', shell = 'sh'] = process.argv.slice(2);
@@ -24,7 +49,7 @@ export async function withLauncher(name, exercise) {
   const command = shell === 'npm' ? path.resolve(directory, name) : shell;
   const args = shell === 'npm' ? [] : shell === 'sh' ? [file] : ['-NoProfile', '-File', file];
   const env = {...process.env, NODE: process.execPath};
-  async function launch(flags, check = () => {}, status = 0) {
+  async function launch(flags, check = () => {}, status = 0, {stdout = false} = {}) {
     const child = spawn(command, [...args, ...flags], {cwd, env, timeout: 90000});
     const exit = once(child, 'close');
     let output = '', errors = '';
@@ -41,7 +66,7 @@ export async function withLauncher(name, exercise) {
       await check(child.stdin, ready);
       child.stdin.end();
       assert.deepEqual(await exit, [status, null], output + errors);
-      return status ? errors : output;
+      return status && !stdout ? errors : output;
     } finally {child.kill();}
   }
   try {

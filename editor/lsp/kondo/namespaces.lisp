@@ -2,6 +2,10 @@
 ;;;; dependency recursively, even when two namespaces require each other.
 (in-package #:miricl-lsp)
 
+(defun supplied-namespaces (doc)
+  (or (document-provides doc)
+      (when (or (document-definitions doc) (document-declarations doc)) '("user"))))
+
 (defun open-namespaces (session)
   (or (session-open-namespaces session)
       (let ((table (make-hash-table :test 'equal)))
@@ -9,7 +13,7 @@
          (lambda (uri doc)
            (declare (ignore uri))
            (ensure-analyzed doc)
-           (dolist (ns (document-provides doc))
+           (dolist (ns (supplied-namespaces doc))
              (setf (gethash ns table) (if (gethash ns table) :ambiguous doc))))
          (session-documents session))
         (setf (session-open-namespaces session) table))))
@@ -18,14 +22,13 @@
   (let* ((form (binding-form binding)) (op (operator-name form))
          (tail (lint-function-tail (cddr (parts form)))))
     (cond ((member op '("defn" "defn-") :test #'equal) (lint-signature nil tail))
-          ((and (equal op "def") (null (cdr tail))
-                (member (operator-name (car tail)) '("fn" "fn*") :test #'equal))
-           (let ((args (cdr (parts (car tail)))))
-             (lint-signature nil (if (atom-text (first args)) (rest args) args)))))))
+          ((and (equal op "def") (null (cdr tail)))
+           (function-value-signature (binding-document binding) (first tail))))))
 
-(defun namespace-exports (doc ns)
+(defun namespace-exports (doc ns &optional open)
   ;; A table, even an empty one, takes precedence over the live registry.
-  ;; Retain no document, source text or nodes in the exported facts.
+  ;; Open definitions also supply parameter names and documentation. Do
+  ;; not retain a closed file's document, source text or syntax tree.
   (let ((table (make-hash-table :test 'equal)))
     (unless (document-problems doc)
       (dolist (item (document-definitions doc))
@@ -34,14 +37,29 @@
           (let ((name (binding-name item)))
             (setf (gethash name table)
                   (unless (nth-value 1 (gethash name table))
-                    (cons (binding-private item) (exported-signature item))))))))
+                    (let ((export (if open item
+                                      (make-binding :owner ns :name name :kind (binding-kind item)
+                                                    :private (binding-private item)
+                                                    :hidden (binding-hidden item)))))
+                      (setf (binding-arities export) (exported-signature item))
+                      export))))))
+      ;; A declaration or duplicate definition establishes existence,
+      ;; but cannot supply a unique signature or visibility.
+      (let ((declared (namespace-declarations doc ns)))
+        (when declared
+          (loop for name being the hash-keys of declared
+                unless (gethash name table) do (setf (gethash name table) nil)))))
+    ;; An incomplete index still describes the names we saw. Its
+    ;; negative lookups supply no evidence that a Var is absent.
+    (when (or (document-problems doc) (document-incomplete-index doc))
+      (setf (gethash :incomplete table) nil))
     table))
 
 (defun open-exports (doc ns)
   (let ((exports (or (document-exports doc)
                      (setf (document-exports doc) (make-hash-table :test 'equal)))))
     (or (gethash ns exports)
-        (setf (gethash ns exports) (namespace-exports doc ns)))))
+        (setf (gethash ns exports) (namespace-exports doc ns t)))))
 
 (defun guest-source-path-p (file)
   ;; Use only an existing registry path. Never construct one from an
@@ -56,7 +74,7 @@
   (with-open-file (stream path :if-does-not-exist nil)
     (when stream
       (let ((size (file-length stream)))
-        (when (and size (<= 0 size +document-limit+))
+        (when (and size (<= 0 size) (< size array-dimension-limit))
           (let* ((text (make-string size)) (end (read-sequence text stream))
                  (doc (snapshot path 0 (if (= size end) text (subseq text 0 end)))))
             (analyze-document doc)
@@ -89,7 +107,7 @@
               ;; Charge the original source length even though only its
               ;; signatures survive. A cache eviction loses no diagnostics.
               (when old (decf (session-source-size session) (indexed-source-size old)))
-              (when (> (+ (session-source-size session) (or size 0)) +session-limit+)
+              (when (> (+ (session-source-size session) (or size 0)) +source-cache-limit+)
                 (clear-source-cache session))
               (incf (session-source-size session) (or size 0))
               (setf old (make-indexed-source :path path :var var :stamp stamp
@@ -98,39 +116,71 @@
           (or (indexed-source-exports old) :live))))))
 
 (defun required-exports (session ns name)
+  (when (and (consp ns) (eq (car ns) :module))
+    (return-from required-exports (module-export-index (cdr ns))))
   (let ((doc (gethash ns (open-namespaces session))))
     (cond ((eq doc :ambiguous) nil)
           (doc (open-exports doc ns))
           (t (loaded-exports session ns name)))))
 
+(defun live-signature (var)
+  (let ((root (miriclj::clj-var-root var)))
+    (when (and (miriclj::clj-function-p root) (not (miriclj::clj-var-macro-p var)))
+      (cons (and (miriclj::clj-function-variadic root) (miriclj::clj-function-limit root))
+            (mapcar #'car (miriclj::clj-function-fixed root))))))
+
 (defun required-facts (exports ns name)
   (cond ((eq exports :live)
          ;; A compiled library may have no readable source. Never invoke
          ;; a Var, a user metadata protocol, or a lazy :arglists sequence.
-         (let* ((var (miriclj::find-var (miriclj::qualified-name ns name)))
-                (root (and var (miriclj::clj-var-root var))))
-           (when var
-             (cons (miriclj::truthy-p (gethash "private" (miriclj.editor:stored-var-meta var 1024)))
-                   (when (and (miriclj::clj-function-p root) (not (miriclj::clj-var-macro-p var)))
-                     (cons (and (miriclj::clj-function-variadic root) (miriclj::clj-function-limit root))
-                           (mapcar #'car (miriclj::clj-function-fixed root))))))))
-        (exports (gethash name exports))))
+         (let ((var (miriclj::find-var (miriclj::qualified-name ns name))))
+           (if var
+               (cons (miriclj::truthy-p (gethash "private" (miriclj.editor:stored-var-meta var 1024)))
+                     (live-signature var))
+               :missing)))
+        (exports
+         (multiple-value-bind (item present) (gethash name exports)
+           (cond (item (cons (binding-private item) (binding-arities item)))
+                 ((not (or present (nth-value 1 (gethash :incomplete exports)))) :missing))))))
+
+(defun sibling-var-p (session doc ns name)
+  (let ((provider (gethash ns (open-namespaces session))))
+    (when (and provider (not (eq provider doc)))
+      (loop for other being the hash-values of (session-documents session)
+            thereis (and (not (eq other doc)) (member ns (supplied-namespaces other) :test #'equal)
+                         (nth-value 1 (gethash name (open-exports other ns))))))))
+
+(defun global-name-known-p (session doc lookup name)
+  ;; Mirror resolve-qualified without interning core Vars or consulting
+  ;; the value of a Var. Record the answer for later diagnostic pulls.
+  (let* ((mode (car lookup)) (ns (cdr lookup)) (key (miriclj::qualified-name ns name)))
+    (not (null
+          (or (and (member mode '(:bare :core))
+                   (miriclj::find-var (miriclj::qualified-name "clojure.core" name)))
+              (and (not (eq mode :core))
+                   (or (miriclj::find-var key)
+                       (and (not (eq mode :current))
+                            (or (gethash key miriclj::*namespace-refers*)
+                                (gethash (gethash key miriclj::*namespace-aliases*) miriclj::*module-specifiers*)))
+                       (sibling-var-p session doc ns name))))))))
 
 (defun dependencies-changed-p (session doc &optional (affected :all))
   ;; Compare only the facts read by this caller, including negative
   ;; lookups. A change to a callee's body alone needs no new publication.
   (when (document-dependencies doc)
     (loop for ns being the hash-keys of (document-dependencies doc) using (hash-value names)
-          thereis (and (or (eq affected :all) (gethash ns affected))
-                       (let ((exports (required-exports session ns (caar names))))
+          for local = (and (consp ns) (not (eq (car ns) :module)))
+          thereis (and (or (eq affected :all) (gethash (if local (cdr ns) ns) affected))
+                       (let ((exports (unless local (required-exports session ns (caar names)))))
                          (loop for (name . old) in names
-                               thereis (not (equal old (required-facts exports ns name)))))))))
+                               thereis (not (equal old (if local (global-name-known-p session doc ns name)
+                                                          (required-facts exports ns name))))))))))
 
 (defun affected-namespaces (session uri doc)
   ;; Compare with the last publication, even after several coalesced edits
   ;; or a namespace rename. Keep no old syntax trees alive.
   (let* ((published (session-published-namespaces session))
-         (old (gethash uri published)) (new (and doc (document-provides doc)))
+         (old (gethash uri published)) (new (and doc (supplied-namespaces doc)))
          (affected (make-hash-table :test 'equal)))
     (dolist (ns old) (setf (gethash ns affected) t))
     (dolist (ns new) (setf (gethash ns affected) t))
@@ -142,21 +192,46 @@
     (if doc (setf (gethash uri published) new) (remhash uri published))
     affected))
 
+(defun check-local-calls (session scope mode calls dependencies)
+  (let* ((ns (lint-scope-namespace scope)) (doc (lint-scope-doc scope))
+         (declared (namespace-declarations doc ns)) (lookup (cons mode ns)))
+    (unless (document-incomplete-index doc)
+      (loop for name being the hash-keys of calls using (hash-value sites)
+            for entry = (unless (eq mode :core) (gethash name (lint-scope-vars scope)))
+            for site = (and entry (lint-name-site entry))
+            for prior = (and declared (not (eq mode :core)) (gethash name declared))
+            do
+        ;; Definitions are visible in their own bodies. A later defn
+        ;; without a preceding declare cannot satisfy an earlier use.
+        (let ((checked nil) (known nil))
+          (loop for (node) in sites for head = (call-site node)
+                unless (or (and entry (or (not site) (<= (node-start site) (node-start head))))
+                           (and prior (<= (node-start prior) (node-start head)))) do
+            (unless checked
+              (setf known (global-name-known-p session doc lookup name) checked t)
+              (push (cons name known) (gethash lookup dependencies)))
+            (unless known
+              (lint-unresolved scope head (if (member mode '(:bare :excluded))
+                                              "unresolved-symbol" "unresolved-var")))))))))
+
 (defun check-required-calls (session scope groups)
   (let ((dependencies (make-hash-table :test 'equal)))
     (maphash
      (lambda (ns calls)
        (checkpoint)
-       (let ((exports (required-exports session ns (loop for key being the hash-keys of calls return key))))
-         (loop for name being the hash-keys of calls using (hash-value sites)
-               for facts = (required-facts exports ns name) do
-           (push (cons name facts) (gethash ns dependencies))
-           (when facts
-             (loop for (node . count) in sites do
-               (when (car facts)
-                 (lint-check scope node "private-call" (miriclj::qualified-name ns name)
-                             (lint-scope-namespace scope) ns))
-               (lint-call-arity scope node name (cdr facts) count ns))))))
+       (if (keywordp ns)
+           (check-local-calls session scope ns calls dependencies)
+           (let ((exports (required-exports session ns (loop for key being the hash-keys of calls return key))))
+             (loop for name being the hash-keys of calls using (hash-value sites)
+                   for facts = (required-facts exports ns name) do
+               (push (cons name facts) (gethash ns dependencies))
+               (when facts
+                 (loop for (node . count) in sites do
+                   (cond ((eq facts :missing) (lint-unresolved scope (call-site node) "unresolved-var"))
+                         (t (when (car facts)
+                              (lint-check scope node "private-call" (miriclj::qualified-name ns name)
+                                          (lint-scope-namespace scope) ns))
+                            (when count (lint-call-arity scope node name (cdr facts) count ns))))))))))
      groups)
     dependencies))
 

@@ -1,4 +1,34 @@
-export async function testAnalysis(change, files) {
+export async function testAnalysis(change, files, encoding) {
+  const missing = await change(9, files.undefinedCalls);
+  const sourceLines = files.undefinedCalls.split(/\r?\n/);
+  function token({range: {start, end}}) {
+    if (start.line !== end.line) return '';
+    const line = sourceLines[start.line];
+    if (encoding === 'utf-8')
+      return new TextDecoder().decode(new TextEncoder().encode(line).slice(start.character, end.character));
+    if (encoding === 'utf-32') return [...line].slice(start.character, end.character).join('');
+    return line.slice(start.character, end.character);
+  }
+  for (const [code, severity, names] of [
+    ['unresolved-symbol', 1, ['missing-top', 'missing-nested', 'missing-callback', 'in-progress',
+      'inside', 'too-late', 'select-keys', 'repeated']],
+    ['unresolved-var', 2, ['p/missing', 'absent-ref', 'live/not-installed', 'core/missing',
+      'probe.undefined/missing']],
+  ]) {
+    for (const name of names) {
+      if (!missing.some(x => x.source === 'clj-kondo' && x.code === code && x.severity === severity
+        && token(x) === name && x.message.includes(name)))
+        throw Error(`Missing ${code} for ${name}: ${JSON.stringify(missing)}`);
+    }
+  }
+  const duplicates = missing.filter(x => token(x) === 'repeated');
+  if (duplicates.length !== 1 || !sourceLines[duplicates[0].range.start.line].includes('1'))
+    throw Error('Expected the first unsuppressed occurrence ' + JSON.stringify(duplicates));
+  if (missing.some(x => x.code === 'invalid-arity' || (token(x) === 'inside'
+    && x.range.start.character !== sourceLines[x.range.start.line].lastIndexOf('inside'))))
+    throw Error('Wrong binding or excluded core function ' + JSON.stringify(missing));
+  const defined = await change(10, files.definedCalls);
+  if (defined.length) throw Error('False findings for resolved calls ' + JSON.stringify(defined));
   const diagnostics = await change(11, files.analysis);
   const lines = files.analysis.split(/\r?\n/);
   function expect(code, severity, text) {

@@ -38,7 +38,7 @@ export async function runMiricl(asset) {
   const actionFlags = new Map(!asset ? [] : clojure
     ? [['-e', 'eval'], ['--eval', 'eval'], ['-i', 'init'], ['--init', 'init'], ['-m', 'main'], ['--main', 'main']]
     : [['--eval', 'eval'], ['--load', 'load']]);
-  let sources, directLinking;
+  let sources, directLinking, lint;
   let prepareDeps = false, updateDeps = false, dependencySystem;
   const dependencies = [];
   async function prepareModules() {
@@ -66,6 +66,14 @@ export async function runMiricl(asset) {
     if (arg === '--version') { version = true; continue; }
     if (arg === '--help' || arg === '-h') { help = true; continue; }
     const name = arg.split('=', 1)[0];
+    if (asset && name === '--lint') {
+      lint = args.slice(i + 1);
+      if (arg !== name) lint.unshift(arg.slice(name.length + 1));
+      if (i || lint.some(file => file.startsWith('-')))
+        throw Error('Use --lint PATH... without other launcher options.');
+      if (!lint.length || lint.includes('')) throw Error('--lint requires a file or directory.');
+      break;
+    }
     if (asset && (arg === '--lsp' || arg === '--stdio' || name === '--clientProcessId')) {
       lspArgs++;
       if (arg === '--lsp' && !lsp) lsp = true;
@@ -274,6 +282,9 @@ export async function runMiricl(asset) {
 
   ${asset ? `--lsp [--stdio]            Serve LSP on stdin/stdout, optionally with --clientProcessId PID
   --lsp-port PORT            Serve LSP on loopback alongside the REPL
+  --lint PATH...             Check files or recursively scan directories for ${JSON.parse(asset('lint')).extensions.join(', ')}
+                             Use alone after any --node-arg flags. Exit status is
+                             0 for clean, 1 for tool failure, 2 for warnings, 3 for errors.
   ` : ''}--full-trace               Print full local traces and expansion details
   ,details                   Show the last local reports until the next input
 
@@ -309,6 +320,9 @@ export async function runMiricl(asset) {
     } finally { vm.close(); }
   } else if (lsp) {
     await languageServer();
+  } else if (lint) {
+    const {lintPaths} = await import('./launcher-lint.mjs');
+    process.exitCode = await lintPaths(embedded, loadEditor, lint);
   } else if (prepareDeps && !clojure && !dependencySystem) {
     // Explicit entries need only the project files, no guest or ASDF.
     await prepareModules();

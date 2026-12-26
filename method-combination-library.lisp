@@ -11,6 +11,7 @@
     (funcall function gf methods (cdr options))))
 (defun %define-long-combination (name function documentation)
   (unless (symbolp name) (error 'program-error))
+  (%%check-definition name)
   (setf (get name '%combination) (list nil nil documentation function))
   (%%generic-dispatch-metadata 14 nil nil) name)
 

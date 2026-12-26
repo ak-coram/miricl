@@ -21,6 +21,7 @@ editor/inspection.lisp
 vendor/slime/contrib/swank-util.lisp
 vendor/slime/contrib/swank-repl.lisp
 vendor/slime/contrib/swank-c-p-c.lisp
+editor/completion-backend.lisp
 vendor/slime/contrib/swank-arglists.lisp
 vendor/slime/contrib/swank-fuzzy.lisp
 vendor/slime/contrib/swank-fancy-inspector.lisp

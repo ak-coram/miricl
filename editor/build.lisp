@@ -2,19 +2,15 @@
 ;;;; become part of the portable library. Keep ASDF out of their environment.
 (in-package #:cl-user)
 
-(defparameter *kondo-sources* "/editor/lsp/kondo/sources.txt")
+(defvar *editor-unit-compilers* nil)
+(when (probe-file "/editor/compiler.lisp") (load "/editor/compiler.lisp"))
 
 (defun compile-editor-unit (source number)
   (format t "~&Compiling ~A~%" source)
-  (let ((target (format nil "/editor/unit-~D.wasm" number)))
-    ;; COMPILE-LIBRARY executes the initializers during compilation. Loading
-    ;; this unit again here would redefine the parser's records and protocols.
-    (when (equal source *kondo-sources*)
-      (load "/miriclj/load-core.lisp")
-      (with-open-file (files source)
-        (funcall (find-symbol "COMPILE-LIBRARY" :miriclj)
-                 (loop for file = (read-line files nil nil) while file collect file)
-                 "/editor/kondo-portable.wasm" :native target :direct-linking t))
+  (let ((target (format nil "/editor/unit-~D.wasm" number))
+        (compiler (cdr (assoc source *editor-unit-compilers* :test #'equal))))
+    (when compiler
+      (funcall compiler source target)
       (return-from compile-editor-unit target))
     (multiple-value-bind (path warnings failure)
         (compile-file source :output-file target :compact t)

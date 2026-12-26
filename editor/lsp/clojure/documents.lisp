@@ -1,27 +1,20 @@
 ;;;; Per-connection snapshots. Only the wire boundary uses JS values and
-;;;; encoded positions. All source spans are half-open CL character offsets.
+;;;; encoded positions. All source spans are half-open character offsets.
 (defpackage #:miricl-lsp
   (:use #:cl)
   (:export #:start-server #:stop-server #:serve-stdio #:connect))
 (in-package #:miricl-lsp)
 
 (defstruct session socket stdio send (state :new) (encoding "utf-16") pull publish-version hierarchy
-  #+miricl-clj-lsp-build pending-diagnostics
-  #+miricl-clj-lsp-build open-namespaces
-  #+miricl-clj-lsp-build (published-namespaces (make-hash-table :test 'equal))
-  #+miricl-clj-lsp-build (sources (make-hash-table :test 'equal))
-  #+miricl-clj-lsp-build (source-size 0)
-  (documents (make-hash-table :test 'equal)) (size 0))
+  pending-diagnostics open-namespaces
+  (published-namespaces (make-hash-table :test 'equal))
+  (sources (make-hash-table :test 'equal)) (source-size 0)
+  (documents (make-hash-table :test 'equal)))
 
 (defstruct document uri version text lines columns forms comments definitions problems contexts exports
-  #+miricl-clj-lsp-build regions
-  #+miricl-clj-lsp-build reuse
-  #+miricl-clj-lsp-build lint-layout
-  #+miricl-clj-lsp-build provides
-  #+miricl-clj-lsp-build dependencies
-  #+miricl-clj-lsp-build lint)
-(defstruct context namespace aliases refers)
-(defstruct binding name owner kind params doc site form document local private)
+  regions reuse lint-layout provides declarations incomplete-index dependencies lint)
+(defstruct context namespace aliases refers requires excluded modules)
+(defstruct binding name owner kind params doc site form document local private hidden arities)
 (defstruct job message method id size cancelled)
 (defvar *job* nil)
 
@@ -46,18 +39,17 @@
       (js:from-js (js:property object name))
       js:+undefined+))
 
-(defun elements (array limit)
+(defun elements (array)
   (unless (json-array-p array) (invalid))
   (let ((size (truncate (field array "length"))))
-    (unless (<= size limit) (invalid))
     (loop for i below size collect (field array i))))
 
-(defconstant +document-limit+ 4194304)
-(defconstant +session-limit+ 16777216)
+;; Evict derived closed-file metadata only. Open buffers are owned by the client.
+(defconstant +source-cache-limit+ 16777216)
 
-(defun text-field (object name &optional (limit +document-limit+))
+(defun text-field (object name &optional limit)
   (let ((value (field object name)))
-    (unless (and (stringp value) (<= (length value) limit)) (invalid))
+    (unless (and (stringp value) (or (not limit) (<= (length value) limit))) (invalid))
     value))
 
 (defun integer-value (value &optional (low -2147483648))
@@ -169,65 +161,54 @@
   (js:object "start" (position-at session doc start) "end" (position-at session doc end)))
 
 (defun snapshot (uri version text &optional previous from)
-  (when (> (length text) +document-limit+) (invalid))
   (make-document :uri uri :version version :text text :lines (line-starts text previous from)))
 
 (defun apply-edits (session old uri version changes)
   ;; Do not expose an intermediate version, even to another query on this socket.
-  (let ((doc old) (work 0) (items (elements changes 1024))
-        #+miricl-clj-lsp-build (prefix +document-limit+)
-        #+miricl-clj-lsp-build (suffix +document-limit+))
+  (let ((doc old) (items (elements changes))
+        (prefix (length (and old (document-text old))))
+        (suffix (length (and old (document-text old)))))
     (unless items
       ;; An empty change list advances the version of a synchronized buffer.
       (unless (and old (document-text old)) (invalid))
       (return-from apply-edits (snapshot uri version (document-text old))))
-    (flet ((charge (size)
-             (when (or (> size +document-limit+) (> (incf work size) 33554432)) (invalid))))
-      (dolist (change items)
-        (let ((range (field change "range")) (width (field change "rangeLength"))
-              (insert (text-field change "text")) (start nil))
-          ;; rangeLength is deprecated. Use range for both endpoints and
-          ;; never interpret a malformed partial edit as a full replacement.
-          (unless (or (eq width js:+undefined+)
-                      (and (not (eq range js:+undefined+)) (integer-value width 0)))
-            (invalid))
-          (if (eq range js:+undefined+)
-              (progn #+miricl-clj-lsp-build (setf suffix 0) (charge (length insert)))
-              (let* ((text (or (and doc (document-text doc)) (invalid)))
-                     (from (offset session doc (field range "start")))
-                     (to (offset session doc (field range "end")))
-                     (size (+ (- (length text) (- to from)) (length insert))))
-                (when (> from to) (invalid))
-                (charge size)
-                (setf start from)
-                #+miricl-clj-lsp-build (setf suffix (min suffix (- (length text) to)))
-                (let ((next (make-string size)))
-                  (replace next text :end2 from)
-                  (replace next insert :start1 from)
-                  (replace next text :start1 (+ from (length insert)) :start2 to)
-                  (setf insert next))))
-          #+miricl-clj-lsp-build
-          (setf prefix (min prefix (or start 0)))
-          (setf doc (snapshot uri version insert (and start doc) start))))
-      #+miricl-clj-lsp-build
-      (when (and old (or (plusp prefix) (plusp suffix)))
-        ;; Sync may advance several versions between queries. Track how
-        ;; much text survives at either end of the last indexed version.
-        (let ((base (document-reuse old)))
-          (setf (document-lint-layout doc) (document-lint-layout old)
-                (document-reuse doc)
-                (cond (base (list (min prefix (first base)) (min suffix (second base))
-                                  (third base) (fourth base)))
-                      ((document-regions old)
-                       (list prefix suffix (length (document-text old)) (document-regions old)))))))
-      doc)))
+    (dolist (change items)
+      (checkpoint)
+      (let ((range (field change "range")) (width (field change "rangeLength"))
+            (insert (text-field change "text")) (start nil))
+        ;; rangeLength is deprecated. Use range for both endpoints and
+        ;; never interpret a malformed partial edit as a full replacement.
+        (unless (or (eq width js:+undefined+)
+                    (and (not (eq range js:+undefined+)) (integer-value width 0)))
+          (invalid))
+        (if (eq range js:+undefined+)
+            (setf suffix 0)
+            (let* ((text (or (and doc (document-text doc)) (invalid)))
+                   (from (offset session doc (field range "start")))
+                   (to (offset session doc (field range "end")))
+                   (size (+ (- (length text) (- to from)) (length insert))))
+              (when (> from to) (invalid))
+              (setf start from suffix (min suffix (- (length text) to)))
+              (let ((next (make-string size)))
+                (replace next text :end2 from)
+                (replace next insert :start1 from)
+                (replace next text :start1 (+ from (length insert)) :start2 to)
+                (setf insert next))))
+        (setf prefix (min prefix (or start 0)))
+        (setf doc (snapshot uri version insert (and start doc) start))))
+    (when (and old (or (plusp prefix) (plusp suffix)))
+      ;; Sync may advance several versions between queries. Track how
+      ;; much text survives at either end of the last indexed version.
+      (let ((base (document-reuse old)))
+        (setf (document-lint-layout doc) (document-lint-layout old)
+              (document-reuse doc)
+              (cond (base (list (min prefix (first base)) (min suffix (second base))
+                                (third base) (fourth base)))
+                    ((document-regions old)
+                     (list prefix suffix (length (document-text old)) (document-regions old)))))))
+    doc))
 
 (defun set-document (session uri doc)
-  (let* ((table (session-documents session)) (old (gethash uri table))
-         (size (+ (- (session-size session) (if old (length (document-text old)) 0))
-                  (if doc (length (document-text doc)) 0))))
-    (when (or (> size +session-limit+) (and doc (not old) (>= (hash-table-count table) 256)))
-      (invalid))
-    #+miricl-clj-lsp-build (setf (session-open-namespaces session) nil)
-    (setf (session-size session) size)
+  (let ((table (session-documents session)))
+    (setf (session-open-namespaces session) nil)
     (if doc (setf (gethash uri table) doc) (remhash uri table))))

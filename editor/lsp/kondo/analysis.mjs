@@ -51,7 +51,7 @@ export function analysisSources({read, section, local}) {
     ['analysis', adapter.replace(';; Pinned rules', () =>
       section(rules, '(defn reg-unused-namespaces!', '(defn reg-refer-alls!')
       + section(rules, '(defn lint-unused-bindings!', '(defn lint-keyword-bindings!')
-      + section(rules, '(defn lint-unused-private-vars!', '(defn lint-unresolved-symbols!')
+      + section(rules, '(defn lint-unused-private-vars!', '(defn lint-unused-imports!')
       + section(rules, '(defn reg-private-call!', '(defn reg-redundant-fn-wrapper!')
       + section(rules, '(defn lint-unused-imports!', '(defn lint-unresolved-namespaces!')
       + section(rules, '(defn lint-single-operand-comparison', '(defn lint-redundant-nested-call')

@@ -55,6 +55,10 @@
       (lint-unused-private-vars! (with-ns ctx detail {:vars {spelling {:name spelling :private true}}}))
       "private-call"
       (reg-private-call! ctx ctx {:private true} detail fixed spelling nil nil nil nil nil)
+      "unresolved-symbol"
+      (lint-unresolved-symbols! (with-ns ctx nil {:unresolved-symbols {spelling [{:name spelling}]}}))
+      "unresolved-var"
+      (lint-unresolved-vars! (with-ns ctx nil {:unresolved-vars {spelling [{:expr spelling}]}}))
       "duplicate"
       (namespace/lint-duplicate-requires! ctx #{(symbol detail)} [(symbol spelling)])
       "duplicate-refer"

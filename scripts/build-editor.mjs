@@ -1,4 +1,4 @@
-// node scripts/build-editor.mjs swank|slynk|nrepl|lsp|clj-lsp [image] [output] [asdf]
+// node scripts/build-editor.mjs swank|slynk|lsp [image] [output] [asdf]
 // Mount a verified build copy. The guest driver compiles and combines the units.
 import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
@@ -7,7 +7,6 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {loadMiricl} from './miricl-loader.mjs';
 import {renderMetaSpec} from './build-metaspec.mjs';
-import {kondoSources} from '../editor/lsp/kondo/sources.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const pins = {
@@ -16,19 +15,19 @@ const pins = {
 };
 
 const documentation = 'compatibility/ide-services/documentation.lisp';
+export const utf8 = 'compatibility/utf8.lisp';
+export const streamDependencies = {
+  nicknames: 'compatibility/package-local-nicknames.lisp',
+  gray: 'compatibility/gray-streams/miricl-gray.lisp',
+};
 
 // Keep the build order identical until the frontend starts introducing
 // backend-specific packages, macro expansions and generated symbols.
 export function editorDependencies(kind) {
-  const clojure = kind === 'nrepl' || kind === 'clj-lsp';
   return {
-    utf8: 'compatibility/utf8.lisp',
-    ...clojure ? {definition_info: 'miriclj/definition-info.lisp'} : {documentation},
-    ...kind === 'nrepl' || Object.hasOwn(pins, kind) ? {
-      nicknames: 'compatibility/package-local-nicknames.lisp',
-      gray: 'compatibility/gray-streams/miricl-gray.lisp',
-    } : {},
+    utf8, documentation, loop: 'compatibility/ide-services/loop.lisp',
     ...Object.hasOwn(pins, kind) ? {
+      ...streamDependencies,
       ide_mop: 'compatibility/ide-backends/mop.lisp',
       envelope: 'editor/envelope.lisp',
       objects: 'compatibility/ide-services/objects.lisp',
@@ -40,27 +39,25 @@ export function editorDependencies(kind) {
   };
 }
 
-const kondoManifest = 'editor/lsp/kondo/sources.txt';
-
 export function manifest(kind) {
   const units = Object.values(editorDependencies(kind));
-  if (kind === 'lsp' || kind === 'clj-lsp') {
-    const source = name => 'editor/lsp/' + name + '.lisp';
-    return [...units, source('documents'), source('syntax'),
-      source(kind === 'lsp' ? 'common-lisp' : 'clojure'),
-      ...kind === 'clj-lsp' ? [source('kondo/cursor'), kondoManifest,
-        source('kondo/diagnostics'), source('kondo/analysis'), source('kondo/namespaces')] : [],
-      source('queries'), source('protocol'), source('transport')];
+  if (kind === 'lsp') {
+    const files = ['documents', 'symbols', 'syntax', 'scanner', 'bindings', 'project', 'index',
+      'clauses', 'usage', 'types', 'calls', 'classes', 'live-classes', 'structure',
+      'class-checks', 'packages', 'analysis', 'diagnostics', 'call-completion', 'object-completion',
+      'syntax-completion', 'queries', 'protocol', 'transport'];
+    return [...units, ...files.map(name => 'editor/lsp/common-lisp/' + name + '.lisp')];
   }
-  const clojure = kind === 'nrepl';
-  if (!clojure && !Object.hasOwn(pins, kind))
-    throw new Error('Specify an editor library (swank, slynk, nrepl, lsp or clj-lsp).');
-  const file = clojure ? 'miriclj/nrepl/manifest.txt' : `editor/${kind}.txt`;
+  if (!Object.hasOwn(pins, kind)) throw new Error('Specify an editor library (swank, slynk or lsp).');
+  return readEditorManifest(`editor/${kind}.txt`, units);
+}
+
+export function readEditorManifest(file, units, prefix = '') {
   const files = fs.readFileSync(path.join(root, file), 'utf8').trim().split(/\r?\n/u);
   for (const name of files) {
     if (!/^(?:[\w-]+\/)*[\w-]+\.lisp$/u.test(name))
       throw new Error(`Invalid editor source in ${file}: ${name}`);
-    units.push(clojure ? 'miriclj/nrepl/' + name : name);
+    units.push(prefix + name);
   }
   if (new Set(units).size !== units.length) throw new Error(`Duplicate editor source in ${file}.`);
   return units;
@@ -92,8 +89,8 @@ function copyClient(kind, files, work) {
   return version;
 }
 
-export function editorSources(kind) {
-  const files = manifest(kind);
+// A frontend can supply generated units or override guest filenames.
+export function editorSources(kind, files = manifest(kind), prepare = file => '/' + file) {
   const work = fs.mkdtempSync(path.join(tmpdir(), 'miricl-editor-'));
   try {
     const sources = new Map();
@@ -102,13 +99,8 @@ export function editorSources(kind) {
     const names = [`miricl-${kind}-build`];
     for (const file of files) {
       const source = path.join(file.startsWith('vendor/') ? work : root, file);
-      const target = '/' + file.replace(/^miriclj\/nrepl\//u, 'editor/nrepl/');
-      if (file === kondoManifest) {
-        const clj = kondoSources(work);
-        for (const [name, bytes] of clj) sources.set(name, bytes);
-        sources.set(target, Buffer.from([...clj.keys()].join('\n') + '\n'));
-        sources.set('/miriclj/load-core.lisp', fs.readFileSync(path.join(root, 'miriclj/load-core.lisp')));
-      } else sources.set(target, fs.readFileSync(source));
+      const target = prepare(file, sources, work);
+      if (!sources.has(target)) sources.set(target, fs.readFileSync(source));
       names.push(target);
     }
     sources.set('/editor/manifest.txt', Buffer.from(names.join('\n') + '\n'));
@@ -118,12 +110,13 @@ export function editorSources(kind) {
   }
 }
 
-export async function buildEditor(kind, image, output, asdf = path.join(root, 'miricl-asdf.wasm')) {
-  const sources = editorSources(kind);
-  const clojure = kind === 'nrepl' || kind === 'clj-lsp';
-  image ??= path.join(root, clojure ? 'build/miriclj/miriclj-image.wasm' : 'miricl.wasm');
-  output = path.resolve(output ?? path.join(root, (clojure ? 'miriclj-' : 'miricl-') +
-    kind.replace(/^clj-/, '') + '.wasm'));
+export function buildEditor(kind, image = path.join(root, 'miricl.wasm'),
+                            output = path.join(root, `miricl-${kind}.wasm`), asdf) {
+  return compileEditor(editorSources(kind), image, output, asdf);
+}
+
+export async function compileEditor(sources, image, output, asdf = path.join(root, 'miricl-asdf.wasm')) {
+  output = path.resolve(output);
   const directory = path.dirname(output);
   const vendor = path.join(root, 'vendor');
   let parent = directory;
@@ -159,9 +152,9 @@ export async function buildEditor(kind, image, output, asdf = path.join(root, 'm
   } finally { vm.close(); }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+export async function runEditorBuild(build) {
   try {
-    await buildEditor(...process.argv.slice(2));
+    await build(...process.argv.slice(2));
   } catch (error) {
     if (error.output) console.error(error.output);
     console.error(`Editor library build failed: ${error.message}`);
@@ -169,3 +162,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exitCode = 1;
   }
 }
+
+if (import.meta.main) await runEditorBuild(buildEditor);

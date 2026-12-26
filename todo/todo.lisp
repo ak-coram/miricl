@@ -33,7 +33,7 @@
 (defun element (tag &rest properties)
   (apply #'set-properties (js:invoke *document* "createElement" tag) properties))
 
-(defun listen (node type handler)
+(defun add-event-listener (node type handler)
   (js:invoke node "addEventListener" type
     (js:callback
       (lambda (event)
@@ -43,7 +43,7 @@
         js:+undefined+))))
 
 (defmacro on (node type (&optional (event (gensym))) &body body)
-  `(listen ,node ,type
+  `(add-event-listener ,node ,type
      (lambda (,event)
        (declare (ignorable ,event))
        ,@body)))

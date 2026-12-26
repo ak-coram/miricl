@@ -14,7 +14,7 @@
     %%remove-sequence %%find-sequence %%case-expander
     %%typecase-expander %%ecase-expander %%etypecase-expander %%ccase-expander %%ctypecase-expander
     %%psetf-expander %%rotatef-expander %%shiftf-expander %%multiple-value-setq-expander
-    %%property-list-edit %%remf-expander %%pushnew-expander %%define-symbol-macro %%psetq-expander %%function-name-symbol %%function-documentation %%hash-iterator-state %%hash-iterator-next %%constant-macro-function %%package-iterator-state %%package-iterator-next %%formatter-function %%formatter-expander
+    %%property-list-edit %%remf-expander %%pushnew-expander %%define-symbol-macro %%psetq-expander %%check-definition %%package-locked-p %%function-name-symbol %%function-documentation %%hash-iterator-state %%hash-iterator-next %%constant-macro-function %%package-iterator-state %%package-iterator-next %%formatter-function %%formatter-expander
     %%pretty-start %%pretty-event %%pretty-finish %%pretty-call %%pretty-reference %%object-identity %%format-logical-body %%pretty-next %%pretty-list-body %%print-structure
     %%reader-string %%reader-dispatch %%reader-quote %%reader-list %%reader-close %%reader-comma %%reader-comment %%reader-backquote %%reader-dispatch-sub
     %%setf-expander %%loop-expander %%logical-expander %%typed-structure-p %%structure-function
@@ -179,7 +179,6 @@
 (defvar *standard-dispatch-bytes*)
 (defvar *packed-standard-dispatch*)
 
-(defvar *native-compiler-image* nil)
 (defvar *compile-evaluations-default* nil)
 
 (defun standard-list-place-expanders ()

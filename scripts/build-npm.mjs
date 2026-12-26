@@ -34,7 +34,7 @@ for (const name of ['miricl', 'miriclj']) {
     files.set(key, key === 'main' ? raw : bytes);
   }
   for (const key of ['main', 'language', 'image', 'command', 'startup', 'bridge', 'npm',
-                     'libraryLoader', 'editors', ...cl ? [] : ['compiler']])
+                     'libraryLoader', 'editors', 'lint', 'lintClient', ...cl ? [] : ['compiler']])
     if (!files.has(key)) throw Error(`Missing ${key} in ${name}.`);
   const editors = JSON.parse(gunzipSync(files.get('editors')));
   for (const kind of cl ? ['swank', 'slynk', 'lsp'] : ['lsp'])

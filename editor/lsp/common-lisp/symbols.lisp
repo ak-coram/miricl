@@ -28,7 +28,7 @@
   ;; Escaped colons are part of the name. Keep the original qualifier for
   ;; insertion and compare the unescaped names against the package tables.
   (unless (or (find #\: spelling) (find #\| spelling) (find #\\ spelling))
-    (return-from resolve-name (values nil (string-upcase spelling) "" nil)))
+    (return-from resolve-name (values nil (string-upcase spelling) "" nil t)))
   (let* ((setter (setter-spelling-p spelling))
          (i (if setter 6 0)) (end (if setter (1- (length spelling)) (length spelling)))
          (quoted nil) (owner nil) (prefix "") (visibility nil))
@@ -51,7 +51,7 @@
                 prefix (subseq spelling 0 i)
                 name (part)))
         (values owner (if setter (concatenate 'string "(SETF " name ")") name)
-                prefix visibility)))))
+                prefix visibility (and (= i end) (not quoted)))))))
 
 (defun display-name (name spelling)
   ;; NAME is the canonical, unescaped symbol name. Preserve the case the

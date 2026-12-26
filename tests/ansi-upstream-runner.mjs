@@ -87,10 +87,11 @@ for (const {source, upper, status} of endpoints) {
                                (dot (position #\\. name :from-end t)))
                           (and dot (member (subseq name (1+ dot)) '("2" "4") :test #'equal)))))
               (eval form))))
-        (setf (symbol-function 'random)
-          (lambda (limit &optional state)
-            (declare (ignore state))
-            ${upper ? '(1- limit)' : '(declare (ignore limit)) 0'}))
+        (miricl:with-unlocked-packages (:cl)
+          (setf (symbol-function 'random)
+            (lambda (limit &optional state)
+              (declare (ignore state))
+              ${upper ? '(1- limit)' : '(declare (ignore limit)) 0'})))
       `]],
   });
   assert.equal(printerReport.error, null);

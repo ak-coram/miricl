@@ -56,6 +56,17 @@ native modules without the optimizing compiler. ASDF is loaded separately.
 Node and browser adapters instantiate generated modules. WASI supports linked
 code and portable FASLs, with dynamic native-code loading unavailable.
 
+After startup the precompiled image locks COMMON-LISP, MIRICL-COMPILER
+and MIRICL-DEBUGGER. The compiler-free image locks COMMON-LISP. A
+definition checks the symbol's home package, including the underlying
+symbol of a SETF name. A locked package permits writes while it is the
+current =*package*= and still reports itself as locked. Writes from
+other packages signal PACKAGE-ERROR unless explicitly permitted by
+=miricl:with-unlocked-packages= for the dynamic extent of the form.
+Existing generic functions remain extensible by DEFMETHOD.
+The cold image stays open for bootstrap and interactive compiler work.
+Reloading a global definition leaves direct calls in sealed modules intact.
+
 Interpreted closures retain their entire lexical environment in a saved
 image. Private runtime factories create long-lived closures in a small
 scope, outside the code that parses their definitions. A factory that

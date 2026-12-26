@@ -13,7 +13,17 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
       else replies.push(msg);
     },
   };
-  const vm = await loadMiricl(image, {modules: {worksheet}, onThreadError: e => errors.push(e.message)});
+  let probes = 0;
+  const ui = new Proxy({
+    render() {}, renderPane() {}, default: {}, 'bad/name': 1, 'bad name': 2,
+    get accessor() { ++probes; throw Error('export getter'); },
+  }, {
+    ownKeys(target) { ++probes; return Reflect.ownKeys(target); },
+    getOwnPropertyDescriptor(target, key) { ++probes; return Reflect.getOwnPropertyDescriptor(target, key); },
+  });
+  const modules = {worksheet, 'app/ui': ui, empty: {}, 'clojure.core': {map() {}}};
+  const vm = await loadMiricl(image, {modules, onThreadError: e => errors.push(e.message)});
+  const registered = probes;
   try {
     vm.mountFile('/worksheet-lsp.wasm', library);
     for (const name of ['loaded', 'recorded', 'unreadable', 'other'])
@@ -21,7 +31,6 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
     vm.mountFile('/provider.clj', files.saved);
     vm.mountFile('/recorded.cljc', files.savedNs);
     await vm.evaluateAsync(files.connect, {source: '/connect.lisp', eof: true});
-    await vm.evaluateAsync(files.setup, {source: '/setup.lisp', eof: true});
     const uri = 'file:///probe.clj';
     const send = (method, params, id) => handle(JSON.stringify({jsonrpc: '2.0', method, params, id}));
     async function receive() {
@@ -48,6 +57,16 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
       send('textDocument/didChange', {textDocument: {uri, version}, contentChanges: [{text, range}]});
       return diagnostics(version);
     }
+    // Installing a definition in the live REPL changes the result even
+    // when the document and its cached regions have not changed.
+    send('textDocument/didOpen', {textDocument: {uri, version: 1, languageId: 'clojure', text: files.pending}});
+    const pending = await diagnostics(1);
+    check(pending.some(x => x.code === 'unresolved-symbol' && x.message.includes('by-value')), pending);
+    await vm.evaluateAsync(files.setup, {source: '/setup.lisp', eof: true});
+    if (!pull) send('textDocument/didSave', {textDocument: {uri}});
+    const installed = await diagnostics(1);
+    check(!installed.length, installed);
+    await close(uri);
     send('textDocument/didOpen', {textDocument: {uri, version: 1, languageId: 'clojure', text: files.lint}});
     const first = await diagnostics(1);
     const at = first.find(x => x.range.start.line === 5 && x.code === 'duplicate-map-key');
@@ -84,7 +103,7 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
     check(clear.length === 0, clear);
     const oddMap = await change(8, files.oddMap);
     check(oddMap.some(x => x.source === 'miriclj') && !oddMap.some(x => x.source === 'clj-kondo'), oddMap);
-    await testAnalysis(change, files);
+    await testAnalysis(change, files, encoding);
     const lines = (first, last) => ({
       start: {line: first, character: 0}, end: {line: last, character: 0},
     });
@@ -136,6 +155,89 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
         check(msg.params?.uri === uri && !msg.params.diagnostics.length, msg);
       }
     }
+    // Complete inside an existing token. The edit replaces the entire
+    // token, including the qualifier and the untyped suffix.
+    async function complete(token, prefix, source = files.completion) {
+      const start = source.indexOf(token);
+      check(start >= 0 && token.startsWith(prefix), token);
+      const lines = source.slice(0, start).split('\r\n'), line = lines.length - 1;
+      const column = suffix => {
+        const s = lines[line] + suffix;
+        return encoding === 'utf-8' ? new TextEncoder().encode(s).length
+          : encoding === 'utf-32' ? [...s].length : s.length;
+      };
+      send('textDocument/completion', {textDocument: {uri}, position: {line, character: column(prefix)}}, 45);
+      const msg = await receive(), items = msg.result?.items;
+      check(msg.id === 45 && Array.isArray(items), msg);
+      for (const {label, textEdit} of items) {
+        const range = textEdit?.range;
+        check(label.startsWith(prefix) && textEdit?.newText === label
+          && range.start.line === line && range.end.line === line
+          && range.start.character === column('') && range.end.character === column(token),
+          {token, label, textEdit});
+      }
+      return Object.fromEntries(items.map(item => [item.label, item]));
+    }
+    // The host captured the keys at registration. No require has run in
+    // the guest. Accessors and even descriptor lookups must stay inert.
+    const jsFindings = await open(uri, files.modules);
+    const expected = ['ui/nestedMissing', 'ui/renDer', 'missingRender', 'blank/absent',
+      'ui/missingCallback', 'mock/first'];
+    check(jsFindings.length === expected.length && jsFindings.every((finding, i) =>
+      finding.code === 'unresolved-var' && finding.message.includes(expected[i])
+      && finding.range.start.line === 17 + i), jsFindings);
+    // Saving unchanged dependencies queues no new push. A fresh pull
+    // must return the same findings from the cached document.
+    if (pull) check(JSON.stringify(await diagnostics(1)) === JSON.stringify(jsFindings), 'module dependencies');
+    else send('textDocument/didSave', {textDocument: {uri}});
+    const moduleItems = (token, prefix) => complete(token, prefix, files.modules);
+    check((await moduleItems('app/ui', 'app/'))['app/ui'], 'module path');
+    check((await moduleItems('worksheet', 'work')).worksheet, 'quoted require');
+    check((await moduleItems('listen', ''))?.send, 'quoted refer');
+    check((await moduleItems('render', 'ren')).renderPane, 'module refer');
+    const exports = await moduleItems('ui/renDer', 'ui/');
+    check(exports['ui/render']?.detail === 'app/ui/render' && exports['ui/accessor']
+      && !exports['ui/bad/name'] && !exports['ui/bad name'], exports);
+    check((await moduleItems('renderChoice', 'render')).render?.detail === 'app/ui/render', 'referred export');
+    check((await moduleItems('ViewChoice', 'View')).View?.detail === 'app/ui/default', 'default import');
+    check(!Object.keys(await moduleItems('absent/unchecked', 'absent/')).length, 'absent module');
+    check(probes === registered, {probes, registered});
+    await close(uri);
+    const work = 'file:///work.clj';
+    await open(work, files.completionProvider);
+    // This buffer has an unfinished final form. No diagnostics walk can
+    // supply the locals or namespace facts needed by these requests.
+    await open(uri, files.completion);
+    check((await complete('sample.work', 'sample.w'))['sample.work'], 'namespace');
+    check((await complete(':as', ':a'))[':as'], 'require option');
+    const refers = await complete('probe-one', 'probe-');
+    check(refers['probe-pair'] && !refers['probe-private'] && !refers['probe-hidden'], refers);
+    const selected = await complete('probe-selected', 'probe-');
+    check(selected['probe-one']?.documentation?.includes('source definition') && !selected['probe-pair'], selected);
+    check((await complete('deferred-edit', 'deferred-'))['deferred-var'], 'unloaded refer');
+    const call = await complete('w/probe-call', 'w/probe-');
+    check(call['w/probe-one']?.sortText < call['w/probe-pair']?.sortText
+      && !call['w/probe-private'] && !call['w/probe-hidden'], call);
+    const mapper = await complete('w/probe-map', 'w/probe-');
+    const reducer = await complete('w/probe-reduce', 'w/probe-');
+    check(mapper['w/probe-one']?.sortText < mapper['w/probe-pair']?.sortText
+      && reducer['w/probe-pair']?.sortText < reducer['w/probe-one']?.sortText
+      && reducer['w/probe-many']?.sortText < reducer['w/probe-one']?.sortText
+      && !mapper['w/probe-form'], {mapper, reducer});
+    check((await complete('w/probe-shadow', 'w/probe-'))['w/probe-form'], 'shadowed map');
+    const local = await complete('probe-edit', 'probe-');
+    check(local['probe-one']?.detail?.includes('[x y]') && !local['probe-one'].documentation
+      && !local['probe-not-yet'], local);
+    check((await complete('probe-destructured', 'probe-'))['probe-option'], 'destructuring');
+    check((await complete('probe-inside', 'probe-'))['probe-then']
+      && !(await complete('probe-outside', 'probe-'))['probe-then'], 'if-let scope');
+    check((await complete(':keys', ':k'))[':keys'] && (await complete(':when', ':w'))[':while'], 'binding options');
+    check(!(await complete('select-edit', 'select-'))['select-keys']
+      && (await complete('clojure.core/select-edit', 'clojure.core/select-'))['clojure.core/select-keys'],
+      'core exclusion');
+    check((await complete('probe-incomplete', 'probe-'))['probe-early'], 'unfinished let');
+    await close(uri);
+    await close(work);
     // Both clients use only standard sync and diagnostic messages. The
     // caller does not change while its providers open, change and close.
     const provider = 'file:///provider.clj', other = 'file:///other.clj';
@@ -143,19 +245,34 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
     const affected = reports => reports.map(x => x.range.start.line).join(',');
     check(affected(caller) === '5,6,7,9,11' && caller[2].code === 'private-call'
       && caller[0].message.includes('sample.provider/fetch'), caller);
+    const providerNames = () => complete('p/fetch', 'p/', files.caller);
+    const fromSource = await providerNames();
+    check(fromSource['p/must-not-run'] && !fromSource['p/hidden']
+      && fromSource['p/fetch']?.detail?.includes('2'), fromSource);
     check(!(await open(provider, files.alternate)).length, 'provider');
     const live = await diagnostics(1);
     check(affected(live) === '9,11', live);
+    const fromOpen = await providerNames();
+    check(fromOpen['p/hidden'] && !fromOpen['p/must-not-run']
+      && fromOpen['p/fetch']?.detail?.includes('1'), fromOpen);
     send('textDocument/didChange', {textDocument: {uri: provider, version: 2},
       contentChanges: [{text: files.saved}]});
     await diagnostics(2, provider);
     const restored = await diagnostics(1);
     check(JSON.stringify(restored) === JSON.stringify(caller), restored);
+    check(!(await providerNames())['p/hidden'], 'private after editing provider');
     // An unregistered namespace must not be discovered by guessing a
-    // filename. Opening it supplies the missing signature, even in a cycle.
-    await open(other, files.other);
+    // filename. Only a complete provider can establish a missing Var.
+    await open(other, files.missingInOther);
+    const missing = await diagnostics(1);
+    check(missing.some(x => x.code === 'unresolved-var' && x.message.includes('other/later')), missing);
+    send('textDocument/didChange', {textDocument: {uri: other, version: 2},
+      contentChanges: [{text: files.other}]});
+    const cyclic = await diagnostics(2, other);
+    check(cyclic.some(x => x.code === 'unresolved-var' && x.message.includes('caller/unknown')), cyclic);
     const added = await diagnostics(1);
-    check(affected(added) === '5,6,7,9,11,12', added);
+    check(affected(added) === '5,6,7,9,11,12' && added.some(x => x.range.start.line === 12
+      && x.code === 'invalid-arity'), added);
     await close(other);
     const removed = await diagnostics(1);
     check(JSON.stringify(removed) === JSON.stringify(caller), removed);
@@ -166,14 +283,17 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
     check(brokenProvider.some(x => x.source === 'miriclj'), brokenProvider);
     const partial = await diagnostics(1);
     check(affected(partial) === '9,11', partial);
+    check(!(await providerNames())['p/fetch'], 'incomplete provider hid the live definition');
     await close(provider);
     const disk = await diagnostics(1);
     check(JSON.stringify(disk) === JSON.stringify(caller), disk);
+    check((await providerNames())['p/must-not-run'], 'source after close');
     // Saving can replace a mounted file within a single timestamp tick.
     vm.mountFile('/provider.clj', files.alternate);
     send('textDocument/didSave', {textDocument: {uri}});
     const saved = await diagnostics(1);
     check(affected(saved) === '9,11', saved);
+    check((await providerNames())['p/hidden'], 'source after save');
     await close(uri);
     await vm.evaluateAsync(files.check, {source: '/check.lisp', eof: true});
     send('shutdown', {}, 99);

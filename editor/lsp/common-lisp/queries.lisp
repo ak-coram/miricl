@@ -1,4 +1,4 @@
-;;;; Language-neutral queries over the current version of each open document.
+;;;; Common Lisp queries over the current version of each open document.
 (in-package #:miricl-lsp)
 
 (defun location (session binding)
@@ -24,68 +24,81 @@
             (js:define-data-property entry "location" (location session item)))
         (js:invoke results "push" entry)))))
 
-(defun diagnostics (session doc)
-  #+miricl-clj-lsp-build (ensure-analyzed doc)
-  #+miricl-clj-lsp-build
-  (when (null (document-problems doc))
-    (checkpoint)
-    (return-from diagnostics
-      (or (and (document-lint doc) (not (dependencies-changed-p session doc))
-               (document-lint doc))
-          (setf (document-lint doc) (analyze-clojure-lints session doc)))))
-  (let ((results (js:array)))
-    (loop for (start end message) in (document-problems doc) do
-      (checkpoint)
-      (js:invoke results "push"
-                 (js:object "range" (span session doc start end) "severity" 1
-                            "source" (if *clojure* "miriclj" "miricl") "message" message)))
-    results))
-
-(defun function-binding-p (item)
-  (member (binding-kind item) '(:function :method :macro)))
-
 (defun canonical-name (context item)
-  (if *clojure* (binding-name item)
-      (nth-value 1 (resolve-name context (binding-name item)))))
+  (nth-value 1 (resolve-name context (binding-name item))))
+
+(defun query-context (session doc point)
+  ;; A system's DEFPACKAGE often lives in a separate buffer. Use its
+  ;; local nicknames and imports when there is a unique declaration.
+  (let* ((context (context-at doc point))
+         (definitions (gethash (context-namespace context) (ensure-index session))))
+    (if (and (first definitions) (null (rest definitions))
+             (not (context-uncertain (first definitions))))
+        (first definitions) context)))
 
 (defun visible-p (session context item owner name visibility)
-  #+miricl-clj-lsp-build (declare (ignore session visibility))
-  (let ((home (binding-owner item)) (current (context-namespace context)))
-    (and (or (not (binding-private item)) (equal current home))
-         (if owner (and (equal owner home)
-                        #-miricl-clj-lsp-build
-                        (or (not (eq visibility :external)) (external-name-p session owner name)))
-             (or (equal home current)
-                 (and *clojure*
-                      (equal (cdr (assoc name (context-refers context) :test #'equal))
-                             (concatenate 'string home "/" name))))))))
+  (let ((home (binding-owner item)))
+    (if owner
+        (and (equal owner home)
+             (or (not (eq visibility :external)) (external-name-p session owner name)))
+        (let ((package (context-namespace context)))
+          (or (equal home package)
+              (let ((*lint-index* (ensure-index session)))
+                (equal home (symbol-home package name))))))))
+
+(defun standard-call-p (session doc path form operator)
+  ;; Completion also runs on unclosed forms. Check the enclosing function
+  ;; contours without walking the incomplete expression or calling a macro.
+  (let* ((position (node-start form))
+         (package (context-namespace (context-at doc position)))
+         (text (atom-text (first (parts form)))))
+    (when (and text (eq (node-kind form) :list)
+               (or (not (document-barrier doc)) (< position (document-barrier doc))))
+      (let* ((*lint-index* (ensure-index session))
+             (id (resolve-token package text)))
+        (and (equal (car id) "COMMON-LISP") (equal (cdr id) operator)
+             (loop for parent in (cdr (member form path))
+                   for op = (operator-name parent)
+                   for specs = (second (parts parent))
+                   never (or (member (node-kind parent) '(:quoted :opaque :vector :prefix))
+                             (and (member op '("macrolet" "flet" "labels") :test #'equal)
+                                  (or (equal op "labels") (not (member specs path)))
+                                  (loop for spec in (parts specs)
+                                        for spelling = (atom-text (first (parts spec)))
+                                        thereis (and spelling (equal id (resolve-token package spelling))))))))))))
+
+(defun standard-loop-p (session doc path form)
+  (standard-call-p session doc path form "LOOP"))
 
 (defun map-definitions (session doc callback)
-  (dolist (item (document-definitions doc)) (funcall callback item))
-  (maphash (lambda (uri other)
-             (declare (ignore uri))
-             (unless (eq doc other)
-               #+miricl-clj-lsp-build (ensure-analyzed other)
-               (dolist (item (document-definitions other)) (funcall callback item))))
-           (session-documents session)))
+  (let ((*lint-index* (ensure-index session)))
+    (flet ((visit (source)
+             (dolist (item (document-definitions source))
+               (funcall callback item)
+               (when (eq (binding-kind item) :class)
+                 (map-class-functions item callback)))))
+      (visit doc)
+      (loop for other being the hash-values of (session-documents session)
+            unless (eq doc other) do (visit other)))))
 
 (defun bindings-at (session doc point path spelling function-position &optional direct)
-  (let ((context (context-at doc point)) (matches nil))
+  (let ((context (query-context session doc point)) (matches nil))
     (multiple-value-bind (owner name prefix visibility) (resolve-name context spelling)
       (declare (ignore prefix))
       (flet ((matches (item)
-               (and (or *clojure* (if function-position (function-binding-p item)
-                                      (not (function-binding-p item))))
+               (and (if (member (binding-kind item) '(:function :method :macro))
+                        function-position (not function-position))
                     (equal name (canonical-name context item)))))
         (unless owner
-          (let ((local (find-if #'matches (local-bindings doc point path))))
+          (let ((local (find-if #'matches (local-bindings session doc point path))))
             (when local (return-from bindings-at (list local)))))
         (map-definitions session doc
           (lambda (item)
             (checkpoint)
             (cond ((and direct (eq (binding-document item) doc) (eq (binding-site item) (first path)))
                    (return-from bindings-at (list item)))
-                  ((and (matches item) (visible-p session context item owner name visibility))
+                  ((and (matches item) (visible-p session context item owner name visibility)
+                        (or (eq doc (binding-document item)) (current-binding-p item name)))
                    (push item matches)))))
         (or (nreverse matches)
             (let ((live (live-binding context spelling function-position)))
@@ -127,7 +140,7 @@
   budget)
 
 (defun completions (session doc point path)
-  (let* ((context (context-at doc point)) (atom (atom-text (first path)))
+  (let* ((context (query-context session doc point)) (atom (atom-text (first path)))
          (start (if atom (node-start (first path)) point))
          (spelling (subseq (document-text doc) start point))
          (range (span session doc start (if atom (node-end (first path)) point)))
@@ -155,17 +168,18 @@
                  (let ((name (canonical-name context item)))
                    (when (and (<= (length prefix) (length name))
                               (string= prefix name :end2 (length prefix))
-                              (visible-p session context item owner name visibility))
+                              (visible-p session context item owner name visibility)
+                              (or (eq doc (binding-document item)) (current-binding-p item name)))
                      (offer name (binding-kind item) item)))))
         (catch 'enough
-          (unless owner (mapc #'candidate (local-bindings doc point path)))
+          (unless owner (mapc #'candidate (local-bindings session doc point path)))
           (map-definitions session doc #'candidate)
           (map-live-names context spelling #'offer))))
     (js:object "isIncomplete" more "items" items)))
 
 (defun signature-label (spelling params)
-  (if *clojure* (concatenate 'string spelling " " params)
-      (concatenate 'string "(" spelling (if (equal params "()") ")" (concatenate 'string " " (subseq params 1))))))
+  (if (equal params "()") (concatenate 'string "(" spelling ")")
+      (concatenate 'string "(" spelling " " (subseq params 1))))
 
 (defun hover (session doc node spelling item)
   (let ((text (with-output-to-string (out)
@@ -206,7 +220,7 @@
             ;; version are unrelated. Only return verified buffer locations.
             ((not (binding-site (first matches))) js:+null+)
             (t (let ((sites (js:array)))
-                 (loop for item in matches repeat 256 do
+                 (loop for item in matches do
                    (js:invoke sites "push" (location session item)))
                  sites))))))
 
@@ -217,14 +231,29 @@
     (fail -32601 "Method not found"))
   (let ((doc (gethash (document-uri-of params) (session-documents session))))
     (unless (and doc (document-text doc)) (fail -32801 "Expected a synchronized document"))
-    #+miricl-clj-lsp-build (ensure-analyzed doc)
+    (check-features session)
+    (ensure-analyzed doc)
     (cond ((equal method "textDocument/documentSymbol") (symbols session doc))
           ((equal method "textDocument/diagnostic")
            (js:object "kind" "full" "items" (diagnostics session doc)))
           (t
            (let* ((point (offset session doc (field params "position")))
                   (path (path-at doc point)) (node (first path)))
-             (cond ((and node (member (node-kind node) '(:comment :quoted :opaque :string))) js:+null+)
-                   ((equal method "textDocument/completion") (completions session doc point path))
-                   ((equal method "textDocument/signatureHelp") (signature-help session doc point path))
-                   (t (reference-query session doc method point path))))))))
+             (cond
+               ((and node (eq (node-kind node) :string) (equal method "textDocument/completion"))
+                (or (format-completions session doc point path) (package-completions session doc point path)
+                    (project-completions session doc point path)))
+               ((and node (eq (node-kind node) :opaque) (equal method "textDocument/completion"))
+                (or (structure-literal-completions session doc point node) js:+null+))
+               ((and node (member (node-kind node) '(:comment :opaque :string))) js:+null+)
+               ((equal method "textDocument/completion")
+                (or (object-completions session doc point path)
+                    (and node (eq (node-kind node) :quoted) js:+null+)
+                    (package-completions session doc point path)
+                    (loop-completions session doc point path) (syntax-completions session doc point path)
+                    (call-completions session doc point path)
+                    (completions session doc point path)))
+               ((and node (eq (node-kind node) :quoted)) js:+null+)
+               ((equal method "textDocument/signatureHelp")
+                (or (call-signature-help session doc point path) (signature-help session doc point path)))
+               (t (reference-query session doc method point path))))))))

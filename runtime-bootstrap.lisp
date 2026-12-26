@@ -2,6 +2,7 @@
 (in-package #:miricl)
 
 (defvar *include-compiler* t)
+(defvar *native-compiler-image* nil)
 ;; Source evaluation bootstraps the compiler before the HIR frontend is ready.
 ;; Source parsing and packed-library decoding are independent of execution.
 (defvar *source-bootstrap-p* t)
@@ -549,3 +550,6 @@
 (setf *extension-symbols* (append *extension-symbols* '(exit quit))
       *runtime-symbols* (append *runtime-symbols* '(exit quit))
       *runtime-functions* (append *runtime-functions* '(exit quit)))
+(let ((locks '(*unlocked-packages* with-unlocked-packages package-locked-p)))
+  (setf *extension-symbols* (append *extension-symbols* locks)
+        *runtime-symbols* (append *runtime-symbols* locks)))

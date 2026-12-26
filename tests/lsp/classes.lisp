@@ -1,0 +1,28 @@
+;;; source
+(in-package #:cl-user)
+(defclass record-base ()
+  ((title :initarg :title :reader record-title)))
+(defclass entry (record-base)
+  ((content :accessor entry-content :initarg :body :initarg :contents)
+   (creator :reader entry-creator :writer set-creator :initarg :author))
+  (:default-initargs :status :new))
+(defparameter *draft-entry* (make-instance 'entry))
+(define-condition invalid-entry (error)
+  ((reason :initarg :reason :reader bad-entry-reason)))
+(defstruct address city)
+(defstruct (contact (:include address) (:conc-name contact-field-)
+                    (:constructor new-contact)
+                    (:constructor contact-of (name)))
+  name phone)
+(defstruct (unwrapped (:conc-name nil) (:copier duplicate-it) (:constructor nil)) unpacked-slot)
+;;; replacement
+(defclass entry () ((other :initarg :other :accessor entry-other)))
+;;; live
+(in-package #:cl-user)
+(defclass loaded-entry ()
+  ((origin :initarg :origin :reader loaded-origin)))
+(defparameter *loaded-entry* (make-instance 'loaded-entry :origin "initial"))
+(defstruct loaded-point x y)
+(defparameter *point* (make-loaded-point :x 1))
+;;; rebound
+(setf *loaded-entry* *point*)

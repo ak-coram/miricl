@@ -852,9 +852,47 @@
             (else (call $cons (local.get $marker) (local.get $name)))))))))
   #@(local.get $value))
 
+;; Package identity follows the live roots across save/restore. Bootstrap
+;; installs definitions before DEBUG-READY. The cold compiler image is the
+;; development seed and still has to install its own native entry points.
+(define-runtime-function $package-locked-p (($package :nullable-object)) (:nullable-object)
+  (:locals ($open :nullable-object))
+  #@(if (i32.or (ref.is_null (local.get $package)) (i32.eqz (global.get $debug-ready)))
+    (then (return (ref.null eq))))
+  #@(if (i32.eqz
+          ,(cond (*native-compiler-image*
+                  `(i32.or (ref.eq (local.get $package) (global.get $cl-package))
+                     (i32.or
+                       (ref.eq (local.get $package)
+                         (call $symbol-home ,(clos-library-reference 'miricl-compiler:*compile-evaluations*)))
+                       (ref.eq (local.get $package)
+                         (call $symbol-home ,(clos-library-reference 'miricl-debugger:frames))))))
+                 (*include-compiler* '(i32.const 0))
+                 (t '(ref.eq (local.get $package) (global.get $cl-package)))))
+    (then (return (ref.null eq))))
+  #@(local.set $open (call $symbol-value (call $symbol (i32.const ,(runtime-symbol-id '*unlocked-packages*)))))
+  ;; The public special can be rebound to a malformed or circular list.
+  #@(drop (call $length (local.get $open)))
+  #@(call $bool (i32.eqz (call $member-eq (local.get $package) (local.get $open)))))
+
+(define-runtime-function $check-package-write (($package :nullable-object) ($name :nullable-object)) ()
+  ;; As in SBCL, each package implements itself. The lock remains set when
+  ;; *PACKAGE* designates the owner, but writes from there are permitted.
+  #@(if (ref.is_null (call $package-locked-p (local.get $package))) (then (return)))
+  (wat-fail-when #@(i32.eqz (ref.eq (local.get $package) (call $active-package)))
+                 :invalid-package :locked-package #@(call $cons (local.get $name) (local.get $package))))
+
+(define-runtime-function $check-definition (($name :nullable-object)) (:nullable-object)
+  (:locals ($symbol :nullable-object))
+  #@(local.set $symbol (call $function-name-symbol (local.get $name)))
+  #@(if (global.get $debug-ready)
+    (then (call $check-package-write (call $symbol-home (local.get $symbol))
+            (call $symbol-name (local.get $symbol)))))
+  #@(local.get $symbol))
+
 (define-runtime-function $store-function (($name :nullable-object) ($value :nullable-object)) (:nullable-object)
   (:locals ($symbol :nullable-object) ($setf i32) ($id i32))
-  #@(local.set $symbol (call $function-name-symbol (local.get $name)))
+  #@(local.set $symbol (call $check-definition (local.get $name)))
   #@(local.set $setf (i32.eqz (ref.eq (local.get $name) (local.get $symbol))))
   #@(local.set $id (call $id (local.get $symbol)))
   #@(drop (call $maybe-name-function (local.get $name) (local.get $value)))
@@ -1117,7 +1155,8 @@
   ($wrapper-source-function) ($function-marker) ($function-name-or-env) ($function-attribute)
   ($function-documentation) ($copy-closure-sites) ($closure-spine) ($source-closure-parts)
   ($function-lambda-expression-native)
-  ($function-name-symbol) ($native-function-flags) ($fdefinition-accessor)
+  ($function-name-symbol) ($package-locked-p) ($check-package-write) ($check-definition)
+  ($native-function-flags) ($fdefinition-accessor)
   ($setf-name-binding) ($function-binding) ($fdefinition) ($canonical-builtin-function)
   ($kernel-function-reference) ($kernel-setter-function-reference) ($maybe-name-function) ($store-function) ($set-fdefinition)
   ($standard-function-flags) ($register-standard-function) ($standard-function-code) ($standard-function-reference)

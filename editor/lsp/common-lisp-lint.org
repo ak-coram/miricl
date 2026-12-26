@@ -1,0 +1,145 @@
+#+title: What to borrow from clj-kondo for the miricl Common Lisp LSP
+
+* Is clj-kondo's design sound for an LSP?
+
+Yes. The key is to record a call before its target is known. A later
+pass can check it against definitions from other files. Navigation,
+signature help and diagnostics can share that information. [[https://clojure-lsp.io/features/][Clojure LSP]]
+uses clj-kondo for most of its diagnostics and adds checks that need
+its own project view.
+
+For miricl, build a small Common Lisp analyzer over the existing editor
+tree. Give the LSP session ownership of document versions, dependencies
+and scheduling. Treat findings as advice based on the source visible to
+that session. Arbitrary readers, macros and a changing REPL make complete
+static resolution impossible.
+
+* What upstream gets right, and where to diverge
+
+In clj-kondo v2026.12.07, [[file:../../vendor/clj-kondo/src/clj_kondo/core.clj][run!]] processes a batch of inputs. The
+[[file:../../vendor/clj-kondo/src/clj_kondo/impl/analyzer.clj][analyzer]] parses each input, tracks scope and source locations, checks
+some forms immediately and records definitions and uses. The driver
+builds an index, merges [[file:../../vendor/clj-kondo/src/clj_kondo/impl/cache.clj][cached definitions]] and runs deferred checks.
+The [[https://github.com/clj-kondo/clj-kondo#project-setup][classpath cache]] supports cross-namespace checks on a single file.
+It does not track unsaved versions or which callers need fresh diagnostics
+after a change. Those are server responsibilities.
+
+- *Share name resolution.* Give each binding an identity and each use a span.
+  Separate reads, writes, function references and calls. Count a captured
+  read in a nested function against the binding it closes over. Decide
+  whether a binding is unused only after visiting its whole scope.
+- *Make analysis independent of enabled warnings.* Upstream still calls
+  =lint-var-usage= with =:skip-lint= when [[file:../../vendor/clj-kondo/src/clj_kondo/impl/analysis.clj][analysis output]] needs uses.
+  Record uses during resolution. Disabling an arity warning must leave
+  references and unused-binding results unchanged.
+- *Centralize reporting.* Follow [[file:../../vendor/clj-kondo/src/clj_kondo/impl/findings.clj][reg-finding!]] with stable rule codes, levels,
+  messages and spans. Keep half-open character offsets until [[file:documents.lisp][span]] converts
+  them to the client's encoding. Start with fixed defaults on both hosts.
+  Suppressing a finding must preserve what the analyzer learned.
+- *Model familiar macros explicitly.* Borrow the idea behind =:lint-as=
+  for known binding and body positions. Require resolved operator identity
+  and matching semantics. An unknown macro may introduce a binding, quote
+  its arguments or discard them. Withhold affected warnings. Never run
+  project readers, =#.= forms, macro expanders, compiler passes or hooks
+  to answer an automatic editor request.
+
+* What the miriclj port taught us
+
+** Parse once and measure the entire edit
+
+In an early Wasm profile, =parse-all= accounted for about 95% of sampled
+time inside the lint call. After sharing the editor tree, a later profile
+still spent roughly half the dispatcher time in =scan-document=. Improving
+the rule functions alone would have missed both costs. The [[file:kondo/README.org][port]] now builds
+upstream parser nodes only for selected candidates. CL can stay entirely
+on the editor tree.
+
+At miricl revision =5578569=, five warmed Node runs on clj-kondo's
+253,445-byte =analyzer.clj= gave these median times through an LSP pull.
+
+|   Open | Repeat pull | Insert at start | Middle |   End |
+|--------+-------------+-----------------+--------+-------|
+| 560 ms |      5.4 ms |           31 ms |  38 ms | 25 ms |
+
+The edit inserted a duplicate key and undo restored the original findings.
+These are miriclj measurements, excluding push delay. Large individual
+forms and edits that change scope can still require substantial work.
+
+** Share the incremental machinery before adding many rules
+
+CL currently analyzes each synchronized version eagerly. The miriclj port
+added incremental work under =#+miricl-clj-lsp-build=. Move the reusable
+parts into the shared LSP, keeping each language's scope rules separate.
+
+1. Apply every edit in order. Let the first query for a version build the
+   index. Cache pulls. For push, [[file:protocol.lisp][queue the URI]] with a 125 ms deadline
+   reset by edits to that document. [[file:transport.lisp][Serve queued requests first]]. Clear
+   on close. A delay cannot interrupt a running scan. Check cancellation
+   between regions and discard stale work before publication.
+2. Share [[file:syntax.lisp][scanner regions]] at complete top-level boundaries. Reuse a suffix
+   only when both scans agree on the boundary. Shift its spans together.
+   The existing dispatcher transfers ownership of nodes to the new version.
+   A concurrent worker would need an independent snapshot.
+3. Keep [[file:kondo/analysis.lisp][region summaries]] separate from the final diagnostics. Reuse them
+   only while the incoming environment and facts they read still match.
+   An earlier =in-package= change can alter every later call. A change to
+   =*features*= can alter which forms exist, invalidating the scan itself.
+   Preserve structural errors and resume semantic checks on repair.
+
+* Where Common Lisp needs its own design
+
+** One spelling can have two bindings
+
+#+begin_src lisp
+(let ((convert 42))
+  (flet ((convert (x) x))
+    (convert)))
+#+end_src
+
+Expect an unused variable and a call missing one argument. Replacing the
+call with =(convert convert)= clears both. Track the value and function
+environments separately. Respect [[https://www.lispworks.com/documentation/HyperSpec/Body/s_flet_.htm][flet versus labels]], [[https://www.lispworks.com/documentation/HyperSpec/Body/s_let_l.htm][let versus let*]],
+special bindings, [[https://www.lispworks.com/documentation/HyperSpec/Body/d_ignore.htm][ignore and ignorable]]. A reference such as =#'convert=
+uses a function without calling it. Quoted data contributes no calls.
+
+Use [[file:common-lisp.lisp][resolve-name]] for escapes, qualification and local nicknames. Spelling
+alone cannot distinguish a standard operator from a package shadow.
+Verify symbol identity before applying [[file:../../standard-contracts.lisp][standard function arities]]. Compare
+with [[file:../../compiler-notes.lisp][%check-call and %finish-bindings]] for equivalent resolved cases.
+[[file:../../compatibility/ide-services/documentation.lisp][miricl-editor-docs:signature]] supplies structured lists. Distinguish
+=:not-available= from an empty list. Start with direct ordinary calls and
+[[https://www.lispworks.com/documentation/HyperSpec/Body/03_da.htm][required, optional and rest parameters]]. Defer uncertain keyword calls,
+computed callees, generalized places and generic dispatch.
+
+** A package can span many files
+
+[[file:../../gocl/model.lisp][model.lisp]] defines the GOCL package. [[file:../../gocl/app.lisp][app.lisp]] and [[file:../../gocl/sgf.lisp][sgf.lisp]] also contribute
+definitions. Index contributions by URI and merge by resolved symbol and
+binding kind. Preserve CL's existing =document-exports= for visibility.
+Adapt [[file:kondo/namespaces.lisp][the dependency checks]] so closing one file removes only its own
+definitions. Keep lookup independent of linting to avoid recursion.
+
+Prefer unsaved text for its URI. Record which signatures and visibility
+each caller consulted, including missing targets. Changing an argument
+list, renaming a definition or closing a file can change a caller's
+diagnostics without changing its text. A body-only edit generally cannot.
+Recheck live definitions after redefinition, even if the buffer version
+has not changed. Conflicting definitions leave the signature unknown.
+Never infer absence from a partial index, guess paths from package names
+or load ASDF systems.
+
+* First review checkpoint
+
+Start with direct local calls in =flet= and =labels= through [[file:queries.lisp][diagnostics]].
+The example above should flag the zero-argument call and clear it after
+the edit. Review false positives before adding unused-binding checks,
+incremental reuse and cross-file checks in separate steps.
+
+Use the [[file:../../miriclj/tests/kondo/roundtrip.mjs][Node and Chromium round trips]] as a model. Compare incremental
+results with fresh analysis after each edit and undo. Include malformed
+input, Unicode, shadowing, stale versions, two files in one package and
+recovery after close. Exercise the packaged launcher with
+=just test-miricl-lsp= and the [[file:../../tests/browser-worksheet.mjs][offline worksheet]]. Measure open, edit,
+repeat pull and completion during edits on real CL sources. Track complete
+raw and compressed LSP sizes. Keep the existing safety budgets and avoid
+introducing a lint-specific file-size cutoff.

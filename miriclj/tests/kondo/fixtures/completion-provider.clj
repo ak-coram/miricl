@@ -1,0 +1,7 @@
+(ns sample.work)
+(defn probe-one "The source definition." [x] x)
+(defn probe-pair [x y] [x y])
+(defn probe-many ([x] x) ([x y & more] [x y more]))
+(defn- probe-private [] nil)
+(defn ^:completion/hidden probe-hidden [] nil)
+(defmacro probe-form [x] x)

@@ -129,6 +129,11 @@ It starts a fresh image over standard input and output. Clients can
 also pass =--stdio= and =--clientProcessId PID=. The server offers
 completion, hover, signature help, go to definition, document symbols
 and diagnostics for open buffers without evaluating your code.
+The [[file:editor.org::*Common Lisp diagnostics and completion][Common Lisp analyzer]] checks call signatures, declared types,
+lexical bindings, control flow, =loop= clauses, format strings, class
+and package definitions, ASDF dependencies and JavaScript imports.
+Try completion after =(loop :for x= followed by a space, a tilde in a
+format string or the class name in =(make-instance 'point )=.
 
 To share live definitions with a terminal REPL and SLY, run
 
@@ -141,6 +146,21 @@ Connect the LSP client to =127.0.0.1:4012=. You can omit SLY or add
 For a browser guest, load [[https://ak-coram.github.io/miricl/miricl-lsp.wasm][miricl-lsp.wasm]] and authorize the port with
 =--editor-port 4012= on the [[file:editor.org][editor relay]]. LSP uses the JavaScript host
 for JSON, so it requires Node.js or a browser.
+
+*** Lint source files
+
+Run the same checks from the terminal without evaluating the sources.
+Pass one or more files or directories. Directories are scanned recursively
+for =.lisp=, =.cl=, =.lsp= and =.asd= files. All supplied paths share one
+index so a call can use a definition from another file.
+
+#+begin_src sh
+miricl --lint src/widget.lisp
+miricl --lint project.asd src tests
+#+end_src
+
+Only =--node-arg= flags may precede =--lint=. See [[file:editor.org::*Command-line linting][command-line linting]]
+for output, exit statuses and directory exclusions.
 
 *** Pass options to Node.js
 
@@ -482,6 +502,49 @@ Run =just test-miricl-lsp= to check the packaged server against LSP 3.18.
 After [[file:miriclj/README.org::*Build miriclj from source][building the miriclj launcher]], =just test-lsp= checks both servers.
 The checks build [[https://github.com/phillarmonic/lspdev][lspdev]] from the submodule with Go 1.27.
 Set =LSPDEV= to use an existing executable.
+
+*** Work on the compiler at the REPL
+
+The precompiled image protects =COMMON-LISP=, =MIRICL-COMPILER= and
+=MIRICL-DEBUGGER= from accidental redefinition. For example, a package
+using =CL= inherits =CL:LISTEN=. To define your own =LISTEN=, declare
+=(:shadow #:listen)= in your package or use =(:use)= and qualify the
+standard operators you need. You can still add methods for your own
+classes to standard generic functions such as =PRINT-OBJECT=.
+
+At the REPL, switch to the package you want to edit. A locked package
+accepts changes to its own definitions while it is the current package.
+The lock stays in effect for callers working in other packages. A file
+that starts with =(in-package :miricl-compiler)= can likewise define
+compiler functions during =LOAD=.
+
+#+begin_src lisp
+(in-package :miricl-compiler)
+(miricl:package-locked-p :miricl-compiler)
+(defun try-compiler-edit (x) (1+ x))
+(in-package :cl-user)
+#+end_src
+
+For code that needs to edit a different package, grant access for the
+duration of the form. The previous locks return even on error.
+
+#+begin_src lisp
+(miricl:with-unlocked-packages (:miricl-compiler)
+  (load "compiler-edit.lisp"))
+#+end_src
+
+Compiled calls inside a sealed module can still use the original code.
+For interactive changes to those callers, start
+=node scripts/repl.mjs miricl-cold.wasm --directory .= from the checkout.
+The cold image leaves the packages open. Keep the compiler interpreted
+while reloading its source and call =miricl-compiler:compile-native=
+explicitly to test the generated code.
+
+#+begin_src lisp
+(setq miricl-compiler:*compile-evaluations* nil
+      miricl-compiler::*compiler-state* :interpreted)
+(load "/wasm-compiler.lisp")
+#+end_src
 
 ** JavaScript interop
 

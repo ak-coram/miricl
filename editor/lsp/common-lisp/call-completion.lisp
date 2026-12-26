@@ -1,0 +1,237 @@
+;;;; Resolve a call at the cursor. Incomplete forms are common here. Follow
+;;;; the ancestor path only, without linting or expanding the entire body.
+(in-package #:miricl-lsp)
+
+(defun call-contours (path)
+  ;; PATH goes from the call to its outermost form. Keep the parameter
+  ;; sites as well as the ordinary signatures for the duration of a query.
+  (let ((steps (reverse path)) (frames nil) (sites nil))
+    (labels ((stop () (return-from call-contours nil))
+             (skip-wrapper ()
+               (unless (cdr steps) (stop))
+               (pop steps))
+             (enter (op definitions)
+               (let ((frame (make-hash-table :test 'equal)))
+                 (unless sites (setf sites (make-hash-table :test 'equal)))
+                 (unless (or (lint-empty-list-p definitions)
+                             (and definitions (eq (node-kind definitions) :list)
+                                  (not (node-incomplete definitions))))
+                   (stop))
+                 (dolist (definition (parts definitions))
+                   (let* ((spec (lint-list-items definition)) (name (first spec)))
+                     (unless (and name (eq :list (node-kind name)))
+                       (multiple-value-bind (owner text) (lint-symbol name)
+                         (let ((id (cons owner text)))
+                           (unless (and owner text (not (gethash id frame))) (stop))
+                           (setf (gethash id frame)
+                                 (if (eq op 'macrolet) :macro
+                                     (or (lint-parameters (second spec)) :function))
+                                 (gethash id sites) (second spec)))))))
+                 (push frame frames))))
+      (loop while (cdr steps) do
+        (let* ((parent (pop steps)) (child (first steps)) (items (parts parent))
+               (head (first items)) (args (cdr items)))
+          (case (node-kind parent)
+            (:function (unless (eq (standard-token (first (parts child))) 'lambda) (stop)))
+            (:list
+             (when (eq child head) (stop))
+             (multiple-value-bind (op signature) (lint-operator head frames)
+               (cond
+                 ((or (eq signature :function) (consp signature)))
+                 ((member op '(flet labels macrolet))
+                  (let ((inside (eq child (first args))))
+                    (when (or (not inside) (eq op 'labels)) (enter op (first args)))
+                    (when inside
+                      ;; In a definition body LABELS sees the new bindings,
+                      ;; FLET still sees the outer definitions.
+                      (when (eq op 'macrolet) (stop))
+                      (skip-wrapper)
+                      (let ((definition (skip-wrapper)))
+                        (when (eq (first steps) (second (parts definition))) (stop))))))
+                 ((member op '(let let*))
+                  (when (eq child (first args))
+                    (skip-wrapper)
+                    (let ((binding (skip-wrapper)))
+                      (unless (eq (first steps) (second (parts binding))) (stop)))))
+                 ((member op '(defun defmacro deftype define-compiler-macro))
+                  (when (or (eq child (first args)) (eq child (second args))) (stop)))
+                 ((member op '(lambda multiple-value-bind destructuring-bind symbol-macrolet
+                               block return-from eval-when the))
+                  (when (eq child (first args)) (stop)))
+                 ((member op '(function)) (unless (eq (standard-token (first (parts child))) 'lambda) (stop)))
+                 ((member op '(cond case ecase typecase etypecase))
+                  (when (or (eq op 'cond) (not (eq child (first args))))
+                    (skip-wrapper)
+                    (when (and (not (eq op 'cond)) (eq (first steps) (first (parts child)))) (stop))))
+                 ((member op '(if when unless progn prog1 prog2 and or catch throw unwind-protect
+                               ignore-errors locally multiple-value-call multiple-value-prog1
+                               multiple-value-list nth-value return time)))
+                 (t (stop)))))
+            (otherwise (stop))))))
+    (values t frames sites)))
+
+(defun call-keyword-choices (session doc point site head args position signature frames)
+  (let* ((offset (third signature)) (text (atom-text site))
+         (start (if text (node-start site) point))
+         (prefix (if text (subseq text 0 (- point start)) ""))
+         (sample (if (> (length prefix) 1) prefix (atom-text head))))
+    (unless (and (>= position offset) (evenp (- position offset))
+                 (or (null text)
+                     (and (plusp (length prefix)) (char= (char prefix 0) #\:)
+                          (not (position #\: text :start 1))
+                          (not (find #\Return text)) (not (find #\Linefeed text)))))
+      (return-from call-keyword-choices nil))
+    (let ((used (make-hash-table :test 'equal)) (out (js:array)) (count 0)
+          (range (span session doc start (if text (node-end site) point)))
+          (part (if text (nth-value 1 (resolve-name *feature-context* prefix)) "")))
+      (loop for pairs on (nthcdr offset args) by #'cddr for key = (car pairs)
+            unless (eq site key) do
+        (let ((name (call-keyword doc key frames)))
+          (when (stringp name) (setf (gethash name used) t))))
+      (flet ((offer (name)
+               ;; A renamed argument such as ((custom var)) requires an
+               ;; expression producing CUSTOM. :CUSTOM would be incorrect.
+               (when (and (stringp name) (not (gethash name used))
+                          (<= (length part) (length name) 1024)
+                          (string-equal part name :end2 (length part)))
+                 (setf (gethash name used) t)
+                 (incf count)
+                 (let ((label (concatenate 'string ":" (display-name name sample))))
+                   (js:invoke out "push"
+                              (js:object "label" label "kind" 14
+                                         "detail" (format nil "Keyword argument of ~A" (atom-text head))
+                                         "textEdit" (js:object "range" range "newText" label)))))))
+        (loop for name in (cdddr signature) while (< count 256) do (offer name))
+        (when (< count 256) (offer "ALLOW-OTHER-KEYS")))
+      (when (or (plusp count) (eq (second signature) :keys))
+        (js:object "isIncomplete" (>= count 256) "items" out)))))
+
+(defun signature-parameters (doc parameters position key)
+  ;; Parameter labels are substrings of the original signature. An entire
+  ;; grouped parameter is one label, including its initial and supplied-p
+  ;; forms. Both halves of a keyword pair select the same parameter.
+  (let* ((source (not (null doc))) (items (if source (parts parameters) parameters))
+         (out (js:array)) (mode :positional) (index 0) (active nil) (rest nil))
+    (unless (consp (if source (lint-parameters parameters) (cl-signature-arity items)))
+      (return-from signature-parameters nil))
+    (dolist (item items)
+      (let ((kind (lint-parameter-kind item source)))
+        (case kind
+          (&optional)
+          (&rest (setf mode :rest))
+          (&key (setf mode :key))
+          ((&aux &allow-other-keys) (return))
+          (otherwise
+           (let ((label
+                   (cond (source (subseq (document-text doc) (node-start item) (node-end item)))
+                         ((symbolp item) (string-downcase (symbol-name item)))
+                         (t (return-from signature-parameters nil)))))
+             (js:invoke out "push" (js:object "label" label)))
+           (case mode
+             (:positional (when (= index position) (setf active index)))
+             (:rest (setf rest index))
+             (:key (when (and key (equal key (parameter-keyword item kind source)))
+                     (setf active index))))
+           (incf index)))))
+    (values out (or active rest))))
+
+(defun call-help (doc head args position signature frames sites origin)
+  ;; Prefer the exact lambda list from the active definition. For standard
+  ;; and live functions the editor's existing signature printer owns the
+  ;; syntax and the safety bounds on printing.
+  (let* ((name (atom-text head)) (id (resolve-token *lint-package* name))
+         (local (cond ((eq origin :global) nil) (origin origin) (sites (gethash id sites))))
+         (definitions (unless local (gethash id *lint-index*)))
+         (binding (and (not (cdr definitions)) (first definitions)))
+         (source (cond (local doc)
+                       ((and binding (current-binding-p binding (cdr id))) (binding-document binding))))
+         (live (unless source (installed-operator (car id) (cdr id))))
+         (parameters (cond (local local) (source (third (parts (binding-form binding))))
+                           (live (miricl-editor-docs:signature live))))
+         (text (cond ((and source parameters)
+                      (if (eq (node-kind parameters) :atom) "()"
+                          (first (signature-strings source (list parameters)))))
+                     (live (signature-text live))))
+         (prefix (when (consp (cdr signature)) (third signature)))
+         (key (and prefix (>= position prefix)
+                   (nth (- position (mod (- position prefix) 2)) args))))
+    (when text
+      (let* ((keyword (and key (call-keyword doc key frames)))
+             (*lint-package* (if (and source binding) (context-namespace (binding-context binding))
+                                 *lint-package*)))
+        (multiple-value-bind (labels active) (signature-parameters source parameters position keyword)
+          (when labels
+            (let* ((entry (js:object "label" (signature-label name text) "parameters" labels))
+                   (result (js:object "signatures" (js:array entry) "activeSignature" 0)))
+              (when active
+                (js:define-data-property entry "activeParameter" active)
+                (js:define-data-property result "activeParameter" active))
+              (cond (source (add-documentation entry binding 32768))
+                    (live
+                     (let ((help (miricl-editor-docs:lookup live 'function)))
+                       (when (stringp help)
+                         (js:define-data-property entry "documentation" (help-text help 2048))))))
+              result)))))))
+
+(defun earlier-definition-range (doc head)
+  ;; A missing close parenthesis at the cursor suppresses diagnostics
+  ;; for the buffer. A finished DEFUN before the first syntax problem
+  ;; can still supply an argument list for this buffer's completion.
+  (let* ((id (resolve-token *lint-package* (atom-text head)))
+         (entries (and id (gethash id *lint-index*)))
+         (item (and (not (cdr entries)) (first entries)))
+         (form (when item (binding-form item))))
+    (when (and form (eq doc (binding-document item)) (not (node-incomplete form))
+               (<= (node-end form) (node-start head))
+               (every (lambda (problem) (<= (node-end form) (first problem))) (document-problems doc))
+               (current-binding-p item (cdr id)))
+      (let ((*lint-package* (context-namespace (binding-context item))))
+        (when (eq (standard-token (first (parts form))) 'defun)
+          (lint-parameters (third (parts form))))))))
+
+(defun query-call (session doc point path completion)
+  (let* ((site (first path)) (text (atom-text site)) (steps (if text (cdr path) path))
+         (form (first steps)) (items (parts form)) (head (first items)) (args (cdr items)))
+    ;; Ordinary name completion is by far the common case.
+    (unless (and head (eq (node-kind form) :list) (not (eq site head))
+                 (or (not completion) (not text) (eql 0 (position #\: text)))
+                 (or (not (document-barrier doc)) (< point (document-barrier doc)))
+                 (>= point (node-end head)) (not (lint-uncertain-p args)))
+      (return-from query-call nil))
+    (let ((*lint-session* session) (*lint-index* (ensure-index session))
+          (*lint-package* (context-namespace (context-at doc point)))
+          (*source-probes* nil) (*facts* (make-hash-table :test 'equal)))
+      (multiple-value-bind (ok frames sites) (call-contours steps)
+        (unless ok (return-from query-call nil))
+        (multiple-value-bind (op signature) (lint-operator head frames)
+          (when (and (not signature) (atom-text head) (node-incomplete form) (document-problems doc))
+            (setf signature (earlier-definition-range doc head)))
+          (let ((origin nil))
+            (cond ((and (member op '(funcall apply)) args (> point (node-end (first args))))
+                   (multiple-value-bind (target operator range contract source)
+                       (call-target doc (first args) frames)
+                     (declare (ignore operator contract))
+                     (unless target (return-from query-call nil))
+                     (setf head target args (cdr args) signature range origin source))
+                   (when (eq op 'apply)
+                     (unless (and args (< point (node-start (car (last args)))))
+                       (return-from query-call nil))
+                     (multiple-value-bind (actual known) (spread-arguments doc args frames)
+                       (unless known (return-from query-call nil))
+                       (setf args actual))))
+                  ((and (eq (node-kind head) :list)
+                        (eq (lint-operator (first (parts head)) frames) 'lambda))
+                   (setf origin (second (parts head)) head (first (parts head))
+                         signature (lint-parameters origin))))
+            (when (consp signature)
+              (let ((position (loop for arg in args while (and (not (eq site arg)) (<= (node-end arg) point))
+                                    count t)))
+                (cond ((not completion) (call-help doc head args position signature frames sites origin))
+                      ((consp (cdr signature))
+                       (call-keyword-choices session doc point site head args position signature frames)))))))))))
+
+(defun call-completions (session doc point path)
+  (query-call session doc point path t))
+
+(defun call-signature-help (session doc point path)
+  (query-call session doc point path nil))

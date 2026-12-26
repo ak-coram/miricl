@@ -194,9 +194,21 @@
         (error 'error :diagnostic-rule (cons :missing-class name)))))
 (defun (setf find-class) (new name &optional errorp environment)
   (unless (or (not new) (%classp new)) (error 'type-error :datum new :expected-type 'class))
+  ;; FIND-CLASS can still materialize a built-in condition via %BOOT-CLASS.
+  (%%check-definition name)
   (%%set-named-class name new) new)
+(defun %check-definition-owner (object)
+  ;; An alias can designate a class or generic function in a locked package.
+  ;; Check the actual installed object, leaving anonymous instances alone.
+  (let ((name (%get object :name)))
+    (when (and name (if (%classp object)
+                        (eq object (%%named-class name))
+                        (and (fboundp name) (eq object (fdefinition name)))))
+      (%%check-definition name))))
 (defun class-name (class) (%get class :name))
-(defun (setf class-name) (name class) (setf (%get class :name) name))
+(defun (setf class-name) (name class)
+  (%check-definition-owner class)
+  (setf (%get class :name) name))
 (defun class-direct-superclasses (class)
   "Return the immediate superclasses of CLASS in local precedence order."
   (%get class :direct-superclasses))
@@ -787,6 +799,8 @@
     (%check-initargs current initargs '(update-instance-for-different-class shared-initialize) new previous)
     (apply 'shared-initialize current new initargs)))
 (defun change-class (object new-class &rest initargs)
+  (when (or (%classp object) (not (eq object (%%generic-info object))))
+    (%check-definition-owner object))
   (when (symbolp new-class) (setq new-class (find-class new-class)))
   (%ensure-layout (%%generic-info object))
   (let* ((storage (%%generic-info object))
@@ -804,19 +818,41 @@
           (%%generic-dispatch-metadata 16 object fresh-storage)))
     (apply 'update-instance-for-different-class previous object initargs)) object)
 
+(defun %existing-generic-function (name extensionp)
+  ;; A method or accessor may extend a locked generic function, but cannot
+  ;; replace a locked ordinary function. DEFGENERIC must report a conflicting
+  ;; binding as PROGRAM-ERROR before attempting any write.
+  (when (fboundp name)
+    (let ((gf (fdefinition name)))
+      (when (eq gf (%%generic-info gf))
+        (when extensionp (%%check-definition name))
+        (error 'program-error))
+      gf)))
 (defun ensure-class (name &rest initargs)
   "Create or redefine the class named NAME using INITARGS and return the class."
+  (%%check-definition name)
   (let ((class (find-class name nil)))
     (apply 'ensure-class-using-class (and class (eq (class-name class) name) class) name initargs)))
 (defun %resolve-super (name)
   (if (%classp name) name
-      (or (find-class name nil) (%boot-class name nil (find-class 'forward-referenced-class)))))
+      (or (find-class name nil)
+          (progn (%%check-definition name)
+                 (%boot-class name nil (find-class 'forward-referenced-class))))))
 (defun ensure-class-using-class (class name &rest initargs)
   "Create the class named NAME if CLASS is NIL, or update the existing CLASS."
+  (%%check-definition name)
+  (when class (%check-definition-owner class))
   (unless (evenp (%proper-list-length initargs "class initialization arguments")) (error 'program-error))
   (%proper-list-length (car (%cell initargs :direct-superclasses)) "direct superclasses")
   (%proper-list-length (car (%cell initargs :direct-slots)) "direct slots")
   (%check-default-initargs (car (%cell initargs :direct-default-initargs)))
+  ;; Reject conflicting accessor definitions before changing the class.
+  (dolist (slot (car (%cell initargs :direct-slots)))
+    (dolist (key '(:readers :writers))
+      (let ((names (car (%cell slot key))))
+        (when names
+          (dolist (name (%copy-checked-spine names "slot accessors"))
+            (unless (%existing-generic-function name t) (%%check-definition name)))))))
   ;; A fresh class cannot change dispatch on any existing argument class.
   ;; Defining a forward reference is a redefinition and still changes the epoch.
   (when class (%invalidate-all-dispatch))
@@ -998,10 +1034,9 @@
   (setf (%get gf :discriminating-function)
     (if (%get gf :untraced-discriminator) (%trace-generic-discriminator gf function) function)))
 (defun ensure-generic-function (name &rest initargs)
+  (%%check-definition name)
   (%check-keys initargs nil t)
-  (let ((existing (if (fboundp name) (fdefinition name) nil)))
-    (when (and existing (eq existing (%%generic-info existing))) (error 'program-error))
-    (apply 'ensure-generic-function-using-class existing name initargs)))
+  (apply 'ensure-generic-function-using-class (%existing-generic-function name nil) name initargs))
 (defun %set-generic-definition (gf name ll method-class order combination)
   (%%put gf :name name)
   (%%put gf :lambda-list ll)
@@ -1011,7 +1046,8 @@
   (%%put gf :method-combination (%%allocate (find-class 'method-combination) (list :name combination))))
 (defun ensure-generic-function-using-class (gf name &rest initargs)
   "Create the generic function named NAME when GF is NIL, or reinitialize the existing GF."
-  (when gf (%invalidate-dispatch gf))
+  (%%check-definition name)
+  (when gf (%check-definition-owner gf) (%invalidate-dispatch gf))
   (let* ((llcell (%cell initargs :lambda-list))
          (ll (%generic-lambda-syntax
               (if llcell (car llcell) (and gf (generic-function-lambda-list gf)))))
@@ -1100,7 +1136,7 @@
     (lambda (args next) (%public-method-call gf method body args next)) nil body 18))
 (defun %ensure-method (name qualifiers ll specializers function canonical-ll &optional lexical-body)
   ;; Adding a method must not reinitialize an existing generic function.
-  (let ((gf (if (fboundp name) (fdefinition name)
+  (let ((gf (or (%existing-generic-function name t)
                 (if %booting (%boot-generic name ll) (ensure-generic-function name :lambda-list ll)))))
     (when (eq gf (%%generic-info gf)) (error 'program-error))
     (let ((method (%%allocate-method (if %booting (%get gf :method-class) (generic-function-method-class gf))
@@ -1638,6 +1674,7 @@
 (defun set-funcallable-instance-function (object function)
   "Set FUNCTION as the function invoked when OBJECT is called."
   (unless (and (= (%%tag object) 8) (not (eq object (%%generic-info object)))) (error 'type-error))
+  (%check-definition-owner object)
   (%set-generic-discriminator object (lambda (args) (apply function args))) object)
 
 (defun %method-lambda-parts (parameters)
@@ -1786,12 +1823,14 @@
             (list 'setf (list 'documentation method t) doc) method))
         expansion)))
 (defun %remove-defgeneric-methods (name)
-  (when (fboundp name)
-    (let ((gf (fdefinition name)))
-      (unless (eq gf (%%generic-info gf))
-        (let ((methods (%get gf :defgeneric-methods)))
-          (%%while methods (remove-method gf (pop methods))))
-        (setf (%get gf :defgeneric-methods) nil)))) nil)
+  ;; DEFGENERIC removes its old methods before ENSURE-GENERIC-FUNCTION.
+  (let ((gf (%existing-generic-function name nil)))
+    (%%check-definition name)
+    (when gf
+      (%check-definition-owner gf)
+      (let ((methods (%get gf :defgeneric-methods)))
+        (%%while methods (remove-method gf (pop methods))))
+      (setf (%get gf :defgeneric-methods) nil))) nil)
 (defun %expand-generic (args)
   (let ((name (pop args)) (ll (pop args)) (options args) (initargs nil) (methods nil) (seen nil))
     (%%while options
@@ -1867,6 +1906,8 @@
       (cons 'symbol-macrolet (cons (reverse bindings) body)))))
 (defun %struct-name (prefix suffix package)
   (intern (format nil "~A~A" prefix suffix) package))
+(defun %struct-accessor-name (prefix slot package)
+  (if prefix (%struct-name prefix (symbol-name slot) package) slot))
 (defun %struct-find-slot (class name)
   (let ((slots (%get class :slots)) (found nil))
     (%%while slots
@@ -2021,6 +2062,8 @@
     (%%put class :documentation nil)
     class))
 (defun %define-structure (name options specs documentation package)
+  ;; Typed structures publish a descriptor without calling ENSURE-CLASS.
+  (%%check-definition name)
   (let ((*gensym-counter* 0)) (%define-structure-1 name options specs documentation package)))
 ;; The interpreter captures the whole lexical environment. Keep the two
 ;; source functions for a slot together and the option parser out of both
@@ -2144,7 +2187,18 @@
                   (when (string= (symbol-name slot) (symbol-name (pop names))) (error 'program-error)))
                 (push slot seen)
                 (push definition slots)))))
-      (setq overrides (reverse modified)))
+      (setq overrides (reverse modified))
+      ;; Check generated bindings before publishing a class or descriptor.
+      ;; An inherited reader retained under the same name is never replaced.
+      (unless constructor-option (setq constructors (list (list (%struct-name "MAKE-" text package)))))
+      (unless %booting
+        (when predicate (%%check-definition predicate))
+        (when copier (%%check-definition copier))
+        (dolist (spec constructors) (%%check-definition (car spec)))
+        (let ((shared (and include (%get include :struct-accessors))))
+          (dolist (slot seen)
+            (let ((accessor (%struct-accessor-name prefix slot package)))
+              (unless (%member accessor shared) (%%check-definition accessor)))))))
     (let ((class (cond (representation
                         (%typed-structure-descriptor name representation (reverse slots) include offset named overrides))
                        ((and %booting (not include) (not (find-class name nil)))
@@ -2160,14 +2214,13 @@
       (let ((scan (%get class :slots)) (accessors (and include (%get include :struct-accessors))))
         (%%while scan
           (let* ((slot (pop scan)) (slot-name (slot-definition-name slot))
-                 (accessor (if prefix (%struct-name prefix (symbol-name slot-name) package) slot-name)))
+                 (accessor (%struct-accessor-name prefix slot-name package)))
             ;; A shared reader name retains the parent's definition, which
             ;; must continue to accept parent instances as well as children.
             (unless (%member accessor (and include (%get include :struct-accessors)))
               (push accessor accessors)
               (%install-struct-accessor class slot accessor t (not (%member slot-name readonly))))))
         (setf (%get class :struct-accessors) accessors))
-      (unless constructor-option (setq constructors (list (list (%struct-name "MAKE-" text package)))))
       (%install-structure-functions class representation constructors predicate copier printer-option)
       name)))
 
@@ -2238,6 +2291,7 @@
       (cons 'list (%map '%expand-struct-spec specs)) documentation (%quote *package*))))
 (defun %define-short-combination (name options)
   (unless (symbolp name) (error 'program-error))
+  (%%check-definition name)
   (let ((scan (%copy-checked-spine options "method combination options"))
         (operator name) (identity nil) (documentation nil))
     ;; Validate before publishing. The operator occupies executable
@@ -2581,6 +2635,7 @@
   (unless (%get object :allocation) (setf (%get object :allocation) :instance))
   (unless (%cell args :type) (unless (%get object :type) (setf (%get object :type) t))) object)
 (defun %initialize-generic-meta (object &rest args)
+  (%check-definition-owner object)
   (let ((keys '(:name :lambda-list :argument-precedence-order :method-class)))
     (%%while keys
       (let* ((key (pop keys)) (cell (%cell args key)))

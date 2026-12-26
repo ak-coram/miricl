@@ -43,17 +43,18 @@ try {
     (asdf:initialize-output-translations '(:output-translations (t "/cache/") :ignore-inherited-configuration))
     (defparameter *mcclim-original-load* (symbol-function 'load))
     ${process.env.MCCLIM_TRACE ? '(defparameter *mcclim-top-form* nil)' : ''}
-    (setf (symbol-function 'load) (lambda (file &rest args)
-      (format t "~&Loading ~A~%" file) (finish-output)
-      (handler-bind ((unbound-variable (lambda (c) (format t "~&Unbound: ~S in ~A~%" (cell-error-name c) file)))
-                     (undefined-function (lambda (c) (format t "~&Undefined: ~S in ~A~%" (cell-error-name c) file))))
-        ${process.env.MCCLIM_TRACE ? `(if (search "/system/dynamic-vars.wasm" (namestring file))
-          (let ((*package* *package*))
-            (with-open-file (stream "/mcclim/Silex/system/dynamic-vars.lisp")
-              (loop for form = (read stream nil :eof) until (eq form :eof) do
-                (let ((*print-length* 3) (*print-level* 3)) (format t "~&Source form: ~S~%" form))
-                (setq cl-user::*mcclim-top-form* form) (eval form))))
-          (apply *mcclim-original-load* file args))` : '(apply *mcclim-original-load* file args)'})))
+    (miricl:with-unlocked-packages (:cl)
+      (setf (symbol-function 'load) (lambda (file &rest args)
+        (format t "~&Loading ~A~%" file) (finish-output)
+        (handler-bind ((unbound-variable (lambda (c) (format t "~&Unbound: ~S in ~A~%" (cell-error-name c) file)))
+                       (undefined-function (lambda (c) (format t "~&Undefined: ~S in ~A~%" (cell-error-name c) file))))
+          ${process.env.MCCLIM_TRACE ? `(if (search "/system/dynamic-vars.wasm" (namestring file))
+            (let ((*package* *package*))
+              (with-open-file (stream "/mcclim/Silex/system/dynamic-vars.lisp")
+                (loop for form = (read stream nil :eof) until (eq form :eof) do
+                  (let ((*print-length* 3) (*print-level* 3)) (format t "~&Source form: ~S~%" form))
+                  (setq cl-user::*mcclim-top-form* form) (eval form))))
+            (apply *mcclim-original-load* file args))` : '(apply *mcclim-original-load* file args)'}))))
     (values)`);
   const system = {silex: 'silex', core: 'clim-core', browser: 'mcclim-browser', demo: 'clim-examples'}[mode];
   if (process.env.MCCLIM_METHOD_TRACE) await evaluate(`

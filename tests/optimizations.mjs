@@ -66,7 +66,8 @@ try {
   check('ordered file definition and call bindings', '(check-file-reference-bindings)');
   await vm.mountFile('/file-reference-claim.lisp',
     await fs.readFile(new URL('./file-reference-claim.lisp', import.meta.url), 'utf8'));
-  check('file calls validate the prevailing executable', '(load "/file-reference-claim.lisp")');
+  check('file calls validate the prevailing executable',
+    '(miricl:with-unlocked-packages (:miricl-compiler) (load "/file-reference-claim.lisp"))');
   evaluate('(defpackage :optimization-shadow (:use :cl) (:shadow :funcall)) (values)');
   vm.mountFile('/optimization-prepared.lisp', `
     (in-package :cl-user)

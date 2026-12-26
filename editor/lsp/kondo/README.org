@@ -57,6 +57,32 @@ rule, name it in a discard before the form.
 
 The missing argument is still reported.
 
+* Undefined functions
+
+The server checks names in call position and in known callback
+positions such as the first argument of =map=. In the following
+example it reports =unresolved-symbol= on =format-name=.
+
+#+begin_src clojure
+(defn greeting [person] (str "Hello, " (format-name person)))
+(defn format-name [person] (:name person))
+#+end_src
+
+Move =format-name= before its caller or put =(declare format-name)=
+before =greeting=. A function can call itself in its own body.
+Locals, =letfn= siblings, protocol methods, record constructors and
+installed Vars also count as definitions. A new REPL definition can
+clear a finding on the next diagnostic pull or save.
+
+For a qualified or explicitly referred name, =unresolved-var= means
+the server could inspect the namespace and could not find the Var.
+An unavailable dependency or an incomplete provider leaves the result
+unknown. The server skips quoted forms, discarded input and argument
+lists of macros it cannot analyze. It does not evaluate macro bodies
+to discover generated names. As with other clj-kondo checks, a client
+can suppress an individual finding with a discard. The first
+unsuppressed use of each missing name gets a diagnostic.
+
 * Required namespaces
 
 The server checks direct calls through an alias, a fully qualified name
@@ -94,6 +120,50 @@ A live guest with =--lsp-port= or a browser can use sources already
 available to that guest. Requiring a namespace alone grants no file
 access. There is no workspace crawl or persistent classpath index.
 
+* Completion
+
+The editor uses the same namespace index and function signatures for
+completion. In the example above, complete =sample.p= inside =:require=
+to choose a namespace, =p/fe= in a call to choose =p/fetch=, or =fe=
+inside a =:refer= vector to insert =fetch=. Private definitions in
+another namespace and definitions marked =^:completion/hidden= stay
+out of the list. Unsaved edits in an open provider take precedence
+over its saved and loaded definitions.
+
+The server ranks functions that accept the arguments already present
+ahead of known arity mismatches. For example, =(map f xs)= favors a
+one-argument function and =(reduce f xs)= favors a two-argument
+function. A local binding named =map= shadows the core function and
+removes that hint. Clients that honor LSP =sortText= display these
+preferences. A different arity remains available while editing.
+
+Completion walks the binding forms around the cursor, including
+sequential initializers and destructured parameters. A binding pattern
+can suggest =:keys= and =:as=, while a comprehension can suggest
+=:let=, =:when= and =:while=. Completion works in unfinished forms
+without running diagnostics or expanding user macros.
+
+* JavaScript modules
+
+The server uses the public module names and export keys registered in
+the current guest, including modules supplied by a JavaScript bundle.
+For example, with React registered, completion offers ="react"= inside
+the import string and =r/createElement= after =r/cr=.
+
+#+begin_src clojure
+(ns sample.ui (:require ["react" :as r :refer [useState]]))
+(useState 0)
+(r/createElemnt "div")
+#+end_src
+
+The misspelled call gets an =unresolved-var= finding. The same check
+applies to explicitly referred functions and callbacks. Names are
+case-sensitive. The server reads no export values or property
+descriptors and never loads a module. It cannot infer JavaScript
+arities from names. Unavailable modules, dynamic property lookups,
+=js/= globals and local names for default imports get no missing
+export findings.
+
 * Coverage
 
 The table describes the supported cases.
@@ -103,8 +173,8 @@ Upstream rules that need the full analyzer can report different results.
 |------+---------------------+----------------|
 | Literals | Duplicate map keys and set elements, including compound keys. | Tagged data, reader macros and some namespaced maps. |
 | Bindings | Unused bindings, duplicate parameters, binding vectors, common destructuring and lexical shadows. | Macro-defined scopes, unbound defaults and some nested destructuring. |
-| Namespaces | Unused requires, referred Vars, imports and private Vars. Duplicate requires, refers and conflicting aliases. Calls to known private Vars across files. | Project indexing, unresolved symbols, namespaces and Vars, complex libspecs and namespace/path matching. |
-| Calls | Known core, local and required function signatures, multiple arities, variadics, anonymous functions, common higher-order calls, literal callability. | Primitives without signatures, arbitrary macro expansion, threading, type inference and protocol implementation checks. |
+| Namespaces | Unused requires, referred Vars, imports and private Vars. Duplicate requires, refers and conflicting aliases. Calls to known private Vars across files. | Project indexing, unavailable namespaces, complex libspecs and namespace/path matching. |
+| Calls | Undefined function and callback names, core, local and required function signatures, multiple arities, variadics, anonymous functions, common higher-order calls, literal callability. | Ordinary value references, primitives without signatures, arbitrary macro expansion, threading, type inference and protocol implementation checks. |
 | Control flow | Missing else, invalid if and cond, constant cond tests, duplicate and quoted case tests, missing when bodies and try clauses, direct recur checks. | Full tail-position and reachability analysis, loop-without-recur and general constant propagation. |
 | Other warnings | Single logical and comparison operands, redundant do and let, unused literal values. | General unused expressions, format strings, docstrings, test-specific checks and library-specific rules. |
 
@@ -125,7 +195,7 @@ Clojure sources with =miriclj:compile-library= and direct linking.
 The base miriclj image, Common Lisp LSP and shared editor dependencies
 stay independent of clj-kondo.
 
-[[file:../syntax.lisp][The editor scanner]] groups complete top-level forms into regions. Each
+[[file:../clojure/syntax.lisp][The editor scanner]] groups complete top-level forms into regions. Each
 region records its actual scanner boundaries, comments and node count.
 After an edit the dispatcher can reuse a prefix ending before the changed
 token and a suffix where both scanners agree on a boundary. A single
@@ -146,6 +216,9 @@ Each caller records the signatures and visibility it used, including
 missing entries. A change to a declaration can invalidate a caller's
 diagnostics while its local syntax and scope checks remain reusable.
 Looking up declarations never recursively lints the other file.
+For unqualified calls, the server rechecks the introduction site of
+each declaration against the current source locations. Cached lookups
+also record whether the live registry supplied a missing definition.
 
 [[file:lint.clj][The literal and condition checks]] use rewrite-clj nodes for candidate
 keys and conditions. Ordinary calls and distinct keys need no second
@@ -210,10 +283,10 @@ required by the current slice.
 1. Extend the upstream in-memory harness with independent, default-enabled
    rules. Compare both messages and ranges, particularly for reader
    conditionals, threading macros, destructuring and shadowed names.
-2. Model the available miriclj core, =js/=, =#js= and module aliases
-   before enabling unresolved-name diagnostics. Extend the session index
-   to additional libspecs and generated definitions where the available
-   source establishes their names and arities.
+2. Extend unresolved-name checks to ordinary value references. Account
+   for =js/=, =#js= and module aliases when checking those references.
+   Index additional libspecs and generated definitions where the source
+   establishes their names and arities.
 3. Port the necessary portions of the upstream index and type checks.
    Test any built-in metadata conversion for symbol, keyword, set and
    reference identity. Keep browser and Node inputs identical.

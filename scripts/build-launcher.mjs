@@ -12,7 +12,8 @@ import {extractComponentCore, loadMiricl} from './miricl-loader.mjs';
 const libraryLoader = new URL('./launcher-image.lisp', import.meta.url);
 
 export async function writeLauncher(directory, name, files, notice = '') {
-  files = {...files, libraryLoader: await fs.readFile(libraryLoader), npm: await npmWorker()};
+  files = {...files, libraryLoader: await fs.readFile(libraryLoader),
+    lintClient: await fs.readFile(new URL('./launcher-lint.lisp', import.meta.url)), npm: await npmWorker()};
   // Single quotes delimit this argument in both shells. Backticks inside
   // avoid embedded double quotes in Windows PowerShell native arguments.
   const bootstrap = [
@@ -116,6 +117,7 @@ if (import.meta.main) {
   await writeLauncher(process.argv[3] ?? 'build/launchers', 'miricl', {
     main: await read('miricl.js'),
     language: Buffer.from('miricl'),
+    lint: Buffer.from(JSON.stringify({languageId: 'common-lisp', extensions: ['.lisp', '.lsp', '.cl', '.asd']})),
     command: await fs.readFile(new URL('./launcher-command.lisp', import.meta.url)),
     startup: await fs.readFile(new URL('./launcher-startup.lisp', import.meta.url)),
     image: await terminalImage(await read('miricl.wasm'), await read('miricl-asdf.wasm')),

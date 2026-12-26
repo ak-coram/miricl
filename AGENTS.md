@@ -22,6 +22,10 @@ Full ANSI Common Lisp compliance is important.
 
 # Implementation language and bootstrap
 
+Keep miricl independent of miriclj. Miriclj may use miricl facilities.
+Keep Clojure-specific code and dependencies out of miricl, including
+reader-conditional branches in Common Lisp source files.
+
 Keep the compiler and cross-compiler in Common Lisp, including native module
 linking and bootstrap algorithms. Keep Lisp programs in Lisp source files rather
 than JavaScript strings. JavaScript may host the interpreter, including bootstrap,
@@ -173,6 +177,11 @@ side effects, and exceptional situations before implementing them.
 Use those requirements to guide the implementation and regression tests.
 
 # Input validation
+
+Do not introduce arbitrary limits. If a fixed cutoff appears necessary,
+explain the concrete reason, what happens at the cutoff and the alternatives,
+then get the user's confirmation before adding it. Prefer processing the
+full input with bounded memory and reporting genuine resource failures.
 
 Treat user input as untrusted, including source forms, macroexpansion
 results, public compiler IR, and serialized data. Validate structure,

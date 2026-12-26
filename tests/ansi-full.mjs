@@ -167,11 +167,6 @@ export async function runFull({binary, records, sources, timeout = 10000, heapLi
           (cl:push entry cl-user::*ansi-entries*)
           (cl:format t "ANSI-EXTRA ~S~%" (rt::name entry))))
       (rt:rem-all-tests))`;
-    const prepare = `${fs.readFileSync(new URL('./ansi-test-key.lisp', import.meta.url), 'utf8')}
-      (cl:defvar cl-user::*ansi-entries* nil)`;
-    const prepared = await request(prepare);
-    if (prepared.error) throw new Error(prepared.error);
-    setup.push(prepare);
     let currentFile;
     for (const record of records) {
       if (record.file !== currentFile) {

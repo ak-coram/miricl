@@ -6,7 +6,7 @@
 ;; or source stream is reachable through the signature.
 (defun %install-defun (function name metadata documentation)
   (declare (optimize (safety 3)))
-  (%%function-name-symbol name)
+  (%%check-definition name)
   (%%debugger 29 function (miricl-debugger::%copy-definition metadata))
   (%%function-documentation function documentation t)
   (setf (fdefinition name) function)
@@ -15,6 +15,7 @@
 (defun %install-macro (function name metadata documentation)
   (declare (optimize (safety 3)))
   (check-type name symbol)
+  (%%check-definition name)
   (%%debugger 29 function (miricl-debugger::%copy-definition metadata))
   (%%function-documentation function documentation t)
   (setf (macro-function name) function)
@@ -120,6 +121,7 @@
            (%compiler-evaluate (cons 'progn (cddr form)) definitions path) nil))
       (defun
        (let* ((name (second form)) (body (cdddr form)) (prefix nil) (documentation nil))
+         (%%check-definition name)
          (loop while (or (and (stringp (car body)) (cdr body) (not documentation))
                          (and (consp (car body)) (eq (caar body) 'declare))) do
            (let ((item (pop body)))
@@ -146,6 +148,7 @@
       ((defvar defparameter defconstant)
        (if (and (<= (if (eq operator 'defvar) 2 3) (length form) 4) (symbolp (second form)))
            (progn
+             (%%check-definition (second form))
              (unless (eq operator 'defconstant) (proclaim (list 'special (second form))))
              (miricl-debugger::%record-object
                (if (and (cddr form) (or (not (eq operator 'defvar)) (not (boundp (second form)))))

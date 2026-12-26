@@ -11,6 +11,8 @@ const files = {
   lint: fixture('lint'), clear: fixture('clear'), incomplete: fixture('incomplete'),
   readerError: fixture('reader-error'), oddMap: fixture('odd-map'),
   analysis: fixture('analysis'), analysisClear: fixture('analysis-clear'),
+  undefinedCalls: fixture('undefined'), definedCalls: fixture('defined'),
+  pending: fixture('pending'), missingInOther: fixture('missing-in-other'), modules: fixture('modules'),
   region: fixture('region'), head: fixture('head'), tail: fixture('tail'),
   shadow: fixture('shadow'), identity: fixture('identity'),
   duplicate: fixture('duplicate'), repaired: fixture('repaired'),
@@ -18,6 +20,7 @@ const files = {
   loaded: fixture('loaded'), recorded: fixture('recorded'), unreadable: fixture('unreadable'),
   saved: fixture('on-disk'), savedNs: fixture('recorded-on-disk'),
   caller: fixture('caller'), alternate: fixture('alternate'), other: fixture('other'),
+  completion: fixture('completion'), completionProvider: fixture('completion-provider'),
 };
 const site = '../../../build/miriclj/site/';
 const image = read(site + 'miriclj-image.wasm.gz');

@@ -3,26 +3,25 @@
 export function enableCompilationStatistics(vm) {
   vm.evaluate(`(unless (fboundp 'miricl-compiler:compilation-statistics-report)
     (error "This image does not support compiler statistics."))
-    (defparameter miricl-compiler::*compilation-statistics* (make-hash-table :test 'equal)) (values)`);
+    (setq miricl-compiler::*compilation-statistics* (make-hash-table :test 'equal)) (values)`);
 }
 
 export function disableCompilationStatistics(vm) {
-  vm.evaluate('(defparameter miricl-compiler::*compilation-statistics* nil) (values)');
+  vm.evaluate('(setq miricl-compiler::*compilation-statistics* nil) (values)');
 }
 
 export async function readCompilationStatistics(vm) {
-  // DEFPARAMETER with an atomic initializer uses the base evaluator, even
-  // when ordinary evaluations compile. Suspend collection before compiling
-  // any report formatting, then restore it without counting the profiler.
-  vm.evaluate(`(defparameter miricl-compiler::*statistics-report-snapshot* miricl-compiler::*compilation-statistics*)
-    (defparameter miricl-compiler::*compilation-statistics* nil) (values)`);
+  // Keep the report's temporary binding outside the compiler package.
+  // Suspend collection before compiling the report formatting.
+  vm.evaluate(`(defparameter miricl::*statistics-report-snapshot* miricl-compiler::*compilation-statistics*)
+    (setq miricl-compiler::*compilation-statistics* nil) (values)`);
   try {
   // Encode labels as code points: this keeps JSON escaping independent of
   // Lisp printer settings and works for arbitrary symbol names/Unicode.
   await vm.evaluateAsync(`(with-open-file (out "/__compiler-statistics.json" :direction :output :if-exists :supersede)
     (write-char #\\[ out)
     (let ((first t))
-      (dolist (row (miricl-compiler:compilation-statistics-report miricl-compiler::*statistics-report-snapshot*))
+      (dolist (row (miricl-compiler:compilation-statistics-report miricl::*statistics-report-snapshot*))
         (unless first (write-char #\\, out)) (setq first nil)
         (write-char #\\[ out)
         (dolist (label (list (symbol-name (first row))
@@ -38,8 +37,8 @@ export async function readCompilationStatistics(vm) {
   return rows.map(([rule, detail, count]) => ({rule: label(rule), detail: label(detail), count}))
     .sort((a, b) => a.rule.localeCompare(b.rule) || a.detail.localeCompare(b.detail));
   } finally {
-    vm.evaluate(`(defparameter miricl-compiler::*compilation-statistics* miricl-compiler::*statistics-report-snapshot*)
-      (defparameter miricl-compiler::*statistics-report-snapshot* nil) (values)`);
+    vm.evaluate(`(setq miricl-compiler::*compilation-statistics* miricl::*statistics-report-snapshot*
+                       miricl::*statistics-report-snapshot* nil) (values)`);
   }
 }
 

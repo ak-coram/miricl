@@ -25,7 +25,8 @@
 (letfn [(right [v] (left v)) (left [w] w)] (right 1))
 (for [x [1 2] :let [y (inc x)] :when (odd? y)] y)
 (-> 1 (dispatch))
-(select-keys {})
+;; This excluded core name must not receive the core arity check.
+#_{:clj-kondo/ignore [:unresolved-symbol]} (select-keys {})
 (custom/if a :yes)
 (custom/let [ignored 1] a)
 (custom/= a)

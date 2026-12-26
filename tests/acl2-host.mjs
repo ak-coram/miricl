@@ -1,4 +1,4 @@
-// Exercise the guest cache-constant adaptation through actual source/FASL loads.
+// Exercise the guest host adaptations through actual source/FASL loads.
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import {Miricl} from '../scripts/miricl.mjs';
@@ -16,6 +16,14 @@ const ioDefinition = ioSource.slice(ioStart, ioSource.indexOf('(defun ld-acl2-cu
 const check = (vm, form) => assert.equal(vm.evaluate(form, {eof: true}).output, 'T\n');
 let vm = await Miricl.instantiate(image);
 try {
+  // Include ACL2's first use of WITH-SUPPRESSION to intern private CL names.
+  const boot = portAcl2Source('acl2.lisp', fs.readFileSync('vendor/acl2/acl2.lisp'));
+  const macroStart = boot.indexOf('(defmacro with-redefinition-suppressed');
+  const macroEnd = boot.indexOf('(defconstant acl2::*acl2-status-file*', macroStart);
+  assert.ok(macroStart >= 0 && macroEnd > macroStart);
+  vm.mountFile('/suppression.lisp', boot.slice(macroStart, macroEnd));
+  check(vm, '(load "/suppression.lisp")');
+  check(vm, '(miricl:package-locked-p :cl)');
   const fpStart = ioSource.lastIndexOf('#+miricl\n', ioSource.indexOf('(defmacro df-signal?'));
   const fpEnd = ioSource.indexOf('(defun-one-output check-acl2-initialization', fpStart);
   assert.ok(fpStart >= 0 && fpEnd > fpStart);

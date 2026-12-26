@@ -723,6 +723,7 @@
       (wat-arity 1 3)
       #@(local.set $name (call $car (local.get $args)))
       #@(call $check-variable (local.get $name))
+      #@(drop (call $check-definition (local.get $name)))
       #@(local.set $args (call $cdr (local.get $args)))
       #@(if (i32.eqz (ref.is_null (call $cdr (local.get $args))))
         (then (local.set $value (call $car (call $cdr (local.get $args))))

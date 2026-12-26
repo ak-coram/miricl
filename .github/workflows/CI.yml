@@ -1084,12 +1084,12 @@ jobs:
             miricl-swank.wasm
             miricl-slynk.wasm
             miricl-lsp.wasm
-          key: cl-editors-${{ steps.clients.outputs.slime }}-${{ steps.clients.outputs.sly }}-${{ hashFiles('miricl.wasm', 'miricl-asdf.wasm', 'editor/**', 'patches/swank/**', 'patches/slynk/**', 'compatibility/utf8.lisp', 'compatibility/package-local-nicknames.lisp', 'compatibility/gray-streams/miricl-gray.lisp', 'compatibility/ide-backends/*.lisp', 'compatibility/ide-services/*.lisp', 'scripts/build-editor.mjs', 'scripts/build-metaspec.mjs', 'scripts/miricl-loader.mjs') }}
+          key: cl-editors-${{ steps.clients.outputs.slime }}-${{ steps.clients.outputs.sly }}-${{ hashFiles('miricl.wasm', 'miricl-asdf.wasm', 'editor/*.lisp', 'editor/*.txt', 'editor/lsp/common-lisp/**', 'patches/swank/**', 'patches/slynk/**', 'compatibility/utf8.lisp', 'compatibility/package-local-nicknames.lisp', 'compatibility/gray-streams/miricl-gray.lisp', 'compatibility/ide-backends/*.lisp', 'compatibility/ide-services/*.lisp', 'scripts/build-editor.mjs', 'scripts/build-metaspec.mjs', 'scripts/miricl-loader.mjs') }}
       - name: Build standalone server libraries
         if: steps.editors.outputs.cache-hit != 'true'
         run: just build-swank build-slynk build-lsp
       - name: Test libraries against their sources and the cached MetaSpec
-        run: just test-editor-libraries
+        run: just test-editor-libraries test-miricl-lints
       - name: Package the single-file miricl command and worksheet
         run: |
           just split-miricl-editors
@@ -1203,7 +1203,7 @@ jobs:
           path: |
             miriclj-nrepl.wasm
             miriclj-lsp.wasm
-          key: clj-editors-${{ hashFiles('miricl.wasm', 'miricl-asdf.wasm', 'build/miriclj/site/miriclj-image.wasm.gz', 'miriclj/nrepl/**', 'miriclj/definition-info.lisp', 'miriclj/load-core.lisp', 'editor/build.lisp', 'editor/lsp/**', 'patches/clj-kondo/**', 'vendor/clj-kondo/parser/**', 'vendor/clj-kondo/src/**', 'compatibility/utf8.lisp', 'compatibility/package-local-nicknames.lisp', 'compatibility/gray-streams/miricl-gray.lisp', 'scripts/build-editor.mjs', 'scripts/miricl-loader.mjs') }}
+          key: clj-editors-${{ hashFiles('miricl.wasm', 'miricl-asdf.wasm', 'build/miriclj/site/miriclj-image.wasm.gz', 'miriclj/nrepl/**', 'miriclj/definition-info.lisp', 'miriclj/load-core.lisp', 'editor/build.lisp', 'editor/lsp/clojure/**', 'editor/lsp/kondo/**', 'patches/clj-kondo/**', 'vendor/clj-kondo/parser/**', 'vendor/clj-kondo/src/**', 'compatibility/utf8.lisp', 'compatibility/package-local-nicknames.lisp', 'compatibility/gray-streams/miricl-gray.lisp', 'scripts/build-editor.mjs', 'scripts/build-miriclj-editor.mjs', 'scripts/miricl-loader.mjs') }}
       - name: Build standalone server libraries
         if: steps.editors.outputs.cache-hit != 'true'
         run: just build-nrepl build-miriclj-lsp

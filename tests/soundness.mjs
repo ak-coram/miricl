@@ -75,7 +75,10 @@ try {
       check(warm);
     }
   }
-  evaluate('(in-package :miricl-compiler) (setq *compile-evaluations* nil) (ensure-compiler) (values)');
+  // This disposable VM defines fixtures alongside compiler internals throughout the suite.
+  evaluate(`(in-package :miricl-compiler) (setq *compile-evaluations* nil)
+    (push (find-package :miricl-compiler) miricl:*unlocked-packages*)
+    (ensure-compiler) (values)`);
   check(await fs.readFile(new URL('./soundness-outlining.lisp', import.meta.url), 'utf8'));
   await checkPollImports(image);
   await checkScalarTransport(image);
@@ -86,8 +89,8 @@ try {
     try {
       await dispatch.mountFile('/soundness-discriminator-callback.lisp',
         await fs.readFile(new URL('./soundness-discriminator-callback.lisp', import.meta.url), 'utf8'));
-      assert.equal(dispatch.evaluate('(load "/soundness-discriminator-callback.lisp")',
-        {eof: true}).output, 'T\n');
+      assert.equal(dispatch.evaluate(`(miricl:with-unlocked-packages (:miricl-compiler)
+        (load "/soundness-discriminator-callback.lisp"))`, {eof: true}).output, 'T\n');
     } finally {dispatch.close();}
   }
   console.log('Soundness: lazy-class and effective-method callbacks select the live discriminator and retain all values.');

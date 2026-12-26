@@ -211,13 +211,13 @@ try {
       (miricl-compiler::record-compilation-statistic :collector-test :operation ${initialCount}) (values)`);
     assert.equal(counter(await readCompilationStatistics(vm))?.count, initialCount);
     await check(`(and (eq *host-statistics-table* miricl-compiler::*compilation-statistics*)
-      (null miricl-compiler::*statistics-report-snapshot*))`);
+      (null miricl::*statistics-report-snapshot*))`);
     vm.evaluate(`(miricl-compiler::record-compilation-statistic :collector-test :operation ${increment}) (values)`);
     const readbackError = new Error('Injected statistics readback failure');
     vm.readFile = async () => {vm.readFile = readFile; throw readbackError;};
     await assert.rejects(readCompilationStatistics(vm), error => error === readbackError);
     await check(`(and (eq *host-statistics-table* miricl-compiler::*compilation-statistics*)
-      (null miricl-compiler::*statistics-report-snapshot*))`);
+      (null miricl::*statistics-report-snapshot*))`);
     assert.equal(counter(await readCompilationStatistics(vm))?.count, initialCount + increment);
     disableCompilationStatistics(vm);
 
@@ -238,7 +238,7 @@ try {
     assert.equal(report?.status, 'complete');
     assert.equal(counter(report.counters)?.count, initialCount);
     await check(`(and (null miricl-compiler::*compilation-statistics*)
-      (null miricl-compiler::*statistics-report-snapshot*) (= (+ 20 22) 42))`);
+      (null miricl::*statistics-report-snapshot*) (= (+ 20 22) 42))`);
   } finally {
     vm.readFile = readFile;
     if (previousDirectory === undefined) delete process.env.MIRICL_COMPILER_STATISTICS_DIRECTORY;

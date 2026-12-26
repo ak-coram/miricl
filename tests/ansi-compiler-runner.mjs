@@ -47,7 +47,8 @@ try {
   const setters = fs.readFileSync(new URL('./fixtures/compiler-setf-bootstrap.lisp', import.meta.url), 'utf8');
   await vm.mountFile('/compiler-setf-bootstrap.lisp', setters);
   assert.equal(vm.evaluate('(load "/compiler-setf-bootstrap.lisp")').output, 'T\n');
-  vm.evaluate("(setf (symbol-function 'miricl-compiler::hir-bounded-integer-cells) (lambda (unit) unit))");
+  vm.evaluate(`(miricl:with-unlocked-packages (:miricl-compiler)
+    (setf (symbol-function 'miricl-compiler::hir-bounded-integer-cells) (lambda (unit) unit)))`);
   assert.throws(() => installCompiler(vm), /left an interpreted compiler function/);
   vm.evaluate('(setq miricl-compiler::*compiler-state* :failed)');
   assert.throws(() => installCompiler(vm), /Compiler bootstrap previously failed/);

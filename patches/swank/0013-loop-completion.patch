@@ -1,0 +1,47 @@
+From: miricl contributors
+Subject: [PATCH] Use the shared LOOP grammar for contextual arglist queries
+
+--- a/contrib/swank-arglists.lisp
++++ b/contrib/swank-arglists.lisp
+@@ -1183,6 +1183,8 @@
+                           (return-from autodoc
+                             (format nil "Arglist Error: \"~A\"" c)))))))
+     (with-buffer-syntax ()
++      (let ((hint (miricl-loop-autodoc raw-form)))
++        (when hint (return-from autodoc hint)))
+       (multiple-value-bind (form arglist obj-at-cursor form-path)
+           (find-subform-with-arglist (parse-raw-form raw-form))
+         (cond ((boundp-and-interesting obj-at-cursor)
+@@ -1230,6 +1232,8 @@
+   ;; interactive command, not automatically run in the background like
+   ;; ARGLIST-FOR-ECHO-AREA.
+   (with-buffer-syntax ()
++    (let ((template (miricl-loop-template raw-form)))
++      (when template (return-from complete-form template)))
+     (multiple-value-bind (arglist provided-args)
+         (find-immediately-containing-arglist (parse-raw-form raw-form))
+       (with-available-arglist (arglist) arglist
+@@ -1243,15 +1247,15 @@
+   "Return a list of possible completions for KEYWORD-STRING relative
+ to the context provided by RAW-FORM."
+   (with-buffer-syntax ()
+-    (let ((arglist (find-immediately-containing-arglist
+-                    (parse-raw-form raw-form))))
+-      (when (arglist-available-p arglist)
+-        ;; It would be possible to complete keywords only if we are in
+-        ;; a keyword position, but it is not clear if we want that.
++    (let* ((loop-keys (miricl-loop-context raw-form))
++           (arglist (unless loop-keys
++                      (find-immediately-containing-arglist (parse-raw-form raw-form)))))
++      (when (or loop-keys (arglist-available-p arglist))
+         (let* ((keywords
+-                (append (mapcar #'keyword-arg.keyword
+-                                (arglist.keyword-args arglist))
+-                        (remove-if-not #'keywordp (arglist.any-args arglist))))
++                (or loop-keys
++                    (append (mapcar #'keyword-arg.keyword
++                                    (arglist.keyword-args arglist))
++                            (remove-if-not #'keywordp (arglist.any-args arglist)))))
+                (keyword-name
+                 (tokenize-symbol keyword-string))
+                (matching-keywords

@@ -1,4 +1,4 @@
-// node scripts/editor-images.mjs miricl|miriclj [runtime-directory]
+// node scripts/editor-images.mjs miricl [runtime-directory]
 // A portable library is an ordered sequence of FASLs, one per source unit.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -8,15 +8,18 @@ import {wasmSections} from './wasm-size.mjs';
 
 const header = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
 
-function layout(language) {
-  if (language !== 'miricl' && language !== 'miriclj') throw Error('Specify miricl or miriclj.');
+export function editorLayout(kinds, dependencies, units) {
   const editors = {};
-  for (const kind of language === 'miricl' ? ['swank', 'slynk', 'lsp'] : ['nrepl', 'clj-lsp']) {
-    const frontend = kind === 'clj-lsp' ? 'lsp' : kind;
-    const keys = [...Object.keys(editorDependencies(kind)), frontend];
-    editors[frontend] = {keys, count: manifest(kind).length};
+  for (const kind of kinds) {
+    const keys = [...Object.keys(dependencies(kind)), kind];
+    editors[kind] = {keys, count: units(kind).length};
   }
   return editors;
+}
+
+function layout(language) {
+  if (language !== 'miricl') throw Error('Specify miricl.');
+  return editorLayout(['swank', 'slynk', 'lsp'], editorDependencies, manifest);
 }
 
 function sections(bytes, file) {
@@ -52,8 +55,7 @@ function names(plan, suffix = '') {
     [kind, keys.map(key => key + suffix)]));
 }
 
-export async function editorAssets(runtime, language) {
-  const plan = layout(language);
+export async function editorAssets(runtime, language, plan = layout(language)) {
   const dir = path.join(runtime, 'editor-images', language);
   const keys = names(plan);
   const editors = Buffer.from(JSON.stringify(keys));
@@ -81,9 +83,7 @@ export function combineImages(assets, kind) {
   return Buffer.concat([header, ...keys.map(key => assets[key].subarray(header.length))]);
 }
 
-if (import.meta.main) {
-  const [language, runtime = '.'] = process.argv.slice(2);
-  const plan = layout(language);
+export async function splitEditors(runtime, language, plan) {
   const images = await split(runtime, language, plan);
   const dir = path.join(runtime, 'editor-images', language);
   await fs.mkdir(dir, {recursive: true});
@@ -101,4 +101,9 @@ if (import.meta.main) {
     await fs.rename(path.join(temp, 'editors.json'), path.join(dir, 'editors.json'));
   } finally { await fs.rm(temp, {recursive: true, force: true}); }
   console.log(`Wrote ${Object.keys(images).length} editor images to ${dir}.`);
+}
+
+if (import.meta.main) {
+  const [language, runtime = '.'] = process.argv.slice(2);
+  await splitEditors(runtime, language, layout(language));
 }

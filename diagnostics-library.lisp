@@ -246,7 +246,7 @@ Supply :REVISION, :START, :LINE and :COLUMN for a region of a larger buffer.")
          (<= (second range) (third range)) range)))
 
 (defun %package-problem-p (detail)
-  (and (consp detail) (member (car detail) '(:nonexternal-symbol :inaccessible-symbol :symbol-conflict))
+  (and (consp detail) (member (car detail) '(:nonexternal-symbol :inaccessible-symbol :symbol-conflict :locked-package))
        (consp (cdr detail)) (stringp (cadr detail)) (packagep (cddr detail))))
 
 (defun %rule-message (detail &optional expected)
@@ -273,6 +273,7 @@ Supply :REVISION, :START, :LINE and :COLUMN for a region of a larger buffer.")
       (format nil (case (car detail)
                     (:nonexternal-symbol "~A is not external in package ~A.")
                     (:inaccessible-symbol "~A is not accessible in package ~A.")
+                    (:locked-package "Cannot change ~A in locked package ~A.")
                     (t "Conflicting symbols named ~A in package ~A."))
               (%short (cadr detail)) (%short (or (package-name (cddr detail)) "<deleted>")))))
   (let ((reason

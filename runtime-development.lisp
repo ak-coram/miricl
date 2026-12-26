@@ -59,6 +59,7 @@
 
 (define-runtime-function $set-macro (($name :nullable-object) ($value :nullable-object)) (:nullable-object)
   #@(call $require-symbol (local.get $name))
+  #@(drop (call $check-definition (local.get $name)))
   #@(call $symbol-index-set (global.get $macro-bindings) (call $id (local.get $name)) (local.get $value))
   #@(local.get $value))
 
@@ -69,6 +70,7 @@
   #@(local.set $symbol (call $function-name-symbol (local.get $name)))
   #@(if (local.get $write)
     (then
+      (drop (call $check-definition (local.get $symbol)))
       (if (i32.and (i32.eqz (ref.is_null (local.get $value)))
                    (i32.ne (call $tag (local.get $value)) (i32.const 8)))
         (then (call $type-fail (local.get $value) (call $symbol-value ,(clos-library-reference '%compiler-function-type))
@@ -105,6 +107,7 @@
   #@(call $require-symbol (local.get $name))
   #@(if (local.get $write)
     (then
+      (drop (call $check-definition (local.get $name)))
       (if (ref.is_null (global.get $setf-expanders))
         (then (global.set $setf-expanders ,(empty-symbol-index-wat))))
       (call $symbol-index-set (ref.as_non_null (global.get $setf-expanders))
@@ -140,6 +143,7 @@
 
 (define-runtime-function $define-symbol-macro (($name :nullable-object) ($expansion :nullable-object)) (:nullable-object)
   #@(call $check-variable (local.get $name))
+  #@(drop (call $check-definition (local.get $name)))
   (wat-fail-when #@(call $specialp (local.get $name)) :malformed-form)
   #@(if (ref.is_null (global.get $symbol-macros))
     (then (global.set $symbol-macros ,(empty-symbol-index-wat))))
@@ -782,6 +786,7 @@
     (defconstant
       (wat-arity 2 3)
       #@(local.set $name (call $car (local.get $args)))
+      #@(drop (call $check-definition (local.get $name)))
       #@(if (i32.eqz (ref.is_null (call $cdr (call $cdr (local.get $args)))))
         (then (local.set $value (call $car (call $cdr (call $cdr (local.get $args)))))
           (call $check-type (local.get $value) (call $symbol (i32.const ,(runtime-symbol-id 'string))))

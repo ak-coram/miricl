@@ -1,0 +1,23 @@
+From: miricl contributors
+Subject: [PATCH] Use the shared LOOP grammar for contextual arglist queries
+
+--- a/contrib/slynk-arglists.lisp
++++ b/contrib/slynk-arglists.lisp
+@@ -1165,6 +1165,8 @@
+                            (list :error
+                                  (format nil "Arglist Error: \"~A\"" c))))))))
+     (with-buffer-syntax ()
++      (let ((hint (miricl-loop-autodoc raw-form)))
++        (when hint (return-from autodoc hint)))
+       (multiple-value-bind (form arglist obj-at-cursor form-path)
+           (find-subform-with-arglist (parse-raw-form raw-form))
+         (cond ((boundp-and-interesting obj-at-cursor)
+@@ -1207,6 +1209,8 @@
+   ;; interactive command, not automatically run in the background like
+   ;; ARGLIST-FOR-ECHO-AREA.
+   (with-buffer-syntax ()
++    (let ((template (miricl-loop-template raw-form)))
++      (when template (return-from complete-form template)))
+     (multiple-value-bind (arglist provided-args)
+         (find-immediately-containing-arglist (parse-raw-form raw-form))
+       (with-available-arglist (arglist) arglist

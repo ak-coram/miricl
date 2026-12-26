@@ -8,7 +8,7 @@
   (let ((offered (field (field capabilities "general") "positionEncodings")))
     (or (when (json-array-p offered)
           (find-if (lambda (item) (member item '("utf-16" "utf-8" "utf-32") :test #'equal))
-                   (elements offered 64)))
+                   (elements offered)))
         "utf-16")))
 
 (defun initialize (session params)
@@ -25,13 +25,13 @@
     (let ((reply (js:object
                   "positionEncoding" (choose-encoding caps)
                   "textDocumentSync" (js:object "openClose" t "change" 2 "save" t)
-                  "completionProvider" (js:object "triggerCharacters" (js:array (if *clojure* "/" ":")))
+                  "completionProvider" (js:object "triggerCharacters" (js:array ":" "~"))
                   "hoverProvider" t
                   "signatureHelpProvider" (js:object "triggerCharacters" (js:array "(" " "))
                   "definitionProvider" t "documentSymbolProvider" t)))
       (when pull
         (js:define-data-property reply "diagnosticProvider"
-          (js:object "interFileDependencies" *clojure* "workspaceDiagnostics" nil)))
+          (js:object "interFileDependencies" t "workspaceDiagnostics" nil)))
       (setf (session-encoding session) (field reply "positionEncoding")
             (session-pull session) pull
             (session-publish-version session)
@@ -40,49 +40,45 @@
             (eq t (field (field text "documentSymbol") "hierarchicalDocumentSymbolSupport"))
             (session-state session) :starting)
       (js:object "capabilities" reply "serverInfo"
-                 (js:object "name" (if *clojure* "miriclj" "miricl"))))))
+                 (js:object "name" "miricl")))))
 
-#+miricl-clj-lsp-build
-(defun forget-publication (session uri)
-  (setf (session-pending-diagnostics session)
-        (delete uri (session-pending-diagnostics session) :key #'car :test #'equal)))
-
-#+miricl-clj-lsp-build
-(defun queue-publication (session uri)
-  ;; Changes to one file must not postpone diagnostics in another.
-  ;; Keep deadlines in insertion order. Never queue a document.
-  (let ((deadline (+ (get-internal-real-time) (ceiling internal-time-units-per-second 8))))
-    (setf (session-pending-diagnostics session)
-          (nconc (session-pending-diagnostics session) (list (cons uri deadline))))))
-
-#+miricl-clj-lsp-build
-(defun refresh-callers (session &optional provider (affected :all))
+;; The deadline belongs to the revision itself. Replacing the document
+;; cancels all its pending work, including any delayed notification.
+(defun schedule (session doc)
   (unless (session-pull session)
-    (maphash
-     (lambda (uri doc)
-       (when (and (not (eq provider doc)) (document-lint doc)
-                  (dependencies-changed-p session doc affected))
-         (setf (document-lint doc) nil (document-dependencies doc) nil)
-         (queue-publication session uri)))
-     (session-documents session))))
+    (let ((due (+ (get-internal-real-time) (ceiling internal-time-units-per-second 8))))
+      (setf (document-due doc) due
+            (session-deadline session) (min due (or (session-deadline session) due))))))
 
-(defun publish (session uri doc &optional changed)
-  #-miricl-clj-lsp-build (declare (ignore changed))
+(defun refresh-callers (session)
   (unless (session-pull session)
-    #+miricl-clj-lsp-build
-    (progn
-      (forget-publication session uri)
-      (when changed
-        (queue-publication session uri)
-        (return-from publish)))
-    (let ((params (js:object "uri" uri "diagnostics"
-                             (if doc (diagnostics session doc) (js:array)))))
+    (setf (session-changed session) nil)
+    (check-features session)
+    (let ((*lint-session* session) (*lint-index* (ensure-index session))
+          (*source-probes* nil) (*project-probes* nil)
+          (*facts* (make-hash-table :test 'equal)))
+      (loop for doc being the hash-values of (session-documents session)
+            when (and (document-lint doc) (not (document-due doc))
+                      (not (dependencies-current-p doc))) do
+              (schedule session doc)))))
+
+(defun publish (session uri doc &optional inbox)
+  (unless (session-pull session)
+    (let* ((items (if doc
+                      (let ((*diagnostic-inbox* inbox))
+                        (catch 'yield-diagnostics
+                          (handler-case (diagnostics session doc) (error () (js:array)))))
+                      (js:array)))
+           (params (js:object "uri" uri "diagnostics" items)))
+      (when (eq items t) (return-from publish (schedule session doc)))
       (when (and doc (session-publish-version session))
         (js:define-data-property params "version" (document-version doc)))
       (send-message session (js:object "jsonrpc" "2.0"
                                       "method" "textDocument/publishDiagnostics"
                                       "params" params)))
-    #+miricl-clj-lsp-build (refresh-callers session doc (affected-namespaces session uri doc))))
+    ;; Rechecking a caller cannot change the index. Do the dependency
+    ;; sweep once for a batch of edits, even when it wakes many callers.
+    (when (session-changed session) (refresh-callers session))))
 
 (defun synchronize (session method params)
   (let* ((uri (document-uri-of params))
@@ -97,10 +93,9 @@
               (unwind-protect
                    (let ((doc (if open (snapshot uri version (text-field item "text"))
                                   (apply-edits session old uri version (field params "contentChanges")))))
-                     #-miricl-clj-lsp-build (analyze-document doc)
                      (set-document session uri doc)
                      (setf committed t)
-                     (publish session uri doc (not open)))
+                     (schedule session doc))
                 ;; A missing edit makes subsequent offsets meaningless. Keep
                 ;; just a version marker until a full replacement or reopen.
                 (unless committed
@@ -113,7 +108,6 @@
                (if (eq (session-state session) :shutdown) :exited :aborted)))
         ((and (eq (session-state session) :starting) (equal method "initialized"))
          (setf (session-state session) :ready))
-        #+miricl-clj-lsp-build
         ((and (eq (session-state session) :ready) (equal method "textDocument/didSave"))
          ;; A save can update a guest file within the same timestamp tick.
          (clear-source-cache session)

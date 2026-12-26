@@ -59,12 +59,13 @@ try {
     await evaluate('bound compilation prefix', `
       (defparameter cl-user::*acl2-benchmark-compiles* 0)
       (let ((original (symbol-function 'miricl-compiler:compile-native)))
-        (setf (symbol-function 'miricl-compiler:compile-native)
-          (lambda (form &rest arguments)
-            (when (>= cl-user::*acl2-benchmark-compiles* ${compileLimit})
-              (throw 'cl-user::acl2-benchmark-limit :prefix-complete))
-            (multiple-value-prog1 (apply original form arguments)
-              (incf cl-user::*acl2-benchmark-compiles*))))) (values)`);
+        (miricl:with-unlocked-packages (:miricl-compiler)
+          (setf (symbol-function 'miricl-compiler:compile-native)
+            (lambda (form &rest arguments)
+              (when (>= cl-user::*acl2-benchmark-compiles* ${compileLimit})
+                (throw 'cl-user::acl2-benchmark-limit :prefix-complete))
+              (multiple-value-prog1 (apply original form arguments)
+                (incf cl-user::*acl2-benchmark-compiles*)))))) (values)`);
   }
   await evaluate('initialize world', `
     (in-package :acl2)

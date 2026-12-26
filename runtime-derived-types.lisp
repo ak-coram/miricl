@@ -43,6 +43,7 @@
   #@(if (i32.eqz (call $symbolp (local.get $name)))
     (then (call $list-type-error (local.get $name) (i32.const ,(runtime-symbol-id 'symbol)))))
   #@(call $check-type-name (local.get $name))
+  #@(drop (call $check-definition (local.get $name)))
   #@(local.set $id (call $id (local.get $name)))
   #@(if (ref.is_null (local.get $binding))
     (then (local.set $binding (call $node (i32.const 9) (local.get $id)

@@ -33,11 +33,12 @@
       (unless (typep (fdefinition (first entry)) 'generic-function)
         (let ((original (fdefinition (first entry)))
               (operation (position (first entry) '(nil nil nil open-stream-p stream-element-type close))))
-          (setf (fdefinition (first entry))
-                (lambda (&rest arguments)
-                  (progv (list (%private "%GRAY-NATIVE-CALL")) (list (cons operation (first arguments)))
-                    (apply original arguments)))))
-        (funcall (%private "%PROMOTE") (first entry) (second entry) '(t) nil))))
+          (miricl:with-unlocked-packages (:cl)
+            (setf (fdefinition (first entry))
+                  (lambda (&rest arguments)
+                    (progv (list (%private "%GRAY-NATIVE-CALL")) (list (cons operation (first arguments)))
+                      (apply original arguments))))
+            (funcall (%private "%PROMOTE") (first entry) (second entry) '(t) nil))))))
 
   (defmethod miricl-mop:validate-superclass
       ((class standard-class) (superclass (eql (find-class 'stream))))

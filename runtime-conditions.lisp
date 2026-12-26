@@ -482,6 +482,7 @@
   #@(local.set $name (call $car (local.get $args)))
   #@(call $check-variable (local.get $name))
   #@(call $check-type-name (local.get $name))
+  #@(drop (call $check-definition (local.get $name)))
   ;; Descriptors retain an ID, including for uninterned condition names.
   #@(call $register-symbol (ref.as_non_null (local.get $name)))
   #@(local.set $parents (call $car (call $cdr (local.get $args))))

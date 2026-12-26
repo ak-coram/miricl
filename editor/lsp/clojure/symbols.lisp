@@ -16,10 +16,6 @@
                   (subseq spelling (1+ slash)) (subseq spelling 0 (1+ slash)) nil))
         (values nil spelling "" nil))))
 
-(defun display-name (name spelling)
-  (declare (ignore spelling))
-  name)
-
 (defun signature-vectors (args)
   ;; Never ask a :seq to realize its next item, even if it is the tail
   ;; of a malformed list. Cap the spine before walking any nested data.
@@ -127,17 +123,59 @@
             (gethash local miriclj::*namespace-refers*)
             (miriclj::qualified-name "clojure.core" name)))))
 
+(defun context-module (context owner)
+  (or (cdr (assoc owner (context-modules context) :test #'equal))
+      (gethash owner miriclj::*module-specifiers*)))
+
 (defun module-exports (module)
   ;; EXPORTS reads the host's registered names. Even DESCRIBE-EXPORT can
   ;; trigger a browser Proxy trap when it checks a property descriptor.
-  ;; The current host may lack a module recorded in a saved image.
-  (ignore-errors (js:exports module :system nil)))
+  ;; Distinguish an empty module from an absent or ambiguous module.
+  (handler-case (values (js:exports module :system nil) t)
+    (error () nil)))
+
+(defun module-export-index (module)
+  ;; Use the same presence-only entries as Clojure declarations. A
+  ;; registered name by itself provides no information about arity.
+  (multiple-value-bind (names found) (module-exports module)
+    (when found
+      (let ((table (make-hash-table :test 'equal)))
+        (dolist (name names table)
+          (checkpoint)
+          (setf (gethash name table) nil))))))
+
+(defun module-export-binding (module key)
+  (make-binding :name key :owner module :kind :variable))
+
+(defun map-module-exports (module prefix callback)
+  (dolist (key (module-exports module))
+    (checkpoint)
+    (when (and (<= (length prefix) (length key) 1024) (string= prefix key :end2 (length prefix))
+               (miriclj::valid-name-p key) (not (find #\/ key)) (not (some #'miriclj::delimiter-p key))
+               (not (find (char key 0) "#'.")) (not (numeric-token-p key))
+               (not (member key '("true" "false" "nil") :test #'equal)))
+      (funcall callback key :variable (module-export-binding module key)))))
 
 (defun operator-parameters (entry)
   (when entry (list (format nil "[~{~A~^ ~}]" (cddr entry)))))
 
-(defun live-binding (context spelling function-position)
-  (declare (ignore function-position))
+(defun var-binding (var context &optional completing)
+  (multiple-value-bind (kind fields) (var-information var (context-namespace context) completing)
+    (when kind
+      (let* ((target (miriclj::clj-var-qualified-name var))
+             (slash (position #\/ target))
+             (doc (gethash "doc" fields))
+             (macro-p (miriclj::clj-var-macro-p var))
+             (operator (and (stringp macro-p)
+                            (assoc macro-p miriclj.editor:*special-forms* :test #'equal))))
+        (make-binding :name (subseq target (1+ slash)) :owner (subseq target 0 slash) :kind kind
+                      :doc (if (stringp doc) doc (second operator))
+                      :params (or (argument-lists (gethash "arglists" fields))
+                                  (operator-parameters operator)
+                                  (callable-parameters (miriclj::clj-var-root var) target macro-p))
+                      :arities (when completing (live-signature var)))))))
+
+(defun live-binding (context spelling)
   (multiple-value-bind (owner name prefix visibility) (resolve-name context spelling)
     (declare (ignore prefix))
     (when (eq visibility :keyword)
@@ -146,7 +184,7 @@
            (target (name-target context owner name))
            (slash (position #\/ target))
            (ns (subseq target 0 slash)) (key (subseq target (1+ slash)))
-           (module (gethash ns miriclj::*module-specifiers*))
+           (module (context-module context ns))
            (var (miriclj::find-var target)))
       (cond (special
              (make-binding :name name :owner "clojure.core" :kind :macro :doc (second special)
@@ -154,63 +192,54 @@
             ((member spelling '("nil" "true" "false") :test #'equal)
              (make-binding :name name :kind :constant))
             (module (when (member key (module-exports module) :test #'equal)
-                      (make-binding :name key :owner module :kind :variable)))
+                      (module-export-binding module key)))
             ((equal ns "js") nil)
-            (var
-             (multiple-value-bind (kind fields) (var-information var (context-namespace context))
-               (when kind
-                 (let* ((doc (gethash "doc" fields))
-                        (macro-p (miriclj::clj-var-macro-p var))
-                        (operator (and (stringp macro-p)
-                                       (assoc macro-p miriclj.editor:*special-forms* :test #'equal))))
-                   (make-binding :name key :owner ns :kind kind
-                                 :doc (if (stringp doc) doc (second operator))
-                                 :params (or (argument-lists (gethash "arglists" fields))
-                                             (operator-parameters operator)
-                                             (callable-parameters (miriclj::clj-var-root var) target macro-p)))))))
+            (var (var-binding var context))
             ((and (equal ns "clojure.core") (miriclj::core-function key))
              (make-binding :name key :owner ns :kind :function
                            :params (callable-parameters (miriclj::core-function key) target nil)))))))
 
-(defun map-live-names (context spelling callback)
-  (multiple-value-bind (owner tail qualifier visibility) (resolve-name context spelling)
-    (declare (ignore qualifier))
-    (let ((ns (context-namespace context))
-          (module (and owner (gethash owner miriclj::*module-specifiers*))))
+(defun map-live-names (context owner tail callback &optional keyword)
+    (let ((ns (context-namespace context)))
       (labels ((matches (name)
                  (checkpoint)
                  (and (<= (length tail) (length name))
                       (string= tail name :end2 (length tail))))
+               (visible (name target)
+                 ;; Explicit refers are handled by the same namespace
+                 ;; index as qualified references, ahead of the registry.
+                 (or owner
+                     (and (not (assoc name (context-refers context) :test #'equal))
+                          (not (and (context-excluded context) (gethash name (context-excluded context))
+                                    (eql 0 (search "clojure.core/" target))))
+                          (equal target (name-target context nil name)))))
                (offer (name kind)
                  (when (matches name) (funcall callback name kind))))
-        (cond ((eq visibility :keyword)
+        (cond (keyword
                (miriclj.editor:map-keywords
-                spelling ns (lambda (text) (offer text :constant))
+                tail ns (lambda (text) (offer text :constant))
                 (context-aliases context)))
-              (module (dolist (key (module-exports module)) (offer key :variable)))
               ((equal owner "js") nil)
               (t
                (dolist (var (miriclj.editor:registry-vars owner))
                  (let* ((target (miriclj::clj-var-qualified-name var))
                         (name (subseq target (1+ (position #\/ target)))))
-                   (when (and (matches name) (or owner (equal target (name-target context nil name))))
-                     (let ((kind (var-information var ns t)))
-                       (when kind (funcall callback name kind))))))
+                   (when (and (matches name) (visible name target))
+                     (let ((item (var-binding var context t)))
+                       (when item (funcall callback name (binding-kind item) item))))))
                (when (or (not owner) (equal owner "clojure.core"))
                  (loop for name being the hash-keys of miriclj::*core-functions* when (matches name) do
                    (let ((target (miriclj::qualified-name "clojure.core" name)))
-                     (when (and (not (miriclj::find-var target))
-                                (or owner (equal target (name-target context nil name))))
+                     (when (and (not (miriclj::find-var target)) (visible name target))
                        (funcall callback name :function)))))
                (unless owner
-                 (dolist (entry miriclj.editor:*special-forms*) (offer (first entry) :macro))
+                 (dolist (entry miriclj.editor:*special-forms*)
+                   (unless (and (context-excluded context) (gethash (first entry) (context-excluded context)))
+                     (offer (first entry) :macro)))
                  (dolist (value '("nil" "true" "false")) (offer value :constant))
-                 (dolist (alias (append (mapcar #'car (context-aliases context))
-                                        (miriclj.editor:local-aliases ns)))
-                   (offer (concatenate 'string alias "/") :namespace))
-                 (dolist (local (append (mapcar #'car (context-refers context))
-                                        (miriclj.editor:local-refers ns)))
+                 (dolist (local (miriclj.editor:local-refers ns))
                    (when (and (matches local)
+                              (not (assoc local (context-refers context) :test #'equal))
                               (not (miriclj::find-var (name-target context nil local))))
-                     (let ((item (live-binding context local nil)))
-                       (when item (funcall callback local (binding-kind item)))))))))))))
+                     (let ((item (live-binding context local)))
+                       (when item (funcall callback local (binding-kind item) item)))))))))))

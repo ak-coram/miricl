@@ -115,6 +115,31 @@
 (assert (eq #'slynk-mop:class-slots #'miricl-mop:class-slots))
 (assert (eq *debugger-hook* *initial-debugger-hook*))
 (assert (eq *standard-output* *initial-output*))
+;; These are the raw argument paths sent by the stock clients. A blank
+;; token before the marker means point is between arguments.
+(let ((swank::*buffer-package* *package*)
+      (swank::*buffer-readtable* *readtable*)
+      (swank::*pre-reply-hook* nil)
+      (slynk::*buffer-package* *package*)
+      (slynk::*buffer-readtable* *readtable*))
+  (flet ((check (cursor autodoc complete)
+           (let* ((body (list "cl:loop" "for" "item" "in" "items" "col" cursor))
+                  (hint (funcall autodoc (list "defun" "copy-items" '("items") body)
+                                 :print-right-margin 80)))
+             (assert (and (consp hint) (stringp (first hint))
+                          (search "===> collect" (first hint)) (search "<===" (first hint)))))
+           (assert (equal (funcall complete (list "loop" "for" "item" "" cursor))
+                          "in items collect item"))
+           (assert (equal (funcall complete (list "LOOP" ":FOR" "P" ":IN" "PS" "" cursor))
+                          ":COLLECT P"))))
+    (check 'swank::%cursor-marker% #'swank:autodoc #'swank:complete-form)
+    (check 'slynk::%cursor-marker% #'slynk:autodoc #'slynk:complete-form))
+  (flet ((matches (&rest args)
+           (swank:completions-for-keyword ":co"
+             (append '("loop" "for" "x") args '("" swank::%cursor-marker%)))))
+    (assert (find ":collect" (matches "in" "xs") :key #'first :test #'string-equal))
+    (assert (null (matches)))
+    (assert (null (matches "in")))))
 ;; Identical indicators from the two backends are independent. Retain the
 ;; original callable and exercise callbacks on both return and unwind.
 (defun (setf observed-place) (value object)

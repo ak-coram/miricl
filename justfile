@@ -97,10 +97,10 @@ build-lsp:
     {{ quote(node) }} scripts/build-editor.mjs lsp {{ quote(precompiled) }} {{ quote(build_dir / 'miricl-lsp.wasm') }} {{ quote(asdf_image) }}
 
 build-nrepl:
-    {{ quote(node) }} scripts/build-editor.mjs nrepl {{ quote(clojure_dir / 'site/miriclj-image.wasm.gz') }} {{ quote(nrepl) }} {{ quote(asdf_image) }}
+    {{ quote(node) }} scripts/build-miriclj-editor.mjs nrepl {{ quote(clojure_dir / 'site/miriclj-image.wasm.gz') }} {{ quote(nrepl) }} {{ quote(asdf_image) }}
 
 build-miriclj-lsp:
-    {{ quote(node) }} scripts/build-editor.mjs clj-lsp {{ quote(clojure_dir / 'site/miriclj-image.wasm.gz') }} {{ quote(build_dir / 'miriclj-lsp.wasm') }} {{ quote(asdf_image) }}
+    {{ quote(node) }} scripts/build-miriclj-editor.mjs lsp {{ quote(clojure_dir / 'site/miriclj-image.wasm.gz') }} {{ quote(build_dir / 'miriclj-lsp.wasm') }} {{ quote(asdf_image) }}
 
 build-editors: build-swank build-slynk build-lsp build-nrepl build-miriclj-lsp
 
@@ -111,7 +111,7 @@ split-miricl-editors:
     {{ quote(node) }} scripts/editor-images.mjs miricl {{ quote(build_dir) }}
 
 split-miriclj-editors:
-    {{ quote(node) }} scripts/editor-images.mjs miriclj {{ quote(build_dir) }}
+    {{ quote(node) }} scripts/build-miriclj-editor.mjs split {{ quote(build_dir) }}
 
 # Package single-file Node commands from existing matching runtime and editor images.
 build-launcher: _js-tools
@@ -142,6 +142,9 @@ test-lsp: test-miricl-lsp test-miriclj-lsp
 
 test-miricl-lsp: _lspdev
     {{ lsp_check }} --workspace gocl --include '*.lisp' -- {{ lsp_launcher }}miricl --lsp
+
+test-miricl-lints:
+    {{ quote(node) }} tests/lsp-common-lisp.mjs {{ quote(build_dir) }}
 
 test-miriclj-lsp: _lspdev
     {{ lsp_check }} --workspace goclj --include '*.clj' -- {{ lsp_launcher }}miriclj --lsp

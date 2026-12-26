@@ -2,12 +2,13 @@
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {terminalImage, writeLauncher} from './build-launcher.mjs';
-import {editorAssets, combineImages} from './editor-images.mjs';
+import {combineImages} from './editor-images.mjs';
+import {miricljEditorAssets} from './build-miriclj-editor.mjs';
 import {extractComponentCore} from './miricl-loader.mjs';
 
 const [runtime = '.', site = 'build/miriclj/site', output = 'build/launchers'] = process.argv.slice(2);
 const component = await readFile(path.join(site, 'miriclj-repl.wasm'));
-const images = await editorAssets(runtime, 'miriclj');
+const images = await miricljEditorAssets(runtime);
 const nrepl = combineImages(images, 'nrepl');
 // The terminal snapshot already contains these units, including the
 // read-only Var queries and UTF-8 codec that the LSP frontend needs.
@@ -20,6 +21,7 @@ notices.push(await readFile(new URL('../editor/lsp/kondo/NOTICE', import.meta.ur
 await writeLauncher(output, 'miriclj', {
   main: await readFile(path.join(runtime, 'miricl.js')),
   language: Buffer.from('miriclj'),
+  lint: Buffer.from(JSON.stringify({languageId: 'clojure', extensions: ['.clj', '.cljc']})),
   command: await readFile(new URL('../miriclj/launcher-command.lisp', import.meta.url)),
   compiler: await readFile(new URL('../miriclj/load-core.lisp', import.meta.url)),
   ...images,

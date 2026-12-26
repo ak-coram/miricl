@@ -1,4 +1,14 @@
 ;;;; Development facilities evaluated in WASM, after the object library.
+(defvar *unlocked-packages* nil
+  "Package objects temporarily open for definition changes in this thread.")
+
+(defun %lock-package-designator (name)
+  (or (find-package name) (error 'package-error :package name)))
+
+(defun package-locked-p (name)
+  "Is the named package protected from definition changes in this thread?"
+  (%%package-locked-p (%lock-package-designator name)))
+
 ;; FIXNUM includes both immediate i31 values and boxed signed i64 values.
 (defconstant most-positive-fixnum 9223372036854775807)
 (defconstant most-negative-fixnum -9223372036854775808)
@@ -434,6 +444,13 @@
       (list '%%apply
         (list 'function (%destructure-lambda params whole environment
           (apply #'%function-body name body) t)) (list 'cdr whole)))))
+(defmacro with-unlocked-packages (names &body body)
+  "Allow changes to the named packages during BODY. NAMES are literal package designators."
+  (let ((packages (mapcar (lambda (name) (list '%lock-package-designator (list 'quote name))) names)))
+    (list* 'let (list (list '*unlocked-packages*
+                            (cons 'list* (append packages (list '*unlocked-packages*)))))
+           body)))
+
 (defmacro deftype (name params &body body)
   (let ((documentation nil) (declarations nil) (scanning t))
     (unless (symbolp name) (error 'type-error :datum name :expected-type 'symbol))
@@ -1171,14 +1188,16 @@
   name)
 
 (defun %trace-one (name)
-  (%%function-name-symbol name)
+  (%%check-definition name)
   (when (and (symbolp name) (or (macro-function name) (special-operator-p name)))
     (error "Cannot trace ~S as a function." name))
-  (let ((entry (assoc name %traced-functions :test #'equal))
-        (original (fdefinition name)))
+  (let* ((entry (assoc name %traced-functions :test #'equal))
+         (original (fdefinition name))
+         (generic (not (eq original (%%generic-info original)))))
     (unless (and entry (eq original (third entry)))
+      (when generic (%check-definition-owner original))
       (%untrace-one name)
-      (if (eq original (%%generic-info original))
+      (if (not generic)
           (let ((wrapper (%trace-wrapper name original)))
             (miricl-debugger::%inherit-definition original wrapper)
             (setf (fdefinition name) wrapper)

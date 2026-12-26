@@ -25,6 +25,10 @@ evaluate(`
   (defun compile-and-load* (file &key force)
     (declare (ignore force))
     (load (concatenate 'string "auxiliary/" file)))`);
+// Compile the runner's helpers during worker initialization, including
+// after recovery. They share the RT startup budget on every worker.
+evaluate(fs.readFileSync(new URL('./ansi-test-key.lisp', import.meta.url), 'utf8'));
+evaluate('(cl:defvar cl-user::*ansi-entries* nil)');
 parentPort.postMessage({ready: true, compilerBootstrap});
 const context = createContext({evaluate, source: ''});
 const script = new Script('evaluate(source)');

@@ -1,0 +1,325 @@
+;;;; A package can be declared in one file and extended in many others.
+;;;; Collect syntax first. Resolve an operator only when a caller needs it.
+(in-package #:miricl-lsp)
+
+(defun environment-change-p (op args)
+  ;; Unknown syntax and explicit mutations of the reader or package make
+  ;; subsequent spellings unreliable. Never invoke a reader to recover.
+  (and op
+       (or (member op '("set-macro-character" "set-dispatch-macro-character"
+                        "make-dispatch-macro-character" "set-syntax-from-char"
+                        "shadow" "shadowing-import" "import" "unintern"
+                        "use-package" "unuse-package" "rename-package") :test #'equal)
+           (equal "in-readtable" (subseq op (1+ (or (position #\: op :from-end t) -1))))
+           (and (member op '("setf" "setq" "push" "pushnew" "pop" "psetf" "psetq") :test #'equal)
+                (loop for arg in args
+                      thereis (or (member (atom-text arg) '("*readtable*" "*features*" "*package*" "*read-base*"
+                                                             "cl:*readtable*" "cl:*features*" "cl:*package*" "cl:*read-base*")
+                                          :test #'string-equal)
+                                  (equal (operator-name arg) "readtable-case")))))))
+
+(defun record-exports (doc package names context)
+  (let* ((tables (document-exports doc))
+         (table (or (gethash package tables)
+                    (setf (gethash package tables) (make-hash-table :test 'equal)))))
+    (loop for site in names for name = (package-designator site context)
+          when (and name (< 0 (length name) 1024)) do (setf (gethash name table) t))))
+
+(defun package-context (doc name clauses)
+  (let* ((owner (canonical-package name))
+         (context (make-context :namespace owner :imports (make-hash-table :test 'equal)))
+         (explicit-use nil))
+    (labels ((uncertain ()
+               (setf (context-uncertain context) t)
+               (return-from package-context context))
+             (literal (node)
+               (let ((value (package-designator node context)))
+                 (unless (and value (< 0 (length value) 1024))
+                   (uncertain))
+                 value)))
+      (dolist (clause clauses)
+        (let ((key (operator-name clause)) (items (rest (parts clause))))
+          (cond ((equal key ":use")
+                 (setf explicit-use t)
+                 (dolist (item items)
+                   (push (canonical-package (literal item)) (context-uses context))))
+                ((equal key ":local-nicknames")
+                 (dolist (alias items)
+                   (push (cons (literal (first (parts alias)))
+                               (canonical-package (literal (second (parts alias)))))
+                         (context-aliases context))))
+                ((member key '(":shadow" ":import-from" ":shadowing-import-from") :test #'equal)
+                 (let ((source (if (equal key ":shadow") owner (canonical-package (literal (pop items))))))
+                   (dolist (item items)
+                     (setf (gethash (literal item) (context-imports context)) source))))
+                ((equal key ":export") (record-exports doc owner items context))
+                ((not (member key '(":nicknames" ":intern" ":size" ":documentation") :test #'equal))
+                 (uncertain)))))
+      ;; The target's DEFPACKAGE defaults to (:USE :CL). An explicit
+      ;; empty :USE must leave this list empty.
+      (unless explicit-use (setf (context-uses context) '("COMMON-LISP")))
+      context)))
+
+(defun analyze-document (doc)
+  (scan-document doc)
+  (let* ((context (make-context :namespace (canonical-package "CL-USER")))
+         (contexts (make-array 8 :adjustable t :fill-pointer 0))
+         (packages (make-hash-table :test 'equal)))
+    (vector-push-extend (cons 0 context) contexts)
+    (setf (document-exports doc) (make-hash-table :test 'equal))
+    (labels ((walk (form)
+               (let* ((op (operator-name form)) (args (cdr (parts form))) (site (first args))
+                      (kind (definition-kind op)))
+                 ;; A feature-selected package may be absent from the editor
+                 ;; image. The old package cannot resolve subsequent names.
+                 (when (and (or (environment-change-p op args)
+                                (and (equal op "in-package") (not site)))
+                            (or (not (document-barrier doc)) (< (node-start form) (document-barrier doc))))
+                   (setf (document-barrier doc) (node-start form)))
+                 (cond
+                   ((equal op "progn") (mapc #'walk args))
+                   ((equal op "eval-when") (mapc #'walk (rest args)))
+                   ((member op '("declaim" "proclaim") :test #'equal)
+                    (dolist (spec (if (equal op "declaim") args (list (quoted-literal doc site))))
+                      (when (member (operator-name spec) '("ftype" "special") :test #'equal)
+                        (loop for target in (if (equal (operator-name spec) "special")
+                                                (cdr (parts spec)) (cddr (parts spec)))
+                              for text = (atom-text target) when text do
+                          (push (list context form spec target) (document-proclamations doc))))))
+                   ((equal op "in-package")
+                    (let ((name (package-designator site context)))
+                      (when (and name (< 0 (length name) 1024))
+                        (setf name (canonical-package name)
+                              context (or (gethash name packages) (make-context :namespace name)))
+                        (vector-push-extend (cons (node-end form) context) contexts))))
+                   ((and (equal op "export") (not (cddr args)))
+                    (let* ((symbols (quoted-literal doc site)) (package (second args))
+                           (owner (cond ((not package) (context-namespace context))
+                                        ((or (eq (node-kind package) :string)
+                                             (eql 0 (position #\: (atom-text package))))
+                                         (package-designator package context))
+                                        (t (package-designator (quoted-literal doc package) context)))))
+                      (when (and symbols owner (< 0 (length owner) 1024))
+                        (record-exports doc (canonical-package owner)
+                                        (if (eq (node-kind symbols) :list) (parts symbols) (list symbols))
+                                        context))))
+                   (kind
+                    (let ((entry (definition doc context form op kind)))
+                      (when entry
+                        (when (eq kind :namespace)
+                          (let* ((next (package-context doc (binding-name entry) (cdr args)))
+                                 (owner (context-namespace next)))
+                            (setf (binding-owner entry) owner (gethash owner packages) next)
+                            (when (or (document-problems doc) (document-barrier doc))
+                              (setf (context-uncertain next) t))
+                            (push next (document-packages doc))))
+                        (push entry (document-definitions doc)))))))))
+      (loop for region across (document-regions doc) do
+        (checkpoint)
+        (mapc #'walk (region-forms region))))
+    ;; An explicit readtable switch can change even delimiter syntax.
+    (when (document-barrier doc)
+      (setf (document-problems doc)
+            (remove-if (lambda (problem) (>= (first problem) (document-barrier doc)))
+                       (document-problems doc))))
+    (setf (document-definitions doc) (nreverse (document-definitions doc))
+          (document-contexts doc) contexts))
+  doc)
+
+(defun reset-analysis (doc)
+  (setf (document-problems doc) nil (document-barrier doc) nil
+        (document-definitions doc) nil (document-contexts doc) nil (document-exports doc) nil
+        (document-regions doc) nil (document-edit doc) nil (document-contributions doc) nil
+        (document-dependencies doc) nil (document-packages doc) nil (document-proclamations doc) nil
+        (document-lint doc) nil (document-project doc) nil))
+
+(defun ensure-analyzed (doc)
+  ;; Cancellation can interrupt a move. Retry from the committed text.
+  (when (and (document-text doc) (not (document-contexts doc)))
+    (let ((done nil))
+      (unwind-protect (setf done (analyze-document doc))
+        (unless done (reset-analysis doc))))))
+
+(defun check-features (session)
+  ;; Compare elements, since a REPL may destructively edit the feature list.
+  (let ((key (loop for tail = *features* then (cdr tail)
+                   repeat 1024 while (consp tail) when (symbolp (car tail)) collect (car tail))))
+    (unless (equal key (session-features session))
+      (setf (session-features session) key (session-indexed session) nil)
+      (clear-source-cache session)
+      (clrhash (session-index session))
+      (loop for doc being the hash-values of (session-documents session) do
+        (when (and (document-lint doc) (not (document-due doc))) (schedule session doc))
+        (reset-analysis doc)))))
+
+(defun withdraw-document (session doc)
+  (let ((index (session-index session)))
+    (loop for (key . value) in (document-contributions doc) do
+      (let ((others (delete value (gethash key index) :count 1)))
+        (if others (setf (gethash key index) others) (remhash key index))))))
+
+(defun index-document (index doc)
+  ;; A file with many methods for a single generic function contributes
+  ;; just one ambiguous entry. Withdrawal is linear in distinct names.
+  (let ((entries nil) (seen (make-hash-table :test 'equal)))
+    (flet ((add (key value)
+             (let ((old (gethash key seen)))
+               (cond ((null old)
+                      (push (setf (gethash key seen) (cons key value)) entries))
+                     ((stringp key) (setf (context-uncertain (cdr old)) t))
+                     (t (setf (cdr old) nil))))))
+      (dolist (context (document-packages doc))
+        (add (context-namespace context) context))
+      (when (document-exports doc)
+        (maphash (lambda (owner names) (add (cons :external owner) names)) (document-exports doc)))
+      (unless (or (document-problems doc) (document-barrier doc))
+        (loop for claim in (document-proclamations doc)
+              for (context form spec target) = claim do
+          (multiple-value-bind (owner name) (resolve-name context (atom-text target))
+            (if (equal (operator-name spec) "special")
+                (add (cons :global-value name) t)
+                (add (list* :ftype (or owner (context-namespace context)) name) claim)))))
+      (dolist (item (document-definitions doc))
+        (when (eq (binding-kind item) :class) (index-class item #'add))
+        (when (eq (binding-kind item) :variable)
+          (let ((id (class-source-id (binding-context item) (binding-site item))))
+            (when id (add (cons :initializer id) item))))
+        (when (member (binding-kind item) '(:function :method :macro :variable :constant))
+          (let ((name (nth-value 1 (resolve-name (binding-context item) (binding-name item)))))
+            (if (member (binding-kind item) '(:variable :constant))
+                (add (cons :global-value name) t)
+                (add (cons (binding-owner item) name) item))))))
+    (loop for (key . value) in entries do (push value (gethash key index)))
+    (setf (document-contributions doc) entries)))
+
+(defun ensure-index (session)
+  (unless (session-indexed session)
+    (loop for doc being the hash-values of (session-documents session)
+          when (and (document-text doc) (not (document-contributions doc))) do
+      (ensure-analyzed doc)
+      (index-document (session-index session) doc))
+    (setf (session-indexed session) t))
+  (session-index session))
+
+(defvar *lint-index* nil)
+(defvar *lint-session* nil)
+(defvar *lint-package* nil)
+
+(defun exported-p (owner name)
+  (or (loop for names in (gethash (cons :external owner) *lint-index*) thereis (gethash name names))
+      (and (not (gethash owner *lint-index*))
+           (let ((package (source-package owner)))
+             (and package (eq (nth-value 1 (find-symbol name package)) :external))))))
+
+(defun symbol-home (owner name &optional defining)
+  (let* ((entries (gethash owner *lint-index*)) (context (first entries)))
+    (cond
+      ((or (rest entries) (and context (context-uncertain context))) nil)
+      (context
+       (or (gethash name (context-imports context))
+           (let ((home nil))
+             (dolist (used (context-uses context))
+               (when (exported-p used name)
+                 (when (and home (not (equal home used))) (return-from symbol-home nil))
+                 (setf home used)))
+             ;; An open definition can shadow a name still inherited in
+             ;; this image, even when the shadowing operation lives in
+             ;; another file. Do not apply a foreign signature to it.
+             (cond ((not home) owner)
+                   ((and (not defining) (gethash (cons owner name) *lint-index*)) nil)
+                   (t home)))))
+      (t
+       (let ((package (source-package owner)))
+         (multiple-value-bind (symbol status) (when package (find-symbol name package))
+           (cond ((not status) owner)
+                 ((and (eq status :inherited) (gethash (cons owner name) *lint-index*)) nil)
+                 ((symbol-package symbol) (package-name (symbol-package symbol))))))))))
+
+(defun standard-definition-name (package spelling)
+  ;; A DEFUN does not intern a fresh symbol over an inherited one. Resolve
+  ;; the name before considering the proposed definition. Without a source
+  ;; package declaration an unqualified name might be read in any package.
+  (let* ((entries (gethash package *lint-index*)) (context (first entries)))
+    (unless (or (rest entries) (and context (context-uncertain context))
+                (eql 0 (search "#:" spelling)))
+      (multiple-value-bind (owner name prefix visibility valid)
+          (resolve-name (or context (make-context :namespace package)) spelling)
+        (declare (ignore prefix visibility))
+        (when (and valid
+                   (if owner (equal owner "COMMON-LISP")
+                       (and context (equal "COMMON-LISP" (symbol-home package name t)))))
+          (multiple-value-bind (symbol status) (find-symbol name (symbol-package 'cons))
+            (when (and (eq status :external) (fboundp symbol)
+                       (or owner
+                           (let ((live (source-package package)))
+                             (or (null live) (eq symbol (find-symbol name live))))))
+              name)))))))
+
+(defun resolve-token (package spelling)
+  (when (or (eql 0 (search "#:" spelling)) (zerop (length spelling))) (return-from resolve-token nil))
+  ;; In the common case the source contains an unqualified name. Keep
+  ;; this fact so rechecking the live package needs no token processing.
+  (unless (or (find #\: spelling) (find #\| spelling) (find #\\ spelling))
+    (let* ((name (string-upcase spelling)) (owner (symbol-home package name)))
+      (return-from resolve-token (values (when owner (cons owner name)) name))))
+  (let ((context (or (first (gethash package *lint-index*)) (make-context :namespace package))))
+    (multiple-value-bind (owner name prefix visibility valid) (resolve-name context spelling)
+      (declare (ignore prefix))
+      (when (and valid (plusp (length name))
+                 (or (not (eq visibility :external)) (equal owner "KEYWORD") (exported-p owner name)))
+        (let ((home (if (equal owner "KEYWORD") owner (symbol-home (or owner package) name))))
+          (when home (cons home name)))))))
+
+(defun live-variable-value (session doc node)
+  (let* ((*lint-index* (ensure-index session))
+         (context (context-at doc (node-start node)))
+         (id (resolve-token (context-namespace context) (atom-text node)))
+         (package (and id (source-package (car id))))
+         (symbol (and package (find-symbol (cdr id) package))))
+    (when (and symbol (eq (symbol-package symbol) package) (boundp symbol))
+      (symbol-value symbol))))
+
+(defun binding-signature (item)
+  (let* ((doc (binding-document item)) (form (binding-form item))
+         (*lint-package* (context-namespace (binding-context item))))
+    (unless (or (document-problems doc)
+                (and (document-barrier doc) (>= (node-start form) (document-barrier doc))))
+      (let* ((spelling (atom-text (first (parts form))))
+             (head (if (string-equal spelling "DEFUN")
+                       (cons (symbol-home *lint-package* "DEFUN") "DEFUN")
+                       (resolve-token *lint-package* spelling))))
+        (when (equal (car head) "COMMON-LISP")
+          (cond ((equal (cdr head) "DEFUN") (lint-parameters (third (parts form))))
+                ((equal (cdr head) "DEFMACRO") :macro)))))))
+
+(defun document-signatures (doc)
+  ;; Closed guest files contribute detached facts only. Resolve them in
+  ;; their own package environment, without recursively opening callees.
+  (let ((*lint-index* (make-hash-table :test 'equal)) (out (make-hash-table :test 'equal)))
+    (index-document *lint-index* doc)
+    (loop for key being the hash-keys of *lint-index* using (hash-value values)
+          when (and (consp key) (stringp (car key))) do
+      (setf (gethash key out)
+            (when (and (first values) (null (rest values)))
+              (declared-signature (car key) (cdr key) (binding-signature (first values))))))
+    out))
+
+(defun global-signature (owner name)
+  (let* ((definitions (gethash (cons owner name) *lint-index*))
+         (symbol (installed-operator owner name)))
+    (when definitions
+      (when (or (rest definitions) (not (first definitions))) (return-from global-signature nil))
+      (when (current-binding-p (first definitions) name symbol)
+        (return-from global-signature
+          (declared-signature owner name (binding-signature (first definitions))))))
+    (cond ((null symbol)
+           (declared-signature owner name
+             (and (gethash (list* :factory owner name) *lint-index*)
+                  (structure-signature owner name))))
+          ((or (macro-function symbol) (special-operator-p symbol)) :macro)
+          (t
+           (let ((function (fdefinition symbol)))
+             (unless (typep function 'generic-function)
+               (multiple-value-bind (signature found) (loaded-signature *lint-session* symbol function)
+                 (if found signature
+                     (or (cl-signature-arity (miricl-editor-docs:signature function)) :function)))))))))

@@ -22,7 +22,7 @@
   (text "status" (format nil "~A" condition))
   (js:invoke (js:property (dom "status") "classList") "add" "error"))
 
-(defun listen (node event function)
+(defun add-event-listener (node event function)
   (js:invoke node "addEventListener" event
     (js:callback (lambda (event)
       (handler-case (funcall function event)
@@ -101,13 +101,13 @@
 (defun start ()
   (setf *canvas* (dom "grid") *context* (js:invoke *canvas* "getContext" "2d"))
   (unless *connected*
-    (listen *canvas* "pointerdown" #'begin-stroke)
-    (listen *canvas* "pointermove" #'continue-stroke)
+    (add-event-listener *canvas* "pointerdown" #'begin-stroke)
+    (add-event-listener *canvas* "pointermove" #'continue-stroke)
     (dolist (event '("pointerup" "pointercancel" "lostpointercapture"))
-      (listen *canvas* event (lambda (event) (declare (ignore event)) (setf *stroke* nil))))
-    (listen (dom "run") "click" (lambda (event) (declare (ignore event)) (toggle-running)))
-    (listen (dom "step") "click" (lambda (event) (declare (ignore event)) (stop) (tick)))
-    (listen (dom "clear") "click"
+      (add-event-listener *canvas* event (lambda (event) (declare (ignore event)) (setf *stroke* nil))))
+    (add-event-listener (dom "run") "click" (lambda (event) (declare (ignore event)) (toggle-running)))
+    (add-event-listener (dom "step") "click" (lambda (event) (declare (ignore event)) (stop) (tick)))
+    (add-event-listener (dom "clear") "click"
       (lambda (event) (declare (ignore event))
         (stop) (setf *world* (empty-world (world-width *world*) (world-height *world*))) (render)))
     (let ((buttons (js:invoke (js:global "document") "querySelectorAll" "[data-pattern]")))
@@ -115,9 +115,9 @@
         (let* ((button (js:invoke buttons "item" i))
                (pattern (if (string= (js:from-js (js:invoke button "getAttribute" "data-pattern"))
                                      "r-pentomino") :r-pentomino :glider)))
-          (listen button "click" (lambda (event) (declare (ignore event))
+          (add-event-listener button "click" (lambda (event) (declare (ignore event))
                                    (stop) (setf *world* (seed pattern *world*)) (render))))))
-    (listen *canvas* "keydown"
+    (add-event-listener *canvas* "keydown"
       (lambda (event)
         (let ((key (js:from-js (js:property event "key"))))
           (cond ((string= key " ") (js:invoke event "preventDefault") (toggle-running))

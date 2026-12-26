@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {hostname} from 'node:os';
 import path from 'node:path';
-import {readGzipOutput, withLauncher} from './launcher-fixture.mjs';
+import {readGzipOutput, testLint, withLauncher} from './launcher-fixture.mjs';
 import {testPorts} from './repl-bridge-fixture.mjs';
 import {connectEditor} from './editor-wire.mjs';
 
 await withLauncher('miricl', async (launch, cwd, help) => {
+  await testLint(launch, cwd, help, import.meta.url, '.lisp', {status: 2, column: 7});
   const ports = {swank: testPorts.tcp + 5, slynk: testPorts.tcp + 6};
   assert.match(help, /--swank-port/u);
   assert.match(help, /--slynk-port/u);

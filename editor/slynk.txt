@@ -20,6 +20,7 @@ editor/slynk-server.lisp
 vendor/sly/slynk/slynk-completion.lisp
 vendor/sly/slynk/slynk-apropos.lisp
 vendor/sly/contrib/slynk-mrepl.lisp
+editor/completion-backend.lisp
 vendor/sly/contrib/slynk-arglists.lisp
 vendor/sly/contrib/slynk-fancy-inspector.lisp
 vendor/sly/contrib/slynk-package-fu.lisp
