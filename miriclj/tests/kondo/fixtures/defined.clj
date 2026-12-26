@@ -30,3 +30,21 @@
 #_ (discarded)
 #_:clj-kondo/ignore (suppressed)
 #_{:clj-kondo/ignore [:unresolved-symbol]} (also-suppressed)
+[before arrives recursive lookup-value ->Item map->Item Item]
+(defn checked [x] {:pre [(number? x)] :post [(= x %)]} x)
+(let [x 1 y x] (checked y))
+[(ignore-body not-code) (ignore-body (not-code non-argument))]
+[pending/unknown later ui js/console.log initialize]
+(pending/unknown possibly-data)
+(later [possible-binding 1] possible-binding)
+#js {:globals [js/window js/document] :module ui}
+[nil true false :key ::key -1 +2 2.5 1/2 \space ##NaN ##Inf ##-Inf #"abc" String java.lang.String]
+['quoted (quote ignored) (comment not-an-expression) #_ discarded :done]
+#reader/data [uninterpreted]
+(case :test bare-constant 0 1)
+#_{:clj-kondo/ignore [:unresolved-symbol]} suppressed-value
+(defmacro macrolet [_bindings & _forms] nil)
+(macrolet [(local [name] name)] (local data))
+(as-> 1 v (inc v))
+(. js/console log :ok)
+(. js/console (log :ok))

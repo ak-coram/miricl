@@ -20,6 +20,9 @@ const files = {
   loaded: fixture('loaded'), recorded: fixture('recorded'), unreadable: fixture('unreadable'),
   saved: fixture('on-disk'), savedNs: fixture('recorded-on-disk'),
   caller: fixture('caller'), alternate: fixture('alternate'), other: fixture('other'),
+  values: fixture('values'), valueMacro: fixture('value-macro'), valueProvider: fixture('value-provider'),
+  valueReady: fixture('value-ready'), declared: fixture('declared'),
+  installMacro: read('fixtures/install-macro.lisp', 'utf8'),
   completion: fixture('completion'), completionProvider: fixture('completion-provider'),
 };
 const site = '../../../build/miriclj/site/';

@@ -1832,10 +1832,20 @@ variables, computed parameter defaults and special bindings use the
 general binder. All positional defaults precede type checks. Retained
 names recover current descriptors after finalization.
 
-Constructors recognize the usual order of DEFSTRUCT class and slot
-properties by checking every pair and the end of the list. Other
-layouts use a checked search. Fixed keyword calls can pass up to two
-pairs directly. All keyword constructors take the leftmost supplied
+Constructors and accessors share a private index of DEFSTRUCT class
+and slot properties. A constructor can record the conses of a checked
+list in the usual property order. This lets later operations check
+links independently. The root, every key, value and link, and the
+terminating NIL must still match. Lists with values whose representation
+depends on a mutable vector header stay on the checked walk. A miss or
+collision also uses the walk. Image restoration clears the index.
+
+Fixed keyword calls can pass up to two pairs directly. A fixed keyword
+or positional call can construct a dense instance without an application
+frame when the arguments supply the bindings, the live layout matches,
+and type checks and binding can finish without calling Lisp or servicing
+work. Other calls keep the ordinary binder and its default evaluation
+order. All keyword constructors take the leftmost supplied
 value, including NIL. Before calling Lisp they preserve any arguments
 needed by later slots. They read each slot after earlier type predicates
 and recheck its type after running a default.
@@ -1888,6 +1898,11 @@ EQL match. A bounded owner index locates this storage and checks its
 connection to the live history. Small working sets use a linear search.
 Larger sets hash one or two identities and compare both the class and
 any second class or EQL match. A collision falls back to the full index.
+For positional primary calls the owner can also associate the complete
+key with a decoded method target. This shortcut requires the same
+dispatch epoch, a checked argument count and a live target under the
+invocation rules below.
+
 For wider required lists, the runtime compares a small set of published
 keys with the current packet. It checks every discriminating position,
 including those beyond the first four. A count must have passed the
@@ -1938,11 +1953,15 @@ Packet calls can supply up to fifteen arguments after the context.
 If the entry checkpoint can run Lisp, ordinary application takes a
 snapshot first. More complex lambda lists use ordinary binders.
 
-A generic tail call with up to four arguments in a private packet
-can pass the checked operands directly to method selection. The runtime
-snapshots them before selection can service work. Ordinary fallback
-reconstructs the argument list from that snapshot. Calls with a shared
-list retain the original spine.
+Generic calls can pass an owned packet directly to selection. The
+runtime snapshots borrowed arguments before entry can service work.
+With no intervening service a checked selection can transfer to a live
+positional worker or a method's optional or keyword binder. The binder
+retains the original arguments for next methods. A miss before commitment
+returns to live dispatch. After commitment the selected program handles
+fallback, checking mutable arguments again after service. Short tail calls
+can pass up to four operands directly and reconstruct the list from the
+snapshot on fallback. Calls with a shared list retain its spine.
 
 Each committed CALL-METHOD reads that method's current function at its
 stage. DEFMETHOD can store a STANDARD-METHOD's function in a separate
@@ -1990,11 +2009,12 @@ Direct =SLOT-VALUE= reads and writes share a bounded cache keyed by
 actual class and slot name. A plan for an owned instance slot requires
 standard reader and writer protocols for every receiver of that class
 and every incoming value. Protocol changes invalidate the cache. Each
-access checks the current layout and storage. After the application
-checkpoint, fixed calls can complete a bound read or proven write at
-the cached location without a frame. Writes can initialize unbound
-slots. If a type check calls Lisp, the selected setter rechecks the
-location afterward.
+access checks the current layout and storage. A fixed call to the live
+primitive can complete a bound read or proven write without a frame
+when both entry checkpoints can proceed without service. On a miss,
+ordinary entry can check the cache again after service. Writes can
+initialize unbound slots. If a type check calls Lisp, the selected
+setter rechecks the location afterward.
 Shared slots and custom protocols use ordinary dispatch.
 
 *** Instance initialization
@@ -2715,8 +2735,10 @@ separate lifetimes.
 An executable marker selects a location in the current activation.
 The portable interpreter reads the marker in its block. Native code calls
 the site import, and the final module decoder finds surviving markers
-after rewriting and relocation. To record a native site, the runtime
-checks the owner's live map. Each thread keeps the owner, map and marker
+after rewriting and relocation. A shared directory supplies the initial
+map for each native function. Installed functions hold their live maps
+directly. Recording a site checks the owning function, its current map
+and the marker range. Each thread keeps the owner, map and marker
 number together in a ring. New worker threads start with eight slots.
 The ring grows on demand to 512 activations without changing slot
 offsets. Workers allocate the two 64-entry diagnostic buffers on
@@ -2739,7 +2761,8 @@ independently of executable markers.
 
 Maps travel with the owning code through FASLs, bundles and saved images.
 Readers check field bounds, marker references and ownership before
-installation. Source metadata grants no execution permissions. The current
+installation. Each restored native map must match the directory entry
+for its function. Source metadata grants no execution permissions. The current
 listener expression can report locations at any DEBUG level. A bounded
 session table keyed by map identity holds these sites and request identities
 outside saved images. A source name alone never requests a file read.

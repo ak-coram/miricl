@@ -21,5 +21,8 @@
 (blank/absent)
 (map ui/missingCallback [])
 (mock/first)
+ui/missingValue
 renderChoice
 ViewChoice
+[ui ui/accessor ui/render View Guess absent/unchecked laterRender]
+(View missing-default-argument)

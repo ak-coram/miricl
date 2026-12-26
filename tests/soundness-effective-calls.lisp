@@ -109,6 +109,24 @@
       (dispatch 23 :aux t)
       (assert (equal (reverse *events*) '(:eql-before (:before t t) :integer :base :after))))))
 
+;; BEFORE reenters the same generic with a wider argument list and an
+;; extra EQL method. Both invocations must retain their own keyword pairs.
+(defun check-reentrant-packets (generic)
+  (dotimes (i 3)
+    (let ((*events* nil)
+          (*action* (lambda ()
+                      (let ((*action* nil))
+                        (assert (equal (multiple-value-list
+                                        (funcall generic 23 :aux :inner :aux 2 :aux 3 :aux i))
+                                       (list 23 (list :aux :inner :aux 2 :aux 3 :aux i)
+                                             nil 3 4 5 6 7 :last)))))))
+      (multiple-value-bind (object pairs a b c d e f last) (funcall generic 12 :aux nil :aux i)
+        (assert (equal (list object pairs a b c d e f last)
+                       (list 12 (list :aux nil :aux i) nil 3 4 5 6 7 :last))))
+      (assert (equal (reverse *events*)
+                     '((:before nil t) :eql-before (:before :inner t)
+                       :integer :base :after :integer :base :after))))))
+
 (defun prepare ()
   ;; Retain the actual callable installed by generic dispatch. Its public
   ;; unary entry accepts a fresh proper argument list, including after restore.
@@ -122,6 +140,7 @@
     (assert row)
     (setq *effective* (third row)
           *base* (find-method generic nil (list (find-class t)))))
+  (check-reentrant-packets #'dispatch)
   (check-stage-change)
   (assert (eq (conditional-next -1) :skipped))
   (setq *saved-next* (conditional-next 1))

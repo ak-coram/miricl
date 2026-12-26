@@ -130,51 +130,116 @@
             (mapcar #'car (miriclj::clj-function-fixed root))))))
 
 (defun required-facts (exports ns name)
+  ;; A unique Var supplies (private-p macro-p . arities). NIL means a
+  ;; declaration without sufficient facts or an unavailable provider.
   (cond ((eq exports :live)
          ;; A compiled library may have no readable source. Never invoke
          ;; a Var, a user metadata protocol, or a lazy :arglists sequence.
          (let ((var (miriclj::find-var (miriclj::qualified-name ns name))))
            (if var
-               (cons (miriclj::truthy-p (gethash "private" (miriclj.editor:stored-var-meta var 1024)))
-                     (live-signature var))
+               (list* (miriclj::truthy-p (gethash "private" (miriclj.editor:stored-var-meta var 1024)))
+                      (not (null (miriclj::clj-var-macro-p var))) (live-signature var))
                :missing)))
         (exports
          (multiple-value-bind (item present) (gethash name exports)
-           (cond (item (cons (binding-private item) (binding-arities item)))
+           (cond (item (list* (binding-private item) (eq (binding-kind item) :macro) (binding-arities item)))
                  ((not (or present (nth-value 1 (gethash :incomplete exports)))) :missing))))))
 
-(defun sibling-var-p (session doc ns name)
+(defun sibling-exports (session doc ns)
+  ;; In particular, several open buffers can contribute to "user".
+  ;; Merge their declarations once instead of searching all documents
+  ;; for each unresolved spelling. Duplicate names supply no macro facts.
   (let ((provider (gethash ns (open-namespaces session))))
-    (when (and provider (not (eq provider doc)))
-      (loop for other being the hash-values of (session-documents session)
-            thereis (and (not (eq other doc)) (member ns (supplied-namespaces other) :test #'equal)
-                         (nth-value 1 (gethash name (open-exports other ns))))))))
+    (cond ((or (not provider) (eq provider doc)) nil)
+          ((not (eq provider :ambiguous)) (open-exports provider ns))
+          (t
+           (let ((entries (make-hash-table :test 'equal)))
+             (loop for other being the hash-values of (session-documents session)
+                   when (and (not (eq other doc)) (member ns (supplied-namespaces other) :test #'equal)) do
+                     (checkpoint)
+                     (maphash (lambda (name item)
+                                (setf (gethash name entries)
+                                      (unless (nth-value 1 (gethash name entries)) item)))
+                              (open-exports other ns)))
+             entries)))))
 
-(defun global-name-known-p (session doc lookup name)
+;; The lowerer accepts nominal class names and aliases as values. Index
+;; the bundled type list once, just as we do for the core signatures.
+(defparameter *lint-builtin-types*
+  (let ((table (make-hash-table :test 'equal)))
+    (dolist (entry miriclj::*builtin-type-names* table)
+      (setf (gethash (first entry) table) t)
+      (dolist (alias (second entry)) (setf (gethash alias table) t)))))
+
+(defun global-name-kind (lookup siblings name)
   ;; Mirror resolve-qualified without interning core Vars or consulting
-  ;; the value of a Var. Record the answer for later diagnostic pulls.
+  ;; the value of a Var. A macro can replace a function between pulls.
   (let* ((mode (car lookup)) (ns (cdr lookup)) (key (miriclj::qualified-name ns name)))
-    (not (null
-          (or (and (member mode '(:bare :core))
-                   (miriclj::find-var (miriclj::qualified-name "clojure.core" name)))
-              (and (not (eq mode :core))
-                   (or (miriclj::find-var key)
-                       (and (not (eq mode :current))
-                            (or (gethash key miriclj::*namespace-refers*)
-                                (gethash (gethash key miriclj::*namespace-aliases*) miriclj::*module-specifiers*)))
-                       (sibling-var-p session doc ns name))))))))
+    (flet ((kind (target)
+             (let ((var (miriclj::find-var target)))
+               (when var (if (miriclj::clj-var-macro-p var) :opaque :value)))))
+      (or (unless (eq mode :core)
+            (or (kind key)
+                (unless (eq mode :current)
+                  (let ((referred (gethash key miriclj::*namespace-refers*)))
+                    (cond (referred (or (kind referred) :opaque))
+                          ((gethash (gethash key miriclj::*namespace-aliases*) miriclj::*module-specifiers*)
+                           :value))))
+                (when siblings
+                  (multiple-value-bind (item present) (gethash name siblings)
+                    (when present
+                      (if (and item (not (eq (binding-kind item) :macro))) :value :opaque))))))
+          (and (member mode '(:bare :core)) (kind (miriclj::qualified-name "clojure.core" name)))
+          (and (eq mode :bare) (gethash name *lint-builtin-types*) :value)))))
+
+(defun local-source-p (source)
+  (and (consp source) (not (eq (car source) :module))))
+
+(defun lookup-exports (session doc source name)
+  (if (local-source-p source)
+      (unless (eq (car source) :core) (sibling-exports session doc (cdr source)))
+      (required-exports session source name)))
+
+(defun lookup-facts (source exports name)
+  (if (local-source-p source)
+      (global-name-kind source exports name)
+      (required-facts exports source name)))
+
+(defstruct lint-provider source exports (facts (make-hash-table :test 'equal)))
+
+(defun lint-name-facts (scope mode name)
+  ;; Share one lookup per name between operand decisions, region replay
+  ;; and the final checks. Keep provider trees out of saved dependencies.
+  (let* ((providers (lint-scope-providers scope))
+         (provider
+           (or (gethash mode providers)
+               (let* ((source (if (keywordp mode) (cons mode (lint-scope-namespace scope)) mode))
+                      (exports (lookup-exports (lint-scope-session scope) (lint-scope-doc scope) source name)))
+                 (setf (gethash mode providers) (make-lint-provider :source source :exports exports)))))
+         (table (lint-provider-facts provider)))
+    (multiple-value-bind (facts found) (gethash name table)
+      (if found facts
+          (setf (gethash name table)
+                (lookup-facts (lint-provider-source provider) (lint-provider-exports provider) name))))))
+
+(defun operand-mode (scope lookup)
+  (let* ((mode (lint-lookup-mode lookup))
+         (facts (lint-name-facts scope mode (lint-lookup-key lookup))))
+    (cond ((keywordp mode) (if (eq facts :opaque) :opaque :code))
+          ((eq facts :missing) :code)
+          ((or (not facts) (second facts)) :opaque)
+          (t :code))))
 
 (defun dependencies-changed-p (session doc &optional (affected :all))
   ;; Compare only the facts read by this caller, including negative
   ;; lookups. A change to a callee's body alone needs no new publication.
   (when (document-dependencies doc)
     (loop for ns being the hash-keys of (document-dependencies doc) using (hash-value names)
-          for local = (and (consp ns) (not (eq (car ns) :module)))
+          for local = (local-source-p ns)
           thereis (and (or (eq affected :all) (gethash (if local (cdr ns) ns) affected))
-                       (let ((exports (unless local (required-exports session ns (caar names)))))
+                       (let ((exports (lookup-exports session doc ns (caar names))))
                          (loop for (name . old) in names
-                               thereis (not (equal old (if local (global-name-known-p session doc ns name)
-                                                          (required-facts exports ns name))))))))))
+                               thereis (not (equal old (lookup-facts ns exports name)))))))))
 
 (defun affected-namespaces (session uri doc)
   ;; Compare with the last publication, even after several coalesced edits
@@ -192,11 +257,11 @@
     (if doc (setf (gethash uri published) new) (remhash uri published))
     affected))
 
-(defun check-local-calls (session scope mode calls dependencies)
+(defun check-local-names (scope mode names dependencies)
   (let* ((ns (lint-scope-namespace scope)) (doc (lint-scope-doc scope))
          (declared (namespace-declarations doc ns)) (lookup (cons mode ns)))
     (unless (document-incomplete-index doc)
-      (loop for name being the hash-keys of calls using (hash-value sites)
+      (loop for name being the hash-keys of names using (hash-value sites)
             for entry = (unless (eq mode :core) (gethash name (lint-scope-vars scope)))
             for site = (and entry (lint-name-site entry))
             for prior = (and declared (not (eq mode :core)) (gethash name declared))
@@ -204,39 +269,42 @@
         ;; Definitions are visible in their own bodies. A later defn
         ;; without a preceding declare cannot satisfy an earlier use.
         (let ((checked nil) (known nil))
-          (loop for (node) in sites for head = (call-site node)
-                unless (or (and entry (or (not site) (<= (node-start site) (node-start head))))
-                           (and prior (<= (node-start prior) (node-start head)))) do
+          (loop for use in sites for head = (reference-site (lint-lookup-node use))
+                for visible = (or (and entry (or (not site) (<= (node-start site) (node-start head))))
+                                  (and prior (<= (node-start prior) (node-start head))))
+                ;; A declaration establishes existence. If the walk used
+                ;; a provider to classify the operands, a later macro
+                ;; definition can still change this region's findings.
+                when (or (not visible) (lint-lookup-operands use)) do
             (unless checked
-              (setf known (global-name-known-p session doc lookup name) checked t)
+              (setf known (lint-name-facts scope mode name) checked t)
               (push (cons name known) (gethash lookup dependencies)))
-            (unless known
+            (unless (or visible known)
               (lint-unresolved scope head (if (member mode '(:bare :excluded))
                                               "unresolved-symbol" "unresolved-var")))))))))
 
-(defun check-required-calls (session scope groups)
+(defun check-name-uses (scope groups)
   (let ((dependencies (make-hash-table :test 'equal)))
     (maphash
-     (lambda (ns calls)
+     (lambda (ns names)
        (checkpoint)
        (if (keywordp ns)
-           (check-local-calls session scope ns calls dependencies)
-           (let ((exports (required-exports session ns (loop for key being the hash-keys of calls return key))))
-             (loop for name being the hash-keys of calls using (hash-value sites)
-                   for facts = (required-facts exports ns name) do
-               (push (cons name facts) (gethash ns dependencies))
-               (when facts
-                 (loop for (node . count) in sites do
-                   (cond ((eq facts :missing) (lint-unresolved scope (call-site node) "unresolved-var"))
-                         (t (when (car facts)
-                              (lint-check scope node "private-call" (miriclj::qualified-name ns name)
-                                          (lint-scope-namespace scope) ns))
-                            (when count (lint-call-arity scope node name (cdr facts) count ns))))))))))
+           (check-local-names scope ns names dependencies)
+           (loop for name being the hash-keys of names using (hash-value sites)
+                 for facts = (lint-name-facts scope ns name) do
+             (push (cons name facts) (gethash ns dependencies))
+             (when facts
+               (loop for use in sites for node = (lint-lookup-node use) for count = (lint-lookup-count use) do
+                 (cond ((eq facts :missing) (lint-unresolved scope (reference-site node) "unresolved-var"))
+                       (t (when (and (car facts) (not (eq count :value)))
+                            (lint-check scope node "private-call" (miriclj::qualified-name ns name)
+                                        (lint-scope-namespace scope) ns))
+                          (when (integerp count) (lint-call-arity scope node name (cddr facts) count ns)))))))))
      groups)
     dependencies))
 
 (defun analyze-clojure-lints (session doc)
-  (let ((scope (make-lint-scope :doc doc)) (results (js:array))
+  (let ((scope (make-lint-scope :session session :doc doc)) (results (js:array))
         (groups (make-hash-table :test 'equal)))
     (lint-declarations scope doc)
     (let* ((findings (lint-scope-results scope))
@@ -247,10 +315,11 @@
         (let* ((summary (or (lint-region scope region names layout)
                             (return-from analyze-clojure-lints results)))
                (shift (- (region-start region) (lint-summary-start summary))))
-          (loop for (ns name node count) in (lint-summary-calls summary)
-                for calls = (or (gethash ns groups)
+          (loop for use in (lint-summary-lookups summary)
+                for ns = (lint-lookup-mode use)
+                for refs = (or (gethash ns groups)
                                 (setf (gethash ns groups) (make-hash-table :test 'equal)))
-                do (push (cons node count) (gethash name calls)))
+                do (push use (gethash (lint-lookup-key use) refs)))
           (dolist (item (lint-summary-results summary))
             (push (if (zerop shift) item
                       (list* (+ shift (first item)) (+ shift (second item)) (cddr item)))
@@ -261,7 +330,7 @@
       (unless (lint-scope-ambiguous scope)
         (loop for entry across names do (lint-unused scope entry)))
       (let ((dependencies (when (plusp (hash-table-count groups))
-                            (check-required-calls session scope groups))))
+                            (check-name-uses scope groups))))
         (emit-lint-findings session doc (lint-scope-results scope) results)
         (setf (document-dependencies doc) dependencies)))
     results))

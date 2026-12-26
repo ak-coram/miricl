@@ -5,7 +5,9 @@ import {withSession} from './lsp-session.mjs';
 import analysis from './lsp-cl-analysis.mjs';
 import clauses from './lsp-cl-clauses.mjs';
 import completion from './lsp-cl-completion.mjs';
+import indent from './lsp-cl-indent.mjs';
 import project from './lsp-cl-project.mjs';
+import resolution, {assertWarnings} from './lsp-cl-resolution.mjs';
 import rules from './lsp-cl-rules.mjs';
 import callCompletion from './lsp-cl-call-completion.mjs';
 import objects from './lsp-cl-objects.mjs';
@@ -20,6 +22,7 @@ const run = (encoding, push, test) => withSession(loadMiricl, image, lsp, connec
 
 await run('utf-16', false, async client => {
   assert.equal(client.capabilities.diagnosticProvider.interFileDependencies, true);
+  await resolution(client);
   await analysis(client);
   await rules(client);
   await callCompletion(client);
@@ -29,6 +32,7 @@ await run('utf-16', false, async client => {
   await clauses(client);
   await completion(client);
   await project(client);
+  await indent(client);
   const uri = 'file:///priorities.lisp', textDocument = {uri};
   const source = '(loop for i dow)\n' + '(car)\n'.repeat(300);
   client.open(uri, source);
@@ -54,9 +58,11 @@ const state = readFileSync(new URL('./lsp/state.lisp', import.meta.url), 'utf8')
 const header = '(defpackage :utilities (:use :cl) (:export :convert :|Case|))';
 const helper = '(in-package :utilities)\n(defun convert (x) x)';
 
-async function exercise({open, change, close, pull, request, send, vm, capabilities}) {
-  await clauses({open, change, close, pull, capabilities});
-  await completion({open, change, close, request, capabilities});
+async function exercise(client) {
+  const {open, change, close, pull, request, send, vm, capabilities} = client;
+  await indent(client);
+  await clauses(client);
+  await completion(client);
   open(caller, `(defpackage :caller (:use :cl) (:local-nicknames (:u :utilities)))
 (in-package :caller)
 (u:convert)
@@ -143,7 +149,8 @@ async function exercise({open, change, close, pull, request, send, vm, capabilit
   assert.deepEqual((await replace('('.repeat(110) + '1' + ')'.repeat(110))).map(x => x.severity), [3]);
   assert.deepEqual(arities(await replace('(cl:cons)')), [0]);
   assert.deepEqual(await replace('(set-macro-character #\\! (function custom))\n(cons)'), []);
-  assert.deepEqual(await replace('(defpackage :mine (:use)) (in-package :mine) (format nil "~A")'), []);
+  const localFormat = '(defpackage :mine (:use)) (in-package :mine) (format cl:nil "~A")';
+  assertWarnings(localFormat, await replace(localFormat), ['undefined-function', 'format']);
   assert.deepEqual(arities(await replace(`(defpackage :mine (:use) (:import-from :cl :car))
 (in-package :mine)
 (car)`)), [2]);

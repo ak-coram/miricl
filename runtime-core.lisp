@@ -228,6 +228,8 @@
         (global.set $generic-metadata-proof (ref.null eq))
         (global.set $generic-dispatch-version (call $cons (ref.null eq) (ref.null eq)))
         (global.set $slot-access-token (global.get $generic-dispatch-version))
+        (array.fill $objects (global.get $structure-indices) (i32.const 0) (ref.null eq)
+          (array.len (global.get $structure-indices)))
         (i32.const 0)))))
 
 ;; The image wire stores each SIMD block as two little-endian i64 words.
@@ -353,9 +355,14 @@
                 when (core-mut-p field)
                 collect (let ((new (if hidden (core-field-default (core-unmut field))
                                        (core-field-write (core-unmut field) `(local.get ,(core-field-variable index))))))
-                          (if (and native (string-equal (second spec) '$direct))
-                              `(call $core-set-direct ,value ,new)
-                              `(struct.set ,name ,index ,value ,new))))))))
+                          (cond ((and native (string-equal (second spec) '$direct))
+                                 `(call $core-set-direct ,value ,new))
+                                ((and native (string-equal (second spec) '$debug-map))
+                                 ;; An earlier direct write in this same setter
+                                 ;; may have detached the descriptor and map.
+                                 `(if (i32.eqz (ref.is_null (struct.get ,name $debug-code ,value)))
+                                    (then (struct.set ,name ,index ,value ,new))))
+                                (t `(struct.set ,name ,index ,value ,new)))))))))
 
 (defun core-hir-location-check ()
   ;; Restoring the graph precedes publication of any Lisp roots. Walk only
@@ -412,8 +419,9 @@
                  ;; Runtime value carriers and executable grants belong to
                  ;; the process. Escaped values are ordinary Lisp data.
                  (member (car type) '($vector-base $bootstrap-bytes $bootstrap-names $native-prepare-key
-                                      $hir-decoded-instruction $secondary-values $generic-fixed-plan $generic-variable-plan $generic-bank
-                                      $method-worker $method-binding $method-target $native-scalar-function $native-site-frame $initialization-check $constructor-site $initialization-bundle)
+                                      $hir-decoded-instruction $secondary-values $generic-fixed-plan $generic-variable-plan $generic-bank $generic-owner
+                                      $structure-class-index $structure-slot-index-data
+                                      $method-worker $method-binding $method-target $native-scalar-function $initialization-check $constructor-site $initialization-bundle)
                          :test #'string-equal)) *core-types*))
         (excluded '($green-thread $thread-context $thread-scratch-block $javascript-value $diagnostic-input)))
     (runtime-wat-forms
@@ -429,8 +437,11 @@
             (if (ref.eq (local.get $old) (local.get $new)) (then (return)))
             (if (i32.and (i32.eqz (ref.is_null (local.get $old)))
                          (ref.test (ref $native-located-function) (local.get $fn)))
-              (then (struct.set $native-located-function $debug-code
-                (ref.cast (ref $native-located-function) (local.get $fn)) (ref.null eq))))
+              (then
+                (struct.set $native-located-function $debug-code
+                  (ref.cast (ref $native-located-function) (local.get $fn)) (ref.null eq))
+                (struct.set $native-located-function $debug-map
+                  (ref.cast (ref $native-located-function) (local.get $fn)) (ref.null eq))))
             (struct.set $native-function $direct (local.get $fn) (local.get $new)))
           (global $core-vector-type i32 (i32.const ,(position '$vector types :key #'car :test #'string-equal)))
           (export "core-vector-type" (global $core-vector-type))

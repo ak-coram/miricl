@@ -21,6 +21,11 @@ Hover over an operator for documentation. Type a space after the operator
 to see its signature. For example, try =(js:invoke= in Common Lisp.
 The language server sees live definitions as well as the current input.
 
+In Common Lisp, Enter indents the new line. Press Ctrl+Alt+Backslash
+(Command+Alt+Backslash on macOS) to reindent the current line or selected lines.
+Use *Reindent* or Shift+Alt+F for the whole input. Undo reverses a
+reindent in one step.
+
 Both worksheets pretty-print results by default. In Common Lisp, use
 =(setq *print-pretty* nil)= to switch to compact printing. In Clojure,
 =pprint= accepts formatting options such as =:width= and =:length=.

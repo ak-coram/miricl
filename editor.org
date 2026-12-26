@@ -66,6 +66,29 @@ The client can request diagnostics or receive them on edits. Completion
 and signature help include short documentation when available. Hover
 provides the longer description.
 
+*** Common Lisp indentation
+
+The [[file:editor/lsp/common-lisp/indentation.lisp][indenter]] uses the same source tree as diagnostics and completion.
+Request document or range formatting to reindent existing code. A
+zero-width range selects the current line. The server also accepts
+multiple ranges and on-type formatting after a newline, even in an
+unfinished form. Edits replace only leading spaces and tabs. They
+preserve line breaks and the contents of multiline tokens.
+
+The rules distinguish arguments, bindings and bodies. For example,
+the bindings of =let= align with each other and its body starts two
+columns past the opening parenthesis. A visible =defmacro=, =macrolet=
+or installed macro with an =&body= parameter can supply its own body
+position. The indenter never runs the expander. Nested indentation
+rules follow the idea in [[https://github.com/yitzchak/cl-indentify][cl-indentify]]. The [[file:tests/lsp/cl-indent.lisp][examples]] use Emacs Common
+Lisp indentation for ordinary calls and familiar binding forms.
+
+In the Common Lisp worksheet, press =Ctrl+Alt+\= (macOS =Cmd+Option+\=)
+to reindent the current line or selection. Use =Shift+Alt+F= or
+*Reindent* for the entire input. The client discards replies if the
+input, selection or session has changed. See the [[file:editor/lsp/protocol.org][capability tables]]
+for the methods supported in each language.
+
 *** Command-line linting
 
 Run =miricl --lint PATH...= or =miriclj --lint PATH...= to check a file,
@@ -99,6 +122,8 @@ where the standard reader can no longer establish form boundaries.
 
 | Diagnostic | Evidence |
 |------------+----------|
+| =undefined-function= | No local, source or installed definition for a call or function reference in a known package. |
+| =undefined-variable= | A value name has no visible local or global binding or declaration. |
 | =invalid-arity= | A known signature for a direct call, a literal lambda, =funcall= or =apply= with a statically visible argument list. |
 | =odd-keyword-arguments=, =invalid-keyword=, =unknown-keyword= | A known keyword lambda list and a provable error after accounting for =:allow-other-keys=. |
 | =type-mismatch= | The target compiler proves incompatible argument types from literals, =type=, =the=, local or global =ftype= declarations and [[file:standard-contracts.lisp][standard contracts]]. MetaSpec supplies parameter names. |
@@ -154,9 +179,18 @@ Edits invalidate the affected top-level forms. The server reuses other
 regions while the package, reader features and consulted definitions
 still agree. Push clients get diagnostics after 125 ms of inactivity
 per document. Pull clients get them on request. Completion, hover,
-signature help and definition requests can pass a pending diagnostic
-on the same snapshot. They stay ordered relative to edits. Syntax problems take
-precedence until repaired. Missing definitions alone give no warning.
+signature help, on-type indentation and definition requests can pass a
+pending diagnostic on the same snapshot. They stay ordered relative to
+edits. Syntax problems take precedence until repaired.
+
+For example, =(let ((x 1)) (missing unknown x))= warns on =missing=
+and =unknown=. A missing operator may later resolve to a macro, so
+the analyzer checks bare operands but leaves nested syntax alone.
+An unrecognized macro with a visible definition keeps its operands
+opaque. Unavailable packages and conflicting definitions can suppress
+warnings. Loading a definition or opening a provider can clear a
+warning without editing the caller.
+
 Type checks use bounded compiler queries and skip opaque types and
 user predicates.
 
@@ -174,7 +208,7 @@ The miriclj launcher and the browser LSP image include
 [[file:editor/lsp/kondo/README.org][clj-kondo diagnostics]]. Both check the open buffer using the same fixed
 rule levels. The server applies incremental edits in order, coalesces
 pending diagnostics for each buffer and reuses unchanged forms.
-Calls to required functions can use definitions in other documents
+Calls and ordinary value references can use definitions in other documents
 managed by the same LSP connection. For loaded namespaces, miriclj
 also checks recorded source files available in the guest filesystem.
 Completion uses the same namespace and arity information for aliases,

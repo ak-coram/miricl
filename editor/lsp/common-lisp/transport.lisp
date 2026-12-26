@@ -96,7 +96,8 @@
 (defun interactive-job-p (job)
   (and job (member (job-method job)
                    '("textDocument/completion" "textDocument/hover"
-                     "textDocument/signatureHelp" "textDocument/definition")
+                     "textDocument/signatureHelp" "textDocument/definition"
+                     "textDocument/onTypeFormatting")
                    :test #'equal)))
 
 (defun foreground-waiting-p (inbox)

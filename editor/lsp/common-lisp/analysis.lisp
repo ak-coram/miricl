@@ -117,7 +117,7 @@
 
 (defun lint-expressions (doc forms functions)
   (dolist (node forms)
-    (when (or *uses* (member (node-kind node) '(:list :function)))
+    (when (or *uses* (member (node-kind node) '(:atom :list :function)))
       (lint-form doc node functions))))
 
 (defun lint-function-tail (doc tail functions)
@@ -133,7 +133,8 @@
           (when (and valid (or items (eq (lint-parameter-kind spec t) :variable)))
             (bind-usage (or (second (lint-list-items target)) target))
             (when (third items) (bind-usage (third items))))))
-      (lint-body doc (rest tail) functions))))
+      (let ((*check-free-variables* (and valid *check-free-variables*)))
+        (lint-body doc (rest tail) functions)))))
 
 (defun lint-value-bindings (doc op args functions)
   (let* ((multiple (eq op 'multiple-value-bind))
@@ -203,17 +204,25 @@
                       (local
                        (read-local-function owner name site)
                        (return-from lint-operator (values nil local types))))))))
-        (multiple-value-bind (op signature global-types) (lint-global owner name)
-          (values op (or signature (and types :function)) (or types global-types) owner name))))))
+        (multiple-value-bind (op signature global-types missing) (lint-global owner name)
+          (values op (or signature (and types :function)) (or types global-types) owner name
+                  (and missing (not types))))))))
+
+(defun missing-function (site owner name)
+  (when (and (not (potential-number-p (atom-text site))) (lint-name-visible-p owner name))
+    (lint-finding site "undefined-function"
+      (format nil "No function or macro named ~A is visible." (atom-text site)))
+    t))
 
 (defun lint-function-literal (doc node functions)
   ;; #'NAME and #'(SETF NAME) are references. A lambda expression also
   ;; contains executable forms.
   (let* ((items (lint-list-items node)) (head (first items)))
     (cond ((atom-text node)
-           (when *uses*
-             (multiple-value-bind (owner name) (lint-symbol node)
-               (if owner (read-local-function owner name node) (uncertain-usage)))))
+           (multiple-value-bind (op signature types owner name missing) (lint-operator node functions)
+             (declare (ignore op types))
+             (when missing (missing-function node owner name))
+             (unless (or owner signature) (uncertain-usage))))
           ((and (atom-text head) (eq (lint-operator head functions) 'lambda))
            (lint-function-tail doc (cdr items) functions))
           (t (uncertain-usage)))))
@@ -243,15 +252,15 @@
     ((lambda) (lint-function-tail doc args functions))
     ((defun) (lint-function-tail doc (cdr args) functions))
     ((defmacro define-compiler-macro deftype)
-     (lint-body doc (cddr args) functions))
+     (let ((*check-free-variables* nil)) (lint-body doc (cddr args) functions)))
     ((defmethod)
      (uncertain-usage)
-     (let ((tail (method-lambda-tail (cdr args))))
+     (let ((tail (method-lambda-tail (cdr args))) (*check-free-variables* nil))
        (lint-body doc (cdr tail) functions)))
     ((let let* multiple-value-bind) (lint-value-bindings doc op args functions))
     ((do do*)
      (uncertain-usage)
-     (let ((*variable-types* nil))
+     (let ((*variable-types* nil) (*check-free-variables* nil))
        (dolist (binding (lint-list-items (first args)))
          (lint-expressions doc (rest (lint-list-items binding)) functions))
        (let ((body (rest args)))
@@ -259,9 +268,13 @@
          (lint-body doc body functions))))
     ((dolist dotimes with-open-file with-open-stream)
      (uncertain-usage)
-     (let ((*variable-types* nil))
-       (lint-expressions doc (rest (lint-list-items (first args))) functions)
-       (lint-body doc (rest args) functions)))
+     (let* ((*variable-types* nil) (spec (lint-list-items (first args)))
+            (iteration (member op '(dolist dotimes))))
+       (when (second spec) (lint-form doc (second spec) functions))
+       (unless iteration (lint-expressions doc (cddr spec) functions))
+       (let ((*check-free-variables* nil))
+         (when iteration (lint-expressions doc (cddr spec) functions))
+         (lint-body doc (rest args) functions))))
     ((setq psetq setf psetf)
      ;; A place has its own expansion protocol. Its accessor need not
      ;; even be callable with these arguments.
@@ -276,23 +289,28 @@
     ((cond)
      (dolist (clause args) (lint-expressions doc (lint-list-items clause) functions)))
     ((loop) (uncertain-usage)
-     (let ((*variable-types* nil)) (lint-expressions doc (lint-loop doc args) functions)))
+     (let ((*variable-types* nil) (*check-free-variables* nil))
+       (lint-expressions doc (lint-loop doc args) functions)))
     ((locally) (let ((*usage-outer* *uses*)) (lint-body doc args functions t)))
-    ((symbol-macrolet) (uncertain-usage) (let ((*uses* nil)) (lint-body doc (rest args) functions)))
+    ((symbol-macrolet) (uncertain-usage)
+     (let ((*uses* nil) (*check-free-variables* nil)) (lint-body doc (rest args) functions)))
     ((with-slots with-accessors)
      (when (second args) (lint-form doc (second args) functions))
      (uncertain-usage)
-     (let ((*uses* nil)) (lint-body doc (cddr args) functions)))
+     (let ((*uses* nil) (*check-free-variables* nil)) (lint-body doc (cddr args) functions)))
     ((destructuring-bind)
      (uncertain-usage)
      (when (second args) (lint-form doc (second args) functions))
-     (lint-body doc (cddr args) functions))
+     (let ((*check-free-variables* nil)) (lint-body doc (cddr args) functions)))
     ((block return-from eval-when multiple-value-setq)
      (lint-expressions doc (rest args) functions))
     ((defvar defparameter defconstant)
      (when (second args) (lint-form doc (second args) functions)))
-    ((if when unless and or progn prog1 prog2 return tagbody
-      catch throw progv unwind-protect ignore-errors time multiple-value-call
+    ((tagbody) (dolist (arg args) (when (eq :list (node-kind arg)) (lint-form doc arg functions))))
+    ((progv)
+     (let ((*check-free-variables* nil)) (lint-expressions doc args functions)))
+    ((if when unless and or progn prog1 prog2 return
+      catch throw unwind-protect ignore-errors time multiple-value-call
       multiple-value-prog1 multiple-value-list nth-value)
      (lint-expressions doc args functions))
     (otherwise (uncertain-usage))))
@@ -310,7 +328,7 @@
          (return-from lint-form (lint-lambda-call doc head args functions)))
        (unless (and (atom-text head) (not (lint-uncertain-p args)))
          (return-from lint-form (uncertain-usage)))
-       (multiple-value-bind (op signature types owner name) (lint-operator head functions)
+       (multiple-value-bind (op signature types owner name missing) (lint-operator head functions)
            (when (equal owner "MIRICL-JS")
              (lint-project-call doc owner name args top-level-p))
            (cond ((or (consp signature) (eq signature :function))
@@ -323,4 +341,11 @@
                     (lint-form doc (second args) functions)
                     (source-type (first args))))
                  (op (lint-structured-form doc op args functions head) nil)
-                 (t (uncertain-usage))))))))
+                 (t
+                  ;; A missing definition might eventually turn out to
+                  ;; be a macro. Check direct value names, but never
+                  ;; interpret nested syntax or infer unused bindings.
+                  (when (and missing (missing-function head owner name))
+                    (dolist (arg args)
+                      (when (atom-text arg) (check-variable-reference arg))))
+                  (uncertain-usage))))))))

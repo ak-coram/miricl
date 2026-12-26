@@ -102,7 +102,14 @@ environments separately. Respect [[https://www.lispworks.com/documentation/Hyper
 special bindings, [[https://www.lispworks.com/documentation/HyperSpec/Body/d_ignore.htm][ignore and ignorable]]. A reference such as =#'convert=
 uses a function without calling it. Quoted data contributes no calls.
 
-Use [[file:common-lisp.lisp][resolve-name]] for escapes, qualification and local nicknames. Spelling
+When a name resolves in a known package but has no visible binding,
+=undefined-function= or =undefined-variable= warns at that name. A missing
+operator might be a macro. Check its bare symbol arguments for missing
+values, but leave nested forms opaque. A recognized macro needs an
+explicit analysis rule before any of its arguments can be checked.
+An unavailable signature alone gives no evidence of a missing function.
+
+Use [[file:common-lisp/symbols.lisp][resolve-name]] for escapes, qualification and local nicknames. Spelling
 alone cannot distinguish a standard operator from a package shadow.
 Verify symbol identity before applying [[file:../../standard-contracts.lisp][standard function arities]]. Compare
 with [[file:../../compiler-notes.lisp][%check-call and %finish-bindings]] for equivalent resolved cases.
@@ -125,8 +132,8 @@ list, renaming a definition or closing a file can change a caller's
 diagnostics without changing its text. A body-only edit generally cannot.
 Recheck live definitions after redefinition, even if the buffer version
 has not changed. Conflicting definitions leave the signature unknown.
-Never infer absence from a partial index, guess paths from package names
-or load ASDF systems.
+Withhold warnings when package resolution is uncertain. Never guess
+paths from package names or load ASDF systems.
 
 * First review checkpoint
 

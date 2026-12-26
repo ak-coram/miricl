@@ -161,7 +161,7 @@
 (defun index-document (index doc)
   ;; A file with many methods for a single generic function contributes
   ;; just one ambiguous entry. Withdrawal is linear in distinct names.
-  (let ((entries nil) (seen (make-hash-table :test 'equal)))
+  (let ((entries nil) (seen (make-hash-table :test 'equal)) (includes nil))
     (flet ((add (key value)
              (let ((old (gethash key seen)))
                (cond ((null old)
@@ -177,18 +177,26 @@
               for (context form spec target) = claim do
           (multiple-value-bind (owner name) (resolve-name context (atom-text target))
             (if (equal (operator-name spec) "special")
-                (add (cons :global-value name) t)
+                (progn
+                  (add (cons :global-value name) t)
+                  (add (list* :binding (or owner (context-namespace context)) name) t))
                 (add (list* :ftype (or owner (context-namespace context)) name) claim)))))
       (dolist (item (document-definitions doc))
-        (when (eq (binding-kind item) :class) (index-class item #'add))
+        (when (eq (binding-kind item) :class)
+          (let ((shape (index-class item #'add)))
+            (when (and shape (eq (shape-kind shape) :structure) (shape-parents shape))
+              (push shape includes))))
         (when (eq (binding-kind item) :variable)
           (let ((id (class-source-id (binding-context item) (binding-site item))))
             (when id (add (cons :initializer id) item))))
         (when (member (binding-kind item) '(:function :method :macro :variable :constant))
           (let ((name (nth-value 1 (resolve-name (binding-context item) (binding-name item)))))
             (if (member (binding-kind item) '(:variable :constant))
-                (add (cons :global-value name) t)
-                (add (cons (binding-owner item) name) item))))))
+                (progn
+                  (add (cons :global-value name) t)
+                  (add (list* :binding (binding-owner item) name) t))
+                (add (cons (binding-owner item) name) item)))))
+      (when includes (add :includes includes)))
     (loop for (key . value) in entries do (push value (gethash key index)))
     (setf (document-contributions doc) entries)))
 
@@ -204,6 +212,25 @@
 (defvar *lint-index* nil)
 (defvar *lint-session* nil)
 (defvar *lint-package* nil)
+
+(defun known-name-context-p (package owner name)
+  ;; A source-only package may depend on exports we cannot inspect. A
+  ;; shadow declaration can also reserve a name for a separate provider.
+  (let ((contexts (gethash package *lint-index*)))
+    (and (not (member owner '("COMMON-LISP" "KEYWORD") :test #'equal))
+         (if contexts
+             (and (not (rest contexts))
+                  (not (context-uncertain (first contexts)))
+                  (not (gethash name (context-imports (first contexts))))
+                  (every (lambda (used) (or (gethash used *lint-index*) (source-package used)))
+                         (context-uses (first contexts))))
+             (source-package package))
+         (or (gethash owner *lint-index*) (source-package owner))
+         ;; A provider can re-export an inherited or imported name.
+         (or (equal owner package) (equal (symbol-home owner name) owner)))))
+
+(defun lint-name-visible-p (owner name)
+  (and owner name (observed-value (list* :visible *lint-package* owner name))))
 
 (defun exported-p (owner name)
   (or (loop for names in (gethash (cons :external owner) *lint-index*) thereis (gethash name names))
@@ -290,6 +317,7 @@
                        (resolve-token *lint-package* spelling))))
         (when (equal (car head) "COMMON-LISP")
           (cond ((equal (cdr head) "DEFUN") (lint-parameters (third (parts form))))
+                ((member (cdr head) '("DEFGENERIC" "DEFMETHOD") :test #'equal) :function)
                 ((equal (cdr head) "DEFMACRO") :macro)))))))
 
 (defun document-signatures (doc)
@@ -313,13 +341,18 @@
         (return-from global-signature
           (declared-signature owner name (binding-signature (first definitions))))))
     (cond ((null symbol)
-           (declared-signature owner name
-             (and (gethash (list* :factory owner name) *lint-index*)
-                  (structure-signature owner name))))
+           ;; Absence must be distinct from an unknown signature. In
+           ;; particular a generic function, a conflicting source or an
+           ;; unrecognized declaration supplies no evidence of absence.
+           (let ((factory (gethash (list* :factory owner name) *lint-index*)))
+             (or (declared-signature owner name (and factory (structure-signature owner name)))
+                 (and (or factory (generated-function-p owner name)) :function)
+                 (unless (or definitions (gethash (list* :ftype owner name) *lint-index*))
+                   :missing))))
           ((or (macro-function symbol) (special-operator-p symbol)) :macro)
           (t
            (let ((function (fdefinition symbol)))
-             (unless (typep function 'generic-function)
+             (if (typep function 'generic-function) :function
                (multiple-value-bind (signature found) (loaded-signature *lint-session* symbol function)
                  (if found signature
                      (or (cl-signature-arity (miricl-editor-docs:signature function)) :function)))))))))

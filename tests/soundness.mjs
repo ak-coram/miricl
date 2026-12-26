@@ -148,6 +148,19 @@ try {
       const textType = generated.vm['core-object-type'](text);
       const readText = Object.keys(generated.vm).find(name => name.startsWith(`core-read:${textType}:`));
       const privateArray = generated.vm[readText](text)[3];
+      {
+        // Change just the packed identity word after warming the writer.
+        // Every plist cell and its CAR and CDR still compare equal.
+        const fixture = lispFunction(generated, "#'cl-user::soundness-structure-metadata-fixture");
+        const [reject, recover] = generated.javascript.list(generated.vm['native-call1'](fixture, text), x => x);
+        const [hash] = generated.vm[readText](text);
+        const setHash = generated.vm[`core-set:${textType}`];
+        try {
+          setHash(text, -1);
+          assert.equal(generated.vm['native-call0'](reject), generated.javascript.true);
+        } finally {setHash(text, hash);}
+        assert.equal(generated.vm['native-call0'](recover), generated.javascript.true);
+      }
       const invalidSlots = generated.vm['native-cons'](privateArray, null);
       const checkMarker = lispFunction(generated, "#'cl-user::soundness-check-structure-marker");
       assert.equal(generated.vm['native-call1'](checkMarker, invalidSlots), generated.javascript.true);
@@ -2613,6 +2626,7 @@ try {
   evaluate(`(defgeneric soundness-fixed-dispatch (function value))
     (defvar *soundness-fixed-dispatch-events* nil)
     (funcall (compile-native '(lambda ()
+      (defmethod soundness-wrapper-receiver ((object generic-function)) object)
       (defmethod soundness-fixed-dispatch ((function t) value)
         (declare (optimize (debug 1))) (funcall function value))
       (defmethod soundness-fixed-dispatch :before ((function function) value)
@@ -2650,11 +2664,24 @@ try {
   const genericFields = coreFields(knownGeneric);
   // The wrapper's A field backs ordinary slots. Its B field carries the
   // private state that the checked dispatcher must validate.
-  const genericMetadata = 5;
+  const genericStorage = 4, genericMetadata = 5;
+  assert.equal(genericFields.signature[genericStorage], 'R');
   assert.equal(genericFields.signature[genericMetadata], 'R');
-  const setGenericMetadata = metadata => vm.vm[`core-set:${genericFields.type}`](knownGeneric,
-    ...genericFields.values.map((value, index) => index === genericMetadata ? metadata : value)
+  const setGenericField = (slot, replacement) => vm.vm[`core-set:${genericFields.type}`](knownGeneric,
+    ...genericFields.values.map((value, index) => index === slot ? replacement : value)
       .filter((_, index) => genericFields.signature[index] !== genericFields.signature[index].toLowerCase()));
+  // Dispatch on the wrapper itself. Its backing instance can change even
+  // while the same method and argument class are warm.
+  const receive = packetFunction("#'soundness-wrapper-receiver");
+  for (let i = 0; i < 8; i++) assert.equal(call1(receive, knownGeneric), knownGeneric);
+  for (const invalid of [null, integerOne, packets.empty()]) {
+    try {
+      setGenericField(genericStorage, invalid);
+      rejectPacketOperation(() => call1(receive, knownGeneric));
+    } finally {setGenericField(genericStorage, genericFields.values[genericStorage]);}
+    assert.equal(call1(receive, knownGeneric), knownGeneric);
+  }
+  const setGenericMetadata = metadata => setGenericField(genericMetadata, metadata);
   try {
     for (const invalid of [null, elements[0], integerOne, packets.empty()]) {
       setGenericMetadata(invalid);
@@ -3494,13 +3521,13 @@ try {
     assert.equal(vm.vm['native-argument'](packet, 0), changedClass);
     return result;
   };
+  const packetOf = operands => {
+    const packet = vm.vm['native-arguments'](operands.length);
+    operands.forEach((value, i) => packets.set(packet, i, value));
+    return packet;
+  };
   {
     const ieee = vm.vm['native-ieee-call'];
-    const packetOf = operands => {
-      const packet = vm.vm['native-arguments'](operands.length);
-      operands.forEach((value, i) => packets.set(packet, i, value));
-      return packet;
-    };
     // Named IEEE calls must snapshot even small integer packets before service.
     const plus = canonicalCode('+'), divide = canonicalCode('/');
     const terms = packetOf([1, 2, 3, 4, 5, 6, 7, 8]);
@@ -3763,6 +3790,37 @@ try {
       [originalFirst, null, ...originalOperands.slice(2, 5), null],
       'Live dispatch and escaped CALL-NEXT-METHOD read the admitted snapshot across the entry interrupt.');
   }
+  // Owning the argument packet does not freeze its elements. Invalidate
+  // an ignored operand on entry, including the computed call's second poll.
+  const checkOwnedArguments = (generic, operands, result = x => x) => {
+    const vector = publicVectors.make(1, null);
+    const args = operands.with(1, vector);
+    const packet = packetOf(args);
+    const flags = args.length | 32;
+    const padded = size => [...args, ...Array(size - args.length).fill(null)];
+    let successes = 0;
+    for (const [invoke, second] of [
+      [() => vm.vm['native-compact-call'](generic, ...padded(8), flags)],
+      [() => vm.vm['native-wide-call'](generic, ...padded(16), flags)],
+      [() => vm.vm['native-ieee-call'](generic, packet, 0, 1), true],
+    ]) {
+      assert.equal(result(invoke()), originalFirst);
+      let changed = false;
+      const invalidate = () => {
+        publicVectors.set(vector, packets.empty());
+        changed = true;
+      };
+      try {
+        rejectPacketOperation(() => second ? acrossEntryInterrupt(() => {}, invoke, invalidate)
+          : acrossEntryInterrupt(invalidate, invoke));
+        assert.ok(changed);
+      } finally {publicVectors.set(vector, null);}
+      assert.equal(result(invoke()), originalFirst);
+      successes += 2;
+    }
+    return successes;
+  };
+  checkOwnedArguments(nextGeneric, originalOperands, next => vm.vm['native-call0'](next));
   // Ranked setters may consume a small packet directly. An entry interrupt
   // can replace both value and array slots before the store commits.
   const rankSetter = packetFunction("#'(setf aref)");
@@ -3866,6 +3924,32 @@ try {
     check('(load "/soundness-keyword-observations.lisp")');
     check('(soundness-keyword-observations::check-final-descriptor)');
     const fixture = name => packetFunction("#'soundness-keyword-observations::" + name);
+    const positional = checkOwnedArguments(fixture('positional-entry'), originalOperands.slice(0, 5));
+    const keyed = checkOwnedArguments(fixture('keyword-entry'), [...originalOperands.slice(0, 3), marker, null]);
+    check(`(= soundness-keyword-observations::*entries* ${positional + keyed})`);
+    // A previous method can invalidate the representation of an argument
+    // ignored by the next method. Reject it before that method runs.
+    let expectedEntries = positional + keyed;
+    for (const name of ['before-entry', 'after-entry']) {
+      const fn = fixture(name), vector = publicVectors.make(1, null);
+      const invoke = () => vm.vm['native-call2'](fn, originalFirst, vector);
+      let changed = false;
+      try {
+        entryHook = () => {};
+        assert.equal(invoke(), originalFirst);
+        entryHook = () => {
+          publicVectors.set(vector, packets.empty());
+          changed = true;
+        };
+        try { rejectPacketOperation(invoke); }
+        finally { publicVectors.set(vector, null); }
+        assert.ok(changed);
+        entryHook = () => {};
+        assert.equal(invoke(), originalFirst);
+        expectedEntries += 2;
+        check(`(= soundness-keyword-observations::*entries* ${expectedEntries})`);
+      } finally { entryHook = undefined; }
+    }
     // Exercise the generated raw entry with its real owner. Unused scalar
     // padding must reject private GC objects before they can become bindings.
     const optional = vm.vm['native-call0'](fixture('optional-entry'));

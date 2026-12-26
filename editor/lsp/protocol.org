@@ -1,10 +1,39 @@
 #+title: LSP method assessment for miricl and miriclj
-#+date: 2026-12-21
+#+date: 2026-12-26
 #+options: toc:2 num:nil
 
 This worksheet accompanies the [[file:../../editor.org][editor guide]]. The feature
 groups and recommendations are local decisions. The method data comes from
 Microsoft's [[https://microsoft.github.io/language-server-protocol/specifications/lsp/3.19/metaModel/metaModel.json][3.19 draft metaModel]] and matches the [[https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/metaModel/metaModel.json][3.18 release metaModel]].
+
+* Current coverage
+
+The [[file:common-lisp/protocol.lisp][Common Lisp]] and [[file:clojure/protocol.lisp][Clojure]] servers negotiate capabilities at
+initialization. The [[file:common-lisp/queries.lisp][Common Lisp queries]] and [[file:clojure/queries.lisp][Clojure queries]] use open
+documents and the live image. The table describes client requests.
+Some features use several requests. A server may also send notifications
+such as push diagnostics.
+
+| Workflow | Common Lisp | Clojure | Worksheet |
+|----------+-------------+---------+-----------|
+| Completion, hover, signature help | Yes | Yes | Both |
+| Go to definition | Open documents | Open documents | F12 |
+| Document symbols | Yes | Yes | No outline command |
+| Document diagnostics | Push and pull | Push and pull | Both |
+| Indent document, range, multiple ranges, newline | Yes | No | Common Lisp uses LSP. Clojure uses its local mode. |
+| Selection ranges, folding, document highlights | No | No | No LSP commands |
+| References, rename, workspace symbols | No | No | No LSP commands |
+| Declaration, implementation, type definition, call and type hierarchies | No | No | No LSP commands |
+| Code actions, quick fixes, lenses, command execution | No | No | No LSP commands |
+| Semantic tokens, inlay hints, inline values and inline completion | No | No | Local syntax highlighting |
+| Workspace diagnostics and file watching | No | No | Open buffers only |
+
+For navigation, selection and folding can use existing source ranges.
+Find references and rename need identities for all occurrences, including
+shadowed names and definitions outside the open buffers. A diagnostic
+can support a quick fix once the server can prove which source edit
+preserves the intended binding. The sections below also cover optional
+protocol features such as notebook sync, file events and save hooks.
 
 * Reading the tables
 
@@ -25,7 +54,7 @@ The type counts follow named references recursively from =params=, =result= and
 =errorData=, including inherited properties, mixins, optional fields and
 all union branches. The counts include each name once and exclude registration
 options and partial results as roots. In both models =initialize= reaches
-198 names and the first release below reaches 260. This is a count of the
+198 names and the original shared subset below reaches 260. This is a count of the
 full type graph. An implementation only needs the branches it consumes
 or produces.
 
@@ -63,7 +92,7 @@ The following implementation details are easy to miss in a flat list of methods.
   An empty full result clears old diagnostics. The push notification has
   a different shape and carries a document version when supported.
 
-* First release
+* Implemented methods
 
 ** Session lifecycle
 
@@ -117,6 +146,21 @@ the same document.
 |--------+-----------+------------+--------+-------------------+-------------------|
 | textDocument/diagnostic | C → S | DocumentDiagnosticParams | DocumentDiagnosticReport | textDocument.diagnostic | diagnosticProvider |
 | textDocument/publishDiagnostics | S → C | PublishDiagnosticsParams | – | textDocument.publishDiagnostics | – |
+
+** Common Lisp indentation
+
+The [[file:common-lisp/indentation.lisp][Common Lisp formatter]] computes leading whitespace edits from the
+synchronized source tree. It handles a full buffer, a range, several
+ranges and a newline as the on-type trigger. The worksheet applies
+those edits only while the same snapshot and selection are current.
+Clojure uses the local editor mode for indentation.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/formatting | C → S | DocumentFormattingParams | (TextEdit[] or null) | textDocument.formatting | documentFormattingProvider |
+| textDocument/rangeFormatting | C → S | DocumentRangeFormattingParams | (TextEdit[] or null) | textDocument.rangeFormatting | documentRangeFormattingProvider |
+| textDocument/rangesFormatting | C → S | DocumentRangesFormattingParams | (TextEdit[] or null) | textDocument.rangeFormatting.rangesSupport | documentRangeFormattingProvider.rangesSupport |
+| textDocument/onTypeFormatting | C → S | DocumentOnTypeFormattingParams | (TextEdit[] or null) | textDocument.onTypeFormatting | documentOnTypeFormattingProvider |
 
 * Follow-up candidates
 
@@ -243,17 +287,12 @@ evaluation, edit commands or automatic fixes in the first release.
 | workspace/executeCommand | C → S | ExecuteCommandParams | (LSPAny or null) | workspace.executeCommand | executeCommandProvider |
 | textDocument/linkedEditingRange | C → S | LinkedEditingRangeParams | (LinkedEditingRanges or null) | textDocument.linkedEditingRange | linkedEditingRangeProvider |
 
-** Formatting and save hooks
+** Save hooks
 
-Editor indentation hints and pretty-printers cannot guarantee a
-source-preserving rewrite of comments, quoting, reader syntax or whitespace.
+Saving synchronizes state. Neither server currently supplies a pre-save edit.
 
 | Method | Direction | Parameters | Result | Client capability | Server capability |
 |--------+-----------+------------+--------+-------------------+-------------------|
-| textDocument/formatting | C → S | DocumentFormattingParams | (TextEdit[] or null) | textDocument.formatting | documentFormattingProvider |
-| textDocument/rangeFormatting | C → S | DocumentRangeFormattingParams | (TextEdit[] or null) | textDocument.rangeFormatting | documentRangeFormattingProvider |
-| textDocument/rangesFormatting | C → S | DocumentRangesFormattingParams | (TextEdit[] or null) | textDocument.rangeFormatting.rangesSupport | documentRangeFormattingProvider.rangesSupport |
-| textDocument/onTypeFormatting | C → S | DocumentOnTypeFormattingParams | (TextEdit[] or null) | textDocument.onTypeFormatting | documentOnTypeFormattingProvider |
 | textDocument/willSave | C → S | WillSaveTextDocumentParams | – | textDocument.synchronization.willSave | textDocumentSync.willSave |
 | textDocument/willSaveWaitUntil | C → S | WillSaveTextDocumentParams | (TextEdit[] or null) | textDocument.synchronization.willSaveWaitUntil | textDocumentSync.willSaveWaitUntil |
 

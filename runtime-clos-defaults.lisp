@@ -1856,8 +1856,9 @@
 ;; positive entries cover both directions and exclude shared slots. Check
 ;; the requested key here. The accessor checks the actual class, epoch,
 ;; owner, layout, slot name and value without running Lisp or servicing work.
+;; Before CALL, a hit also reserves both entry observations at commit.
 (define-runtime-function $cached-instance-slot
-    (($writer i32) ($object :nullable-object) ($name :nullable-object) ($value :nullable-object))
+    (($writer i32) ($object :nullable-object) ($name :nullable-object) ($value :nullable-object) ($enter i32))
     (:nullable-object i32)
   (:locals ($cache (ref $objects)) ($class :nullable-object) ($tag i32) ($kind i32) ($id i32)
            ($entry :nullable-object) ($function (ref $direct-function)))
@@ -1884,7 +1885,7 @@
     (br_if $miss (i32.eqz (ref.eq (local.get $name) (array.get $objects
       (ref.cast (ref $objects) (struct.get $direct-function $slot (local.get $function))) (i32.const 3)))))
     (return_call $bound-specialized-access (local.get $function) (local.get $object)
-      (local.get $value) (local.get $writer) (i32.const 0)))
+      (local.get $value) (local.get $writer) (local.get $enter)))
   #@(ref.null eq) #@(i32.const 0))
 
 (define-runtime-function $slot-access-probe-permitted () (i32)

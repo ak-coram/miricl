@@ -213,7 +213,14 @@
              (#\^ (metadata start depth))
              (#\" (literal start :opaque))
              (#\# (token start :opaque))
-             (t (token start :opaque) (prefix start depth :opaque))))
+             (t
+              ;; Built-in collection tags evaluate their elements.
+              ;; The payload of a user data reader stays opaque.
+              (token start :opaque)
+              (prefix start depth
+                      (if (or (string= "#js" text :start2 start :end2 pos)
+                              (string= "#queue" text :start2 start :end2 pos))
+                          :prefix :opaque)))))
          (one (level)
            (when (>= level 96)
              (issue pos "Form is nested too deeply")

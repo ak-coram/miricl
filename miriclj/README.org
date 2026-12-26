@@ -90,16 +90,16 @@ Omit =--nrepl-port 7888= if you only need LSP. The Node.js launcher
 includes the server. In a browser guest, load [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]] and
 authorize the port with =--editor-port 4012= on the [[file:../editor.org][editor relay]].
 The launcher and browser LSP image include [[file:../editor/lsp/kondo/README.org][live clj-kondo diagnostics]].
-Both hosts use the same built-in rules. The linter highlights undefined
-functions and missing callbacks. Calls to required functions
-can be checked against unsaved documents in the same LSP session,
-readable guest sources for loaded namespaces and installed functions.
+Both hosts use the same built-in rules. The linter highlights unresolved
+names in calls, callbacks and value expressions. It checks references
+to required Vars against unsaved documents in the same LSP session,
+readable guest sources for loaded namespaces and installed Vars.
 Completion uses the same definitions for namespace aliases and
 =:refer= lists. In calls and common callbacks, it ranks functions
 whose arities match the arguments already present.
 For [[file:../editor/lsp/kondo/README.org::*JavaScript modules][registered JavaScript modules]], completion offers module names in
 string imports and export names after an alias or inside =:refer=.
-The linter flags calls to missing exports without loading modules
+The linter flags references to missing exports without loading modules
 or reading JavaScript values. Unregistered modules stay unchecked.
 LSP uses the JavaScript host for JSON.
 

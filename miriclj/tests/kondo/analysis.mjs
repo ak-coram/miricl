@@ -11,9 +11,15 @@ export async function testAnalysis(change, files, encoding) {
   }
   for (const [code, severity, names] of [
     ['unresolved-symbol', 1, ['missing-top', 'missing-nested', 'missing-callback', 'in-progress',
-      'inside', 'too-late', 'select-keys', 'repeated']],
+      'inside', 'too-late', 'select-keys', 'repeated', 'asdasda', 'sdasdasds', 'missing-number',
+      'unknown-head', 'unknown-inner', 'missing-inner-value', 'missing-standalone', 'missing-argument',
+      'after', 'only-here', 'later-value', 'missing-vector', 'missing-map', 'missing-set',
+      'missing-js-value', 'missing-js-argument', 'missing-anon-argument', 'missing-referred-argument',
+      'missing-method-argument', 'missing-receiver', 'missing-dot-argument', 'missing-list-argument',
+      'missing-message', 'missing-constructor-argument']],
     ['unresolved-var', 2, ['p/missing', 'absent-ref', 'live/not-installed', 'core/missing',
-      'probe.undefined/missing']],
+      'probe.undefined/missing', 'p/missing-value', 'absent-value', 'live/absent-value',
+      'core/absent-value', 'probe.undefined/missing-value']],
   ]) {
     for (const name of names) {
       if (!missing.some(x => x.source === 'clj-kondo' && x.code === code && x.severity === severity
@@ -24,8 +30,10 @@ export async function testAnalysis(change, files, encoding) {
   const duplicates = missing.filter(x => token(x) === 'repeated');
   if (duplicates.length !== 1 || !sourceLines[duplicates[0].range.start.line].includes('1'))
     throw Error('Expected the first unsuppressed occurrence ' + JSON.stringify(duplicates));
-  if (missing.some(x => x.code === 'invalid-arity' || (token(x) === 'inside'
-    && x.range.start.character !== sourceLines[x.range.start.line].lastIndexOf('inside'))))
+  if (missing.some(x => x.code === 'invalid-arity' || token(x) === 'x'
+    || (['inside', 'only-here'].includes(token(x))
+      && x.range.start.character !== sourceLines[x.range.start.line].lastIndexOf(token(x)))
+    || (token(x) === 'after' && x.range.start.character !== sourceLines[x.range.start.line].indexOf('after'))))
     throw Error('Wrong binding or excluded core function ' + JSON.stringify(missing));
   const defined = await change(10, files.definedCalls);
   if (defined.length) throw Error('False findings for resolved calls ' + JSON.stringify(defined));

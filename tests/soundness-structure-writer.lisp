@@ -52,6 +52,34 @@
   (assert (eql (funcall write object 17) 17))
   (assert (eql (soundness-write-narrow-checked object) 17)))
 
+;; Keep a foreign string in the effective slot while explicitly supplying
+;; the value. Neither the constructor nor the inherited writer needs to
+;; evaluate this initform, but both must reject malformed slot metadata.
+(defun soundness-structure-metadata-fixture (text)
+  (let* ((slot (car (miricl-mop:class-slots (find-class 'soundness-write-narrow))))
+         (raw (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%RAW-SLOTS")))
+         (properties (funcall raw slot))
+         (cell (cdr (member :initform properties)))
+         (old (car cell))
+         (write (miricl-compiler:compile-native
+                 '(lambda (x value) (setf (soundness-write-parent-checked x) value)))))
+    (setf (car cell) text)
+    (assert (eq text (getf (funcall raw slot) :initform)))
+    (let ((object (make-soundness-write-narrow :checked 1)))
+      (assert (eql (funcall write object 17) 17))
+      (list (lambda ()
+              (and (handler-case (progn (funcall write object 23) nil)
+                     (type-error (condition) (eq properties (type-error-datum condition))))
+                   (handler-case (progn (make-soundness-write-narrow :checked 42) nil)
+                     (type-error (condition) (eq properties (type-error-datum condition))))))
+            (lambda ()
+              (unwind-protect
+                   (and (eql (soundness-write-narrow-checked object) 17)
+                        (eql (funcall write object 19) 19)
+                        (eql (soundness-write-narrow-checked object) 19)
+                        (eql (soundness-write-narrow-checked (make-soundness-write-narrow :checked 37)) 37))
+                (setf (car cell) old)))))))
+
 (let ((object (make-soundness-write-child)) (calls 0))
   ;; Finalizing the child during a parent write rebuilds its effective slots.
   (let ((*structure-write-hook*
@@ -315,6 +343,31 @@
           (assert (eql (soundness-sparse-x (funcall copy valid)) 42)))))))
 
 (defstruct (soundness-marker (:type list) :named) item)
+
+;; An installed writer must reject a cyclic declaration even if :TYPE
+;; occurs before the cycle, and terminate if that indicator disappears.
+(let ((get (symbol-function (miricl-compiler::compiler-primitive 10 1 "%GET")))
+      (raw (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%RAW-SLOTS"))))
+  (flet ((check (class object reader writer)
+           (let* ((properties (funcall raw (car (funcall get class :slots))))
+                  (key (member :type properties)) (tail (last properties)))
+             (assert key)
+             (dolist (indicator '(:type :missing))
+               (assert (eql (funcall writer object 17) 17))
+               (assert (unwind-protect
+                           (progn (setf (car key) indicator (cdr tail) properties)
+                                  (handler-case (progn (funcall writer object 23) nil)
+                                    (type-error (condition) (eq properties (type-error-datum condition)))))
+                         (setf (cdr tail) nil (car key) :type)))
+               (assert (eql (funcall reader object) 17))
+               (assert (eql (funcall writer object 19) 19))
+               (assert (eql (funcall reader object) 19))))))
+    (check (find-class 'soundness-write-narrow) (make-soundness-write-narrow)
+           #'soundness-write-narrow-checked
+           (miricl-compiler:compile-native '(lambda (x v) (setf (soundness-write-narrow-checked x) v))))
+    (check (get 'soundness-marker (miricl-compiler::compiler-primitive 10 1 "%TYPED-STRUCTURE"))
+           (make-soundness-marker) #'soundness-marker-item
+           (miricl-compiler:compile-native '(lambda (x v) (setf (soundness-marker-item x) v))))))
 
 (defun soundness-check-structure-marker (foreign-marker-list)
   (and (handler-case (progn (soundness-marker-p foreign-marker-list) nil)

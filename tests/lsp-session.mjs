@@ -29,7 +29,9 @@ export async function withSession(loadMiricl, image, library, connect, encoding,
       if (msg.id !== id || msg.error) throw Error(method + ' ' + JSON.stringify(msg));
       return msg.result;
     }
-    const textDocument = push ? {publishDiagnostics: {versionSupport: true}} : {diagnostic: {}};
+    const textDocument = push ? {publishDiagnostics: {versionSupport: true}} : {
+      diagnostic: {}, formatting: {}, rangeFormatting: {rangesSupport: true}, onTypeFormatting: {},
+    };
     const {capabilities} = await request('initialize',
       {capabilities: {general: {positionEncodings: [encoding]}, textDocument}});
     send('initialized', {});

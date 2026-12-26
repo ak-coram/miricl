@@ -61,7 +61,8 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
     // when the document and its cached regions have not changed.
     send('textDocument/didOpen', {textDocument: {uri, version: 1, languageId: 'clojure', text: files.pending}});
     const pending = await diagnostics(1);
-    check(pending.some(x => x.code === 'unresolved-symbol' && x.message.includes('by-value')), pending);
+    for (const name of ['by-value', 'installed-value', 'waiting-macro', 'hidden-operand'])
+      check(pending.some(x => x.code === 'unresolved-symbol' && x.message.includes(name)), pending);
     await vm.evaluateAsync(files.setup, {source: '/setup.lisp', eof: true});
     if (!pull) send('textDocument/didSave', {textDocument: {uri}});
     const installed = await diagnostics(1);
@@ -182,10 +183,15 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
     // the guest. Accessors and even descriptor lookups must stay inert.
     const jsFindings = await open(uri, files.modules);
     const expected = ['ui/nestedMissing', 'ui/renDer', 'missingRender', 'blank/absent',
-      'ui/missingCallback', 'mock/first'];
-    check(jsFindings.length === expected.length && jsFindings.every((finding, i) =>
-      finding.code === 'unresolved-var' && finding.message.includes(expected[i])
-      && finding.range.start.line === 17 + i), jsFindings);
+      'ui/missingCallback', 'mock/first', 'ui/missingValue'];
+    const unbound = ['renderChoice', 'ViewChoice', 'missing-default-argument'];
+    check(jsFindings.length === expected.length + unbound.length, jsFindings);
+    for (const name of [...expected, ...unbound]) {
+      const code = unbound.includes(name) ? 'unresolved-symbol' : 'unresolved-var';
+      const line = files.modules.split('\r\n').findLastIndex(text => text.includes(name));
+      check(jsFindings.some(x => x.code === code && x.message.includes(name)
+        && x.range.start.line === line), jsFindings);
+    }
     // Saving unchanged dependencies queues no new push. A fresh pull
     // must return the same findings from the cached document.
     if (pull) check(JSON.stringify(await diagnostics(1)) === JSON.stringify(jsFindings), 'module dependencies');
@@ -294,6 +300,41 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
     const saved = await diagnostics(1);
     check(affected(saved) === '9,11', saved);
     check((await providerNames())['p/hidden'], 'source after save');
+    await close(uri);
+    // The consumer never changes. A previously unavailable provider can
+    // establish absence, supply ordinary values and make operands opaque.
+    const unavailable = await open(uri, files.values);
+    check(!unavailable.length, unavailable);
+    await open(other, files.valueProvider);
+    const absent = await diagnostics(1);
+    for (const name of ['other/later', 'later', 'sample.other/later'])
+      check(absent.some(x => x.code === 'unresolved-var' && x.message.endsWith(' ' + name)), absent);
+    check(absent.some(x => x.code === 'unresolved-symbol' && x.message.includes('operand')), absent);
+    // Both definitions lack a signature. Only the macro flag changes
+    // how the same, untouched operand is interpreted.
+    send('textDocument/didChange', {textDocument: {uri: other, version: 2},
+      contentChanges: [{text: files.valueMacro}]});
+    await diagnostics(2, other);
+    const opaque = await diagnostics(1);
+    check(JSON.stringify(opaque) === JSON.stringify(absent.filter(x => x.code === 'unresolved-var')), opaque);
+    // The only new definition is read in value positions.
+    send('textDocument/didChange', {textDocument: {uri: other, version: 3},
+      contentChanges: [{text: files.valueMacro + files.valueReady}]});
+    await diagnostics(3, other);
+    const present = await diagnostics(1);
+    check(!present.length, present);
+    await close(uri);
+    await close(other);
+    // DECLARE resolves the operator throughout this test. Only a new
+    // macro in the live REPL can change the operand diagnostic.
+    const declared = await open(uri, files.declared);
+    check(declared.some(x => x.code === 'unresolved-symbol' && x.message.includes('operand'))
+      && !declared.some(x => x.message.includes('wrap')), declared);
+    vm.mountFile('/value-macro.clj', files.valueMacro);
+    await vm.evaluateAsync(files.installMacro, {source: '/install-macro.lisp', eof: true});
+    if (!pull) send('textDocument/didSave', {textDocument: {uri}});
+    const afterMacro = await diagnostics(1);
+    check(!afterMacro.length, afterMacro);
     await close(uri);
     await vm.evaluateAsync(files.check, {source: '/check.lisp', eof: true});
     send('shutdown', {}, 99);

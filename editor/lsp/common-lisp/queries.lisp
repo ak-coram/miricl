@@ -225,15 +225,17 @@
                  sites))))))
 
 (defun query (session method params)
-  (unless (member method '("textDocument/documentSymbol" "textDocument/diagnostic"
+  (unless (or (formatting-method-p method)
+              (member method '("textDocument/documentSymbol" "textDocument/diagnostic"
                            "textDocument/completion" "textDocument/hover"
-                           "textDocument/definition" "textDocument/signatureHelp") :test #'equal)
+                           "textDocument/definition" "textDocument/signatureHelp") :test #'equal))
     (fail -32601 "Method not found"))
   (let ((doc (gethash (document-uri-of params) (session-documents session))))
     (unless (and doc (document-text doc)) (fail -32801 "Expected a synchronized document"))
     (check-features session)
     (ensure-analyzed doc)
-    (cond ((equal method "textDocument/documentSymbol") (symbols session doc))
+    (cond ((formatting-method-p method) (indent-document session doc method params))
+          ((equal method "textDocument/documentSymbol") (symbols session doc))
           ((equal method "textDocument/diagnostic")
            (js:object "kind" "full" "items" (diagnostics session doc)))
           (t

@@ -1,4 +1,6 @@
-;;;; Only diagnostics marked below are justified by the target type rules.
+;;;; Mark each expected diagnostic with its target and, for rules other
+;;;; than type-mismatch, its diagnostic code.
+(declaim (special n items foo var))
 (+ 1 "bad") ; "bad"
 (car 42) ; 42
 (char-code 10) ; 10
@@ -33,10 +35,11 @@
 (union-arg #\C) ; #\C
 (union-arg "yes")
 (union-arg 4)
-(unknown-project-macro (1+ "opaque"))
+(unknown-project-macro (1+ "opaque")) ; unknown-project-macro ; undefined-function
 (macrolet ((as-data (form) (list 'quote form))) (as-data (1+ "opaque")))
-(locally (declare (type (satisfies custom-p) x)) (1+ x))
-(locally (declare (type user-type x)) (1+ x))
+(let ((x 1))
+  (locally (declare (type (satisfies custom-p) x)) (1+ x))
+  (locally (declare (type user-type x)) (1+ x)))
 (declaim (ftype (function ((satisfies error)) t) custom))
 (custom 2)
 (1+ (the user-type n))

@@ -1289,7 +1289,7 @@ class DebuggerStop {
 }
 
 const coreSectionName = new TextEncoder().encode('miricl.core');
-const coreImageVersion = 29;
+const coreImageVersion = 30;
 
 class CoreWriter {
   bytes = new Uint8Array(32);
@@ -3050,7 +3050,9 @@ function nativeLocationChecker({roles, entryStart, single, marked}) {
     if (saved && next !== length) fail();
     for (let id = 0; id < count; id++)
       if (!owners.has(id) && (at(indices, id) !== null || maps !== null && at(maps, id) !== null)) fail();
-    return (id, packet, worker) => {
+    return (id, packet, worker, map) => {
+      // Check each installed owner, including siblings sharing a descriptor.
+      if (map !== (maps === null ? null : at(maps, id))) fail();
       const expected = owners.get(id);
       if (expected !== undefined ? roles[expected + 1] !== packet || worker !== undefined && worker !== roles[expected + 2]
                    : !unlisted.has(packet)) fail();
@@ -4222,7 +4224,7 @@ function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
       let module = modules.get(code);
       if (!module) modules.set(code, module = {entries: new Set()});
       module.entries.add(layout.values[entry]);
-      if (layout.signature.endsWith('ri')) module.debug = true;
+      if (layout.signature.endsWith('riR')) module.debug = true;
       // Native functions and debug wrappers have a size and direct-code field.
       // Direct-code records share the module but carry no size.
       if (layout.signature[entry + 2] === 'R') {
@@ -4457,7 +4459,7 @@ function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
   function checkObject(index, layout) {
     if (layout.entry >= 0 && layout.signature[layout.entry + 2] === "R")
       vm["core-intern-restored-arity"](objects[index]);
-    if (layout.entry >= 0 && layout.signature.endsWith('ri')) locationOwners.push(index);
+    if (layout.entry >= 0 && layout.signature.endsWith('riR')) locationOwners.push(index);
     else if (layout.signature === 'iIlrRRR') {
       if ((layout.tag === 8 && layout.read(objects[index])[1] === 2147483641) ||
           (layout.tag === 9 && layout.read(objects[index])[1] === -1)) locationOwners.push(index);
@@ -4811,7 +4813,8 @@ function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
           const direct = fields[slot + 2];
           const worker = direct === null ? null : types[type(direct)].read(direct);
           require(!worker || worker[slot - 1] === module, 'Invalid native source worker.');
-          record.check(id, coreEntryIndex(fields[slot]), worker ? coreEntryIndex(worker[slot]) : undefined);
+          record.check(id, coreEntryIndex(fields[slot]), worker ? coreEntryIndex(worker[slot]) : undefined,
+            fields[slot + 5]);
         } else {
           const payload = fields[4];
           length(payload, 2);

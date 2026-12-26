@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {assertWarnings} from './lsp-cl-resolution.mjs';
 
 export default async function objects({open, change, close, pull, request, vm}) {
   const uri = 'file:///object-client.lisp', provider = 'file:///classes.lisp';
@@ -48,10 +49,12 @@ export default async function objects({open, change, close, pull, request, vm}) 
   await complete('(dupl^', ['duplicate-it']);
   await complete('(unpacked-^', ['unpacked-slot']);
   await complete("(slot-value (contact-of 1) 'ph^)", ['phone']);
-  change(uri, "(new-contact :misspelled 1) (contact-of 42) (make-instance 'entry :extra 1)", ++version);
+  const calls = "(new-contact :misspelled 1) (contact-of 42) (make-instance 'entry :extra 1)";
+  change(uri, calls, ++version);
   assert.deepEqual((await pull(uri)).map(x => x.code), ['unknown-keyword']);
   change(provider, replacement, 2);
-  assert.deepEqual(await pull(uri), []);
+  assertWarnings(calls, await pull(uri),
+    ['undefined-function', 'new-contact'], ['undefined-function', 'contact-of']);
   await complete("(make-instance 'entry :^)", [':other'], [':contents', ':title']);
   close(provider);
   await vm.evaluateAsync(live, {eof: true});

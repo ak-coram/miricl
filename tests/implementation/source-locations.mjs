@@ -71,23 +71,39 @@ function capturedFunction(vm, capture) {
   return fn;
 }
 
+function record(core, object) {
+  const type = core['core-object-type'](object);
+  const reader = Object.keys(core).find(key => key.startsWith('core-read:' + type + ':'));
+  const signature = reader.split(':')[2];
+  const read = () => core[reader](object);
+  const write = (slot, value) => {
+    const fields = read();
+    fields[slot] = value;
+    core['core-set:' + type](object, ...fields.filter((_, i) => /[A-Z]/u.test(signature[i])));
+  };
+  return {read, write};
+}
+
 function locationTable(vm, capture = 'capture', method = false) {
   const entry = capturedFunction(vm, capture);
-  const core = vm.vm;
-  const fields = object => {
-    const prefix = 'core-read:' + core['core-object-type'](object) + ':';
-    return core[Object.keys(core).find(key => key.startsWith(prefix))](object);
-  };
+  const core = vm.vm, fields = object => record(core, object).read();
   const id = core['core-vector-type'].value, at = core['core-read:' + id];
   // The method adapter holds the compiled body that owns its source map.
   const fn = method ? fields(entry)[8] : entry;
-  const header = fields(fn);
+  const owner = record(core, fn), header = owner.read();
   const info = header.length === 7 && at(at(at(header[4], 1), 0), 6);
   const [, , , , indices, maps] = info ? [] : fields(header[11]);
   const ordinal = header[12];
-  const table = info ? at(info, 3) : at(maps, ordinal);
-  const view = {fn, table, info, maps, indices, ordinal, at, set: core['core-set:' + id],
-    make: core['core-new:' + id], length: core['core-array:' + id + ':r']};
+  const table = info ? at(info, 3) : header[13];
+  if (!info) assert.equal(table, at(maps, ordinal));
+  const replace = value => owner.write(13, value);
+  const set = core['core-set:' + id], make = core['core-new:' + id], length = core['core-array:' + id + ':r'];
+  const copy = () => {
+    const result = make(length(table));
+    for (let i = 0; i < length(table); i++) set(result, i, at(table, i));
+    return result;
+  };
+  const view = {fn, table, info, maps, indices, ordinal, at, set, make, length, replace, copy};
   if (method) return view;
   const marker = fields(header[6])[1];
   const metadata = fields(marker)[5];
@@ -99,21 +115,28 @@ function locationTable(vm, capture = 'capture', method = false) {
 // valid. Change both the live count and the map after warming dispatch.
 function checkMethodMarkers(vm) {
   submit(vm, 'marked-method', 'method.lisp');
-  const {table, maps, ordinal, at, set, make} = locationTable(vm, 'capture-price-method', true);
+  const {table, replace, at, set, make, copy} = locationTable(vm, 'capture-price-method', true);
   const run = () => submit(vm, 'choose-price');
-  const count = at(table, 3), other = make(4);
-  for (let i = 0; i < 4; i++) set(other, i, at(table, i));
+  const count = at(table, 3), other = copy();
+  const digits = vm.vm['core-new:' + vm.vm['core-digits-type'].value](1);
   try {
     for (let i = 0; i < 8; i++) assert.equal(run(), 'T\n');
     set(table, 3, 0);
     assert.equal(run(), ':REJECTED\n');
-    set(maps, ordinal, other);
+    replace(other);
     assert.equal(run(), 'T\n');
     set(other, 3, 0);
     assert.equal(run(), ':REJECTED\n');
+    set(other, 3, count);
+    for (const malformed of [digits, 7, make(3), make(5)]) {
+      replace(malformed);
+      assert.equal(run(), ':REJECTED\n');
+      replace(other);
+      assert.equal(run(), 'T\n');
+    }
   } finally {
     set(table, 3, count);
-    set(maps, ordinal, table);
+    replace(table);
   }
   assert.equal(run(), 'T\n');
 }
@@ -121,25 +144,47 @@ function checkMethodMarkers(vm) {
 // A later marker must consult the live owner even in a previously
 // marked frame. A different function cannot clear its caller's site.
 function checkLiveMap(vm) {
-  const {fn, maps, ordinal, table, set} = locationTable(vm);
+  const {fn, replace, table, at, set, copy} = locationTable(vm);
   const observer = capturedFunction(vm, 'capture-stack');
   const core = vm.vm;
   const marked = () => core['native-call1'](observer, null) !== null;
+  const current = () => core['native-site-current'](fn, 1, 1);
+  const count = at(table, 3), other = copy();
   const [depth, saved] = core['native-frame-enter-ready'](fn);
   try {
     core['native-site'](fn, 1);
+    assert.equal(current(), 1);
+    set(table, 3, 0);
+    assert.equal(current(), 0);
+    set(table, 3, count);
+    replace(other);
+    assert.equal(current(), 0);
+    core['native-site'](fn, 1);
+    assert.equal(current(), 1);
+    // Change the arity to obtain a disposable owner. The supplied entry
+    // has the direct signature and is never invoked.
+    const sibling = core['native-attach-direct-root'](fn, core['native-call4'], 0);
+    assert.notEqual(sibling, fn);
+    const fields = record(core, sibling);
+    assert.equal(fields.read()[13], other);
+    assert.ok(fields.read()[10]);
+    fields.write(10, null);
+    assert.equal(fields.read()[13], null);
+    assert.equal(core['native-sites-valid'](sibling, 1), 0);
+    assert.equal(current(), 1);
     core['native-site'](observer, 0);
     assert.ok(marked());
-    set(maps, ordinal, null);
+    replace(null);
     core['native-site'](fn, 1);
     assert.ok(!marked());
-    set(maps, ordinal, table);
+    replace(table);
     core['native-site'](fn, 1);
     assert.ok(marked());
     core['native-site'](fn, 0);
     assert.ok(!marked());
   } finally {
-    set(maps, ordinal, table);
+    set(table, 3, count);
+    replace(table);
     core['native-frame-leave'](null, depth, saved, 0);
   }
   checkPrice(vm, 1);
@@ -172,9 +217,8 @@ function checkLoopMarkers(vm) {
 // map must reject before the same next observable effect in either path.
 function checkCallbackMarkers(vm) {
   submit(vm, 'visit-charges', 'visits.lisp');
-  const {maps, ordinal, table, at, set, make} = locationTable(vm, 'capture-visits');
-  const count = at(table, 3), replacement = make(4);
-  for (let i = 0; i < 4; i++) set(replacement, i, at(table, i));
+  const {replace, table, at, set, copy} = locationTable(vm, 'capture-visits');
+  const count = at(table, 3), replacement = copy();
   function run(name, change) {
     const callback = vm.javascript.callback;
     let calls = 0;
@@ -189,7 +233,7 @@ function checkCallbackMarkers(vm) {
     } finally {
       vm.javascript.callback = callback;
       set(table, 3, count);
-      set(maps, ordinal, table);
+      replace(table);
     }
   }
   const done = ['(3 NIL :DONE :TAIL)\n', 4];
@@ -201,7 +245,7 @@ function checkCallbackMarkers(vm) {
     assert.deepEqual(run('short-visits', shorten), ordinary, 'Changed map count ' + i);
   }
   assert.deepEqual(run('short-visits', () => {
-    set(maps, ordinal, replacement);
+    replace(replacement);
     set(table, 3, 0);
   }), done);
   const report = failure(vm, 'failed-visit');
@@ -212,13 +256,17 @@ function checkCallbackMarkers(vm) {
 }
 
 async function rejectImages(vm, {at, set}, invalid) {
-  for (const [object, slot, poison] of invalid) {
+  for (const [object, slot, poison, replaceOwnerMap] of invalid) {
     const old = at(object, slot);
     let bytes;
     try {
       set(object, slot, poison);
+      replaceOwnerMap?.(poison);
       bytes = vm.saveImage();
-    } finally {set(object, slot, old);}
+    } finally {
+      set(object, slot, old);
+      replaceOwnerMap?.(old);
+    }
     await assert.rejects(loadMiricl(bytes), /Invalid source locations at object/u);
     assert.equal(submit(vm, 'invoice-ok'), '9\n');
   }
@@ -237,8 +285,29 @@ async function checkImage(vm, native) {
   set(pool, 0, anchor);
   [at(table, 0), data, pool, 1].forEach((value, i) => set(short, i, value));
   assert.ok(at(table, 3) > 1);
+  // Keep the owner and directory in agreement to isolate marker coverage.
   for (const poison of [null, short]) {
-    invalid.push(native ? [maps, ordinal, poison] : [info, 3, poison]);
+    invalid.push(native ? [maps, ordinal, poison, graph.replace] : [info, 3, poison]);
+  }
+  if (native) {
+    // Even an equivalent map is invalid if just one edge was replaced.
+    const other = graph.copy();
+    invalid.push([maps, ordinal, other]);
+    let mismatch, shared;
+    try {
+      graph.replace(other);
+      mismatch = vm.saveImage();
+      set(maps, ordinal, other);
+      shared = vm.saveImage();
+    } finally {
+      set(maps, ordinal, table);
+      graph.replace(table);
+    }
+    await assert.rejects(loadMiricl(mismatch), /Invalid source locations at object/u);
+    assert.equal(submit(vm, 'invoice-ok'), '9\n');
+    const restored = await loadMiricl(shared);
+    try {checkPrice(restored, at(graph.indices, ordinal) === null ? 1 : 2);}
+    finally {restored.close();}
   }
   await rejectImages(vm, graph, invalid);
 }

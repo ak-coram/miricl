@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {assertWarnings} from './lsp-cl-resolution.mjs';
 
 export default async function({open, change, close, pull}) {
   const uri = 'file:///cl-analysis.lisp';
@@ -34,23 +35,23 @@ export default async function({open, change, close, pull}) {
   change(uri, typed, 5);
   const results = await pull(uri);
   const expected = typed.split('\n').flatMap((text, line) => {
-    const [code, marker] = text.split(' ; ');
-    return marker ? [[line, code.lastIndexOf(marker), marker]] : [];
+    const [source, marker, code = 'type-mismatch'] = text.split(' ; ');
+    return marker ? [[line, code, source.lastIndexOf(marker), marker]] : [];
   });
   assert.deepEqual(results.map(({code, range: {start, end}}) => {
-    assert.equal(code, 'type-mismatch');
     assert.equal(start.line, end.line);
-    return [start.line, start.character, typed.split('\n')[start.line].slice(start.character, end.character)];
+    return [start.line, code, start.character, typed.split('\n')[start.line].slice(start.character, end.character)];
   }), expected);
   assert(results.some(item => item.message.includes('(character) of char-code')));
   const caller = 'file:///typed-calls.lisp';
-  open(caller, '(parse-tag 7)');
+  const call = '(parse-tag 7)';
+  open(caller, call);
   assert.equal((await pull(caller))[0]?.code, 'type-mismatch');
   change(uri, '(declaim (ftype (function (integer) t) parse-tag))', 6);
   assert.deepEqual(await pull(caller), []);
   change(uri, '(declaim (ftype (function (character) t) parse-tag))', 7);
   assert.equal((await pull(caller))[0]?.code, 'type-mismatch');
   close(uri);
-  assert.deepEqual(await pull(caller), []);
+  assertWarnings(call, await pull(caller), ['undefined-function', 'parse-tag']);
   close(caller);
 }

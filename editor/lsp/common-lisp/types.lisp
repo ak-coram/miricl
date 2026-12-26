@@ -90,7 +90,7 @@
 (defun lint-body (doc body functions &optional inherit)
   ;; A declaration applies to this body. Across a binding contour discard
   ;; outer value facts that a variable or a symbol macro could obscure.
-  (let ((*variable-types* (and inherit *variable-types*)) (claims nil))
+  (let ((*variable-types* (and inherit *variable-types*)) (*uses* *uses*) (claims nil))
     (when (and (rest body) (eq (node-kind (first body)) :string)) (pop body))
     (loop while (and (equal (operator-name (car body)) "declare")
                      (eq (standard-token (first (parts (car body)))) 'declare)) do

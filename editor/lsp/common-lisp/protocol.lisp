@@ -28,6 +28,9 @@
                   "completionProvider" (js:object "triggerCharacters" (js:array ":" "~"))
                   "hoverProvider" t
                   "signatureHelpProvider" (js:object "triggerCharacters" (js:array "(" " "))
+                  "documentFormattingProvider" t
+                  "documentRangeFormattingProvider" (js:object "rangesSupport" t)
+                  "documentOnTypeFormattingProvider" (js:object "firstTriggerCharacter" (string #\Newline))
                   "definitionProvider" t "documentSymbolProvider" t)))
       (when pull
         (js:define-data-property reply "diagnosticProvider"

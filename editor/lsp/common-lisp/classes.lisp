@@ -93,7 +93,31 @@
   (let ((shape (record-class item)))
     (when shape
       (funcall add (cons :class (shape-id shape)) shape)
-      (dolist (id (shape-factories shape)) (funcall add (cons :factory id) shape)))))
+      (dolist (id (shape-factories shape)) (funcall add (cons :factory id) shape))
+      (dolist (id (append (shape-readers shape) (shape-writers shape) (shape-helpers shape)))
+        (funcall add (cons :generated id) t))
+      (when (eq (shape-kind shape) :structure)
+        (dolist (slot (shape-slots shape))
+          (funcall add (cons :generated (structure-reader-id shape slot)) t)))
+      shape)))
+
+(defun structure-reader-id (shape slot)
+  (if (shape-prefix shape)
+      (cons (car (shape-id shape)) (concatenate 'string (shape-prefix shape) (cdr slot)))
+      slot))
+
+(defun generated-function-p (owner name)
+  ;; Inherited readers depend on other documents. Resolve only plausible
+  ;; prefixes and leave the result in the ordinary call observation.
+  (or (gethash (list* :generated owner name) *lint-index*)
+      (loop for group in (gethash :includes *lint-index*) thereis
+        (loop for shape in group for prefix = (shape-prefix shape)
+              thereis (and (or (null prefix)
+                               (and (equal owner (car (shape-id shape))) (eql 0 (search prefix name))))
+                           (let ((full (lookup-shape (shape-id shape) nil t)))
+                             (or (and prefix (or (not full) (not (shape-complete full))))
+                                 (and full (member (cons owner name) (shape-readers full)
+                                                   :test #'equal)))))))))
 
 (defun valid-shape-p (shape &optional strict)
   (let* ((item (shape-source shape))
@@ -137,10 +161,8 @@
         (visit id factory)
         (loop while pending do (checkpoint) (visit (pop pending) nil))
         (when (and result (shape-source result) (eq (shape-kind result) :structure))
-          (let ((prefix (shape-prefix result)))
-            (dolist (slot (shape-slots result))
-              (push (if prefix (cons (car (shape-id result)) (concatenate 'string prefix (cdr slot))) slot)
-                    (shape-readers result)))))
+          (dolist (slot (shape-slots result))
+            (push (structure-reader-id result slot) (shape-readers result))))
         result))))
 
 (defun structure-signature (owner name)

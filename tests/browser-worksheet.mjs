@@ -41,7 +41,17 @@ try {
     await key('e', 'KeyE', 69);
     assert.equal(await js(source + '.selectionStart'), 5, 'Emacs previous line and end of line');
 
+    const example = clj
+      ? readFileSync(new URL('../miriclj/tests/kondo/fixtures/undefined.clj', import.meta.url), 'utf8')
+        .split('\n').find(line => line.includes('asdasda'))
+      : readFileSync(new URL('lsp/cl-resolution.lisp', import.meta.url), 'utf8').split(/^;;; \w+\r?\n/mu)[1];
+    await set(example);
+    const markers = '[...document.querySelectorAll("#source .cm-lintRange")].map(el => el.textContent)';
+    await wait(markers + '.includes("sdasdasds")');
+    assert.deepEqual(await js(markers), ['asdasda', 'sdasdasds']);
+
     if (clj) {
+      assert.equal(await js('document.getElementById("reindent") === null'), true);
       const fixture = name => readFileSync(new URL('../miriclj/tests/kondo/fixtures/' + name + '.clj',
         import.meta.url), 'utf8');
       await set(fixture('duplicate'));
@@ -53,6 +63,53 @@ try {
       await wait('document.querySelector("#source .cm-lintRange-warning")?.textContent === "~A"');
       await set('(loop :for x :in xs :do (format t "~A" x))');
       await wait('!document.querySelector("#source .cm-lintRange")');
+
+      const select = (start, end = start) => js(source + '.setSelectionRange(' + start + ',' + end + ')');
+      const expectInput = text => wait(source + '.value === ' + JSON.stringify(text));
+      const reindent = () => key('\\', 'Backslash', 220, 3);
+      const undo = () => key('z', 'KeyZ', 90);
+      // The local mode can handle LET immediately. In a FLET definition
+      // the language server moves the body out from under the lambda list.
+      for (const [prefix, closing, width] of [['(let ((x 1))', ')', 2], ['(flet ((foo (x)', ')))', 9]]) {
+        await set(prefix + closing);
+        await select(prefix.length);
+        await key('Enter', 'Enter', 13, 0);
+        const body = prefix + '\n' + ' '.repeat(width);
+        await expectInput(body + closing);
+        assert.equal(await js(source + '.selectionStart'), body.length, 'Cursor before the closing parentheses');
+        await undo();
+        await expectInput(prefix + closing);
+      }
+
+      const first = '(let ((x 1))\n(+ x 2))', second = '(cl:LET* ((y 3))\n(+ y 4))';
+      const original = first + '\n' + second, formatted = original.replaceAll('\n(+', '\n  (+');
+      const start = first.indexOf('(+'), end = first.length - 1;
+      await set(original);
+      await select(start);
+      await reindent();
+      await expectInput(original.replace('\n(+', '\n  (+'));
+      assert.equal(await js(source + '.selectionStart'), start + 2);
+      await undo();
+      await expectInput(original);
+      await select(end, start);
+      await reindent();
+      await expectInput(original.replace('\n(+', '\n  (+'));
+      assert.deepEqual(await js('((s) => [s.anchor, s.head])(' + source + '.view.state.selection.main)'),
+        [end + 2, start + 2], 'Reindenting keeps a backward selection on its original text');
+      await key('F', 'KeyF', 70, 9);
+      await expectInput(formatted);
+      await set(original);
+      await js('document.getElementById("reindent").click()');
+      await expectInput(formatted);
+      await undo();
+      await expectInput(original);
+
+      // Replace the input before the worker can answer. Wait for the
+      // replacement's own diagnostics before inspecting its indentation.
+      const newer = original.replace('(+ x 2)', '(car x x)');
+      await js('document.getElementById("reindent").click(); ' + source + '.value = ' + JSON.stringify(newer));
+      await wait('document.querySelector("#source .cm-lintRange-warning")?.textContent === "car"');
+      assert.equal(await value(), newer, 'A stale formatting reply must leave a newer input alone');
     }
 
     const definition = clj ? '(defn worksheet-double "Double the value." [x] (* 2 x))'

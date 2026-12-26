@@ -20,6 +20,26 @@
 (defparameter *left-key* (list :key))
 (defparameter *right-key* (list :key))
 (defparameter *integer-key* (ash 1 80))
+
+;; Only the second position discriminates. Equal lists occupy the same
+;; class, including the two keys initially sharing the fallback method.
+(defgeneric select-key (marker key))
+(defmethod select-key (marker key) marker)
+(defmethod select-key (marker (key (eql *left-key*))) :left)
+
+(defun check-key-selection ()
+  (let ((other (list :key)))
+    (flet ((check (expected)
+             (dotimes (pass 8)
+               (assert (eq (select-key :miss *right-key*) expected))
+               (assert (eq (select-key :miss *left-key*) :left))
+               (assert (eql (select-key pass other) pass)))))
+      (check :miss)
+      (let ((method (defmethod select-key (marker (key (eql *right-key*))) :right)))
+        (unwind-protect (check :right)
+          (remove-method #'select-key method)))
+      (check :miss))))
+
 (defgeneric paired-read (left ignored right))
 (defmethod paired-read ((left evicted-base) ignored (right evicted-base)) :base)
 (defmethod paired-read ((left evicted-a) ignored (right evicted-base)) :left)
@@ -223,6 +243,7 @@
   (check-wide-protocol)
   (check-class-pairs)
   (check-argument-counts)
+  (check-key-selection)
   (dotimes (i 3)
     (setq *deferred-packet* (deferred-packet :first nil :middle :last (first *evicted-receivers*)))
     (check-deferred-packet))

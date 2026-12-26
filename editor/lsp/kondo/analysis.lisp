@@ -6,8 +6,13 @@
 ;; The hash table holds the innermost definition. A scope marker is a
 ;; tail of STACK, so restoring the previous bindings takes work linear
 ;; in the number introduced, even for long sequential binding vectors.
-(defstruct lint-name name site rule owner parent arities previous used index)
-(defstruct lint-scope doc results stack pending definition directives origin reads signatures calls
+(defstruct lint-name name site rule owner parent arities previous used index kind)
+;; COUNT is the call arity, NIL for a callback of unknown arity, or
+;; :VALUE for an ordinary reference. Only applications can depend on
+;; how the operator's definition affects interpretation of OPERANDS.
+(defstruct lint-lookup mode key node count operands)
+(defstruct lint-scope session doc results stack pending definition directives origin reads signatures lookups
+  (providers (make-hash-table :test 'equal))
   (names (make-hash-table :test 'equal))
   (vars (make-hash-table :test 'equal))
   (excluded (make-hash-table :test 'equal))
@@ -144,6 +149,7 @@
                      (old (lint-check scope site "duplicate-refer" local old))
                      (local
                       (let ((var (make-lint-name :name local :site site :owner name :parent entry
+                                                 :kind (when module :module)
                                                  :rule (when (equal option ":refer") "refer"))))
                         (setf simple nil (gethash local seen) local
                               (gethash local (lint-scope-names scope)) var)
@@ -170,7 +176,7 @@
              (not (find #\/ name)) (not (equal name "&"))
              (not (digit-char-p (char name 0))))
     (let* ((table (lint-scope-names scope))
-           (entry (make-lint-name :name name :site site :arities arities
+           (entry (make-lint-name :name name :site site :arities arities :kind :local
                                   :rule (unless silent "binding") :previous (gethash name table))))
       (setf (gethash name table) entry)
       (push entry (lint-scope-stack scope)))))
@@ -246,15 +252,23 @@
   (loop with size = (and parent (length body))
         for tail on body for i from 0 for node = (first tail) for s = (atom-text node) do
           (when (and parent (cdr tail)
-                     (or (member (node-kind node) '(:string :quoted :vector :set))
-                         (and (eq (node-kind node) :map)
-                              ;; A leading function map can be :pre / :post.
-                              (not (and (zerop i) (member parent '("fn" "defn" "defn-") :test #'equal))))
+                     (or (member (node-kind node) '(:string :quoted :vector :set :map))
                          (and s (or (eql (char s 0) #\:) (numeric-token-p s)
                                     (member s '("true" "false" "nil") :test #'equal)))))
             (lint-check scope node "unused" parent i size))
           (lint-walk scope node parent
                      (when parent (cond ((cdr tail) :non-tail) ((zerop i) :only) (t :last))))))
+
+(defun lint-conditions (scope conditions)
+  ;; A postcondition sees the function result under the implicit name %.
+  ;; Other entries in a leading attributes map are not expressions.
+  (loop for (key tests) on (parts conditions) by #'cddr
+        for name = (atom-text key)
+        when (and tests (member name '(":pre" ":post") :test #'equal)) do
+          (let ((marker (lint-scope-stack scope)))
+            (when (equal name ":post") (lint-bind scope nil "%" nil t))
+            (lint-body scope (parts tests))
+            (lint-unbind scope marker))))
 
 (defun lint-function (scope tail &optional (op "fn"))
   (flet ((arm (items)
@@ -270,7 +284,10 @@
                    (lint-bind scope nil "&env" nil t)
                    (lint-bind scope nil "&form" nil t))
                  (dolist (param args) (lint-pattern scope param nil names (node-lint-ignore params)))
-                 (lint-body scope (rest items) op))
+                 (let ((body (rest items)))
+                   (when (and (rest body) (eq :map (node-kind (first body))))
+                     (lint-conditions scope (pop body)))
+                   (lint-body scope body op)))
                (lint-unbind scope marker)))))
     (if (and tail (eq :vector (node-kind (car tail)))) (arm tail)
         (dolist (node tail)
@@ -392,19 +409,22 @@
     (:update (1+ (length following)))
     (otherwise (cdr spec))))
 
-(defun call-site (node)
-  ;; A callback position points directly at the name. An ordinary
-  ;; application keeps the enclosing list for the arity diagnostic.
+(defun reference-site (node)
+  ;; Values and callbacks point directly at the name. An application
+  ;; keeps the enclosing list for the arity diagnostic.
   (if (eq (node-kind node) :list) (first (parts node)) node))
 
-(defun record-function-use (scope node name entry count)
+(defun anonymous-argument-p (name)
+  (and *lint-anonymous* name (char= (char name 0) #\%)))
+
+(defun record-name-use (scope node name entry count)
   ;; Retain facts to look up, never a transient negative result. Live
   ;; Vars can appear between pulls, and a declaration can move across an
   ;; unchanged region without changing the document-wide name inventory.
   (when (and name (< 0 (length name) 1024) (not (lint-scope-ambiguous scope))
-             (not (node-lint-ignore (call-site node)))
+             (not (node-lint-ignore (reference-site node)))
              (not (char= (char name 0) #\:))
-             (not (and *lint-anonymous* (char= (char name 0) #\%)))
+             (not (anonymous-argument-p name))
              (not (or (numeric-token-p name) (miriclj::js-name-p name)
                       (miriclj::dot-name-p name) (miriclj::constructor-name-p name)
                       (member name '("nil" "true" "false") :test #'equal))))
@@ -438,26 +458,34 @@
                            (or (gethash key *kondo-arities*) (miriclj::core-function key)
                                (miriclj::special-form-name-p key)
                                (member key '("ns" "require" "import" "declare" "in-ns") :test #'equal)))))
-        (push (list mode key node count) (lint-scope-calls scope))
-        mode))))
+        (let ((lookup (make-lint-lookup :mode mode :key key :node node :count count)))
+          (push lookup (lint-scope-lookups scope))
+          lookup)))))
+
+(defun lint-operands (scope lookup args)
+  ;; The same spelling can become a macro or an ordinary call after a
+  ;; provider edit. Retain the decision for region reuse. Missing heads
+  ;; still have independently checkable argument expressions.
+  (if (and lookup args
+           (eq (setf (lint-lookup-operands lookup) (operand-mode scope lookup)) :code))
+      (lint-body scope args)
+      (dolist (arg args) (lint-references scope arg))))
 
 (defun lint-callback (scope spec args)
   (loop for tail on args for i from 0 for arg = (first tail)
-        for signature = (lint-walk scope arg)
-        when (= i (car spec)) do
+        for count = (if (= i (car spec)) (callback-arity spec (cdr tail)) :value)
+        for signature = (lint-walk scope arg nil nil count)
+        when (integerp count) do
           (let* ((name (atom-text arg))
-                 (entry (and name (gethash name (lint-scope-names scope))))
-                 (count (callback-arity spec (cdr tail))))
-            (when name (record-function-use scope arg name entry count))
-            (when count
-              (cond (signature
-                     (let ((fn (if (char= (char (document-text (lint-scope-doc scope)) (node-start arg)) #\#)
-                                   "fn*" "fn")))
-                       (lint-call-arity scope arg fn signature count)))
-                    (entry
-                     (lint-call-arity scope arg name (lint-name-arities entry) count (lint-name-owner entry)))
-                    ((and name (not (gethash name (lint-scope-excluded scope))))
-                     (lint-call-arity scope arg name (gethash name *kondo-arities*) count "clojure.core")))))))
+                 (entry (and name (gethash name (lint-scope-names scope)))))
+            (cond (signature
+                   (let ((fn (if (char= (char (document-text (lint-scope-doc scope)) (node-start arg)) #\#)
+                                 "fn*" "fn")))
+                     (lint-call-arity scope arg fn signature count)))
+                  (entry
+                   (lint-call-arity scope arg name (lint-name-arities entry) count (lint-name-owner entry)))
+                  ((and name (not (gethash name (lint-scope-excluded scope))))
+                   (lint-call-arity scope arg name (gethash name *kondo-arities*) count "clojure.core"))))))
 
 (defun lint-literal-call (scope node head name args)
   ;; Only reader literals have a predictable invocation contract. A
@@ -514,17 +542,19 @@
   (let* ((items (parts node)) (head (first items)) (args (cdr items))
          (name (atom-text head)) (slash (and name (miriclj::namespace-separator name)))
          (entry (and name (lint-reference scope name)))
+         (referred (and entry (lint-name-parent entry)))
          (op (cond
                (slash
                 (let* ((prefix (subseq name 0 slash))
                        (alias (gethash prefix (lint-scope-aliases scope))))
                   (when (equal (if alias (atom-text (lint-name-site alias)) prefix) "clojure.core")
                     (subseq name (1+ slash)))))
+               ((and referred (equal (atom-text (lint-name-site referred)) "clojure.core")) name)
                ((and (not entry) (not (gethash name (lint-scope-excluded scope)))) name)))
          (core (and op (or slash (not (lint-scope-ambiguous scope)))))
          (signature (and core (gethash op *kondo-arities*)))
          (lookup (when (and name (not signature))
-                   (record-function-use scope node name entry (length args)))))
+                   (record-name-use scope node name entry (length args)))))
     (when (and core (cdr args) (null (cddr args))
                (member op '("if" "if-let" "if-some" "if-not") :test #'equal))
       (lint-check scope node "else" op 3))
@@ -551,15 +581,27 @@
                      (if (eq position :non-tail) "non-tail" *lint-recur-arity*)))))
     (cond
       ((and head (lint-literal-call scope node head name args)))
-      ;; JS exports cannot be Clojure macros. Their operands are code.
-      ((and (consp lookup) (eq (car lookup) :module)) (lint-body scope args))
-      (entry
+      ;; JS calls, constructors and #() parameters evaluate arguments.
+      ((or (miriclj::js-name-p name) (anonymous-argument-p name)
+           (and (miriclj::dot-name-p name) (not (equal name ".")))
+           (miriclj::constructor-name-p name)
+           (and lookup (consp (lint-lookup-mode lookup))))
+       (lint-body scope args))
+      ((and (equal name ".") (second args))
+       ;; The member itself is literal in both (. obj name arg) and
+       ;; (. obj (name arg)). The receiver and arguments are expressions.
+       (lint-walk scope (first args))
+       (lint-body scope (if (eq :list (node-kind (second args)))
+                            (rest (parts (second args))) (cddr args))))
+      ((and entry (not op))
        (let ((signature (lint-name-arities entry)))
          (when signature
            (lint-call-arity scope node (lint-name-name entry) signature (length args) (lint-name-owner entry)))
-         (if (or signature (equal "binding" (lint-name-rule entry)))
-             (lint-body scope args)
-             (dolist (arg args) (lint-references scope arg)))))
+         (cond ((or signature (member (lint-name-kind entry) '(:local :module))
+                    (and (lint-name-site entry) (member (lint-name-kind entry) '(:function :variable))))
+                (lint-body scope args))
+               ((lint-name-kind entry) (dolist (arg args) (lint-references scope arg)))
+               (t (lint-operands scope lookup args)))))
       ((member op '("ns" "require" "import" "in-ns" "declare") :test #'equal))
       ((equal op "quote") (dolist (arg args) (lint-references scope arg t)))
       ((member op '("def" "defonce" "defn" "defn-" "defmacro") :test #'equal)
@@ -604,21 +646,24 @@
          (when sig (lint-call-arity scope node "fn" sig (length args)))
          (lint-body scope args)))
       ((and core (or signature (miriclj::core-function op)
-                     (member op '("if" "cond" "and" "or" "if-not" "finally" "throw" "recur" "assert")
+                     (member op '("if" "cond" "and" "or" "if-not" "finally" "throw" "recur" "assert" "new")
                              :test #'equal)))
        (lint-body scope args))
       (t (unless name (when head (lint-references scope head)))
-         (dolist (arg args) (lint-references scope arg))))
+         (lint-operands scope lookup args)))
     nil))
 
-(defun lint-walk (scope node &optional parent position)
+(defun lint-walk (scope node &optional parent position (count :value))
   (when (node-lint-ignore node)
     (lint-references scope node)
     (return-from lint-walk nil))
   ;; Type hints can occur on a call or literal as well as a symbol.
   (dolist (meta (node-metadata node)) (lint-references scope meta))
   (case (node-kind node)
-    (:atom (lint-reference scope (atom-text node)) nil)
+    (:atom
+     (let ((name (atom-text node)))
+       (record-name-use scope node name (lint-reference scope name) count))
+     nil)
     (:list
      (if (char= (char (document-text (lint-scope-doc scope)) (node-start node)) #\#)
          (let ((*lint-recur-arity* :unknown) (*lint-anonymous* t))
@@ -664,7 +709,7 @@
         (when (member (binding-kind binding) '(:function :variable :macro))
           (let* ((name (binding-name binding)) (names (lint-scope-names scope))
                  (old (gethash name names))
-                 (entry (make-lint-name :name name
+                 (entry (make-lint-name :name name :kind (binding-kind binding)
                                         :site (unless (or old (node-lint-ignore (binding-form binding)))
                                                 (binding-site binding))
                                         :rule (when (binding-private binding) "private")
@@ -677,7 +722,7 @@
 ;; A layout describes all document-wide bindings, including declarations
 ;; after the cursor that can shadow an earlier core call. Results depend
 ;; on this layout and on the signatures actually read from other regions.
-(defstruct lint-summary layout reads signatures calls results start)
+(defstruct lint-summary layout reads signatures lookups results start)
 
 (defun lint-layout (scope names)
   (let* ((doc (lint-scope-doc scope)) (old (document-lint-layout doc))
@@ -685,20 +730,24 @@
                        (loop for entry across names for i from 0
                              do (setf (lint-name-index entry) i)
                              collect (list (lint-name-name entry) (lint-name-owner entry)
-                                           (lint-name-rule entry) (null (lint-name-site entry)))))))
+                                           (lint-name-rule entry) (lint-name-kind entry)
+                                           (null (lint-name-site entry)))))))
     (if (equal layout old) old (setf (document-lint-layout doc) layout))))
 
 (defun lint-region (scope region names layout)
   (let* ((saved (region-lint region)) (doc (lint-scope-doc scope)))
     (when (and saved (eq layout (lint-summary-layout saved))
                (loop for (index . signature) in (lint-summary-reads saved)
-                     always (equal signature (lint-name-arities (aref names index)))))
+                     always (equal signature (lint-name-arities (aref names index))))
+               (loop for lookup in (lint-summary-lookups saved)
+                     for mode = (lint-lookup-operands lookup)
+                     always (or (not mode) (eq mode (operand-mode scope lookup)))))
       (dolist (read (lint-summary-reads saved))
         (setf (lint-name-used (aref names (car read))) t))
       (dolist (definition (lint-summary-signatures saved))
         (setf (lint-name-arities (aref names (car definition))) (cdr definition)))
       (return-from lint-region saved))
-    (setf (lint-scope-origin scope) (region-displacement region) (lint-scope-calls scope) nil
+    (setf (lint-scope-origin scope) (region-displacement region) (lint-scope-lookups scope) nil
           (lint-scope-reads scope) nil (lint-scope-signatures scope) nil)
     (let* ((work (lint-work doc (region-forms region)))
            (keys (when (consp work) (handler-case (lint-reports doc work) (error () nil)))))
@@ -707,7 +756,7 @@
       (dolist (node (region-forms region)) (checkpoint) (lint-walk scope node))
       (let ((summary (make-lint-summary :layout layout :reads (lint-scope-reads scope)
                        :signatures (lint-scope-signatures scope) :start (region-start region)
-                       :calls (lint-scope-calls scope) :results (lint-scope-results scope))))
+                       :lookups (lint-scope-lookups scope) :results (lint-scope-results scope))))
         (setf (region-lint region) (when (or (not work) keys) summary))
         summary))))
 

@@ -1,6 +1,32 @@
 (defpackage #:soundness-keyword-observations (:use #:cl))
 (in-package #:soundness-keyword-observations)
 
+;; Exercise both positional selection and keyword binding with an
+;; ignored mutable argument. Observe whether a rejected call ran Lisp.
+(defvar *entries* 0)
+(js:define-import change-argument ("soundness-entry" "service") () :void)
+(funcall
+ (miricl-compiler:compile-native
+  '(lambda ()
+     (defmethod positional-entry ((a integer) b c d e)
+       (declare (optimize (debug 0)) (ignore b c d e))
+       (incf *entries*) a)
+     (defmethod keyword-entry ((a integer) b c &key marker)
+       (declare (optimize (debug 0)) (ignore b c marker))
+       (incf *entries*) a)
+     (defmethod before-entry :before ((a integer) b)
+       (declare (optimize (debug 0)) (ignore a b))
+       (change-argument))
+     (defmethod before-entry ((a integer) b)
+       (declare (optimize (debug 0)) (ignore b))
+       (incf *entries*) a)
+     (defmethod after-entry ((a integer) b)
+       (declare (optimize (debug 0)) (ignore b))
+       (change-argument) a)
+     (defmethod after-entry :after ((a integer) b)
+       (declare (optimize (debug 0)) (ignore b))
+       (incf *entries*) a))))
+
 (defun early-worker ()
   (miricl-compiler::compile-native
    '(lambda (tag &optional (x (throw tag 37)) &key (later nil lp) (third nil tp))

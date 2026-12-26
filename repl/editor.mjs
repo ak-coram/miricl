@@ -25,7 +25,7 @@ function transport(worker) {
   };
 }
 
-export function installEditor(config, syntax, clojure) {
+export function installEditor(config, syntax, clojure, lspExtensions = []) {
   const language = StreamLanguage.define(syntax);
   // Transcript entries are inert, including imported sessions. Leave large
   // dumps as plain text rather than building an unbounded number of spans.
@@ -54,7 +54,7 @@ export function installEditor(config, syntax, clojure) {
     connect(worker) {
       const client = this.client = new LSPClient({
         extensions: [serverCompletion({override: true}), hoverTooltips(), signatureHelp(),
-          keymap.of(jumpToDefinitionKeymap), serverDiagnostics()],
+          keymap.of(jumpToDefinitionKeymap), serverDiagnostics(), ...lspExtensions],
       }).connect(transport(worker));
       client.initializing.then(() => {
         if (this.client !== client) return;
