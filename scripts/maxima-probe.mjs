@@ -26,7 +26,6 @@ export async function probeMaxima(image, files, emit = () => {}, mode = 'source'
     },
   }}});
   let vm = await createVM();
-  let compiledBundle;
   let stage;
   const evaluate = async (name, source) => {
     stage = name;
@@ -60,38 +59,39 @@ export async function probeMaxima(image, files, emit = () => {}, mode = 'source'
     // Maxima initializes circular assumption databases in init-cl.lisp. A
     // compilation must start in a clean image, rather than reload that file
     // after a complete source bootstrap has already initialized the database.
-    if (options.compiled) {
-      await evaluate('load compiled core', '(load "/maxima-core.wasm")');
-    } else await evaluate(mode === 'compile' ? 'compile core' : 'load core', `
-      (js:define-import maxima-probe-event ("probe" "event") (:string :string) :void)
-      (let ((original (symbol-function 'mk::load-function))
-            (original-compiler (symbol-function 'mk::compile-function)))
-        (unwind-protect
-            (progn
-              (setf (symbol-function 'mk::load-function)
-                (lambda (component)
-                  (let ((loader (funcall original component)))
-                    (lambda (file &rest arguments)
-                      (maxima-probe-event "load" (namestring file))
-                      (apply loader file arguments)))))
-              (setf (symbol-function 'mk::compile-function)
-                (lambda (component)
-                  (let ((compiler (funcall original-compiler component)))
-                    (lambda (file &rest arguments)
-                      (maxima-probe-event "compile" (namestring file))
-                      (apply compiler file arguments)))))
-              ${mode === 'compile' ? '(maxima-compile)' : `
-                (let ((mk::*compile-during-load* nil)
-                      (mk::*load-source-instead-of-binary* t)
-                      (mk::*bother-user-if-no-binary* nil))
-                  (maxima-load))`}
-              (values))
-          (setf (symbol-function 'mk::load-function) original
-                (symbol-function 'mk::compile-function) original-compiler)))
-      (unless (every #'fboundp '(maxima::meval maxima::mread maxima::mstring cl-user::run))
-        (error "Maxima's core did not load."))
-      (values)`);
-    if (mode === 'compile') {
+    async function prepareCore() {
+      if (options.compiled) {
+        await evaluate('load compiled core', '(load "/maxima-core.wasm")');
+      } else await evaluate(mode === 'compile' ? 'compile core' : 'load core', `
+        (js:define-import maxima-probe-event ("probe" "event") (:string :string) :void)
+        (let ((original (symbol-function 'mk::load-function))
+              (original-compiler (symbol-function 'mk::compile-function)))
+          (unwind-protect
+              (progn
+                (setf (symbol-function 'mk::load-function)
+                  (lambda (component)
+                    (let ((loader (funcall original component)))
+                      (lambda (file &rest arguments)
+                        (maxima-probe-event "load" (namestring file))
+                        (apply loader file arguments)))))
+                (setf (symbol-function 'mk::compile-function)
+                  (lambda (component)
+                    (let ((compiler (funcall original-compiler component)))
+                      (lambda (file &rest arguments)
+                        (maxima-probe-event "compile" (namestring file))
+                        (apply compiler file arguments)))))
+                ${mode === 'compile' ? '(maxima-compile)' : `
+                  (let ((mk::*compile-during-load* nil)
+                        (mk::*load-source-instead-of-binary* t)
+                        (mk::*bother-user-if-no-binary* nil))
+                    (maxima-load))`}
+                (values))
+            (setf (symbol-function 'mk::load-function) original
+                  (symbol-function 'mk::compile-function) original-compiler)))
+        (unless (every #'fboundp '(maxima::meval maxima::mread maxima::mstring cl-user::run))
+          (error "Maxima's core did not load."))
+        (values)`);
+      if (mode !== 'compile') return;
       const parts = [];
       const order = [...report.loads];
       // Native Maxima dumps the build image, including metadata initialized by
@@ -122,8 +122,12 @@ export async function probeMaxima(image, files, emit = () => {}, mode = 'source'
       if (WebAssembly.Module.imports(module).length ||
           WebAssembly.Module.customSections(module, 'miricl.fasl').length !== order.length + 1)
         throw new Error('Invalid Maxima bundle.');
+      return bundle;
+    }
+    const bundle = mode === 'compile' && options.collectBuild
+      ? await options.collectBuild(vm, prepareCore) : await prepareCore();
+    if (mode === 'compile') {
       report.bundleBytes = bundle.length;
-      compiledBundle = bundle;
       if (options.buildOnly) {
         await options.saveBundle?.(bundle);
         report.passed = true; report.validation = 'not-run';
@@ -230,7 +234,7 @@ export async function probeMaxima(image, files, emit = () => {}, mode = 'source'
       report.unexpectedPasses = output.match(/Tests that were expected to fail but passed:[\s\S]*/)?.[0] ?? '';
     }
     report.passed = report.tests.every(test => test.passed) && report.suitePassed !== false;
-    if (report.passed && compiledBundle) await options.saveBundle?.(compiledBundle);
+    if (report.passed && bundle) await options.saveBundle?.(bundle);
   } catch (error) {
     report.passed = false;
     report.failure = {stage, message: error.message, output: error.output, backtrace: error.backtrace};

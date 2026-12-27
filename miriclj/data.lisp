@@ -1672,6 +1672,19 @@
              (multiple-value-bind (other present) (value-lookup target key)
                (and present (or (not map-p) (object-equivalent-p val other)))))))))
 
+(defmacro reference-eq (left right &key hir)
+  ;; Resolve the private primitive in the compiling image. Both Lisp
+  ;; and generated HIR compare each operand once, in source order.
+  #+miricl
+  (let ((op (miricl-compiler::compiler-primitive 10 1 "%%JAVASCRIPT")))
+    (if hir
+        `(named-hir ',op (constant-hir 60) ,left ,right (constant-hir nil))
+        `(,op 60 ,left ,right nil)))
+  #-miricl
+  (if hir
+      `(named-hir 'identical-value-p ,left ,right)
+      `(identical-value-p ,left ,right)))
+
 (defun value-equal (left right)
   (cond ((and (integerp left) (integerp right)) (eql left right))
         ((and (clj-number-p left) (clj-number-p right))
@@ -1695,7 +1708,9 @@
              (handler-case (unordered-equal left right)
                (clj-error (e) (unless (eq (clj-error-category e) :comparison) (error e))))
              (unordered-equal left right)))
-        (t (foreign-identical-p left right))))
+        ;; EQL already accepted identical Lisp objects. Distinct wrappers
+        ;; may still refer to the same JavaScript value.
+        (t (values (reference-eq left right)))))
 
 (defmacro mix-hash (hash number)
   ;; Expose the bounded recurrence in hot loops. Finish both operands
@@ -3206,9 +3221,7 @@
 (defun clj-equal (left right) (clj-bool (value-equal left right)))
 (defcore "=" (1 nil) (&rest xs) (clj-bool (every #'value-equal xs (cdr xs))))
 (register-core-workers "=" (core-function "=") nil nil '(nil t clj-equal))
-(defun identical-value-p (x y)
-  (or (eq x y) (foreign-identical-p x y)))
-(defun clj-identical (x y) (clj-bool (identical-value-p x y)))
+(defun clj-identical (x y) (clj-bool (reference-eq x y)))
 (defcore-forward "identical?" (2 2) clj-identical)
 (defcore-forward "hash" (1 1) value-hash)
 (defcore "not" (1 1) (x) (clj-bool (not (truthy-p x))))

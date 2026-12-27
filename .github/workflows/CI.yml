@@ -1420,6 +1420,8 @@ jobs:
       - name: Check both editors and restore the React counters offline
         run: node tests/js-counter.mjs
       - name: Build and exercise both Go studies
+        env: &bundled-app-statistics
+          MIRICL_COMPILER_STATISTICS_DIRECTORY: ${{ github.workspace }}/build/compiler-statistics
         run: |
           test ! -e gocl/package.json
           test ! -e gocl/package-lock.json
@@ -1427,7 +1429,14 @@ jobs:
           just test-gocl test-goclj
           node tests/go-dependencies.mjs
       - name: Test Raft replication and the packaged browser demo
+        env: *bundled-app-statistics
         run: just test-raftclj
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: compiler-statistics-bundled-apps-attempt-${{ github.run_attempt }}
+          path: build/compiler-statistics/*.json
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v7
         with:
           name: bundled-apps
@@ -1526,7 +1535,7 @@ jobs:
   compiler-report:
     name: Collect compiler and prover report
     # Wait for the statistics producers even when a failed check skips site assembly.
-    needs: [compiler-report-check, host, runtime, core-checks, applications, browser-ports, miriclj, acl2, coalton, clysm, ansi-reports, ansi-wasi, browser-examples]
+    needs: [compiler-report-check, host, runtime, core-checks, applications, browser-ports, miriclj, acl2, coalton, clysm, ansi-reports, ansi-wasi, bundled-apps, browser-examples]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 360

@@ -656,14 +656,11 @@
       ,(wat-fail :malformed-form)
       unreachable)))
 
-;; Resolve the actual executing closure's literal bank at every grant.
+;; Resolve the executing closure's literal or capture bank at every grant.
 ;; Do not signal on malformed slots ahead of their ordinary observations.
-(define-runtime-function $native-transfer-bank (($owner externref)) ((ref null $vector-base) i32)
-  (:locals ($bank (ref $vector-base)) ($name :nullable-object) ($length i32))
+(define-runtime-function $native-transfer-data (($name :nullable-object)) ((ref null $vector-base) i32)
+  (:locals ($bank (ref $vector-base)) ($length i32))
   #@(block $miss
-    (br_if $miss (i32.eqz (ref.test (ref $native-function) (any.convert_extern (local.get $owner)))))
-    (local.set $name (struct.get $native-function $a
-      (ref.cast (ref $native-function) (any.convert_extern (local.get $owner)))))
     (br_if $miss (i32.eqz (ref.test (ref $vector-base) (local.get $name))))
     (local.set $bank (ref.cast (ref $vector-base) (local.get $name)))
     (if (ref.test (ref $native-bank) (local.get $bank))
@@ -673,6 +670,12 @@
         (local.set $length (call $vector-shape-length (ref.cast (ref $vector) (local.get $bank))))
         (br_if $miss (i32.lt_s (local.get $length) (i32.const 0)))))
     (return (local.get $bank) (local.get $length)))
+  #@(ref.null $vector-base) #@(i32.const 0))
+
+(define-runtime-function $native-transfer-bank (($owner externref)) ((ref null $vector-base) i32)
+  #@(if (ref.test (ref $native-function) (any.convert_extern (local.get $owner)))
+    (then (return_call $native-transfer-data (struct.get $native-function $a
+      (ref.cast (ref $native-function) (any.convert_extern (local.get $owner)))))))
   #@(ref.null $vector-base) #@(i32.const 0))
 
 ;; Each byte in SLOTS gives a one-based index in the live literal bank.
@@ -4931,6 +4934,12 @@
   ;; Even identical references can be private arrays or malformed Lisp values.
   #@(ref.eq ,(native-call-operand-wat '$left) ,(native-call-operand-wat '$right)))
 
+(define-runtime-function $native-js-eq-test (($left externref) ($right externref)) (i32)
+  (:export-raw "native-js-eq-test")
+  (:locals ($header (ref $obj)))
+  #@(return_call $javascript-reference-eq
+    ,(native-call-operand-wat '$left) ,(native-call-operand-wat '$right)))
+
 (define-runtime-function $native-eql-test (($left externref) ($right externref)) (i32)
   (:export-raw "native-eql-test")
   (:locals ($a :nullable-object) ($b :nullable-object) ($kind i32))
@@ -7789,10 +7798,13 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
 
 ;; The caller owns entry, debug, attachment, arity and argument admission
 ;; in this interval. Bit zero is independent context discard. A leaf has
-;; the worker width in bit one and one plus the highest SITE above it.
+;; the worker width in bit one and one plus the highest SITE in bits
+;; 2..14. Only a granted loop can discharge higher obligations. Reject
+;; them here even for unlocated methods with a cached permission.
 ;; Keep malformed attachments and source maps on the original framed path.
 (define-runtime-function $native-leaf-ready-p
     (($name (ref $native-function)) ($code (ref $native-direct-code)) ($bits i32) ($wide i32)) (i32)
+  #@(if (i32.ge_u (local.get $bits) (i32.const 32768)) (then (return (i32.const 0))))
   #@(if (i32.ne (i32.and (local.get $bits) (i32.const 2)) (i32.shl (local.get $wide) (i32.const 1)))
     (then (return (i32.const 0))))
   #@(if (i32.and (ref.test (ref $native-arity-code) (local.get $code))
@@ -7814,6 +7826,106 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     (br_if $miss (i32.or (global.get $debug-evaluating) (ref.test (ref $native-debug-function) (local.get $name))))
     (return_call $native-leaf-ready-p (local.get $name) (local.get $code) (local.get $bits) (local.get $wide)))
   #@(i32.const 0))
+
+(define-runtime-function $native-leaf-value-p (($x (ref null any)) ($bits i32)) (i32)
+  ;; A mixed identity operation can reach the host only through physical
+  ;; wrappers. Keep them out of the entire closed input set in that case.
+  #@(if (i32.and (local.get $bits) (i32.const 65536))
+    (then (if (ref.test (ref $javascript-value) (local.get $x)) (then (return (i32.const 0))))))
+  #@(return_call $lisp-value-p (local.get $x)))
+
+;; The high bit of ROUTE terminates a mask of feedback positions. This
+;; describes dataflow only. Every slot must pass admission before the
+;; actual descriptor's usage mask can replace unused arguments with NIL.
+(define-runtime-function $native-loop-leaf
+    (($owner externref) ($n i32) ($route i32) ($a externref) ($b externref) ($c externref) ($d externref))
+    (externref i32)
+  (:export-raw "native-loop-leaf")
+  (:locals ($fn (ref $native-function)) ($code (ref $native-direct-code)) ($entry (ref $native-direct-entry))
+           ($slot i32) ($arity i32) ($bits i32) ($usage i32) ($poll i32) ($extent i32)
+           ($bank (ref null $vector-base)) ($view externref) ($result externref) ($owed i32)
+           ($checkpoint :nullable-object) ($distance i32) ($window i32))
+  #@(block $miss
+    (br_if $miss (i32.gt_u (i32.sub (local.get $route) (i32.const 2)) (i32.const 29)))
+    (local.set $arity (i32.sub (i32.const 31) (i32.clz (local.get $route))))
+    (br_if $miss (i32.eqz (ref.test (ref $native-function) (any.convert_extern (local.get $owner)))))
+    (local.set $fn (br_on_null $miss (call $callback-entry ,(native-object '(local.get $owner)) (local.get $arity))))
+    (br_if $miss (i32.ne ,(wat-header-kind '(local.get $fn)) (i32.const 8)))
+    (local.set $code (ref.as_non_null (struct.get $native-function $direct (local.get $fn))))
+    ;; Never query the host in this interval. A cold or evicted descriptor
+    ;; resumes in ordinary dispatch with no debit.
+    (local.set $slot ,(native-permission-index-wat))
+    (br_if $miss (i32.eqz (ref.eq (local.get $code)
+      (array.get $objects (global.get $native-permission-owners) (local.get $slot)))))
+    (local.set $bits (array.get $digits (global.get $native-permissions) (local.get $slot)))
+    (br_if $miss (i32.eqz (call $native-leaf-ready-p (local.get $fn) (local.get $code)
+      (i32.and (local.get $bits) (i32.const 32767)) (i32.const 0))))
+    (if (global.get $backtrace-depth)
+      (then (br_if $miss (call $located-frame-p
+        (array.get $objects (global.get $backtrace-frames) ,(backtrace-slot-wat))))))
+    (br_if $miss (i32.eqz (ref.test (ref $native-direct-entry)
+      (struct.get $native-direct-code $entry (local.get $code)))))
+    (local.set $entry (ref.cast (ref $native-direct-entry)
+      (struct.get $native-direct-code $entry (local.get $code))))
+    (local.set $usage (call $native-code-usage (local.get $code)))
+    (local.set $slot (i32.shl (i32.const 1) (local.get $arity)))
+    (br_if $miss (i32.gt_u (local.get $usage) (local.get $slot)))
+    (local.set $usage (i32.sub (local.get $usage) (i32.const 1)))
+    (local.set $route (i32.and (local.get $usage) (i32.sub (local.get $route) (local.get $slot))))
+    ,@(loop for arg in '($a $b $c $d) for i from 0 append
+        (list
+          `(br_if $miss (i32.eqz (call $native-leaf-value-p (any.convert_extern (local.get ,arg)) (local.get $bits))))
+          `(br_if $miss (i32.and (i32.le_u (local.get $arity) (i32.const ,i)) (i32.eqz (ref.is_null (local.get ,arg)))))
+          `(if (i32.eqz (i32.and (local.get $usage) (i32.const ,(ash 1 i))))
+             (then (local.set ,arg (ref.null extern))))))
+    ;; A worker poll pays itself only when executed. Every turn owes
+    ;; both IEEE observations, including any omitted complete periods.
+    ;; The caller separately admits and pays its own latch and body.
+    (local.set $poll (i32.and (i32.shr_u (local.get $bits) (i32.const 15)) (i32.const 1)))
+    (br_if $miss (i32.eqz (local.get $n)))
+    (br_if $miss (i32.ne (local.get $n) (call $native-loop-limit
+      (local.get $n) (i32.add (local.get $poll) (i32.const 2)))))
+    (if (local.tee $extent (i32.shr_u (local.get $bits) (i32.const 18)))
+      (then
+        (call $native-transfer-data (struct.get $native-function $b (local.get $fn)))
+        (local.set $slot) (local.set $bank)
+        (br_if $miss (i32.lt_u (local.get $slot) (local.get $extent)))
+        (loop $check
+          (local.set $extent (i32.sub (local.get $extent) (i32.const 1)))
+          (br_if $miss (i32.eqz (call $native-leaf-value-p
+            (array.get $vector-base (local.get $bank) (local.get $extent)) (local.get $bits))))
+          (br_if $check (local.get $extent)))
+        ;; Only CAPTURE sees the live bank. SITE cannot materialize the
+        ;; caller's frame through this private unlocated owner.
+        (local.set $view (extern.convert_any (struct.new $native-function
+          (i32.const 8) (i32.const 0) (f64.const 0) (ref.null $digits)
+          (ref.null eq) (local.get $bank) (ref.null eq) (ref.null $native-bytes)
+          (struct.get $native-function $entry (local.get $fn)) (i32.const 0) (ref.null $native-direct-code))))))
+    (local.set $owed (i32.mul (local.get $n) (i32.add (local.get $poll) (i32.const 2))))
+    (block $done (loop $next
+      (local.set $result (call_ref $native-direct-entry (local.get $view)
+        (local.get $a) (local.get $b) (local.get $c) (local.get $d) (local.get $entry)))
+      (local.set $owed (i32.sub (local.get $owed) (local.get $poll)))
+      (br_if $done (i32.eqz (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+      ;; The entire next input is fixed by the primary result. Equality
+      ;; with an earlier output proves a cycle even for a transient prefix.
+      ;; Grow the search window geometrically without speculative calls.
+      (if (local.get $distance)
+        (then (if (ref.eq (local.get $checkpoint) ,(native-object '(local.get $result)))
+          (then (br_if $done (i32.eqz (local.tee $n (i32.rem_u (local.get $n) (local.get $distance)))))))))
+      (if (i32.eq (local.get $distance) (local.get $window))
+        (then
+          (local.set $checkpoint ,(native-object '(local.get $result)))
+          (local.set $window (i32.add (i32.shl (local.get $window) (i32.const 1)) (i32.const 1)))
+          (local.set $distance (i32.const 0))))
+      (local.set $distance (i32.add (local.get $distance) (i32.const 1)))
+      ,@(loop for arg in '($a $b $c $d) for i from 0 collect
+          `(local.set ,arg (select (result externref) (local.get $result) (local.get ,arg)
+            (i32.and (local.get $route) (i32.const ,(ash 1 i))))))
+      (br $next)))
+    (call $native-packed-loop-complete (local.get $owed))
+    (return (local.get $result) (i32.const 1)))
+  #@(ref.null extern) #@(i32.const 0))
 
 (define-runtime-function $native-direct-projection
     (($name (ref $native-function)) ($direct (ref $native-direct-code)) ($arity i32)) (i32)
@@ -11677,7 +11789,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(global $native-loop-owners (ref $objects) (array.new_default $objects (i32.const 256)))
   #@(global $native-loop-proofs (ref $objects) (array.new_default $objects (i32.const 256)))
   ($core-install-loop-worker) ($native-loop-worker)
-  ($native-direct-permissions) ($native-leaf-ready-p) ($native-leaf-p)
+  ($native-direct-permissions) ($native-leaf-ready-p) ($native-leaf-p) ($native-leaf-value-p) ($native-loop-leaf)
   ($native-direct-projection)
   ($compiler-image-function)
   ($native-literal-slot) ($native-capture-slot)
@@ -11716,7 +11828,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-block-enter) ($native-block-environment) ($native-block-return) ($native-block-match) ($native-block-values)
   ($native-catch-enter) ($native-catch-leave) ($native-control) ($native-restart-signal) ($native-throw)
   ($native-global-read) ($native-global-write) ($native-literal-symbol-read) ($native-literal-symbol-write)
-  ($native-transfer-bank) ($native-loop-literals-p) ($packed-transfer-scalar) ($packed-transfer)
+  ($native-transfer-data) ($native-transfer-bank) ($native-loop-literals-p) ($packed-transfer-scalar) ($packed-transfer)
   ($native-projection-safe-p) ($native-i31-filter) ($native-reduction-prefix) ($native-transfer-reader-p)
   ($native-packed-predicate) ($native-predicate-prefix) ($native-conditional-strips)
   ($native-loop-slot) ($native-binding-id) ($native-special-id) ($native-special-input)
@@ -11755,7 +11867,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-svref64) ($native-set-svref64) ($native-vector-ref64) ($native-vector-set64)
   ($native-direct-aref) ($native-aref-checked) ($native-set-aref-checked) ($native-packed-index-layout)
   ($simple-vector-slot-index) ($native-svref) ($native-set-svref) ($native-vector-value) ($native-boolean)
-  ($native-eq-inline) ($native-eq-test) ($native-eql-inline) ($native-eql-test) ($native-length-inline) ($native-list-length-inline)
+  ($native-eq-inline) ($native-eq-test) ($native-js-eq-test) ($native-eql-inline) ($native-eql-test) ($native-length-inline) ($native-list-length-inline)
   ($checked-vector-length) ($native-vector-length-inline)
   ($native-gethash-inline) ($checked-gethash-primary) ($native-gethash-primary-inline) ($native-puthash-inline)
   ($native-consp-inline) ($native-consp-test) ($native-simple-vector-p-inline) ($native-vector-p-inline)

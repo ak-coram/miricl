@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {loadMiricl} from '../scripts/miricl-loader.mjs';
+import {collectCompilationStatistics} from '../scripts/compilation-statistics.mjs';
 import {mcclimFiles, root} from './files.mjs';
 const mode = process.argv[2] ?? 'core';
 if (!['silex', 'core', 'browser', 'demo'].includes(mode)) throw new Error('Expected silex, core, browser or demo.');
@@ -23,21 +24,28 @@ async function evaluate(source) {
 }
 try {
   for (const [name, bytes] of files) vm.mountFile(name, bytes);
+  let cached = false;
   async function mountCache(directory, guest) {
     for (const entry of await fs.readdir(directory, {withFileTypes: true})) {
       const file = path.join(directory, entry.name), name = `${guest}/${entry.name}`;
       if (entry.isDirectory()) await mountCache(file, name);
-      else vm.mountFile(name, await fs.readFile(file));
+      else {
+        vm.mountFile(name, await fs.readFile(file));
+        cached = true;
+      }
     }
   }
   try {await mountCache(cacheDirectory, '/cache');} catch (error) {if (error.code !== 'ENOENT') throw error;}
   vm.mountFile('/miricl-asdf.wasm', await fs.readFile(path.join(root, '../miricl-asdf.wasm')));
   await evaluate('(load "/miricl-asdf.wasm") (setq miricl-compiler:*compile-evaluations* nil) (values)');
-  for (const name of ['platform', 'mop', 'gray-streams', 'garbage']) {
-    const file = `/port/compatibility/${name}`;
-    await evaluate(`(compile-file "${file}.lisp") (load "${file}.wasm") (values)`);
-    libraryParts.push(await vm.readFile(`${file}.wasm`));
-  }
+  const workload = {workload: 'mcclim', workloadScope: 'application', compilationMode: 'mixed'};
+  await collectCompilationStatistics(vm, {...workload, phase: 'compile and load compatibility files'}, async () => {
+    for (const name of ['platform', 'mop', 'gray-streams', 'garbage']) {
+      const file = `/port/compatibility/${name}`;
+      await evaluate(`(compile-file "${file}.lisp") (load "${file}.wasm") (values)`);
+      libraryParts.push(await vm.readFile(`${file}.wasm`));
+    }
+  });
   await evaluate(`
     (asdf:initialize-source-registry '(:source-registry (:tree "/mcclim/") (:tree "/deps/") (:tree "/port/backend/") :ignore-inherited-configuration))
     (asdf:initialize-output-translations '(:output-translations (t "/cache/") :ignore-inherited-configuration))
@@ -66,7 +74,9 @@ try {
               (miricl-mop:generic-function-lambda-list gf) (miricl-mop:method-lambda-list method)
               (miricl-mop:method-specializers method))))))
         (call-next-method))) (values)`);
-  await evaluate(`(asdf:load-system "${system}") (values)`);
+  await collectCompilationStatistics(vm, {...workload, phase: `${system}: guest ASDF compilation and load`,
+    reason: cached ? 'ASDF can reuse local FASLs. Counts cover only this run.' : undefined},
+    () => evaluate(`(asdf:load-system "${system}") (values)`));
   for (const file of cachedFiles) libraryParts.push(await vm.readFile(file));
   const library = path.join(root, `build/mcclim-${mode}-library.wasm`);
   await fs.mkdir(path.dirname(library), {recursive: true});

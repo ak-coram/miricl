@@ -41,7 +41,7 @@ try {
   vm.mountFile('/ironclad-build.lisp', buildSource);
   await vm.evaluateAsync('(load "/ironclad-build.lisp") (values)', {eof: true});
   await collectCompilationStatistics(vm, {workload: 'ironclad', workloadScope: 'application',
-    phase: 'compile and load portable files', compilationMode: 'portable'},
+    phase: 'compile and load source files', compilationMode: 'mixed'},
     async () => {
       for (const [index, name] of files.entries()) {
         const guest = `/ironclad/${name}`;

@@ -11,6 +11,7 @@ export function disableCompilationStatistics(vm) {
 }
 
 export async function readCompilationStatistics(vm) {
+  const file = '/__compiler-statistics.json';
   // Keep the report's temporary binding outside the compiler package.
   // Suspend collection before compiling the report formatting.
   vm.evaluate(`(defparameter miricl::*statistics-report-snapshot* miricl-compiler::*compilation-statistics*)
@@ -18,7 +19,7 @@ export async function readCompilationStatistics(vm) {
   try {
   // Encode labels as code points: this keeps JSON escaping independent of
   // Lisp printer settings and works for arbitrary symbol names/Unicode.
-  await vm.evaluateAsync(`(with-open-file (out "/__compiler-statistics.json" :direction :output :if-exists :supersede)
+  await vm.evaluateAsync(`(with-open-file (out "${file}" :direction :output :if-exists :error)
     (write-char #\\[ out)
     (let ((first t))
       (dolist (row (miricl-compiler:compilation-statistics-report miricl::*statistics-report-snapshot*))
@@ -32,7 +33,12 @@ export async function readCompilationStatistics(vm) {
           (write-string "]," out))
         (format out "~D]" (third row))))
     (write-char #\\] out)) (values)`);
-  const rows = JSON.parse(new TextDecoder().decode(await vm.readFile('/__compiler-statistics.json')));
+  // Saved images include the guest filesystem. Clean up only the file we
+  // successfully created, even if the transfer fails.
+  let bytes;
+  try {bytes = await vm.readFile(file);}
+  finally {await vm.evaluateAsync(`(delete-file "${file}") (values)`);}
+  const rows = JSON.parse(new TextDecoder().decode(bytes));
   const label = points => points.map(point => String.fromCodePoint(point)).join('').toLowerCase();
   return rows.map(([rule, detail, count]) => ({rule: label(rule), detail: label(detail), count}))
     .sort((a, b) => a.rule.localeCompare(b.rule) || a.detail.localeCompare(b.detail));

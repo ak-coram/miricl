@@ -1240,6 +1240,7 @@ try {
     rejectPacketOperation(() => vm.vm['native-vector-length-inline'](invalid));
   for (const [name, yes, no] of [
     ['native-eq-test', 1, 0],
+    ['native-js-eq-test', 1, 0],
     ['native-eq-inline', vm.javascript.true, null],
     ['native-eql-test', 1, 0],
     ['native-eql-inline', vm.javascript.true, null],
@@ -1257,6 +1258,21 @@ try {
     assert.equal(compare(emptyVector, emptyVector), yes);
     assert.equal(compare(emptyVector, null), no);
   }
+  // Only a pair of different wrappers reaches JavaScript strict equality.
+  // A Lisp alias of a NaN wrapper is still identical to itself.
+  {
+    const same = vm.vm['native-js-eq-test'], wrap = vm.vm['javascript-wrap'];
+    const nan = wrap(NaN), value = {};
+    assert.equal(same(nan, nan), 1);
+    assert.equal(same(nan, wrap(NaN)), 0);
+    assert.equal(same(wrap(0), wrap(-0)), 1);
+    assert.equal(same(wrap(value), wrap(value)), 1);
+    assert.equal(same(wrap(value), wrap({})), 0);
+    assert.equal(same(wrap(1), 1), 0);
+    assert.equal(same(vm.javascript.null, wrap(null)), 0);
+    assert.equal(same(wrap(undefined), vm.javascript.undefined), 0);
+  }
+  check(await fs.readFile(new URL('./soundness-js-equality.lisp', import.meta.url), 'utf8'));
   rejectPacketOperation(() => vm.vm[`core-read:${vectorType}`](emptyVector, 0));
   rejectPacketOperation(() => vm.vm[`core-set:${vectorType}`](emptyVector, 0, elements[0]));
   assert.equal(vm.vm['core-vector-word'](emptyVector), 0);
@@ -1312,12 +1328,15 @@ try {
                   (list (vector) (vector nil))))`);
   const workLimit = vm.vm['native-work-limit'];
   const workComplete = vm.vm['native-work-complete'];
+  const loopBoundary = vm.vm['native-loop-boundary'];
   for (const invalid of [0, -1, 0x7fffffff]) {
     rejectPacketOperation(() => workLimit(invalid));
     rejectPacketOperation(() => workComplete(invalid));
+    rejectPacketOperation(() => loopBoundary(invalid));
   }
   assert.equal(workLimit(1), 1);
   workComplete(1);
+  loopBoundary(1);
   console.log('Soundness: scheduler work imports reject invalid counts and recover.');
   const rejectArgument = (arguments_, index) =>
     rejectPacketOperation(() => vm.vm['native-argument'](arguments_, index));

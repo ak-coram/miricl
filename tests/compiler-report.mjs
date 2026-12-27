@@ -92,6 +92,9 @@ assert.equal(app('native', arithmetic, 'gamma').observed, false);
 assert.equal(app('native', arithmetic, 'clysm').jobResult, 'success');
 assert.equal(app('native', branch, 'beta').observed, true);
 assert.deepEqual(outcomes(app('native', branch, 'beta')), [0, 0, 0]);
+assert.equal(rule('all', branch).measuredApps, 2);
+assert.equal(rule('all', branch).candidateApps, 1);
+assert.deepEqual(rule('all', branch).applyingApps, []);
 assert.equal(app('native', branch, 'lem').observed, false);
 assert.equal(app('all', branch, 'legacy').observed, false);
 assert.deepEqual(outcomes(rule('portable', branch).total), [7, 0, 7]);
@@ -159,31 +162,42 @@ try {
 function testControls() {
   const control = value => ({value, addEventListener(event, update) { this[event] = update; }});
   const mode = control('native'), sort = control('rejected'), reason = control(''), search = control('');
-  const row = (sortName, sortCandidates, sortRejected, sortRate, reasons) => ({
-    dataset: {sortName, sortCandidates, sortRejected, sortRate, reasons},
+  const row = (sortName, sortCandidates, sortRejected, sortRate, reasons, sortReach) => ({
+    dataset: {sortName, sortCandidates, sortRejected, sortRate, reasons, sortReach,
+      sortApplied: sortCandidates < 0 ? -1 : sortCandidates - sortRejected},
   });
-  const frequent = row('Frequent', 100, 70, 0.3, 'other-call');
-  const rare = row('Rare', 1, 0, 1, '');
-  const zero = row('Zero', 0, 0, -1, '');
-  const unobserved = row('Unobserved', -1, -1, -1, '');
+  const frequent = row('Frequent', 100, 70, 0.3, 'other-call', 1);
+  const rare = row('Rare', 2, 0, 1, '', 2);
+  const zero = row('Zero', 0, 0, -1, '', 0);
+  const unobserved = row('Unobserved', -1, -1, -1, '', -1);
   const rows = [rare, unobserved, frequent, zero];
   const body = {rows, append(...rows) { this.rows = rows; }};
   const searchItems = ['Integer arithmetic', 'Checked comparison'].map(label => ({dataset: {search: label}}));
-  const category = {querySelector() { return searchItems.find(item => !item.hidden); }};
+  const category = {querySelector() { return searchItems.find(item => !item.hidden); }, parentElement: {closest: () => null}};
   const selectors = {'[data-sort-rows]': [body], '[data-decision-filter]': rows,
     '[data-catalog-item]': searchItems, '[data-catalog-category]': [category]};
   const native = {dataset: {decisionMode: 'native'}, querySelectorAll(selector) { return selectors[selector]; }};
   const mixed = {dataset: {decisionMode: 'mixed'}, querySelectorAll() { return []; }};
-  const nodes = {'decision-mode': mode, 'decision-sort': sort, 'decision-reason': reason,
+  const link = {...control(), hash: '#entry'};
+  const entry = {parentElement: {closest: () => category}, closest(selector) {
+    return {'[data-decision-mode]': native, '[data-catalog-item]': searchItems[0], details: entry}[selector];
+  }};
+  const nodes = {entry, 'decision-mode': mode, 'decision-sort': sort, 'decision-reason': reason,
     'decision-catalog-search': search, 'decision-controls': {}};
   const document = {getElementById(id) { return nodes[id]; },
-    querySelectorAll(selector) { return selector === '[data-decision-mode]' ? [native, mixed] : []; }};
+    querySelectorAll(selector) { return {'[data-decision-mode]': [native, mixed], '[data-open-details]': [link]}[selector]; }};
   new Script(decisionViewScript).runInNewContext({document});
   assert.deepEqual(Array.from(body.rows), [frequent, rare, zero, unobserved]);
   assert.equal(mixed.hidden, true);
   sort.value = 'fewest';
   sort.change();
   assert.deepEqual(Array.from(body.rows), [zero, rare, frequent, unobserved]);
+  sort.value = 'applied';
+  sort.change();
+  assert.deepEqual(Array.from(body.rows), [zero, rare, frequent, unobserved]);
+  sort.value = 'reach';
+  sort.change();
+  assert.deepEqual(Array.from(body.rows), [zero, frequent, rare, unobserved]);
   reason.value = 'other-call';
   reason.change();
   assert.equal(rare.hidden, true);
@@ -193,6 +207,12 @@ function testControls() {
   assert.equal(searchItems[0].hidden, true);
   assert.equal(searchItems[1].hidden, false);
   assert.equal(category.open, true);
+  // An index link must reveal the hidden entry before the browser follows its hash.
+  category.open = false;
+  link.click();
+  assert.equal(searchItems[0].hidden, false);
+  assert.equal(category.open, true);
+  assert.equal(entry.open, true);
   mode.value = 'mixed';
   mode.change();
   assert.equal(native.hidden, true);
@@ -206,6 +226,90 @@ assert.match(historicalOnly, /No application decisions were observed in this mod
 assert.match(historicalOnly, /optimization\/hir-constant-branch/);
 
 const raw = (rule, count, detail = '') => ({rule, detail, count});
+const recurrence = 'integer-recurrences', features = 'optimization/' + recurrence;
+const shift = 'optimization/inline-shift';
+const excluded = [decide(recurrence, 'applied/i64', 90), raw(features, 90, 'numeric-worker'), raw(shift, 90, 'left')];
+const bundled = ['gocl', 'goclj', 'raftclj'].map(name => stage(name, 'prior build', excluded, {job: 'bundled-apps'}));
+const failedBundle = {name: 'React counters, Go studies and raftclj', run_attempt: 2, conclusion: 'failure'};
+assert.deepEqual(latestStageRecords(bundled, [failedBundle]), []);
+const partialBundle = stage('gocl', 'rerun', [], {job: 'bundled-apps', attempt: '2', status: 'partial'});
+assert.deepEqual(latestStageRecords([...bundled, partialBundle], []), [partialBundle]);
+
+const usageReport = {...report, jobs: [failedBundle], records: [
+  ...bundled,
+  ...[{compilationMode: 'none'}, {collectionKind: 'measurement'}, {recordType: 'measurement', collectionKind: undefined},
+    ...['cached', 'skipped', 'failed', 'partial'].map(status => ({status}))].map((options, i) =>
+    stage('excluded', 'excluded ' + i, excluded, options)),
+  stage('alpha', 'source', [decide(recurrence, 'applied/i31', 3), coverage(recurrence, 'measured', 3),
+    raw(features, 2, 'reference-callback'), raw(features, 2, 'affine-pair'), raw(shift, 1, 'left')]),
+  stage('alpha', 'bundle', [decide(recurrence, 'applied/i31', 1), decide(recurrence, 'no-plan', 2),
+    raw(features, 1, 'affine-pair'), raw(shift, 2, 'left'), raw(shift, 1, 'right')], {compilationMode: 'mixed'}),
+  stage('beta', 'source', [decide(recurrence, 'no-plan', 4), raw(shift, 1, 'right')]),
+  stage('beta', 'failed bundle', [raw(shift, 8, 'left')], {status: 'failed'}),
+  stage('compiler-bootstrap', 'bootstrap', [decide(recurrence, 'applied/i31', 7), raw(shift, 7, 'right')],
+    {workloadScope: 'compiler'}),
+  stage('fixtures', 'coverage', [decide(recurrence, 'applied/i64', 1), raw(features, 1, 'numeric-worker')],
+    {workloadScope: 'diagnostic'}),
+]};
+const usageViews = buildDecisionViews(usageReport).views;
+const usageView = mode => usageViews.find(view => view.mode === mode);
+const all = usageView('all');
+assert.deepEqual(outcomes(all.total), [10, 4, 6]);
+assert.deepEqual(all.applyingApps, ['alpha']);
+assert.equal(all.candidateApps, 2);
+assert.equal(all.measuredApps, 2);
+const variantRow = (view, family, detail) => view.usage.variants.find(row => row.family === family && row.detail === detail);
+const variant = (detail, mode = 'all') => variantRow(usageView(mode), recurrence, detail);
+assert.equal(variant('i31').count, 4);
+assert.equal(variant('i31').compiler, 7);
+assert.equal(variant('i64').count, 0);
+assert.equal(variant('i64').diagnostic, 1);
+assert.equal(variant('numeric-worker').count, 0);
+assert.equal(variant('numeric-worker').diagnostic, 1);
+assert.equal(variant('affine-pair').count, 3);
+assert.deepEqual(variant('affine-pair').apps, ['alpha']);
+assert.equal(variant('affine-pair', 'native').count, 2);
+assert.equal(variant('affine-pair', 'portable').count, undefined);
+const event = (detail, mode = 'all') => usageView(mode).usage.events.find(row => row.rule === shift && row.detail === detail);
+assert.equal(event('left').count, 3);
+assert.deepEqual(event('left').apps, ['alpha']);
+assert.equal(event('left', 'native').count, 1);
+assert.equal(event('left', 'mixed').count, 2);
+assert.equal(event('left', 'portable')?.count, undefined);
+assert.equal(event('right').count, 2);
+assert.deepEqual(event('right').apps, ['alpha', 'beta']);
+assert.equal(event('right').compiler, 7);
+assert.equal(all.usage.events.find(row => row.rule === 'optimization/character-code-fusion').count, undefined);
+const usageHTML = renderCompilerReport(usageReport);
+assert.match(usageHTML, /value="applied"/);
+assert.match(usageHTML, /value="reach"/);
+assert.match(usageHTML, /optimization\/integer-recurrences \/ affine-pair/);
+const target = usageHTML.match(/<a href="#([^"]+)" data-open-details>optimization\/inline-shift \/ right<\/a>/);
+assert.ok(target && usageHTML.includes(`<details id="${target[1]}"`));
+assert.match(usageHTML, /alpha, beta/);
+
+const operand = 'raw-integer-operand', tail = 'native-tail-call';
+const taggedViews = buildDecisionViews({...report, jobs: [], records: [
+  stage('alpha', 'source', [coverage(arithmetic, 'measured', 1), decide(arithmetic, 'applied/i32', 2),
+    coverage(operand, 'measured', 1), decide(operand, 'object-extraction', 1),
+    coverage(tail, 'measured', 1), decide(tail, 'applied/direct', 1)]),
+  stage('beta', 'untagged', [decide(arithmetic, 'applied', 1), decide(tail, 'applied', 1)],
+    {compilationMode: 'mixed'}),
+  stage('fixtures', 'variants', [decide(arithmetic, 'applied/i64', 7), decide(operand, 'applied/checked-copy', 3)],
+    {workloadScope: 'diagnostic'}),
+]}).views;
+const tagged = (mode, family, detail) => variantRow(taggedViews.find(view => view.mode === mode), family, detail);
+assert.equal(tagged('native', arithmetic, 'i64').count, 0);
+assert.equal(tagged('native', arithmetic, 'i64').diagnostic, 7);
+assert.equal(tagged('all', arithmetic, 'i32').count, 2);
+assert.equal(tagged('all', arithmetic, 'i64').count, undefined);
+assert.equal(tagged('all', operand, 'checked-copy').count, 0);
+assert.equal(tagged('all', operand, 'checked-copy').diagnostic, 3);
+assert.equal(tagged('portable', operand, 'checked-copy').count, undefined);
+assert.equal(tagged('native', tail, 'direct').count, 1);
+assert.equal(tagged('native', tail, 'guarded-direct').count, 0);
+assert.equal(tagged('all', tail, 'guarded-direct').count, undefined);
+
 const sizePair = (input, output, batches) => [
   raw('lowering/wasm-input-bytes', input), raw('lowering/wasm-output-bytes', output),
   ...(batches === undefined ? [] : [raw('size-units/wasm-body-optimization', batches)]),

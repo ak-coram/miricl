@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads';
 import {loadMiricl} from './miricl-loader.mjs';
+import {collectCompilationStatistics} from './compilation-statistics.mjs';
 import {fricasFiles, fricasRevision} from './fricas-files.mjs';
 import {createFriCAS, lispString} from './fricas.mjs';
 if (!isMainThread) {
@@ -23,24 +24,37 @@ if (!isMainThread) {
       }
       await vm.evaluateAsync(setup + '(values)', {eof: true});
     };
+    const sources = order.slice(1);
+    function recordStage(name, start, freshLoad) {
+      report.stages.push({name, milliseconds: Math.round(performance.now() - start), freshLoad});
+    }
+    async function compileGroup() {
+      while (parts.length < sources.length) {
+        const index = parts.length, name = sources[index];
+        parentPort.postMessage({stage: `compile ${name}`});
+        const start = performance.now(), target = `/fricas-unit-${index}.wasm`;
+        const result = await vm.evaluateAsync(`(progn
+          (compile-file ${lispString(name)} :output-file ${lispString(target)})
+          (some (lambda (unit)
+            (some (lambda (entry) (eq (second (second entry)) :constant))
+              (third (miricl-compiler::ir-unit-nodes unit))))
+            (miricl-compiler::read-units ${lispString(target)})))`, {eof: true});
+        parts.push(await vm.readFile(target));
+        // Loading freshly allocated DEFCONSTANT vectors in this VM would
+        // redefine them with non-EQL values. End collection before replay.
+        if (result.output.trim() === 'T') return {name, start};
+        await vm.evaluateAsync(`(load ${lispString(target)}) (values)`, {eof: true});
+        recordStage(name, start, false);
+      }
+    }
     await fresh();
-    for (const [index, name] of order.slice(1).entries()) {
-      parentPort.postMessage({stage: `compile ${name}`});
-      const start = performance.now(), target = `/fricas-unit-${index}.wasm`;
-      const result = await vm.evaluateAsync(`(progn
-        (compile-file ${lispString(name)} :output-file ${lispString(target)})
-        (some (lambda (unit)
-          (some (lambda (entry) (eq (second (second entry)) :constant))
-            (third (miricl-compiler::ir-unit-nodes unit))))
-          (miricl-compiler::read-units ${lispString(target)})))`, {eof: true});
-      parts.push(await vm.readFile(target));
-      // DEFCONSTANT may evaluate at compilation and load time. Upstream has
-      // freshly allocated vector constants, so load such units in a fresh VM
-      // instead of redefining them with non-EQL values (CLHS DEFCONSTANT).
-      const constants = result.output.trim() === 'T';
-      if (constants) await fresh();
-      else await vm.evaluateAsync(`(load ${lispString(target)}) (values)`, {eof: true});
-      report.stages.push({name, milliseconds: Math.round(performance.now() - start), freshLoad: constants});
+    while (parts.length < sources.length) {
+      const reload = await collectCompilationStatistics(vm, {workload: 'fricas', workloadScope: 'application',
+        phase: `compile sources from ${sources[parts.length]}`, compilationMode: 'mixed'}, compileGroup);
+      if (reload) {
+        await fresh();
+        recordStage(reload.name, reload.start, true);
+      }
     }
     vm.close(); vm = null;
     const bundle = new Uint8Array(8 + parts.reduce((size, bytes) => size + bytes.length - 8, 0));

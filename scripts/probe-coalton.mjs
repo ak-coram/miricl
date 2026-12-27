@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {loadMiricl} from './miricl-loader.mjs';
+import {collectCompilationStatistics} from './compilation-statistics.mjs';
 import {coaltonFiles} from './coalton-files.mjs';
 import {createHash} from 'node:crypto';
 const output = process.argv[3] ?? 'build/coalton/compile.json';
@@ -84,7 +85,8 @@ try {
       else if (entry.name.endsWith('.wasm')) vm.mountFile(name, await fs.readFile(file));
     }
   }
-  if (reuseCache && previousKey === cacheKey) await mountCache(cache, '/build/cache');
+  const cached = reuseCache && previousKey === cacheKey;
+  if (cached) await mountCache(cache, '/build/cache');
   if (bootstrap) {
     vm.mountFile('/coalton-bootstrap.wasm', bootstrap);
     await evaluate('native compiler bootstrap', '(declaim (declaration values)) (load "/coalton-bootstrap.wasm") (values)');
@@ -128,14 +130,17 @@ try {
     ;; replace it with fresh portable definitions while compiling libraries.
     (dolist (name (asdf:already-loaded-systems)) (asdf:register-immutable-system name))
     (values)`);
-  await evaluate('load Coalton', `
+  await collectCompilationStatistics(vm, {workload: 'coalton', workloadScope: 'application',
+    phase: `${mode}: guest ASDF compilation and load`, compilationMode: 'mixed',
+    reason: cached ? 'ASDF can reuse local FASLs. Counts cover only this run.' : undefined},
+    () => evaluate('load Coalton', `
     (handler-bind ((type-error (lambda (condition)
                     (let ((*print-length* 20) (*print-level* 6))
                       (format t "Coalton type error: datum ~S, expected ~S~%"
                         (type-error-datum condition) (type-error-expected-type condition))
                       (finish-output)))))
       (asdf:load-system "${mode === 'compiler' ? 'coalton-compiler' : 'coalton'}"))
-    (values)`);
+    (values)`));
   if (mode === 'full') await evaluate('smoke test', '(in-package :coalton-user) (coalton (+ 20 22))');
   await evaluate('preloaded system registry', `
     (cl:in-package :cl-user)

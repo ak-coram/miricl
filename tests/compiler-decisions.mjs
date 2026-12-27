@@ -23,13 +23,25 @@ try {
     }
     const applied = detail => detail === 'applied' || detail.startsWith('applied/');
     for (const family of ['constant-branch', 'lexical-inline', 'checked-integer-arithmetic',
-      'native-tail-call', 'raw-integer-operand']) {
+      'native-tail-call', 'raw-integer-operand', 'integer-recurrences']) {
       assert.ok(has(`decision/${family}`, applied), `${family} applies`);
       assert.ok(has(`decision/${family}`, detail => !applied(detail)), `${family} records a rejection`);
       assert.ok(has(`decision-coverage/${family}`, detail => detail === 'measured'), `${family} records coverage`);
     }
     assert.ok(has('decision/lexical-inline', detail => detail === 'notinline'), 'local NOTINLINE veto');
     assert.ok(has('decision/native-tail-call', detail => detail === 'debug-policy'), 'tail call debug veto');
+    const groups = rows.filter(row => row.rule === 'decision/integer-recurrences');
+    const total = items => items.reduce((sum, row) => sum + row.count, 0);
+    const accepted = total(groups.filter(row => applied(row.detail)));
+    assert.equal(total(groups), total(rows.filter(row =>
+      row.rule === 'decision-coverage/integer-recurrences' && row.detail === 'measured')));
+    for (const width of ['i31', 'i64'])
+      assert.ok(has('decision/integer-recurrences', detail => detail === 'applied/' + width), width);
+    for (const feature of ['affine-pair', 'reference-callback', 'numeric-worker', 'service-boundary',
+      'guarded-read', 'guarded-reference']) {
+      const count = total(rows.filter(row => row.rule === 'optimization/integer-recurrences' && row.detail === feature));
+      assert.ok(count > 0 && count <= accepted, `${feature} present at most once per accepted group`);
+    }
     for (const rule of ['lowering/wasm-input-bytes', 'lowering/wasm-output-bytes', 'size-units/wasm-body-optimization'])
       assert.ok(has(rule, detail => detail === ''), `Wasm optimizer reports ${rule}`);
     for (const field of ['input', 'output', 'units'])

@@ -154,14 +154,27 @@
    (false? (undefined? (.echo obj nil)))
    (let [missing (.-missing data)]
      (and (nil? missing) (undefined? (.echo obj missing))
-          (false? (boolean missing)) (false? (identical? missing nil))
+          (false? (boolean missing)) (= missing nil) (false? (identical? missing nil))
           (if missing false true)))
    (false? (nil? :js-undefined))
-   (identical? (.-items data) (.-items data))
-   (let [items (.-items data) local [2 3]]
-     (and (false? (identical? items #js [2 3]))
+   (let [items (.-items data) alias (.-items data) other #js [2 3]
+         local [2 3] lookup {items :hit}]
+     (and (identical? items alias) (false? (identical? items other))
           (false? (identical? items local))
-          (false? (identical? local items))))
+          (false? (identical? local items))
+          (= items alias) (= [items] [alias]) (false? (= items other))
+          (false? (= items local)) (false? (= local items))
+          (= :hit (get lookup alias)) (= :miss (get lookup other :miss))))
+   (let [token (js/Symbol "item") holder #js {:a token :b (js/Symbol "item")}
+         held identical? seen (atom [])]
+     (with-redefs [clojure.core/identical? (fn [x y] :changed)]
+       (and (if (identical? (do (swap! seen conj :left) token)
+                            (do (swap! seen conj :right) (.-a holder))) true false)
+            (= [:left :right] @seen)
+            (false? (identical? token (.-b holder)))
+            (true? (held token (.-a holder)))
+            (= :changed (apply identical? [token token]))
+            (= :changed (#'clojure.core/identical? token (.-a holder))))))
    (let [linked (binding [*compiler-options* {:direct-linking true}]
                 (eval '(fn [value] (aget value "items" 1))))]
      (with-redefs [clojure.core/aget (constantly :replacement)]

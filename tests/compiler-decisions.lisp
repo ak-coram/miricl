@@ -109,28 +109,64 @@
                        (increment value))))))
   (assert (= (funcall inline 41) (funcall retained 41) 42)))
 
-;; The uninterrupted recurrence can use a packed loop with ordinary fallback
-;; calls. A callback keeps the scalar loop rewrite observable. NOTINLINE
-;; must veto arithmetic expansion in either case.
+;; The compiler can group iterations even with a callback on an integer.
+;; Passing a fresh pair to the callback keeps the scalar arithmetic rewrite
+;; observable. NOTINLINE must veto that rewrite in every case.
 (dolist (policy '(inline notinline))
-  (dolist (callback '(nil t))
+  (dolist (callback '(nil :value :pair))
     (miricl-compiler:with-compilation-statistics (statistics)
       (let* ((worker (miricl-compiler:compile-native
                        `(lambda (n seed ,@(when callback '(visit)))
                           (declare (,policy +))
                           (do ((i 0 (1+ i)) (a seed b) (b 1 (logand #xffff (+ a b))))
                               ((= i n) a)
-                            ,@(when callback '((funcall visit a)))))))
-             (rewrite (assoc :optimization/loop-arithmetic
-                             (miricl-compiler:compilation-statistics-report statistics)))
+                            ,@(case callback
+                                (:value '((funcall visit a)))
+                                (:pair '((funcall visit (cons a b)))))))))
+             (rows (miricl-compiler:compilation-statistics-report statistics))
+             (rewrite (assoc :optimization/loop-arithmetic rows))
              (visits nil))
         (assert (= (if callback
-                       (funcall worker 5 7 (lambda (a) (push a visits)))
+                       (funcall worker 5 7 (lambda (item) (push item visits)))
                        (funcall worker 5 7))
                    26))
-        (when callback (assert (equal (reverse visits) '(7 1 8 9 17))))
+        (case callback
+          (:value (assert (equal (reverse visits) '(7 1 8 9 17))))
+          (:pair (assert (equal (reverse visits) '((7 . 1) (1 . 8) (8 . 9) (9 . 17) (17 . 26))))))
+        ;; A single loop has only one outcome, even if several paths
+        ;; or layouts were tried. A failed trial contributes no features.
+        (when (eq policy 'inline)
+          (assert (= 1 (loop for (rule detail count) in rows
+                             when (eq rule :decision/integer-recurrences) sum count)))
+          (let ((outcome (second (assoc :decision/integer-recurrences rows))))
+            (case callback
+              ((nil) (assert (eq outcome :applied/i31)))
+              (:pair (assert (not (member outcome '(:applied/i31 :applied/i64))))
+                     (assert (null (assoc :optimization/integer-recurrences rows)))))))
         (cond ((eq policy 'notinline) (assert (null rewrite)))
-              (callback (assert rewrite)))))))
+              ((eq callback :pair) (assert rewrite)))))))
+
+;; The same group can retain several optional paths, independent of
+;; which path the live callback takes. Exercise held and indirect calls.
+(let ((increment (miricl-compiler:compile-native '(lambda (x) (1+ x))))
+      (toggle (miricl-compiler:compile-native '(lambda (x) (if x nil :on)))))
+  (dolist (callee '(source (car source)))
+    (let ((worker (miricl-compiler:compile-native
+                    `(lambda (n seed source)
+                       (do ((i 0 (1+ i)) (x seed (funcall ,callee x)))
+                           ((>= i n) (values x i)))))))
+      (flet ((run (seed function)
+               (multiple-value-list
+                (funcall worker 17 seed (if (consp callee) (list function) function)))))
+        (assert (equal (run 2 increment) '(19 17)))
+        (assert (equal (run nil toggle) '(:on 17)))))))
+
+(let ((worker (miricl-compiler:compile-native
+                '(lambda (n seed factor)
+                   (do ((i 0 (1+ i)) (x seed (+ (* x factor) i)))
+                       ((>= i n) (values x i)))))))
+  (assert (equal (multiple-value-list (funcall worker 2 (ash 1 30) 2))
+                 (list (1+ (ash 1 32)) 2))))
 
 ;; An argument that exits the caller's contour prevents the call from reaching
 ;; its continuation, independently of whether expansion would be allowed.

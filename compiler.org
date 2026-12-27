@@ -541,35 +541,55 @@ When a reference test selects the path, the first iteration runs
 normally. Each group checks the selected branch against the same
 observations the loop would use, including held values, live literal
 slots, dynamic bindings and finite CAR and CDR paths. The selected
-path cannot write a guard input, call Lisp or yield. A failed
-reference check leaves the rest of this loop activation to ordinary
-code. A fresh entry can try again.
+path cannot write a guard input, call arbitrary code or yield. A
+failed check leaves the iteration to ordinary code. If an operand
+later becomes an immediate integer, the arithmetic path can try
+again. A fresh loop entry retries all guards.
 
-A computed call for a primary result can also fit a group. The compiler
-keeps the original call and all its operands. On each new group the
-runtime checks the selected function against its
-[[*Executable permissions][verified worker]]. For one to four immediate integer arguments the
-worker can return an argument, step it by one or combine two operands
-with addition, subtraction or multiplication. A binary operation can
-also use an immediate constant. Every argument and intermediate result
-must fit i31. A failed result check resumes the ordinary iteration
-before its first effect. The group charges completed work at the cost
-of the selected path.
+A computed call with one to four arguments can supply a primary
+result. Each group checks the selected function against its
+[[*Executable permissions][verified worker]]. For immediate integers the worker can return
+an argument, step it by one or combine two operands with addition,
+subtraction or multiplication. A binary operation can also use an
+immediate constant. Every argument and intermediate result must fit
+i31. A failed result check resumes the ordinary iteration before its
+first effect.
 
-The worker evaluates arithmetic in source order and preserves the old
+A loop can also carry a single Lisp object from one call to the next.
+The primary result can feed several argument positions. All other
+arguments and captures must stay fixed within the group. The result
+cannot control the loop bound, stride or choice of function. The
+runtime invokes the selected worker and discards secondary values.
+Once an output is identical to an earlier one, the entire next input
+repeats. The runtime can skip complete periods within this group,
+charging the same work and preserving the final partial period.
+
+Scalar steps evaluate arithmetic in source order and preserve the old
 values used by parallel updates. Addition, subtraction and multiplication
-can carry signed 64-bit results. The worker tracks the representation
+can carry signed 64-bit results. The worker tracks representation
 separately because a boxed result can remain boxed after cancellation.
-When promotion is possible it checks for overflow before committing
-the iteration. It publishes only completed iterations and leaves the
+It checks for overflow before committing an iteration and leaves the
 first failing step to ordinary code.
+
+For checked i31 updates the compiler can skip pairs of iterations within
+one group. Each intermediate result must be affine in the changing
+inputs, so a product needs an invariant operand. The worker uses the
+first pair to predict a constant change per pair in every private cell.
+It checks the last pair from its predicted starting point, including
+narrower entry bounds and intermediate results. Agreement proves the
+updates throughout the group by interpolation. A failed trial resumes
+scalar steps just after the first pair. An unpaired final iteration
+always runs separately.
 
 In grouped integer, floating-point and packed array loops, the compiler
 follows copies between private locals in both directions. Values connected
 to arithmetic, checks or specialized storage stay under the numeric rules.
 Independent copies can move ordinary references. The worker snapshots
-their sources before updating any destination and commits the moves once
-per completed step. This requires scalar stepping even for packed data.
+their sources before updating any destination. These moves require
+scalar steps unless applying them twice has the same effect as applying
+them four times. In that case the integer worker can also skip later
+pairs of moves. A group carrying a reference result requires each
+independent copy to reach its final value on the first step.
 
 For simple reference vectors, a bounded loop grant also covers affine
 subscripts with either sign, a held offset and a constant displacement.
@@ -990,15 +1010,22 @@ registry binds proof to the instantiated worker and its actual imports.
 The runtime checks the live attachment, arity and operands before entry.
 Matching WasmGC layout, hints and metadata alone confer no permission.
 
-For a computed call inside a group the loader can verify one path
-through a narrow positional worker. It follows copies and forward
-branches through the final single-value return. It records the
-arguments read, arithmetic operands, highest marker and range check.
-Only the selected direct entry and its actual imports supply evidence.
-Before each group the runtime checks the current attachment, arity,
-argument mask, location map and any live type literal. These checks
-apply to one group. After service the caller observes the function
-through its original held reference or current binding.
+For a [[*Loop proofs][grouped call]] the loader can verify one arithmetic path through
+a narrow positional worker, including its operand sources and range
+checks. For a reference result it checks every path. The worker can
+select arguments, captures and constants using identity and truth
+tests. It can publish one to three values and poll once before any
+branch. When a fixed-result adapter publishes a pair or triple, the
+loader checks that it forwards the owner and all operands unchanged.
+It checks the local worker and the adapter together under one budget.
+These permissions apply only when the group covers all checkpoints
+without service.
+
+Before each group the runtime checks the live entry, arity, argument
+mask, location map and any type literal or capture slots the proof
+uses. It excludes host wrappers from arguments and captures when
+identity testing could call the host. After service the next group
+observes the function through its held reference or current binding.
 
 For direct methods, verified argument or NIL provenance and the actual
 normalization import can establish a projection for an instantiated
@@ -1046,9 +1073,13 @@ including the main thread alone, pending callbacks and outstanding I/O.
 
 Generated modules query a bounded allowance and report completed units
 through checked imports. A query reserves nothing. Work must fit between
-required observations. After service, workers resume from committed logical
-state and recheck mutable dependencies such as backing arrays and active
-extents. Private validators under a live observation remain synchronous.
+required observations. A complete group of private integer updates can
+publish its state and source location at the polling backedge and enter
+service there if the next iteration cannot fit. A partial group resumes
+at the first uncommitted iteration. After service, workers resume from
+committed state and recheck mutable dependencies such as function
+bindings, backing arrays and active extents. Private validators under
+a live observation remain synchronous.
 
 Structured loops can prepay bounded work with a token for the current
 scheduler epoch. Interrupt enqueue to the running thread, segment entry,
@@ -1267,6 +1298,12 @@ EQL, EQUAL and EQUALP validate representations before identity shortcuts.
 Immediate and boxed integers can compare equal. EQL reduces to identity
 when proofs exclude numeric and character cases. EQUAL compares strings
 and bit vectors across layouts. EQUALP also uses numeric comparison.
+
+The private JavaScript reference comparison first checks Lisp identity.
+Only two distinct JavaScript wrappers require the host's strict equality
+test. Neither operand undergoes conversion. A branch can use the test
+directly. A value context receives one Lisp boolean. Public bridge
+functions retain ordinary call semantics.
 
 *** Private objects and field reads
 
@@ -2513,7 +2550,7 @@ confers no [[*Executable permissions][execution permission]].
    binds imports and verifies arity, masks, source locations and selected
    entries before publishing roots. Restored functions retain their
    captures and literal identities.
-5. The adapter reestablishes eligible projection, arithmetic and scalar
+5. The adapter reestablishes eligible projection, grouped call and scalar
    packet proofs against installed functions. Certificates used only
    at first installation stay absent. Decoders, scheduler and dispatch
    rebuild transient state or take ordinary paths. After graph
@@ -2921,10 +2958,16 @@ costs that affect the [[*Module layout and relocation][complete module]].
 | Which branches fold? | Live tests after convergence, separating varying and unresolved cases. | Completed passes include functions without branches. Policy, barriers and budgets can exclude functions. |
 | Which lexical calls inline? | Resolved direct calls reaching the lowering continuation and reasons for declining. | Coverage counts successfully lowered source units. |
 | Which checked integer plans apply? | Preliminary widths, executable proofs, counts and emitted i32 or i64 arithmetic. | One application per HIR site across worker copies. Successful emission publishes decisions and selection exclusions. |
+| Which integer loops get grouped? | One outcome per structured loop region the native range planner visits. Accepted groups report their width and the features that survive code size checks. | Features can overlap. Counts precede body sharing and pruning and say nothing about runtime guard hits. |
 | Where do raw integers come from? | Nonliteral reads by i64 operand handling and checked-copy comparisons. | Separate bodies can count the same source operand. |
 | Which calls transfer in tail position? | Reachable calls forwarding their exact result to an adjacent return, jump or BLOCK return. | Coverage counts examined HIR functions. Builtin fallback can call and return. |
 | How much do body passes save? | Incoming and resulting body sizes including locals. | Counts bodies reaching re-encoding and combines passes. |
 | How much does outlining save? | Total body bytes before and after, including helpers. | Excludes section framing, signatures and later passes. |
+
+The compiler report sums decisions across completed build phases and
+counts each application using a rule once. It separates compiler and
+diagnostic workloads. Missing observations stay distinct from measured
+zeros. Raw counters can include retries and use the units of each pass.
 
 *** Implementation limits
 

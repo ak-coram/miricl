@@ -129,6 +129,17 @@
   #@(call $clear-values)
   #@(call $javascript-wrap (local.get $value)))
 
+;; EQ extended to wrapped JavaScript values. An alias of the same
+;; wrapper is identical even for NaN. Only two distinct physical
+;; wrappers require host strict equality, with no operand conversion.
+(define-runtime-function $javascript-reference-eq (($a :nullable-object) ($b :nullable-object)) (i32)
+  #@(if (ref.eq (local.get $a) (local.get $b)) (then (return (i32.const 1))))
+  #@(if (i32.and (ref.test (ref $javascript-value) (local.get $a))
+                (ref.test (ref $javascript-value) (local.get $b)))
+    (then (return (i32.eqz (ref.is_null
+      (call $javascript (i32.const 48) (local.get $a) (local.get $b) (ref.null eq)))))))
+  #@(i32.const 0))
+
 (define-runtime-function $javascript
     (($operation i32) ($a :nullable-object) ($b :nullable-object) ($c :nullable-object)) (:nullable-object)
   (:locals ($value externref) ($failed i32) ($depth i32) ($count i32)
@@ -139,6 +150,8 @@
     (then (return (call $bool (ref.test (ref $javascript-value) (local.get $a))))))
   #@(if (i32.eq (local.get $operation) (i32.const 37))
     (then (return (call $bool (call $javascript-can-await)))))
+  #@(if (i32.eq (local.get $operation) (i32.const 60))
+    (then (return (call $bool (call $javascript-reference-eq (local.get $a) (local.get $b))))))
   #@(if (ref.is_null (table.get $javascript-services (i32.const 0)))
     (then (return (call $apply ,(clos-library-reference 'miricl-js::%unavailable) (ref.null eq)))))
   ;; TYPEOF and strict equality can neither reenter Lisp nor throw on JS
@@ -372,5 +385,6 @@
   ;; this counter along with guest dynamic state, allowing safe reuse.
   #@(global $javascript-depth (export "javascript-depth") (mut i32) (i32.const 0))
   ($javascript-wrap) ($javascript-unwrap) ($javascript-operand) ($javascript-error)
-  ($javascript-can-await) ($javascript-join) ($javascript-fixed) ($javascript) ($javascript-library-call)
+  ($javascript-can-await) ($javascript-join) ($javascript-fixed) ($javascript-reference-eq)
+  ($javascript) ($javascript-library-call)
   ($javascript-prefix) ($javascript-buffer) ($javascript-info) ($javascript-data) ($javascript-make) ($javascript-link))

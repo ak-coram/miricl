@@ -3128,8 +3128,9 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       reader.position += n;
       if (reader.position > reader.bytes.length) throw 0;
     }
-    // Only (externref ...) -> externref can certify a worker. Consume both
-    // vectors and reject encodings outside the supported one-byte types.
+    // Public workers require a single externref result. Reserve -2 and -3
+    // for a private tuple body with exactly five externref parameters and
+    // that many externref results. Reject unsupported type encodings.
     function externCount(reader) {
       let extern = true;
       const n = count(reader);
@@ -3151,8 +3152,9 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
         for (let n = count(section); n--; ) {
           const form = section.byte();
           if (form === 96) {
-            const parameters = externCount(section);
-            arities.push(externCount(section) === 1 ? parameters : -1);
+            const parameters = externCount(section), results = externCount(section);
+            arities.push(results === 1 ? parameters :
+              parameters === 5 && (results === 2 || results === 3) ? -results : -1);
             continue;
           }
           // Recognize only the fixed GC prefix, preserving type indices.
@@ -3301,30 +3303,70 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       }
       return true;
     }
-    // A leaf still executes its actual entry. With admitted arguments it
-    // can neither call out nor fail, and its sole exit clears the value
-    // group. Only SITE may see the owner. Its live bounds are checked at
-    // each call. Wasm validation supplies the stack and branch typing.
+    // The engine has validated the signed i32 encoding. The fifth
+    // group, if present, already contains the sign bit.
+    function integer(reader) {
+      let b, value = 0, shift = 0;
+      do {
+        b = reader.byte();
+        value |= (b & 127) << shift;
+        shift += 7;
+      } while (b >= 128);
+      if (shift < 32 && (b & 64)) value |= -1 << shift;
+      return value;
+    }
+    // Wasm validation supplies the stack and branch typing. No branch
+    // escapes the final result publication. SITE and fixed CAPTURE are
+    // the only owner observations. A poll must precede every fork.
+    // Only the grouped caller can satisfy the additional obligations
+    // encoded above the 13-bit source bound.
     let leafBudget = 65536;
-    function leafSites(body) {
+    const tuplePrefix = [0,32,0,32,1,32,2,32,3,32,4,16];
+    function leafSites(body, width) {
       if (body.length > 512 || (leafBudget -= body.length) < 0) return 0;
-      const reader = new CoreReader(body);
-      let depth = 0, highest = 0, locals = 0;
+      const used = new Set();
+      let reader = new CoreReader(body), steps = 0;
+      let depth = 0, highest = 0, locals = 0, captures = 0, flags = 0, straight = true;
+      // The fixed-result adapter forwards the owner and four slots verbatim
+      // to one local tuple body, then publishes every component in order.
+      // Charge both bodies to one proof and authenticate both sets of imports
+      // against the wrapper's instance. Never follow another local call.
+      if (width === 4 && tuplePrefix.every((b, i) => body[i] === b)) {
+        reader.position = tuplePrefix.length;
+        const index = reader.word() - functions.length;
+        if (index < 0 || index >= bodies.length || reader.byte() !== 16) return 0;
+        const count = -arities[types[index]], publish = functions[reader.word()];
+        if ((count !== 2 && count !== 3) || publish?.module !== 'm' ||
+            publish.name !== 'return' + count || arities[publish.type] !== count ||
+            reader.byte() !== 11 || reader.position !== body.length) return 0;
+        const inner = bodies[index];
+        if (body.length + inner.length > 512 || (leafBudget -= inner.length) < 0) return 0;
+        used.add(publish.name);
+        flags = 32768;
+        steps = 8; // Five LOCAL.GETs, two CALLs and END.
+        body = inner;
+        reader = new CoreReader(body);
+      }
+      function imported() {
+        const target = functions[reader.word()];
+        if (target?.module !== 'm') return;
+        used.add(target.name);
+        return target.name;
+      }
       for (let groups = reader.word(); groups--; ) {
         if ((locals += reader.word()) > 64 || reader.byte() !== 111) return 0;
       }
-      for (let steps = 0; steps < 128; steps++) {
+      for (; steps + captures < 128; steps++) {
         const op = reader.byte();
         if (op === 32) {
           if (reader.word()) continue;
           if (reader.byte() !== 65) return 0;
-          // Positive signed i32 constants through 4096 fit two groups.
-          const start = reader.position, site = reader.word();
-          if (reader.position - start > 2 || (body[reader.position - 1] & 64) ||
-              !site || site > 4096 || reader.byte() !== 16) return 0;
-          const marker = functions[reader.word()];
-          if (marker?.module !== 'm' || marker.name !== 'site') return 0;
-          highest = Math.max(highest, site);
+          const index = integer(reader);
+          if (index < 0 || reader.byte() !== 16) return 0;
+          const name = imported();
+          if (name === 'capture') captures = Math.max(captures, index + 1);
+          else if (name === 'site' && index && index <= 4096) highest = Math.max(highest, index);
+          else return 0;
         } else if (op === 33 || op === 34) {
           if (!reader.word()) return 0;
         } else if (op === 208) {
@@ -3335,18 +3377,29 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
           if (reader.byte() !== 251 || reader.word() !== 28 ||
               reader.byte() !== 251 || reader.word() !== 27) return 0;
         } else if (op === 2 || op === 4) {
-          if (reader.byte() !== 64 || ++depth > 16) return 0;
+          if (![64,111].includes(reader.byte()) || ++depth > 16) return 0;
+          if (op === 4) straight = false;
         } else if (op === 11) {
-          if (!depth--) return 0;
+          if (!depth--) {
+            if (!(flags & 32768) || reader.position !== body.length) return 0;
+            return {bits:(captures << 16) | flags | (highest + 1), used};
+          }
         } else if (op === 12 || op === 13) {
           if (reader.word() >= depth) return 0;
+          straight = false;
         } else if (op === 16 || op === 18) {
-          const target = functions[reader.word()];
-          if (target?.module !== 'm') return 0;
-          if (op === 16 && target.name === 'eq-test') continue;
-          return target.name === 'return1' && !depth && reader.byte() === 11 &&
-            reader.position === body.length ? highest + 1 : 0;
-        } else if (op !== 5 && op !== 26 && op !== 69) return 0; // ELSE, DROP, I32.EQZ
+          const name = imported();
+          if (op === 16) {
+            if (name === 'eq-test' || name === 'eq-inline' || name === 'boolean') continue;
+            if (name === 'poll' && straight) { straight = false; flags |= 8192; continue; }
+            if (name === 'js-eq-test') { flags |= 16384; continue; }
+          }
+          if (flags & 32768) return 0; // A tuple body cannot publish its own group.
+          if (name === 'return2' || name === 'return3') flags |= 32768;
+          else if (name !== 'return1') return 0;
+          if (depth || reader.byte() !== 11 || reader.position !== body.length) return 0;
+          return {bits:(captures << 16) | flags | (highest + 1), used};
+        } else if (![5,26,69,209].includes(op)) return 0; // ELSE, DROP, I32.EQZ, REF.IS_NULL
       }
       return 0;
     }
@@ -3382,15 +3435,7 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
             locals[local] = stack.at(-1);
             if (op === 33) stack.pop();
           } else if (op === 65) {
-            // The engine has validated the signed i32 encoding. The fifth
-            // group, if present, already contains the sign bit.
-            let b, value = 0, shift = 0;
-            do {
-              b = reader.byte();
-              value |= (b & 127) << shift;
-              shift += 7;
-            } while (b >= 128);
-            if (shift < 32 && (b & 64)) value |= -1 << shift;
+            const value = integer(reader);
             if (body[reader.position] === 251) {
               if (reader.byte() !== 251 || reader.word() !== 28 ||
                   reader.byte() !== 251 || reader.word() !== 27 ||
@@ -3552,7 +3597,7 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       if (!width) continue;
       const index = functions.length + worker, origin = projection(index, width);
       const discard = ignoresFirst(bodies[worker]);
-      const leaf = leafSites(bodies[worker]);
+      const leaf = leafSites(bodies[worker], width);
       const loop = width === 4 && loopWorker(bodies[worker]);
       if (origin || discard || leaf || loop) projections.set(index, {width, origin, discard, leaf, loop});
     }
@@ -3683,7 +3728,8 @@ function bindProjectionAuthority(vm) {
   table.set(0, new WebAssembly.Instance(projectionBridge, {host:{service(entry, arity) {
     const p = entries.get(entry);
     // Independent permissions for context discard (bit 0) and execution
-    // without a frame (bit 1 selects wide, bits 2+ give one plus max SITE).
+    // without a frame (width bit 1, SITE bound bits 2..14, then poll,
+    // wrapper exclusion, multiple results and checked capture extent).
     if (arity === -1) return (p?.discard ? 1 : 0) | (p?.leaf ? (p.leaf << 2) | (p.width === 16 ? 2 : 0) : 0);
     return p && p.width === (arity <= 4 ? 4 : 16) && p.origin <= arity + 1 ? p.origin : 0;
   }}}).exports.service);
@@ -3842,10 +3888,11 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed, prepa
   const entry = index => instance.exports[expanded ? '_' + index : names.get(index)];
   const exact = name => typeof imports.m[name] === 'function' && imports.m[name] === vm['native-' + name];
   if (candidates) {
-    const returns = exact('return1'), leaf = returns && exact('site') && exact('eq-test');
+    const returns = exact('return1');
     for (const [index, proof] of candidates) {
       if (proof.loop && ![...proof.loop.used].every(exact)) proof.loop = null;
-      known.set(entry(index), leaf ? proof : returns ? {...proof, leaf:0} : {discard:proof.discard});
+      const leaf = proof.leaf && [...proof.leaf.used].every(exact) ? proof.leaf.bits : 0;
+      known.set(entry(index), returns ? {...proof, leaf} : {discard:proof.discard, width:proof.width, leaf});
     }
   }
   if (scalars) for (const [packet, {target, mask}] of scalars)

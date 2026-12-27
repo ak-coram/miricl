@@ -30,19 +30,12 @@
 (defun foreign-function-p (value)
   (and (foreign-value-p value) (eq :function (js-ffi:typeof value))))
 
-(defun foreign-identical-p (a b)
-  (and (foreign-value-p a) (foreign-value-p b) (js-ffi:strict-equal a b)))
-
-(defun lower-foreign-identical-test (arguments)
-  ;; Mirror FOREIGN-IDENTICAL-P on the two evaluated operands. Only
-  ;; physical JavaScript wrappers can reach the strict comparison.
-  (flet ((miss () (constant-hir nil)))
-    (miriclj.hir::conditional (lower-foreign-value-test (first arguments))
-      (lambda ()
-        (miriclj.hir::conditional (lower-foreign-value-test (second arguments))
-          (lambda () (miriclj.hir::call-named 'js-ffi:strict-equal arguments))
-          #'miss))
-      #'miss)))
+(defun identical-value-p (a b)
+  ;; Monitors need a function designator. On the host the same function
+  ;; also handles direct comparisons without a JavaScript service.
+  #+miricl (values (reference-eq a b))
+  #-miricl (or (eq a b)
+               (and (foreign-value-p a) (foreign-value-p b) (js-ffi:strict-equal a b))))
 
 (defun foreign-instance-p (constructor value)
   ;; Test references in the current realm without converting a Clojure

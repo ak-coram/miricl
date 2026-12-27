@@ -118,6 +118,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-proven-integer-arithmetic* nil)
 (defvar *native-integer-arithmetic-emissions* nil)
 (defvar *native-tail-decisions* nil)
+(defvar *native-recurrence-decisions* nil)
 (defvar *wasm-proven-cell-types* nil)
 (defvar *wasm-proven-integer-operands* nil)
 (defvar *wasm-inline-references* nil)
@@ -492,6 +493,9 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-reference-span" (:object :i32 :i32 :i32) :i32)
     ("native-loop-reference" (:object :i32 :i32) (:object :i32))
     ("native-loop-worker" (:object :i32) (:i32 :i32 :i32))
+    ("native-loop-boundary" (:i32) nil)
+    ("native-js-eq-test" (:object :object) :i32)
+    ("native-loop-leaf" (:object :i32 :i32 :object :object :object :object) (:object :i32))
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -636,7 +640,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
                   "native-vector-set" "native-vector-set-constant" "native-vector-set64"
                   "native-make-vector-inline" "native-character-code-inline" "native-code-character-inline"
                   "native-argument-set" "native-argument-fill4"
-                  "native-poll" "native-poll-token"))
+                  "native-poll" "native-poll-token" "native-loop-boundary"))
               (record 1 t '("native-return1"))
               (record 1 nil
                 '("native-apply-checkpoints" "native-bit-checkpoints"
@@ -1680,7 +1684,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
                                     (and (or (and (member plan '(:atom :listp))
                                                   (native-stable-predicate-p plan))
                                              (consp plan)
-                                             (member plan '(:checked-number-predicate :less-real :greater-real :not-greater-real :not-less-real
+                                             (member plan '(:js-eq :checked-number-predicate :less-real :greater-real :not-greater-real :not-less-real
                                                        :proven-less-int64 :proven-greater-int64
                                                        :proven-not-greater-int64 :proven-not-less-int64)))
                                          (not (native-branch-polls-p block end regions))))
@@ -2091,7 +2095,7 @@ exhausted work budgets keep every incoming value group."
                              ;; counts even in a full multiple-value context.
                              ;; GETHASH retains its two-value representation.
                              (or (integerp kind) (consp kind) (simple-vector-p kind)
-                                 (member kind '(:eq :eql :consp :simple-vector-p :vectorp :stringp :symbolp :integerp :characterp :null :true :false
+                                 (member kind '(:eq :eql :js-eq :consp :simple-vector-p :vectorp :stringp :symbolp :integerp :characterp :null :true :false
                                                 :left :right :cons :list :list-star :small-vector :fixed-vector :car :cdr :car-cons :cdr-cons
                                                 :checked-car :checked-cdr :guarded-car :guarded-cdr :rplaca-cons :rplacd-cons :length :list-length :vector-length :checked-vector-length
                                                 :evenp :oddp :puthash :character-ref :character-set :simple-character-set :code-character :make-character-vector :make-string :make-simple-vector :character-code :character-code-at
@@ -4291,7 +4295,7 @@ local transfers alone. Visit all observers, including recursive edges."
 
 (defun native-plan-inline-simple (unit &optional entries certificates open flow)
   (declare (type hir-unit unit))
-  ;; Match exact standard operations and the reserved LOOP primitive by
+  ;; Match standard operations and reserved primitives by
   ;; symbol identity. NOTINLINE vetoes expansion. Never select by builtin ID.
   (let ((arithmetic nil) (list-accesses nil) (observations nil) (integer-operands nil) (predicates nil)
         (owners nil) (allocations nil) (joins nil) (spines nil)
@@ -4478,6 +4482,13 @@ local transfers alone. Visit all observers, including recursive edges."
                      (gethash (and (member (length inputs) '(4 5)) :gethash))
                      ;; ACROSS must reject nonvectors even for a dead count.
                      (miricl::%%vector-length (and (= (length inputs) 3) :checked-vector-length))
+                     ;; Private EQ with wrapper identity. Public bridge
+                     ;; functions and computed designators stay live.
+                     (miricl::%%javascript
+                      (and (= (length inputs) 6)
+                           (eql (hir-primary-constant (third inputs)) 60)
+                           (multiple-value-bind (filler known) (hir-primary-constant (sixth inputs))
+                             (and known (null filler) :js-eq))))
                      (length (and (= (length inputs) 3)
                        (cond ((and (zerop (hir-instruction-safety-level instruction))
                                    (native-simple-vector-value-p (third inputs))) :vector-length)
@@ -6873,6 +6884,9 @@ local transfers alone. Visit all observers, including recursive edges."
              ((member kind '(:evenp :oddp))
               (emit-native-proven-predicate inputs kind end)
               (wasm-call "native-boolean"))
+             ((eq kind :js-eq)
+              (wasm-get (fourth inputs)) (wasm-get (fifth inputs))
+              (wasm-call "native-js-eq-test") (wasm-call "native-boolean"))
              (t
               (when (and *wasm-scalar-locals* (setq element (native-scalar-rest-plan instruction)))
                 (wasm-local *wasm-scalar-locals*) (wasm-integer 0) (wasm-byte #x4e)
@@ -7367,6 +7381,8 @@ local transfers alone. Visit all observers, including recursive edges."
                    (wasm-call "native-eq-test"))))
             ((eq kind :eql)
              (wasm-get (third inputs)) (wasm-get (fourth inputs)) (wasm-call "native-eql-test"))
+            ((eq kind :js-eq)
+             (wasm-get (fourth inputs)) (wasm-get (fifth inputs)) (wasm-call "native-js-eq-test"))
             ((member kind '(:consp :atom))
              (emit-native-tag-test (third inputs) 7 nil nil
                (or (eq kind :atom) (null (hir-instruction-attributes call))))
@@ -7747,11 +7763,11 @@ local transfers alone. Visit all observers, including recursive edges."
   (dolist (move copies) (wasm-local (cdr move)))
   (dolist (move (reverse copies)) (wasm-byte #x21) (wasm-u32 (car move))))
 
-(defun emit-native-span-probes (probes next pending workers charge temporary)
+(defun emit-native-span-probes (probes next pending workers charge temporary &optional gate)
   ;; Check every field and binding on the selected arm in order, even
   ;; when its result dies. All slots are private to the current grant.
   ;; The empty miss block discards any value under a failed probe's flag.
-  (let ((locals nil))
+  (let ((locals nil) (owner nil))
     (labels ((get-ref (x)
                (cond ((atom x) (wasm-literal (unless (eq x :nil) x)))
                      ((eq (first x) :direct) (wasm-local (second x)))
@@ -7775,6 +7791,12 @@ local transfers alone. Visit all observers, including recursive edges."
              ;; worker. The grant reserved six units per computation. Use
              ;; the actual price for completed turns and discard a miss.
              (let ((slot (cdr (assoc b workers))))
+               (when gate
+                 ;; All earlier probes have passed. Only the final
+                 ;; computation has a reference alternative.
+                 (setq owner (cdr (assoc a locals)))
+                 (dotimes (i 3) (wasm-byte #x02) (wasm-byte #x40)) ; publish, numeric, leaf
+                 (wasm-local gate) (wasm-integer 2) (wasm-byte #x46) (miss t))
                (get-ref a) (wasm-integer (length (rest b))) (wasm-call "native-loop-worker")
                (wasm-byte #x22) (wasm-u32 temporary) (miss)
                (wasm-local temporary) (wasm-integer 6) (wasm-byte #x4b) (miss t)
@@ -7819,23 +7841,56 @@ local transfers alone. Visit all observers, including recursive edges."
           (unless (member op '(:branch :same :different :invoke))
             (wasm-byte #x21) (wasm-u32 next)
             (push (cons item next) locals) (incf next)))))
-    (length locals)))
+    (values (length locals) owner)))
 
-(defun emit-native-integer-span (details base record marker literals pending)
+(defun native-affine-span-p (steps counter update outputs copies)
+  ;; A pair of turns can skip further pairs when every numeric step
+  ;; is affine in the varying inputs. Even a discarded result needs
+  ;; that proof. For a live worker defer the multiplication test until
+  ;; we know which arguments it selects. An immediate is invariant.
+  (let ((varying (list* counter update (mapcar #'car outputs))) (products nil))
+    (flet ((varies (x) (member x varying))
+           (source (i) (or (cdr (assoc i copies)) i)))
+      ;; Independent reference moves run on the first two turns and
+      ;; any residual turn. Require their parallel square to be
+      ;; idempotent, including fixed inputs, overwrites and swaps.
+      (dolist (move copies)
+        (let ((from (source (cdr move))))
+          (unless (= from (source (source from))) (return-from native-affine-span-p nil))))
+      (dolist (item steps)
+        (when (some #'varies (rest item))
+          (unless
+              (case (car item)
+                ((+ - lognot) t)
+                (* (not (every #'varies (rest item))))
+                (ash (not (minusp (third item))))
+                (:invoke
+                 (push (cons item (loop for arg in (rest item) for n from 0
+                                        when (varies arg) sum (ash 1 n))) products)))
+            (return-from native-affine-span-p nil))
+          (push item varying))))
+    (values t products)))
+
+(defun emit-native-integer-span (details base record marker literals pending &optional affine boundary numeric)
   ;; Speculate on fresh integer locals before any move. A failed operation
   ;; commits the earlier complete iterations, then the untouched ordinary
   ;; header and body handle the first out-of-domain input or promotion.
   (destructuring-bind (kind index bound step comparison cost refs counter update
-                       inputs steps outputs guards safe clear keep-last wide copies probes) details
+                       inputs steps outputs guards safe clear keep-last wide copies probes route) details
     (declare (ignore kind))
+    (when numeric (setq route nil))
     (let* ((gate (and probes base))
+           (owner nil)
            (workers (loop for item in steps when (eq (first item) :invoke) collect (cons item nil)))
            (charge (and workers (1+ base)))
            (cursor (cond (workers (+ 2 base (* 2 (length workers)))) (gate (1+ base)) (t base)))
            (stride (+ cursor 1)) (remaining (+ cursor 2)) (initial (+ cursor 3))
            (after (+ cursor 4)) (cleared (+ cursor 5))
            (size (+ (length inputs) (length steps)))
-           (start (if wide (+ cursor 6 size) (+ cursor 5))) (scratch (+ start size))
+           (start (if wide (+ cursor 6 size) (+ cursor 5)))
+           (phase (+ start size)) (delta (1+ phase)) (saved (+ phase 2))
+           (target (+ saved (length outputs))) (prior (+ target (length outputs)))
+           (products nil) (scratch phase)
            (extra 0)
            (conditional (and (not clear) (loop for pair in wide when (eq (cdr pair) :ieee)
                                               append (rest (car pair)))))
@@ -7846,6 +7901,10 @@ local transfers alone. Visit all observers, including recursive edges."
                                      (member item safe) (assoc item sums))) steps))
            (indexed (or (some (lambda (op) (or (member counter op) (member update op))) steps)
                         (some (lambda (out) (or (eq (cdr out) counter) (eq (cdr out) update))) outputs))))
+      (multiple-value-setq (affine products)
+        (when (and affine steps (not wide))
+          (native-affine-span-p steps counter update outputs copies)))
+      (when affine (setq scratch (if indexed (1+ prior) prior)))
       (loop for item in (append (mapcar #'car inputs) steps) for slot from start
             do (push (cons item slot) slots))
       (loop for entry in workers for slot from (+ base 2) by 2 do (setf (cdr entry) slot))
@@ -7931,6 +7990,12 @@ local transfers alone. Visit all observers, including recursive edges."
                (narrow (i level)
                  (in-range i) (wasm-byte #x45) (miss level)
                  (wasm-local i) (wasm-byte #xa7))
+               (guard (cell var level)
+                 (let ((type (cdr (assoc cell guards))))
+                   (when type
+                     (wasm-local var)
+                     (unless (zerop (second type)) (wasm-integer (second type)) (wasm-byte #x6b))
+                     (wasm-integer (- (third type) (second type))) (wasm-byte #x4b) (miss level))))
                (argument (slot args shift)
                  ;; Each three-bit source selects an actual or the signed
                  ;; immediate. Every actual has already been checked, even
@@ -7960,15 +8025,19 @@ local transfers alone. Visit all observers, including recursive edges."
         (wasm-byte #x02) (wasm-byte #x40)
         ;; A fresh loop entry starts at zero. Let the first ordinary
         ;; iteration initialize private state before trying a group.
-        ;; 0 -> 1, 1 -> 1 and -1 -> -1. Only a previous 1 permits a
-        ;; trial, which must still obtain its own grant and check all reads.
+        ;; Positive gates permit a trial, which must still obtain its
+        ;; own grant and check all reads. A negative gate stays closed.
         (when gate
           (wasm-local gate) (wasm-local gate) (wasm-local gate) (wasm-byte #x45) (wasm-byte #x6a) (put gate)
-          (wasm-integer 1) (wasm-byte #x47) (miss))
+          (wasm-integer 1) (wasm-byte #x48) (miss))
         ;; A wide or mixed state can persist for many iterations. Decline
         ;; cheaply before asking the scheduler, and retry after demotion.
+        (when route
+          ;; A physical miss can become an i31 on the next ordinary
+          ;; turn. Gate 2 suppresses only another reference attempt.
+          (wasm-integer 2) (put after) (wasm-byte #x02) (wasm-byte #x40))
         (dolist (item inputs)
-          (let ((storage (cdr item)) (var (slot (car item))) (type (cdr (assoc (car item) guards))))
+          (let ((storage (cdr item)) (var (slot (car item))))
             (cond (wide (load-wide storage var (tier (car item))))
                   ((integerp storage) (unbox storage 0))
                   ((eq (svref storage 4) :cell) (narrow (svref storage 0) 0))
@@ -7979,19 +8048,34 @@ local transfers alone. Visit all observers, including recursive edges."
                    (narrow (svref storage 2) 1) (wasm-byte #x05)
                    (unbox (svref storage 3) 1) (wasm-byte #x0b)))
             (unless wide (put var))
-            (when type
-              (wasm-local var)
-              (unless (zerop (second type)) (wasm-integer (second type)) (wasm-byte #x6b))
-              (wasm-integer (- (third type) (second type))) (wasm-byte #x4b) (miss))))
+            (guard (car item) var 0)))
+        (when route
+          (wasm-integer -1) (put after) (wasm-byte #x0b)
+          (wasm-local after) (wasm-local gate) (wasm-byte #x46) (miss))
         (emit-native-span-grant index bound step comparison cost refs literals marker keep-last t)
         (tee remaining) (wasm-byte #x45) (miss) (put stride) (put cursor)
         (when probes
           ;; A failed probe vetoes further trials until preheader reentry.
           ;; A scheduling refusal or arithmetic exit leaves trials enabled.
-          (wasm-integer -1) (put gate)
+          (if route (wasm-local after) (wasm-integer -1)) (put gate)
           (when charge (wasm-integer (- cost (* 6 (length workers)))) (put charge))
-          (setq extra (emit-native-span-probes probes (cond (workers (+ scratch 2)) (wide scratch) (t (1+ scratch)))
-                                               pending workers charge initial))
+          (multiple-value-setq (extra owner)
+            (emit-native-span-probes probes (cond (workers (+ scratch 2)) (wide scratch) (t (1+ scratch)))
+                                     pending workers charge initial (and route gate)))
+          (when route
+            (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b) ; arithmetic admitted
+            (wasm-local owner) (wasm-local remaining) (wasm-integer route)
+            (dolist (x (cdar steps))
+              (if (integerp x) (wasm-literal x) (wasm-local (cdr (assoc x inputs)))))
+            (dotimes (i (- 4 (length (cdar steps)))) (wasm-null))
+            (wasm-call "native-loop-leaf") (wasm-byte #x45) (miss 2)
+            (put (cdr (assoc (caar outputs) inputs)))
+            (emit-native-span-copies copies)
+            ;; The runtime paid the actual call observations. The residual
+            ;; charge covers the rest of the path, including every latch.
+            (wasm-local remaining) (put initial) (debit t)
+            (wasm-integer 0) (put remaining) (wasm-integer 1) (put gate)
+            (wasm-byte #x0c) (wasm-u32 1) (wasm-byte #x0b))
           (wasm-integer 1) (put gate))
         (wasm-local remaining) (put initial)
         ;; The distance to the closer i64 endpoint is MAX minus S
@@ -8004,7 +8088,29 @@ local transfers alone. Visit all observers, including recursive edges."
             (wasm-local initial) (wasm-byte #xad) (bits 30) (wasm-byte #x86) (wasm-byte #x7c)
             (bits 0) (wasm-byte #x53) (miss)))
         (when conditional (wasm-integer 1) (put cleared))
-        (when checked (wasm-byte #x02) (wasm-byte #x40))
+        (when affine
+          ;; Phase 0 runs the scalar remainder. Phase 1 runs two real
+          ;; turns. Phase 2 tries the final pair on private locals.
+          (wasm-integer 0) (put phase)
+          (wasm-byte #x02) (wasm-byte #x40)
+          ;; Fewer than three pairs cannot eliminate any turns.
+          (wasm-local initial) (wasm-integer 6) (wasm-byte #x49) (miss)
+          (dolist (entry products)
+            ;; Test the selected positions in the mask of varying
+            ;; arguments. A product needs at least one invariant.
+            (let ((code (cdr (assoc (car entry) workers))))
+              (wasm-local code) (wasm-integer 128) (wasm-byte #x4f)
+              (dotimes (i 2)
+                (wasm-integer (cdr entry)) (wasm-local code)
+                (when (plusp i) (wasm-integer 3) (wasm-byte #x76))
+                (wasm-integer 7) (wasm-byte #x71) (wasm-byte #x76) (wasm-byte #x71))
+              (miss)))
+          (loop for output in outputs for i from target do (get-int (car output)) (put i))
+          (wasm-integer 1) (put phase) (wasm-integer 2) (put remaining)
+          (wasm-byte #x0b)
+          (wasm-byte #x02) (wasm-byte #x40) ; finish
+          (wasm-byte #x03) (wasm-byte #x40)) ; next segment
+        (when (or checked affine) (wasm-byte #x02) (wasm-byte #x40))
         (wasm-byte #x03) (wasm-byte #x40)
         (when indexed (wasm-local cursor) (wasm-local stride) (wasm-byte #x6a) (put after))
         (dolist (item steps)
@@ -8045,7 +8151,10 @@ local transfers alone. Visit all observers, including recursive edges."
                        (when (member name '(lognand logior logorc1 logorc2 logeqv)) (invert))))
                     (put target))))))
         ;; No remaining operation can reject this iteration.
+        (when (and affine copies)
+          (wasm-local phase) (wasm-integer 2) (wasm-byte #x47) (wasm-byte #x04) (wasm-byte #x40))
         (emit-native-span-copies copies)
+        (when (and affine copies) (wasm-byte #x0b))
         (when conditional (wasm-local cleared) (join-tiers conditional) (put cleared))
         (dolist (output outputs)
           (get-int (cdr output))
@@ -8058,10 +8167,58 @@ local transfers alone. Visit all observers, including recursive edges."
         (when indexed (wasm-local after) (put cursor))
         (wasm-local remaining) (wasm-integer 1) (wasm-byte #x6b) (tee remaining)
         (miss) (wasm-byte #x0b)
-        (when checked
+        (when (or checked affine) (wasm-byte #x0b))
+        (when affine
+          (wasm-local phase) (wasm-byte #x45) (miss 1)
+          (wasm-byte #x02) (wasm-byte #x40) ; roll back a failed trial
+          (wasm-local phase) (wasm-integer 1) (wasm-byte #x46) (wasm-byte #x04) (wasm-byte #x40)
+          ;; A failed real turn must leave the entire suffix uncharged.
+          (when checked (wasm-local remaining))
+          (wasm-local initial) (wasm-integer 2) (wasm-byte #x6b)
+          (when checked (wasm-local remaining) (wasm-byte #x6a))
+          (put remaining)
+          (when checked (miss 3))
+          (when indexed (wasm-local cursor) (put prior))
+          (loop for output in outputs for i from saved do (get-int (car output)) (put i))
+          ;; For n=2q+r, guess X(k)=X0+kD at the start of pair k.
+          ;; X1 is the real state after two turns. D=X1-X0 fits i32.
+          ;; Compute T=X1+(q-1)D in i64 and require i31. T-D is then
+          ;; an i31 interpolation point. Recheck tighter SAFE domains.
+          (loop for output in outputs for i from target for j from saved
+                for cell = (car output) do
+            (wasm-local j) (wasm-local i) (wasm-byte #x6b) (tee delta) (wasm-byte #xac)
+            (wasm-local remaining) (wasm-integer 1) (wasm-byte #x76) (wasm-byte #xad) (wasm-byte #x7e)
+            (wasm-local j) (wasm-byte #xac) (wasm-byte #x7c)
+            (put scratch) (narrow scratch 1) (tee i)
+            (wasm-local delta) (wasm-byte #x6b) (put (slot cell))
+            (guard cell (slot cell) 1))
+          (when indexed
+            ;; The grant proves both endpoints. Advance another 2q-4
+            ;; strides from the already completed pair.
+            (wasm-local cursor) (wasm-local remaining) (wasm-integer -2) (wasm-byte #x71)
+            (wasm-integer 2) (wasm-byte #x6b) (wasm-local stride) (wasm-byte #x6c)
+            (wasm-byte #x6a) (put cursor))
+          (wasm-integer 2) (tee phase) (put remaining)
+          (wasm-byte #x0c) (wasm-u32 2) (wasm-byte #x0b)
+          ;; F²(X(k))=X(k+1) holds at k=0. Check it at q-1. Every
+          ;; intermediate in each turn is affine in k and stays between
+          ;; the checked endpoints. Induction proves every omitted pair.
+          (when checked (wasm-local remaining) (miss))
+          (loop for output in outputs for i from target do
+            (get-int (car output)) (wasm-local i) (wasm-byte #x47) (miss))
+          (wasm-integer 0) (put phase)
+          (wasm-local initial) (wasm-integer 1) (wasm-byte #x71) (tee remaining) (miss 1)
+          (wasm-byte #x0c) (wasm-u32 2)
           (wasm-byte #x0b)
+          ;; Only X1 is real on a miss. Finish the same grant normally.
+          (when indexed (wasm-local prior) (put cursor))
+          (loop for output in outputs for i from saved do (wasm-local i) (put (slot (car output))))
+          (wasm-integer 0) (put phase)
+          (wasm-local initial) (wasm-integer 2) (wasm-byte #x6b) (put remaining)
+          (wasm-byte #x0c) (wasm-u32 0) (wasm-byte #x0b) (wasm-byte #x0b))
+        (when checked
           (wasm-local initial) (wasm-local remaining) (wasm-byte #x6b)
-          (tee initial) (wasm-byte #x45) (miss))
+          (tee initial) (wasm-byte #x45) (miss (if route 1 0)))
         (if conditional
             (progn (wasm-local cleared) (wasm-byte #x04) (wasm-byte #x40)
                    (debit nil) (wasm-byte #x05) (debit t) (wasm-byte #x0b))
@@ -8070,19 +8227,33 @@ local transfers alone. Visit all observers, including recursive edges."
           (let ((storage (cdr (assoc (car output) inputs))))
             (get-int (car output))
             (if wide (store-wide storage (tier (car output))) (emit-native-range-store storage))))
+        (when route (wasm-byte #x0b))
         (wasm-local cursor)
         ;; The grant proves both endpoints signed i31, so their difference
         ;; also fits i32. A dead cursor needs only this final advancement.
         (unless indexed (wasm-local initial) (wasm-local stride) (wasm-byte #x6c) (wasm-byte #x6a))
         (when (and record (svref record 8)) (tee (svref record 6)))
         (emit-native-range-store index)
-        ;; Only a nonempty prefix reaches this point. A full grant can
-        ;; retry directly. A partial grant must resume the failing step.
-        (if checked (progn (wasm-local remaining) (wasm-byte #x45) (miss 1))
-            (progn (wasm-byte #x0c) (wasm-u32 1)))
+        ;; A partial grant resumes the failing step. Only a full grant
+        ;; can service its paid backedge after publishing all outputs.
+        ;; Retry from input decoding, including every live worker probe.
+        (if (and checked (not boundary))
+            (progn (wasm-local remaining) (wasm-byte #x45) (miss 1))
+            (progn
+              (when checked (wasm-local remaining) (miss))
+              (when boundary
+                (when *wasm-location-builder*
+                  (wasm-local 0) (wasm-byte #x41)
+                  (setf (cdr marker) (wasm-byte #x80)) (wasm-byte 0)
+                  (wasm-call "native-site"))
+                ;; Use the reservation needed by the next grant, even
+                ;; when the actual worker has a lower debit.
+                (wasm-integer cost) (wasm-call "native-loop-boundary"))
+              (wasm-byte #x0c) (wasm-u32 1)))
         (wasm-byte #x0b)
-        (list* (list (- (if wide start scratch) base) #x7f) (list (cond (wide size) (workers 2) (t 1)) #x7e)
-               (when (plusp extra) (list (list extra #x6f))))))))
+        (values (list* (list (- (if wide start scratch) base) #x7f) (list (cond (wide size) (workers 2) (t 1)) #x7e)
+                       (when (plusp extra) (list (list extra #x6f))))
+                affine)))))
 
 (defun emit-native-reference-streams (streams base cursor stride count cost clear index record)
   ;; Preflight every stream without service. Validate the original contents
@@ -8638,42 +8809,73 @@ local transfers alone. Visit all observers, including recursive edges."
     (dolist (entry ranges)
       (when (eq (second entry) :lanes)
         (let* ((details (third entry)) (refs (seventh details)) (rows (fourth entry))
-               (probes (and (eq (first details) :integer) (nth 18 details)))
+               (integer (eq (first details) :integer))
+               (decision (when (and integer *native-recurrence-decisions*) (list :layout)))
+               (boundary (and integer (native-import-position "native-loop-boundary")))
+               (probes (and integer (nth 18 details)))
                (record (and *wasm-vector-snapshot-prefixes*
                             (gethash (first entry) *wasm-vector-snapshot-prefixes*))))
+          (when decision (push decision (gethash *wasm-current-function* *native-recurrence-decisions*)))
           (setf (cdr entry) nil)
           (when (and (>= budget 256) (<= base (- #xffffffff 256 (* 3 (length probes)))) (<= (length refs) 4))
             (multiple-value-bind (slots pending) (native-range-literal-slots refs probes)
               (when slots
-                (let* ((marker (list nil)) (groups nil) (counts (make-hash-table :test 'equal))
+                (let* ((marker (list nil)) (groups nil) (affine nil) (counts (make-hash-table :test 'equal))
                        (body (let ((*wasm-import-counts* counts) (*wasm-last-local* nil))
                                (with-wasm-bytes
-                                 (setq groups (if (eq (first details) :integer)
-                                                  (emit-native-integer-span details base record marker slots pending)
-                                                  (emit-native-lane-span details base record slots marker nil nil rows))))))
+                                 (if integer
+                                     (multiple-value-setq (groups affine)
+                                       (emit-native-integer-span details base record marker slots pending t boundary))
+                                     (setq groups (emit-native-lane-span details base record slots marker nil nil rows))))))
                        ;; Reserve an import row with its signature and local
                        ;; declarations for each extra guard helper.
-                       (price (+ 256 (if rows 46 0) (length body)
+                       (reserve (+ 256
                                  (if probes
                                      (* 40 (count-if (lambda (name) (gethash name counts))
                                                      '("native-loop-reference" "native-loop-read" "native-loop-worker" "native-eq-test"
                                                        "native-eq-inline" "native-consp-test" "native-boolean"
                                                        "native-integer-p-inline" "native-character-p-inline"
                                                        "native-simple-vector-p-inline")))
-                                     0))))
-                  ;; Neither SIMD nor additional rows cost the scalar loop its place.
-                  (when (and (> price budget) (or rows (eql (first details) 2)))
-                    (clrhash counts)
-                    (setf (cdr marker) nil)
-                    (let ((*wasm-import-counts* counts) (*wasm-last-local* nil))
-                      (setq body (with-wasm-bytes
-                                   (setq groups (emit-native-lane-span details base record slots marker t)))
-                            price (+ 256 (length body)))))
+                                     0)))
+                       (leaf (gethash "native-loop-leaf" counts))
+                       (paired affine)
+                       (price (+ reserve (length body) (if leaf 40 0) (cond (rows 46) (boundary 40) (t 0)))))
+                  ;; Retry the arithmetic plan without a reference arm
+                  ;; before dropping any numeric optimization.
+                  (when (and (> price budget) (or leaf affine boundary rows (eql (first details) 2)))
+                    (dolist (trial (append (when leaf '(:numeric))
+                                          (if (and affine boundary) '(:affine :boundary nil) '(nil))))
+                      (clrhash counts)
+                      (setf (car marker) nil (cdr marker) nil)
+                      (let ((*wasm-import-counts* counts) (*wasm-last-local* nil))
+                        (setq body (with-wasm-bytes
+                                     (if integer
+                                         (multiple-value-setq (groups paired)
+                                           (emit-native-integer-span details base record marker slots pending
+                                                                     (if (eq trial :numeric) affine (eq trial :affine))
+                                                                     (if (eq trial :numeric) boundary (eq trial :boundary)) t))
+                                         (setq groups (emit-native-lane-span details base record slots marker t))))
+                              price (+ reserve (length body) (if (and boundary (member trial '(:numeric :boundary))) 40 0))))
+                      (when (<= price budget) (return))))
+                  ;; A retry can drop several features. Only the last trial
+                  ;; supplies an outcome and only an admitted group has features.
+                  (when decision
+                    (setf (car decision) (cond ((> price budget) :code-budget)
+                                              ((nth 16 details) :applied/i64) (t :applied/i31)))
+                    (when (<= price budget)
+                      (when paired (push :affine-pair (cdr decision)))
+                      (dolist (feature '(("native-loop-leaf" :reference-callback)
+                                         ("native-loop-worker" :numeric-worker)
+                                         ("native-loop-boundary" :service-boundary)
+                                         ("native-loop-read" :guarded-read)
+                                         ("native-loop-reference" :guarded-reference)))
+                        (when (gethash (first feature) counts)
+                          (push (second feature) (cdr decision))))))
                   (when (<= price budget)
                     (decf budget price)
                     (commit-native-range-literals pending)
                     (maphash (lambda (name n) (incf (gethash name *wasm-import-counts* 0) n)) counts)
-                    (unless (eq (first details) :integer)
+                    (unless integer
                       (when (or (eighth details) (nth 15 details)) (setq *wasm-object-types* t))
                       ;; Function plans can be reused after a failed emission.
                       ;; Publish raw literal operands only in this attempt.
@@ -8684,7 +8886,7 @@ local transfers alone. Visit all observers, including recursive edges."
                               (setq *wasm-inline-constants* (copy-seq *wasm-inline-constants*) copied t))
                             (setf (native-value-slot *wasm-inline-constants* (fourth operand)) operand)))))
                     (setf (cdr entry) (list :lanes body (car marker) (and (or probes (member (first details) '(1 2))) base)
-                                            (cdr marker)))
+                                            (and rows (cdr marker)) (and integer (cdr marker))))
                     (dolist (group groups) (incf base (first group)) (push group locals))))))))))
     (values (nreverse locals) base)))
 
@@ -8706,7 +8908,8 @@ local transfers alone. Visit all observers, including recursive edges."
   (when (eq (first plan) :lanes)
     (when *wasm-range-sites*
       (setf (car *wasm-range-sites*) (+ (length *wasm-bytes*) (third plan)))
-      (when (fifth plan) (incf (fifth plan) (length *wasm-bytes*))))
+      (when (fifth plan) (incf (fifth plan) (length *wasm-bytes*)))
+      (when (sixth plan) (incf (sixth plan) (length *wasm-bytes*))))
     (wasm-append (second plan))
     (return-from emit-native-range nil))
   (destructuring-bind (index bound total step shift bias mode &optional transfer exits) plan
@@ -8820,7 +9023,7 @@ local transfers alone. Visit all observers, including recursive edges."
       (compiler-statistic :optimization/induction-path)
       table)))
 
-(defun emit-native-structured-region (blocks header &optional budget ranges declined inductions)
+(defun emit-native-structured-region (blocks header &optional budget ranges declined inductions latch-site)
   (declare (type list blocks) (type (or null simple-vector) header)
            (type simple-vector *wasm-structured-labels* *wasm-loop-regions*)
            (type (unsigned-byte 32) *wasm-control-depth*))
@@ -8867,7 +9070,8 @@ local transfers alone. Visit all observers, including recursive edges."
             (setf (svref *wasm-structured-labels* (the (unsigned-byte 32) (hir-block-id block))) *wasm-control-depth*)
             (wasm-byte #x03) (wasm-byte #x40) (incf *wasm-control-depth*)
             (when plan (emit-native-range plan record declined))
-            (emit-native-structured-region (svref region 3) block budget ranges declined inductions)
+            (emit-native-structured-region (svref region 3) block budget ranges declined inductions
+                                           (and (eq (first plan) :lanes) (sixth plan)))
             ;; The row guard covers its one complete parent and its child.
             ;; The ordinary child prefix keeps its own narrower proof.
             (when (and (car *wasm-range-sites*) (not (ninth plan)))
@@ -8891,6 +9095,11 @@ local transfers alone. Visit all observers, including recursive edges."
               (:return (emit-native-return (first inputs) block) (when (or next header) (wasm-byte #x0f)))
               (:throw (emit-native-throw inputs))
               ((:jump :block-return)
+               ;; The unique polling jump has just selected its ordinary
+               ;; marker, including zero. The guard maximum can instead
+               ;; belong to an entirely different arm.
+               (when (and latch-site (eq target header))
+                 (patch-native-range-sites (cons latch-site *wasm-active-location*)))
                (if (and (eq (hir-instruction-opcode end) :block-return) (null target))
                    (emit-native-block-return inputs)
                    (emit-native-structured-jump target
@@ -11727,7 +11936,26 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
           (multiple-value-bind (guards safe) (native-recurrence-bounds steps outputs wide counter update)
             (list :lanes
                   (list :integer index (fixed bound nil) (fixed step subtract) op cost refs
-                        counter update inputs steps outputs guards safe clear keep-last wide copies probes))))))))
+                        counter update inputs steps outputs guards safe clear keep-last wide copies probes
+                        ;; An unrestricted result can flow only into the
+                        ;; sole private carry, independent of all checks.
+                        ;; All other arguments are fixed over the grant.
+                        (let ((call (first steps)) (last (car (last probes))))
+                          (and (eq (car call) :invoke) (not (rest steps))
+                               (eq (first last) :invoke) (member (second last) probes)
+                               (eq (cdar outputs) call) (not (rest outputs))
+                               (not (or guards (member counter call) (member update call)))
+                               (every (lambda (x) (or (integerp x) (eq x counter) (eq x update)
+                                                      (eq x bound) (eq x step))) checks)
+                               ;; Commit independent parallel moves once
+                               ;; only when a second application is inert.
+                               (every (lambda (move)
+                                        (let ((next (assoc (cdr move) copies)))
+                                          (or (not next) (= (cdr move) (cdr next))))) copies)
+                               (native-import-position "native-loop-leaf")
+                               (+ (ash 1 (length (cdr call)))
+                                  (loop for arg in (cdr call) for n from 0
+                                        when (eq arg (caar outputs)) sum (ash 1 n)))))))))))))
 
 ;; One crossed row must be equivalent to an ordinary exit, a checked
 ;; induction step and a fresh private cursor. The inner path alone never
@@ -12777,9 +13005,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                             (not (native-range-barrier-p (first params)))))
                  (setf (native-value-slot bindings (first params)) (value (first inputs))))))
            (need (and (eq next (first targets))
-                            (or (not (eq next head))
-                                (and (null (hir-instruction-inputs end))
-                                     (<= (hir-block-id head) (hir-block-id block)))))))
+                      (or (not (eq next head))
+                          (and (null (hir-instruction-inputs end))
+                               (eq end (native-emitted-terminator block t))
+                               (native-branch-polls-p block end *wasm-loop-regions*))))))
           (:branch
            (when lanes
              (need (or (null mirror)
@@ -13010,6 +13239,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
 
 (defun native-range-plans (structured function)
   (let ((policy (hir-function-optimization-policy function)) (fuel (list 1536)) (plans nil) (inductions nil))
+    ;; Re-emitting a caller replaces all its earlier region observations.
+    (when *native-recurrence-decisions* (remhash function *native-recurrence-decisions*))
     (when (and structured *wasm-branch-tests* *wasm-range-planning* *wasm-import-counts*
                *wasm-inline-simple-calls* *wasm-inline-vector-calls*
                *wasm-optimization-barriers* (not (gethash function *wasm-optimization-barriers*))
@@ -13076,6 +13307,12 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                         (multiple-value-setq (plan prefix)
                           (native-range-plan nodes owners cells fuel (car indexes) other)))))
                   (when prefix (push (cons (first nodes) prefix) inductions))))
+              ;; One decision per visited region. Integer groups are still
+              ;; provisional until the local layout and byte price are known.
+              (when (and *native-recurrence-decisions*
+                         (not (and (eq (first plan) :lanes) (eq (first (second plan)) :integer))))
+                (push (list (cond (plan :other-lowering) ((plusp (car fuel)) :no-plan) (t :analysis-budget)))
+                      (gethash function *native-recurrence-decisions*)))
               (when plan (push (cons (first nodes) plan) plans)))))))
     (values plans inductions)))
 
@@ -18846,6 +19083,7 @@ the named-entry format for hosts that translate individual Wasm workers."
          (*native-integer-arithmetic-emissions*
            (and *native-decision-statistics* (make-hash-table :test 'eq)))
          (*native-tail-decisions* (and *native-decision-statistics* (make-hash-table :test 'eq)))
+         (*native-recurrence-decisions* (and *native-decision-statistics* (make-hash-table :test 'eq)))
          (*wasm-named-recursion* named-recursion)
          (*wasm-bound-recursion-arity* nil)
          (*wasm-named-single-result* nil)
@@ -19135,6 +19373,14 @@ the named-entry format for hosts that translate individual Wasm workers."
                        (native-decision-statistic :decision-coverage/native-tail-call :measured)
                        (native-decision-statistic :decision/native-tail-call outcome)))
                  *native-tail-decisions*)
+        (maphash (lambda (function decisions)
+                   (declare (ignore function))
+                   (dolist (decision decisions)
+                     (native-decision-statistic :decision-coverage/integer-recurrences :measured)
+                     (native-decision-statistic :decision/integer-recurrences (car decision))
+                     (dolist (feature (cdr decision))
+                       (native-decision-statistic :optimization/integer-recurrences feature))))
+                 *native-recurrence-decisions*)
         (let* ((emitted (hash-table-count *native-integer-arithmetic-emissions*))
                (pending (- (hash-table-count *wasm-proven-integer-arithmetic*) emitted)))
           (maphash (lambda (proof outcome)

@@ -1768,10 +1768,7 @@
               fallback))
         (case worker
           (clj-identical
-           ;; Distinct wrappers can denote the same JavaScript object.
-           (miriclj.hir::conditional (miriclj.hir::call-named 'eq arguments)
-             (lambda () (constant-hir t))
-             (lambda () (funcall emit-boolean (lower-foreign-identical-test arguments)))))
+           (funcall emit-boolean (reference-eq (first arguments) (second arguments) :hir t)))
           (clj-nil-test
            (miriclj.hir::conditional (first arguments)
              (lambda () (funcall emit-boolean (named-hir 'eq (first arguments) (constant-hir :js-undefined))))

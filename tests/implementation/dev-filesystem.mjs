@@ -204,20 +204,27 @@ try {
   const readFile = vm.readFile;
   const initialCount = 3, increment = 2;
   const counter = rows => rows.find(row => row.rule === 'collector-test' && row.detail === 'operation');
+  const transfer = '/__compiler-statistics.json';
+  const checkReadback = () => check(`(and (eq *host-statistics-table* miricl-compiler::*compilation-statistics*)
+    (null miricl::*statistics-report-snapshot*) (null (probe-file "${transfer}")))`);
   try {
     provider = new HostFilesystem(vm, directory);
     enableCompilationStatistics(vm);
     vm.evaluate(`(defparameter *host-statistics-table* miricl-compiler::*compilation-statistics*)
       (miricl-compiler::record-compilation-statistic :collector-test :operation ${initialCount}) (values)`);
     assert.equal(counter(await readCompilationStatistics(vm))?.count, initialCount);
-    await check(`(and (eq *host-statistics-table* miricl-compiler::*compilation-statistics*)
-      (null miricl::*statistics-report-snapshot*))`);
+    await checkReadback();
     vm.evaluate(`(miricl-compiler::record-compilation-statistic :collector-test :operation ${increment}) (values)`);
     const readbackError = new Error('Injected statistics readback failure');
     vm.readFile = async () => {vm.readFile = readFile; throw readbackError;};
     await assert.rejects(readCompilationStatistics(vm), error => error === readbackError);
-    await check(`(and (eq *host-statistics-table* miricl-compiler::*compilation-statistics*)
-      (null miricl::*statistics-report-snapshot*))`);
+    await checkReadback();
+    const existing = encoder.encode('application data');
+    vm.mountFile(transfer, existing);
+    await assert.rejects(readCompilationStatistics(vm), error => error.diagnostic?.kind === 'file-error');
+    assert.deepEqual(await vm.readFile(transfer), existing);
+    await vm.evaluateAsync(`(delete-file "${transfer}")`);
+    await checkReadback();
     assert.equal(counter(await readCompilationStatistics(vm))?.count, initialCount + increment);
     disableCompilationStatistics(vm);
 
@@ -238,7 +245,7 @@ try {
     assert.equal(report?.status, 'complete');
     assert.equal(counter(report.counters)?.count, initialCount);
     await check(`(and (null miricl-compiler::*compilation-statistics*)
-      (null miricl::*statistics-report-snapshot*) (= (+ 20 22) 42))`);
+      (null miricl::*statistics-report-snapshot*) (null (probe-file "${transfer}")) (= (+ 20 22) 42))`);
   } finally {
     vm.readFile = readFile;
     if (previousDirectory === undefined) delete process.env.MIRICL_COMPILER_STATISTICS_DIRECTORY;

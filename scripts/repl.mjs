@@ -595,7 +595,8 @@ export async function runMiricl(asset) {
             : '';
           form = `(${operation} ${system}${output}${optimization})`;
         }
-        const workload = options.optimize ?? options.bundle;
+        // A Clojure bundle has a source list. Identify it by project directory.
+        const workload = sources ? path.basename(filesystem.root) || options.bundle : options.optimize ?? options.bundle;
         const workloadScope = 'application';
         const result = await collectCompilationStatistics(interpreter,
           {workload, workloadScope, phase: operation, compilationMode: options.native ? 'mixed' : 'portable',

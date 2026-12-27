@@ -8,6 +8,7 @@ import {createHash} from 'node:crypto';
 import {gzipSync, brotliCompressSync} from 'node:zlib';
 import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads';
 import {loadMiricl} from './miricl-loader.mjs';
+import {collectCompilationStatistics} from './compilation-statistics.mjs';
 import {portAcl2Source, acl2Adaptations} from '../acl2/host.mjs';
 import {checkBuildPaths, checkWritableFile, unitDirectory} from '../acl2/build-paths.mjs';
 import {createAcl2NativeBuild, mountPortableInput} from './optimize-acl2.mjs';
@@ -112,7 +113,8 @@ if (!isMainThread) {
     if (workerData.mode === 'fasl') {
       // ACL2 normally loads each source before compiling it: its macros call
       // functions defined in the same source. The raw system is now loaded.
-      // COMPILE-FILE writes portable units, without native Wasm code.
+      // Collect the file build once. COMPILE-FILE can emit native initializers
+      // here, before the later native bundle conversion.
       const start = files.length;
       const loads = files.slice(loadStart).filter(file => file.kind === 'load')
         .map(file => path.posix.basename(file.name));
@@ -126,23 +128,26 @@ if (!isMainThread) {
       fs.mkdirSync(directory, {recursive: true});
       for (const source of sources)
         checkWritableFile(path.join(directory, path.posix.basename(source, '.lisp') + '.wasm'));
-      for (const source of sources) {
-        const name = path.posix.basename(source, '.lisp') + '.wasm';
-        const target = `/acl2/${name}`;
-        await evaluate(`compile portable ${source}`, `
-          (let ((*readtable* acl2::*acl2-readtable*))
-            (multiple-value-bind (file warnings failure)
-                (compile-file ${JSON.stringify(source)} :output-file ${JSON.stringify(target)})
-              (declare (ignore file warnings))
-              (when failure (error "ACL2 portable compilation failed."))))
-          (values)`);
-        const bytes = await vm.readFile(target);
-        const file = path.join(directory, name);
-        fs.writeFileSync(file, bytes);
-        const unit = {source, file, bytes: bytes.length};
-        units.push(unit); parentPort.postMessage({unit});
-        compiled.set(path.posix.basename(source), bytes);
-      }
+      await collectCompilationStatistics(vm, {workload: 'acl2', workloadScope: 'application',
+        phase: 'compile core source files', compilationMode: 'mixed'}, async () => {
+        for (const source of sources) {
+          const name = path.posix.basename(source, '.lisp') + '.wasm';
+          const target = `/acl2/${name}`;
+          await evaluate(`compile portable ${source}`, `
+            (let ((*readtable* acl2::*acl2-readtable*))
+              (multiple-value-bind (file warnings failure)
+                  (compile-file ${JSON.stringify(source)} :output-file ${JSON.stringify(target)})
+                (declare (ignore file warnings))
+                (when failure (error "ACL2 portable compilation failed."))))
+            (values)`);
+          const bytes = await vm.readFile(target);
+          const file = path.join(directory, name);
+          fs.writeFileSync(file, bytes);
+          const unit = {source, file, bytes: bytes.length};
+          units.push(unit); parentPort.postMessage({unit});
+          compiled.set(path.posix.basename(source), bytes);
+        }
+      });
       // LOAD-ACL2 defers DEFPKGS until after its other system files. Preserve
       // the actual load order rather than assuming compilation order matches.
       const order = loads.filter(name => compiled.has(name));

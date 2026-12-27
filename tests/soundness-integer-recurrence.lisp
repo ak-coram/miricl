@@ -789,3 +789,73 @@
       (assert (= (catch 'leave (funcall worker 42 0 cell)) 3))
       (setf (car alias) inc)
       (assert (= (funcall worker 4099 0 cell) 4099)))))
+
+;; The two ends of a run can agree even when the middle differs.
+;; Both factors vary, including when the product comes from a callback.
+(let ((worker (compile-native
+               '(lambda (n origin f)
+                  (do ((i 0 (1+ i)) (x 13 (+ x (funcall f i (- i origin)))))
+                      ((>= i n) (values x i))))))
+      (product (compile-native '(lambda (x y) (* x y)))))
+  (dolist (n '(11 19 43))
+    (dolist (origin (list n (- n 2) (- n)))
+      (let ((expected (+ 13 (loop for i below n sum (* i (- i origin))))))
+        (assert (equal (multiple-value-list (funcall worker n origin product))
+                       (list expected n)))))))
+
+;; Reverse subtraction changes by one every two steps. The intermediate
+;; can leave the immediate range. Restore the exact previous state on
+;; promotion and move the two references only once per completed turn.
+(let ((worker (compile-native
+               '(lambda (n seed f a b)
+                  (do ((i 0 (1+ i)) (x seed (funcall f x i)) (u a v) (v b u))
+                      ((>= i n) (values x i u v))))))
+      (step (compile-native '(lambda (a b) (- b a))))
+      (left (list :same)) (right (list :same)))
+  (dolist (n '(0 1 9 10 11 1026 1027))
+    (dolist (seed '(5 1073741819 -1073741824 5/2))
+      (multiple-value-bind (sum i x y) (funcall worker n seed step left right)
+        (assert (and (= i n) (= sum (+ (floor n 2) (if (oddp n) (- seed) seed)))
+                     (eq x (if (oddp n) right left))
+                     (eq y (if (oddp n) left right))))))))
+
+;; A computed call feeds its primary result into two positions. Closures
+;; sharing code can hold distinct objects, and a symbol can change meaning
+;; between iterations even when the symbol itself stays in the same slot.
+(let* ((source '(lambda (n start cell)
+                  (do ((i 0 (1+ i)) (x start (funcall (car cell) start x x)))
+                      ((>= i n) (values x i)))))
+       (wire (emit-hir-code (lower-source-to-hir source)))
+       (factory (compile-native
+                 '(lambda (item)
+                    (lambda (start x y)
+                      (values (if (eq x y)
+                                  (if (eq x start) item (if (eq x item) nil start))
+                                  -1)
+                              x item)))))
+       (start (vector :same)) (a (vector :same)) (b (vector :same))
+       (old (funcall factory a)) (new (funcall factory b)))
+  (dolist (worker (list (compile-native source) (compile-native-hir wire)))
+    (let ((cell (list old)) (name (gensym)) (calls 0))
+      (flet ((check (n expected)
+               (destructuring-bind (value count)
+                   (multiple-value-list (funcall worker n start cell))
+                 (assert (and (eq value expected) (= count n))))))
+        (dolist (n '(0 1 2 3 4096 4097 4098))
+          (check n (nth (mod n 3) (list start a nil))))
+        (unwind-protect
+             (progn
+               (setf (fdefinition name)
+                     (lambda (origin x y)
+                       (assert (and (eq origin start) (eq x start) (eq y start)))
+                       (incf calls)
+                       (setf (fdefinition name) new)
+                       (values x :ignored)))
+               (setf (car cell) name)
+               (check 5 b)
+               (assert (= calls 1))
+               (setf (car cell) (fdefinition name))
+               (check 4096 b)
+               (assert (equal (multiple-value-list (funcall old start start start))
+                              (list a start a))))
+          (fmakunbound name))))))

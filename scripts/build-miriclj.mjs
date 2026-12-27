@@ -6,6 +6,7 @@ import {parseArgs} from 'node:util';
 import path from 'node:path';
 import {gzipImage} from './image-gzip.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
+import {collectCompilationStatistics, writeCompilationStatistics} from './compilation-statistics.mjs';
 import {initializeMiriclj} from './snapshot-miriclj.mjs';
 import {loaderSource} from './build-adapter.mjs';
 import {coreAsyncSources} from '../miriclj/ports.mjs';
@@ -21,6 +22,7 @@ const {values: options} = parseArgs({options: {
 const linkingModes = new Map([['off', 'nil'], ['core', ':core'], ['all', 't']]);
 const linking = linkingModes.get(options['direct-linking']);
 if (!linking) throw new Error('--direct-linking expects off, core or all.');
+const workload = {workload: 'miriclj', workloadScope: 'application'};
 if (!options['reuse-bundle']) {
   execFileSync(process.execPath, [path.join(root, 'scripts/repl.mjs'), 'miricl-repl.wasm',
     '--directory', '.', '--bundle', 'miriclj', '--output', libraryBundle],
@@ -36,19 +38,30 @@ async function prepareDependencies() {
     fs.readFile(path.join(app, libraryBundle)),
     fs.readFile(path.join(app, 'prepare-dependencies.lisp')),
   ]);
+  if (options['reuse-bundle'])
+    await writeCompilationStatistics({...workload, phase: 'miricl-bundle:dump-system', compilationMode: 'portable',
+      status: 'cached', counters: [], reason: 'Reused the ASDF library bundle.'});
   const hash = createHash('sha256');
   for (const bytes of [runtime, original, recipe]) hash.update(createHash('sha256').update(bytes).digest());
   const cache = path.join(directory, 'dependencies', hash.digest('hex'));
+  const stage = {...workload, phase: 'compile native dependencies', compilationMode: 'native'};
+  let cached;
   try {
-    return await fs.readFile(path.join(cache, dependencyFile));
+    cached = await fs.readFile(path.join(cache, dependencyFile));
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
+  }
+  if (cached) {
+    await writeCompilationStatistics({...stage, status: 'cached', counters: [],
+      reason: 'Reused the native dependency bundle.'});
+    return cached;
   }
   const compiler = await loadMiricl(runtime);
   try {
     compiler.mountFile('/dependencies.wasm', original);
     compiler.mountFile('/prepare-dependencies.lisp', recipe);
-    await compiler.evaluateAsync('(progn (setq miricl-compiler:*compile-evaluations* nil) (load "/prepare-dependencies.lisp") (values))', {eof: true});
+    await collectCompilationStatistics(compiler, stage,
+      () => compiler.evaluateAsync('(progn (setq miricl-compiler:*compile-evaluations* nil) (load "/prepare-dependencies.lisp") (values))', {eof: true}));
     const bytes = await compiler.readFile('/' + dependencyFile);
     await fs.mkdir(path.dirname(cache), {recursive: true});
     const temporary = await fs.mkdtemp(cache + '-');
@@ -88,7 +101,9 @@ async function buildOverlay(dependencies) {
       sources.push('"' + guest.replace(/["\\]/gu, '\\$&') + '"');
     }
     compiler.mountFile('/build-options.sexp', `(${linking} ${sources.join(' ')})`);
-    await compiler.evaluateAsync('(progn (setq miricl-compiler:*compile-evaluations* nil) (load "/build-bundle.lisp"))', {eof: true});
+    await collectCompilationStatistics(compiler, {...workload, compilationMode: 'mixed',
+      phase: 'compile frontend, core, packaged libraries and terminal'},
+      () => compiler.evaluateAsync('(progn (setq miricl-compiler:*compile-evaluations* nil) (load "/build-bundle.lisp"))', {eof: true}));
     await fs.writeFile(output, await compiler.readFile('/miriclj.wasm'));
   } catch (error) {
     console.error(error.message, error.output, error.backtrace);

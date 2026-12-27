@@ -5,7 +5,6 @@
 (dolist (pattern '("/cache/**/*.*" "/deps/**/*.*" "/vendor/**/*.*" "/quil/**/*.*"))
   (dolist (file (directory pattern))
     (when (pathname-name file) (delete-file file))))
-(when (probe-file "/__compiler-statistics.json") (delete-file "/__compiler-statistics.json"))
 
 ;; QVM may compile new gate functions for programs entered in the editor.
 (setq miricl-compiler:*compile-evaluations* t)

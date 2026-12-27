@@ -108,6 +108,7 @@ const rawCounterGroups = {
     ['optimization/unboxed-cell', 'emitted raw cell instructions']],
   'immediate-integer-step': [['optimization/i31-step', 'emitted immediate integer successor or predecessor operations']],
   'loop-arithmetic': [['optimization/loop-arithmetic', 'emitted guarded arithmetic operations in loops']],
+  'integer-recurrences': [['optimization/integer-recurrences', 'accepted groups retaining this feature']],
   'finite-bit-operation-lowering': [['optimization/raw-integer-bit-measure', 'emitted scalar INTEGER-LENGTH and LOGCOUNT operations']],
   'proven-inline-integer-shift': [['proof/integer-shift-range', 'proved shift count and operand combinations'],
     ['optimization/inline-shift', 'emitted inline shifts']],
@@ -171,6 +172,19 @@ export const optimizationRawRules = Object.freeze(Object.fromEntries(
   Object.entries(rawCounterGroups).flatMap(([optimization, counters]) =>
     counters.map(([id, unit]) => [id, Object.freeze({optimization, unit})])),
 ));
+
+// Each successful decision in these families reports one tagged variant.
+// Accepted recurrence groups also report every retained feature.
+export const measuredDetails = Object.freeze({
+  'decision/checked-integer-arithmetic': Object.freeze(['i32', 'i64']),
+  'decision/raw-integer-operand': Object.freeze(['cached-result', 'cached-argument',
+    'initialize-argument', 'checked-copy']),
+  'decision/native-tail-call': Object.freeze(['direct', 'named-direct', 'guarded-direct',
+    'guarded-dispatch', 'generic-dispatch', 'multiple-value-dispatch']),
+  'decision/integer-recurrences': Object.freeze(['i31', 'i64']),
+  'optimization/integer-recurrences': Object.freeze(['affine-pair', 'reference-callback',
+    'numeric-worker', 'service-boundary', 'guarded-read', 'guarded-reference']),
+});
 
 // For unmeasured entries, unit describes the kind of site the mechanism acts on.
 const entry = (id, label, category, scope, unit, description, rules = []) =>
@@ -372,8 +386,10 @@ export const optimizationCatalog = Object.freeze([
     'private integer cells', 'Stores eligible values in raw cells after proving the initializer, stores and uses, with independent read snapshots.'),
   entry('guarded-counter-storage', 'Guarded and tiered private counter storage', 'integer-lowering', 'Native',
     'private counters', 'Uses speed-oriented guarded arithmetic and tiered storage with ordinary representation and overflow handling.'),
-  entry('integer-recurrences', 'Private integer recurrences', 'integer-lowering', 'Native',
-    'counted loops with parallel or sequential integer updates', 'Keeps arithmetic and bit operations in scalar locals for a bounded group. Checks live bindings, list fields and the current entry of eligible computed calls before each group. Publishes only complete iterations with valid results.'),
+  entry('integer-recurrences', 'Private recurrences with integer counters', 'integer-lowering', 'Native',
+    'structured loop regions visited by the range planner',
+    'Groups parallel or sequential updates in scalar locals. A verified pair of affine i31 steps can skip work. A callback can feed one reference into several arguments of the next call. With all other inputs fixed, a repeated reference proves a period. Checks live bindings, fields and callback entries before each group and publishes completed iterations before scheduler service. Decisions include regions with no proven plan or a different lowering. Width and overlapping features describe the accepted code before module sharing and pruning.',
+    ['integer-recurrences']),
   entry('packed-integer-loops', 'Ordered loops over packed integer arrays', 'integer-lowering', 'Native',
     'narrow integer array reads and writes with affine indices', 'Checks live views, shape, strides and available work. Aligned blocks with disjoint or coincident lanes can use SIMD. A failed block resumes in scalar order before any write, preserving overlap, promotion and store errors.'),
   entry('finite-bit-operation-lowering', 'Finite raw bit operations', 'integer-lowering', 'Native',

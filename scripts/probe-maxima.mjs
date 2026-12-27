@@ -9,6 +9,7 @@ import {createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {Worker, isMainThread, workerData, parentPort} from 'node:worker_threads';
 import {probeMaxima} from './maxima-probe.mjs';
+import {collectCompilationStatistics} from './compilation-statistics.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -55,6 +56,10 @@ if (!isMainThread) {
   const report = await probeMaxima(fs.readFileSync(workerData.image), files,
     event => parentPort.postMessage({event}), workerData.mode, {compiled, tests: workerData.tests,
       listOnly: workerData.listOnly, buildOnly: workerData.buildOnly,
+      collectBuild(vm, operation) {
+        return collectCompilationStatistics(vm, {workload: 'maxima', workloadScope: 'application',
+          phase: 'compile core and load-only sources', compilationMode: 'mixed'}, operation);
+      },
       saveBundle(bytes) {
         fs.mkdirSync(path.dirname(bundleFile), {recursive: true});
         fs.writeFileSync(bundleFile + '.tmp', bytes);

@@ -1,4 +1,4 @@
-import {optimizationCatalog, optimizationCategories, optimizationRawRules} from './compiler-optimization-catalog.mjs';
+import {measuredDetails, optimizationCatalog, optimizationCategories, optimizationRawRules} from './compiler-optimization-catalog.mjs';
 
 const uncataloged = {id: 'other-decisions', label: 'Other decisions'};
 const categoriesById = new Map([...optimizationCategories, uncataloged].map(item => [item.id, item]));
@@ -31,9 +31,11 @@ export function compilationMode(record) {
 
 export function isCompilerCollection(record) {
   if (record.collectionKind != null) return record.collectionKind === 'compiler';
+  if (record.recordType === 'measurement') return false;
   return record.timingIncludesCollection === true || record.counters.length > 0;
 }
 
+const bundledJobName = 'React counters, Go studies and raftclj';
 const workloadScope = record => record.workloadScope ??
   (record.workload === 'compiler-bootstrap' ? 'compiler' : 'application');
 export const applicationJob = job => /^Application \/ ([\w-]+)(?: [\w-]+)*$/.exec(job.name)?.[1];
@@ -45,10 +47,12 @@ const latestAttempt = value => {
 export function latestStageRecords(records, jobs) {
   const recordedAttempts = new Map(), ciAttempts = new Map();
   const remember = (attempts, key, attempt) => attempts.set(key, Math.max(attempts.get(key) ?? 0, attempt));
-  const stageKey = record => JSON.stringify([record.job, record.workload]);
+  // One rerun replaces the entire bundle, even when only some workloads upload.
+  const stageKey = record => record.job === 'bundled-apps' ? record.job : JSON.stringify([record.job, record.workload]);
   for (const job of jobs) {
     const application = applicationJob(job);
     if (application) remember(ciAttempts, 'application-' + application, latestAttempt(job.run_attempt));
+    if (job.name === bundledJobName) remember(ciAttempts, 'bundled-apps', latestAttempt(job.run_attempt));
     if (job.name === 'Build shared runtime and standalone pages')
       remember(ciAttempts, 'runtime', latestAttempt(job.run_attempt));
     if (job.name === 'Core checks beyond ANSI')
@@ -59,7 +63,7 @@ export function latestStageRecords(records, jobs) {
   }
   return records.filter(record => {
     const attempt = latestAttempt(record.attempt);
-    return !record.job || !attempt || attempt >= Math.max(recordedAttempts.get(stageKey(record)) ?? 0,
+    return !record.job || attempt >= Math.max(recordedAttempts.get(stageKey(record)) ?? 0,
       ciAttempts.get(record.job) ?? 0);
   });
 }
@@ -158,19 +162,80 @@ function stageSize(counters, inputRule, outputRule, unitsRule) {
 
 const completed = stages => stages.filter(({record}) => record.status === 'complete');
 
+const reach = apps => ({
+  applyingApps: apps.filter(app => app.applied > 0).map(app => app.name),
+  candidateApps: apps.filter(app => app.candidates > 0).length,
+  measuredApps: apps.filter(app => app.observed).length,
+});
+
+// An untagged success leaves the absence of any particular variant ambiguous.
+const taggedCoverage = scope => scope.observed
+  && [...scope.appliedVariants.values()].reduce(add, 0) === scope.applied;
+
+// Each app has already combined its phases. Join details across scopes without
+// adding variants, overlapping features or provisional emissions to decisions.
+function usageRows(decisions) {
+  const variants = [], events = [];
+  for (const row of decisions) {
+    const decision = 'decision/' + row.family;
+    const rules = (row.rawRules ?? []).filter(rule => rule.startsWith('optimization/'));
+    const items = new Map(), seen = new Set();
+    function item(rule, detail) {
+      const key = JSON.stringify([rule, detail]);
+      if (!items.has(key)) {
+        const covered = measuredDetails[rule]?.includes(detail);
+        const kind = rule === decision ? 'Variant' : covered ? 'Feature' : 'Event';
+        const unit = rule === decision ? row.unit : optimizationRawRules[rule].unit;
+        const usage = {family: row.family, rule, detail, kind, unit, apps: []};
+        if (covered) {
+          if (taggedCoverage(row.total)) usage.count = 0;
+          if (taggedCoverage(row.compiler)) usage.compiler = 0;
+          if (taggedCoverage(row.diagnostic)) usage.diagnostic = 0;
+        }
+        items.set(key, usage);
+        seen.add(rule);
+        (kind === 'Event' ? events : variants).push(usage);
+      }
+      return items.get(key);
+    }
+    for (const rule of [decision, ...rules])
+      for (const detail of measuredDetails[rule] ?? []) item(rule, detail);
+    function collect(scope, column, raw = scope.events) {
+      const record = (usage, count) => {
+        if (column) usage[column] = count;
+        else if (count > 0) usage.apps.push(scope.name);
+      };
+      for (const [detail, count] of scope.appliedVariants) record(item(decision, detail), count);
+      for (const {rule, detail, count} of raw)
+        if (rule.startsWith('optimization/')) record(item(rule, detail), count);
+    }
+    collect(row.total, 'count', row.events);
+    collect(row.compiler, 'compiler');
+    collect(row.diagnostic, 'diagnostic');
+    for (const app of row.apps) collect(app);
+    for (const rule of rules) if (!seen.has(rule)) item(rule, '');
+  }
+  return {variants, events};
+}
+
 export function buildDecisionViews(report, records = latestStageRecords(report.records, report.jobs)) {
-  const applications = new Set(report.jobs.map(applicationJob).filter(Boolean));
+  const applications = new Set(), bundled = new Set();
+  for (const record of report.records) {
+    if (workloadScope(record) !== 'application') continue;
+    applications.add(record.workload);
+    if (record.job === 'bundled-apps') bundled.add(record.workload);
+  }
   const jobResults = new Map();
   for (const job of report.jobs) {
-    const application = applicationJob(job);
-    if (application && latestAttempt(job.run_attempt) >= latestAttempt(jobResults.get(application)?.run_attempt))
-      jobResults.set(application, job);
-  }
-  for (const record of report.records) {
-    if (workloadScope(record) === 'application') applications.add(record.workload);
+    for (const application of job.name === bundledJobName ? bundled : [applicationJob(job)]) {
+      if (!application) continue;
+      applications.add(application);
+      if (latestAttempt(job.run_attempt) >= latestAttempt(jobResults.get(application)?.run_attempt))
+        jobResults.set(application, job);
+    }
   }
   const names = [...applications].sort((a, b) => a.localeCompare(b));
-  const stages = records.map(readStage);
+  const stages = records.filter(record => compilationMode(record) !== 'none').map(readStage);
   const definitions = new Map(optimizationCatalog.map(entry => [entry.id, entry]));
   const windows = new Map(Object.entries(sizeWindows));
   for (const {outcomes, counters} of stages) {
@@ -216,8 +281,7 @@ export function buildDecisionViews(report, records = latestStageRecords(report.r
       const compiler = workload('Compiler workload', compilerStages);
       const diagnostic = workload('Diagnostic workload', diagnosticStages);
       const total = summarize(apps);
-      const row = {family: id, ...definition, apps, compiler, diagnostic, total,
-        measuredApps: apps.filter(app => app.observed).length,
+      const row = {family: id, ...definition, apps, compiler, diagnostic, total, ...reach(apps),
         events: summarizeEvents(completed(applicationStages.flat()), descriptors)};
       if (!categories.has(category)) categories.set(category, []);
       categories.get(category).push(row);
@@ -229,7 +293,7 @@ export function buildDecisionViews(report, records = latestStageRecords(report.r
       const {id, label, parent} = category, decisions = categories.get(id);
       const apps = summarizeApplications(decisions);
       return {id, name: label, parent, decisions, apps, total: summarize(apps), compiler: summarize(decisions.map(row => row.compiler)),
-        measuredApps: apps.filter(app => app.observed).length};
+        ...reach(apps)};
     });
     const sizes = [...windows].map(([id, definition]) => {
       const {input = 'size-input/' + id, output = 'size-output/' + id} = definition;
@@ -246,7 +310,8 @@ export function buildDecisionViews(report, records = latestStageRecords(report.r
         combined: summarizeSize([...apps, compiler])};
     });
     const apps = summarizeApplications(groups);
-    return {mode, groups, apps, sizes, total: summarize(apps), measuredApps: apps.filter(app => app.observed).length,
+    return {mode, groups, apps, sizes, total: summarize(apps), ...reach(apps),
+      usage: usageRows(groups.flatMap(group => group.decisions)),
       compiler: summarizeWorkload('Compiler workload', compilerStages)};
   });
   return {defaultMode: 'all', views, applicationCount: names.length,
@@ -265,7 +330,9 @@ const metricCells = (row, escape) => row.observed
   : '<td colspan="4" class="muted-cell">Unobserved</td>';
 const rankedReasons = row => [...row.reasons].filter(([, count]) => count > 0)
   .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-const rowAttributes = (label, row, escape) => `data-sort-name="${escape(label)}" data-sort-candidates="${row.observed ? row.candidates : -1}"
+const usageAttributes = (count, reach) => `data-sort-applied="${count ?? -1}" data-sort-reach="${count === undefined ? -1 : reach}"`;
+const rowAttributes = (label, row, escape, reach = Number(row.applied > 0)) => `data-sort-name="${escape(label)}" data-sort-candidates="${row.observed ? row.candidates : -1}"
+    ${usageAttributes(row.observed ? row.applied : undefined, reach)}
     data-sort-rejected="${row.observed ? row.rejected : -1}" data-sort-rate="${rate(row)}" data-reasons="${escape(rankedReasons(row).map(([name]) => name).join(' '))}"`;
 const summaryHeader = '<th scope="col">Candidates</th><th scope="col">Applied</th><th scope="col">Rejected</th><th scope="col">Applied rate</th>';
 const countList = (counts, escape) => `<ul class="counts">${[...counts].map(([label, count]) =>
@@ -302,6 +369,7 @@ const coverageLabels = {
   },
   'native-tail-call': {measured: 'Native functions whose reachable tail-call sites were audited'},
   'raw-integer-operand': {measured: 'Emitted nonliteral integer operand reads'},
+  'integer-recurrences': {measured: 'Structured loop regions visited by the range planner'},
 };
 
 function coverageList(family, row, escape) {
@@ -360,8 +428,11 @@ function renderMechanism(decision, id, escape) {
   const instrumented = decision.rules.length > 0;
   const covered = [total, decision.compiler, decision.diagnostic].some(row => row.observed || row.coverage.size);
   const eventsObserved = decision.events.length || decision.compiler.events.length || decision.diagnostic.events.length;
+  const status = !instrumented && !decision.rawRules?.length ? ' · No counters' : covered ? '' : ' · No decision coverage';
+  const rawStatus = eventsObserved ? (instrumented ? ' · Raw events' : ' · Raw events only')
+    : !instrumented && decision.rawRules?.length ? ' · Raw counters only' : '';
   return `<details id="${id}" class="decision-breakdown">
-<summary>${escape(decision.label)}${instrumented ? ' by application' : ''}${covered ? '' : ' · No decision coverage'}${eventsObserved ? ' · Raw events' : ''}</summary>
+<summary>${escape(decision.label)}${instrumented ? ' by application' : ''}${status}${rawStatus}</summary>
 <section>${decision.description ? `<p>${escape(decision.description)}</p>` : ''}
 <p class="muted">${decision.scope ? escape(decision.scope) + ' · ' : ''}${instrumented ? 'Candidate unit' : 'Site'} · ${escape(decision.unit)}.</p>
 </section>
@@ -403,20 +474,45 @@ ${renderStages(undefined, compiler, escape)}
 ${renderOtherScope(rules, 'compiler', 'Compiler workload by optimization', escape, ruleIds)}`;
 }
 
+function renderUsage(view, ruleIds, hasDiagnostics, escape) {
+  const metric = value => value === undefined ? '—' : formatCount(value);
+  const table = (rows, raw) => `<div class="table-wrap"><table><thead><tr>
+<th scope="col">Rule and detail</th><th scope="col">${raw ? 'App events' : 'Applied in apps'}</th><th scope="col">Apps using</th>
+<th scope="col">Compiler</th>${hasDiagnostics ? '<th scope="col">Diagnostics</th>' : ''}</tr></thead>
+<tbody data-sort-rows data-usage>${rows.map(row => {
+    const {rule, detail, kind, count, apps} = row;
+    const label = rule + (detail ? ' / ' + detail : '');
+    return `<tr data-sort-name="${escape(label)}" ${usageAttributes(count, apps.length)}>
+<th scope="row"><a href="#${ruleIds.get(row.family)}" data-open-details>${escape(label)}</a>
+<small>${raw ? '' : kind + ' · '}${escape(row.unit)}</small></th>
+<td>${metric(count)}</td><td>${metric(count === undefined ? undefined : apps.length)}${apps.length ? `<small>${escape(apps.join(', '))}</small>` : ''}</td>
+<td>${metric(row.compiler)}</td>${hasDiagnostics ? `<td>${metric(row.diagnostic)}</td>` : ''}</tr>`;
+  }).join('')}</tbody></table></div>`;
+  return `<section class="scope-heading" id="usage-${view.mode}"><h3>Applied variants and retained features</h3>
+<p>Variants break down applied decisions. One group can retain several features. A dash means no observation. Follow a rule to the catalog for workload details.</p></section>
+${table(view.usage.variants, false)}
+<details id="events-${view.mode}"><summary>Raw optimization counters by rule and detail</summary>
+<section><p>Each row keeps its own unit, including provisional emissions and byte estimates. Retries can repeat work. A missing counter supplies no evidence of zero uses. Retained features appear above.</p></section>
+${table(view.usage.events, true)}</details>`;
+}
+
 function renderCatalog(view, ruleIds, escape) {
   const byId = new Map(view.groups.map(group => [group.id, group]));
+  const entries = view.groups.flatMap(group => group.decisions);
+  const decisions = entries.filter(row => row.rules.length).length;
+  const rawOnly = entries.filter(row => !row.rules.length && row.rawRules?.length).length;
   function branch(category) {
     const group = byId.get(category.id);
     const rows = group?.decisions ?? [];
     const children = optimizationCategories.filter(child => child.parent === category.id);
     if (!rows.length && !children.length) return '';
     return `<details id="catalog-${view.mode}-${category.id}" class="catalog-category" data-catalog-category><summary>${escape(category.label)}</summary>
-${rows.map(row => `<div data-catalog-item data-search="${escape([category.label, row.label, row.scope, row.description, row.unit].filter(Boolean).join(' '))}">
+${rows.map(row => `<div data-catalog-item data-search="${escape([category.label, row.label, row.scope, row.description, row.unit, row.id, ...(row.rawRules ?? [])].filter(Boolean).join(' '))}">
 ${renderMechanism(row, ruleIds.get(row.family), escape)}</div>`).join('')}
 ${children.map(branch).join('')}</details>`;
   }
   return `<section class="scope-heading" id="catalog-${view.mode}"><h2>Optimization catalog</h2>
-<p>Browse compiler and runtime mechanisms by category. Entries describe their scope and show decision coverage and raw events where available.</p></section>
+<p>${decisions} mechanisms with decision counters · ${rawOnly} with raw counters only · ${entries.length - decisions - rawOnly} without counters</p></section>
 ${[...optimizationCategories.filter(category => category.parent === null), uncataloged].map(branch).join('')}`;
 }
 
@@ -459,12 +555,12 @@ export function renderDecisionViews(model, escape) {
     for (const scope of [row.total, row.compiler, row.diagnostic])
       for (const [reason] of rankedReasons(scope)) reasons.add(reason);
   return `<section id="decisions"><h2>Optimization decisions</h2>
-<p>Workload totals use completed stages in the selected mode. Applied rate divides total applications of a rule by all its applied and rejected decisions.</p>
-<p>Candidate counts and rejection reasons show where a rule is rarely attempted or frequently blocked. Category and application totals sum decisions across passes, which can examine different kinds of candidates. Pass coverage counts examined and excluded compiler work separately.</p>
-<p class="muted">A zero means the pass was observed. Unobserved entries include cached, skipped and uninstrumented stages. All modes includes each stage once. Native, Portable and Mixed filter by the recorded stage label. Counters cover all compilation within the stage, including incidental compilation in the hosting VM.</p></section>
+<p>Sort by fewest applications of a rule or by fewest apps using it. Each app counts once per row, even across phases. Compare apps with a positive count, apps with candidates and apps where the pass was observed. Applied rate divides applied decisions by candidates.</p>
+<p>Totals include completed compiler collections in the latest attempt, excluding stages marked “none”. Native, Portable and Mixed filter by the recorded stage label. A zero requires an observation. Missing, cached, skipped and incomplete collections cannot establish zero uses.</p>
+<p class="muted">Counts include dependencies and incidental compilation in the hosting VM. Different passes examine different candidates. Counts alone cannot establish unique sites, runtime frequency or speedup.</p></section>
 <div class="toolbar" id="decision-controls" hidden>
 <label>Mode <select id="decision-mode">${Object.entries(decisionModes).map(([mode, label]) => `<option value="${mode}"${mode === defaultMode ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
-<label>Sort <select id="decision-sort"><option value="rejected">Most rejected</option><option value="candidates">Most opportunities</option><option value="fewest">Fewest opportunities</option><option value="rate">Lowest applied rate</option><option value="name">Name</option></select></label>
+<label>Sort <select id="decision-sort"><option value="applied">Fewest applied</option><option value="reach">Fewest apps using</option><option value="rejected">Most rejected</option><option value="candidates">Most opportunities</option><option value="fewest">Fewest opportunities</option><option value="rate">Lowest applied rate</option><option value="name">Name</option></select></label>
 <label>Rejection reason <select id="decision-reason"><option value="">All families</option>${[...reasons].sort()
     .map(reason => `<option value="${escape(reason)}">${escape(humanize(reason))}</option>`).join('')}</select></label>
 <label>Catalog <input id="decision-catalog-search" type="search" placeholder="Find an optimization"></label></div>
@@ -475,32 +571,37 @@ ${views.map(view => {
     const overviewGroups = view.groups.filter(group => ['integer-lowering', 'character-lowering', 'float-lowering'].includes(group.id) || measuredGroups.includes(group));
     const rules = allMechanisms.filter(row => row.rules.length);
     const categoryIds = new Map(measuredGroups.map((group, index) => [group.id, `category-${view.mode}-${index}`]));
-    const overview = (row, count) => `${metricCells(row, escape)}<td>${topReason(row, escape)}</td><td>${count} / ${applicationCount}</td>`;
-    const columns = summaryHeader + '<th scope="col">Top rejection reason</th><th scope="col">Applications observed</th>';
+    const appCells = row => `<td>${row.measuredApps ? row.applyingApps.length : '—'}${row.rules && row.applyingApps.length
+      ? `<small>${escape(row.applyingApps.join(', '))}</small>` : ''}</td>
+<td>${row.measuredApps ? row.candidateApps : '—'}</td><td>${row.measuredApps} / ${applicationCount}</td>`;
+    const overview = row => `${metricCells(row.total, escape)}<td>${topReason(row.total, escape)}</td>${appCells(row)}`;
+    const columns = summaryHeader + '<th scope="col">Top rejection reason</th><th scope="col">Apps using</th><th scope="col">With candidates</th><th scope="col">Apps observed</th>';
     const categoryRows = scope => overviewGroups.map(group => {
       const applications = scope === 'total', row = group[scope];
       const decisionId = categoryIds.get(group.id);
       const catalogId = `catalog-${view.mode}-${group.id}`;
       const link = (id, label) => `<a href="#${id}" data-open-details>${escape(label)}</a>`;
       const heading = link((applications && decisionId) || catalogId, group.name);
-      const metrics = decisionId ? `${metricCells(row, escape)}<td>${topReason(row, escape)}</td>${applications
-        ? `<td>${group.measuredApps} / ${applicationCount}</td>` : ''}`
-        : `<td colspan="${applications ? 6 : 5}" class="muted-cell">No type-specific decision coverage</td>`;
-      return `<tr ${rowAttributes(group.name, row, escape)}><th scope="row">${heading}</th>${metrics}</tr>`;
+      const metrics = decisionId ? `${metricCells(row, escape)}<td>${topReason(row, escape)}</td>${applications ? appCells(group) : ''}`
+        : `<td colspan="${applications ? 8 : 5}" class="muted-cell">No type-specific decision coverage</td>`;
+      return `<tr ${rowAttributes(group.name, row, escape, applications ? group.applyingApps.length : undefined)}><th scope="row">${heading}</th>${metrics}</tr>`;
     }).join('');
     return `<div data-decision-mode="${view.mode}"${view.mode === defaultMode ? '' : ' hidden'}>
-<section><nav aria-label="Optimization report sections"><a href="#catalog-${view.mode}">Optimization catalog</a>
+<section><nav aria-label="Optimization report sections"><a href="#usage-${view.mode}">Variants and features</a>
+<a href="#events-${view.mode}" data-open-details>Raw optimization counters</a>
+<a href="#catalog-${view.mode}">Optimization catalog</a>
 <a href="#sizes-${view.mode}">Wasm size savings</a></nav></section>
 <section class="scope-heading"><h2>All applications</h2><small>${decisionModes[view.mode]}</small>${view.total.observed ? ''
       : '<p>No application decisions were observed in this mode.</p>'}</section>
 <div class="table-wrap"><table><thead><tr><th scope="col">Category</th>${columns}</tr></thead>
 <tbody><tr class="group-row"><th scope="row"><a href="#category-${view.mode}-all" data-open-details>All applications total</a></th>
-${overview(view.total, view.measuredApps)}</tr></tbody>
+${overview(view)}</tr></tbody>
 <tbody data-sort-rows>${categoryRows('total')}</tbody></table></div>
 <div class="table-wrap"><table><thead><tr><th scope="col">Optimization</th>${columns}</tr></thead>
-<tbody data-sort-rows>${rules.map(row => `<tr ${rowAttributes(row.label, row.total, escape)} data-decision-filter>
+<tbody data-sort-rows>${rules.map(row => `<tr ${rowAttributes(row.label, row.total, escape, row.applyingApps.length)} data-decision-filter>
 <th scope="row"><a href="#${ruleIds.get(row.family)}" data-open-details>${escape(row.label)}</a><small>${escape(categoriesById.get(row.category)?.label)}</small></th>
-${overview(row.total, row.measuredApps)}</tr>`).join('')}</tbody></table></div>
+${overview(row)}</tr>`).join('')}</tbody></table></div>
+${renderUsage(view, ruleIds, hasDiagnostics, escape)}
 ${renderCategoryApplications({name: 'All decisions', total: view.total, apps: view.apps, open: true}, `category-${view.mode}-all`, escape)}
 ${measuredGroups.map(group => renderCategoryApplications(group, categoryIds.get(group.id), escape)).join('')}
 ${renderCompilerWorkload(view, categoryRows('compiler'), rules, escape, ruleIds)}
@@ -526,24 +627,27 @@ function filterCatalog(view) {
   }
 }
 function updateDecisions() {
-  const mode = modeSelect.value, sort = sortSelect.value, reason = reasonSelect.value;
+  const mode = modeSelect.value, reason = reasonSelect.value;
   for (const view of decisionViews) {
     view.hidden = view.dataset.decisionMode !== mode;
     if (view.hidden) continue;
     for (const group of view.querySelectorAll('[data-sort-rows]')) {
       const rows = [...group.rows];
+      // Raw and variant rows have no rejection or candidate denominator.
+      const sort = group.dataset?.usage !== undefined && !['reach', 'name'].includes(sortSelect.value)
+        ? 'applied' : sortSelect.value;
+      const ascending = (a, b, field) => {
+        const x = Number(a.dataset[field]), y = Number(b.dataset[field]);
+        return (x < 0 ? Infinity : x) - (y < 0 ? Infinity : y);
+      };
       rows.sort((a, b) => {
         const nameOrder = a.dataset.sortName.localeCompare(b.dataset.sortName);
-        if (sort === 'rate') {
-          const rateA = Number(a.dataset.sortRate), rateB = Number(b.dataset.sortRate);
-          return (rateA < 0 ? 2 : rateA) - (rateB < 0 ? 2 : rateB) || nameOrder;
-        }
+        if (sort === 'applied') return ascending(a, b, 'sortApplied') || ascending(a, b, 'sortReach') || nameOrder;
+        if (sort === 'reach') return ascending(a, b, 'sortReach') || ascending(a, b, 'sortApplied') || nameOrder;
+        if (sort === 'rate') return ascending(a, b, 'sortRate') || nameOrder;
         if (sort === 'rejected') return Number(b.dataset.sortRejected) - Number(a.dataset.sortRejected) || nameOrder;
         if (sort === 'candidates') return Number(b.dataset.sortCandidates) - Number(a.dataset.sortCandidates) || nameOrder;
-        if (sort === 'fewest') {
-          const aCount = Number(a.dataset.sortCandidates), bCount = Number(b.dataset.sortCandidates);
-          return (aCount < 0 ? Infinity : aCount) - (bCount < 0 ? Infinity : bCount) || nameOrder;
-        }
+        if (sort === 'fewest') return ascending(a, b, 'sortCandidates') || nameOrder;
         return nameOrder;
       });
       group.append(...rows);

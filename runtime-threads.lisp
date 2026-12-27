@@ -327,6 +327,18 @@
   #@(local.set $units (i32.div_u (i32.sub (local.get $units) (i32.const 1)) (local.get $cost)))
   #@(select (local.get $count) (local.get $units) (i32.lt_u (local.get $count) (local.get $units))))
 
+(define-runtime-function $native-loop-boundary (($units i32)) ()
+  (:export-raw "native-loop-boundary")
+  (thread-work-range-check-wat)
+  ;; The final backedge has already been paid and published. If another
+  ;; complete turn cannot fit, sample the clock here. The ordinary service
+  ;; invalidates outstanding credit and checks the same slice deadline.
+  (miricl-cross::thread-work-gate-wat
+    '(if (i32.le_s (global.get $thread-budget) (local.get $units))
+       (then (global.set $thread-budget (i32.const 0)))
+       (else (if (ref.is_null (global.get $thread-pending)) (then (return)))))
+    '(call $thread-checkpoint-service)))
+
 (define-runtime-function $thread-checkpoint-service () ()
   (:locals ($thread (ref $green-thread)) ($pending :nullable-object)
            ($values :nullable-object) ($secondary :nullable-object)
@@ -641,7 +653,7 @@
   ($thread-find) ($thread-create) ($thread-current) ($thread-free-scratch) ($thread-allocate-scratch) ($thread-save) ($thread-enter) ($thread-callback-enter)
   ($thread-check-switch) ($thread-switch) ($thread-checkpoint) ($thread-checkpoint-service)
   ($poll-epoch-advance) ($native-poll-token) ($poll-epoch-token)
-  ($thread-work-range-error) ($native-work-limit) ($native-work-complete) ($native-loop-limit)
+  ($thread-work-range-error) ($native-work-limit) ($native-work-complete) ($native-loop-limit) ($native-loop-boundary)
   ($thread-set-state) ($thread-arm) ($thread-disarm) ($thread-notify) ($thread-wake) ($thread-park)
   ($thread-note-deadline) ($thread-expire) ($thread-next) ($thread-delay)
   ($thread-run) ($thread-failed) ($thread-id) ($thread-main-state) ($thread-retire)
