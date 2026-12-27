@@ -496,12 +496,18 @@ separate them and no poll intervenes.
 On the continuing edge, a counter rising from zero can advance at most
 to its saved limit. A counter falling toward zero stays nonnegative
 after the step. Checked vector length, CHAR-CODE and INTEGER-LENGTH
-can supply bounded limits.
-Otherwise a physical i31 test at entry can enable scalar comparison
-and stepping. If the estimated growth fits the caller's policy, the
+can supply bounded limits. A physical i31 test at entry can also enable
+scalar comparison and stepping. If growth fits the caller's policy, the
 test selects a separate small loop so the scalar path needs no further
 representation tests. Larger loops share a body with guarded operations.
-A miss keeps the ordinary comparison and step on the original operands.
+
+Even when a later callback prevents grouping, the compiler can follow
+single-use predicates through joins to a unit step. After the header
+poll it checks the current counter and bound. Two physical i31 values
+in strict order toward the bound prove both the continuing path and
+room for the step. The worker preserves live copies, source locations
+and the step's own checkpoint. A miss runs the original tests and
+arithmetic, including equality at an inclusive limit.
 
 The compiler can group iterations of a private counter with an
 invariant stride. It checks a runtime stride's
@@ -521,14 +527,34 @@ gives the exact result.
 
 For other integer recurrences the compiler can hold private cells in
 scalar locals for a group. It follows one checked path through the loop,
-including integer predicates and scalar joins. Each group checks its
-inputs and any live type literals. Bounds on an update can justify
-narrower arithmetic in the next iteration when entry checks establish
-the same bounds. A hoisted INTEGERP can participate when the group
+including predicates and scalar joins. Other paths can still call
+arbitrary functions. Each group checks its inputs and live type literals.
+Bounds on an update can justify narrower arithmetic in the next
+iteration when entry checks establish the same bounds.
+A hoisted INTEGERP can participate when the group
 checks the exact same outer SSA value. A bound or stride check can
 serve this purpose. A checked load of an immutable capture can supply
 that value even when its original instruction lies inside the loop.
 Arithmetic uses still load the operand.
+
+When a reference test selects the path, the first iteration runs
+normally. Each group checks the selected branch against the same
+observations the loop would use, including held values, live literal
+slots, dynamic bindings and finite CAR and CDR paths. The selected
+path cannot write a guard input, call Lisp or yield. A failed
+reference check leaves the rest of this loop activation to ordinary
+code. A fresh entry can try again.
+
+A computed call for a primary result can also fit a group. The compiler
+keeps the original call and all its operands. On each new group the
+runtime checks the selected function against its
+[[*Executable permissions][verified worker]]. For one to four immediate integer arguments the
+worker can return an argument, step it by one or combine two operands
+with addition, subtraction or multiplication. A binary operation can
+also use an immediate constant. Every argument and intermediate result
+must fit i31. A failed result check resumes the ordinary iteration
+before its first effect. The group charges completed work at the cost
+of the selected path.
 
 The worker evaluates arithmetic in source order and preserves the old
 values used by parallel updates. Addition, subtraction and multiplication
@@ -963,6 +989,16 @@ The entry checkpoint and retained ancestors still apply. A private runtime
 registry binds proof to the instantiated worker and its actual imports.
 The runtime checks the live attachment, arity and operands before entry.
 Matching WasmGC layout, hints and metadata alone confer no permission.
+
+For a computed call inside a group the loader can verify one path
+through a narrow positional worker. It follows copies and forward
+branches through the final single-value return. It records the
+arguments read, arithmetic operands, highest marker and range check.
+Only the selected direct entry and its actual imports supply evidence.
+Before each group the runtime checks the current attachment, arity,
+argument mask, location map and any live type literal. These checks
+apply to one group. After service the caller observes the function
+through its original held reference or current binding.
 
 For direct methods, verified argument or NIL provenance and the actual
 normalization import can establish a projection for an instantiated
@@ -2477,11 +2513,12 @@ confers no [[*Executable permissions][execution permission]].
    binds imports and verifies arity, masks, source locations and selected
    entries before publishing roots. Restored functions retain their
    captures and literal identities.
-5. The adapter reestablishes eligible projection and scalar packet proofs
-   against installed functions. Certificates used only at first installation
-   stay absent. Decoders, scheduler and dispatch rebuild transient state or
-   take ordinary paths. After graph installation the restart hook creates
-   the public main thread against restored classes.
+5. The adapter reestablishes eligible projection, arithmetic and scalar
+   packet proofs against installed functions. Certificates used only
+   at first installation stay absent. Decoders, scheduler and dispatch
+   rebuild transient state or take ordinary paths. After graph
+   installation the restart hook creates the public main thread against
+   restored classes.
 
 Application caches bind mounted inputs, pins, generated data, tooling and
 matching compiler and runtime artifacts. Reuse retains source authentication
@@ -2805,12 +2842,16 @@ completes without thread service and writing the frame leaves the count
 unchanged.
 
 After body sharing, the linker can omit a repeated marker when every
-incoming path has issued the same number for the current owner.
-On normal return, intervening operations must leave the active frame,
-map identity and marker range unchanged. Checks can still signal or
-trap at their original sites. Loop entry, possible thread service,
-callbacks, returning restarts and uncertain writes end the proof.
-This pass skips bodies with handlers, retained listings or custom imports.
+incoming path has recorded the same number for its current owner.
+Intervening operations must preserve the frame, map and marker range
+on normal return. Checks can still signal or trap at their original
+sites. Loop entry, possible thread service, callbacks, returning restarts
+and uncertain writes end this proof. At a join, the linker can move the
+marker onto a path that still needs it if every continuation requires
+that marker before another call, possible trap, owner change, loop or exit.
+Only private operations that always complete may intervene. Conflicting
+paths cancel the move and all dependent omissions. This pass skips
+bodies with handlers, retained listings or custom imports.
 
 Each thread keeps the owner, map and marker number together in a ring.
 New worker threads start with eight slots.

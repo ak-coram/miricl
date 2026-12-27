@@ -101,14 +101,20 @@
   ;; object holds the method closures, which still receive the condition.
   (if (typep receiver 'clj-error) (or (clj-error-proxy receiver) receiver) receiver))
 
+(defmacro lookup-receiver-type (receiver)
+  ;; Share the probe with positional dispatch. Read the live registry
+  ;; after each CLASS-OF. A throwable proxy supplies the class for its
+  ;; reified methods while the condition remains the actual receiver.
+  (let ((object (gensym "RECEIVER")))
+    `(let ((,object ,receiver))
+       (values
+         (or (gethash (class-of ,object) *concrete-types*)
+             (when (typep ,object 'clj-error)
+               (let ((proxy (clj-error-proxy ,object)))
+                 (when proxy (gethash (class-of proxy) *concrete-types*)))))))))
+
 (defun receiver-type (receiver)
-  ;; Only fresh generated classes enter the registry. A throwable proxy's
-  ;; condition belongs to a different class from its reified methods.
-  (values
-    (or (gethash (class-of receiver) *concrete-types*)
-        (when (typep receiver 'clj-error)
-          (let ((proxy (clj-error-proxy receiver)))
-            (when proxy (gethash (class-of proxy) *concrete-types*)))))))
+  (lookup-receiver-type receiver))
 
 (defun implements-protocol-p (receiver protocol)
   (directly-implements-p (receiver-type receiver) protocol))
@@ -194,7 +200,7 @@
              collect
              `(,n (let ((primary nil) (secondary nil))
                     (lambda ,args
-                      (let* ((type (receiver-type ,(car args)))
+                      (let* ((type (lookup-receiver-type ,(car args)))
                              (one primary) (two secondary)
                              (worker
                                (cond ((null type) nil)

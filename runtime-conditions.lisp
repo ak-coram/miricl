@@ -593,12 +593,13 @@
 
 (define-runtime-function $unbound-value (($name :nullable-object)) (:nullable-object)
   (:locals ($condition :nullable-object) ($use :nullable-object) ($store :nullable-object) ($value :nullable-object)
-           ($restarts :nullable-object) ($associations :nullable-object))
+           ($restarts :nullable-object) ($associations :nullable-object) ($handlers :nullable-object))
   #@(call $register-symbol (ref.as_non_null (local.get $name)))
   #@(global.set $unbound-symbol (call $id (local.get $name)))
   #@(local.set $condition (call $make-condition (call $symbol (i32.const ,(runtime-symbol-id 'unbound-variable)))
     (call $cons (call $symbol (i32.const ,(runtime-symbol-id :name))) (call $cons (local.get $name) (ref.null eq)))))
   #@(struct.set $obj $n (ref.cast (ref $obj) (local.get $condition)) (i32.const ,(runtime-error-code :unbound-variable)))
+  #@(local.set $handlers (global.get $handlers))
   #@(local.set $restarts (global.get $restarts))
   #@(local.set $associations (global.get $restart-associations))
   #@(local.set $store (call $system-restart (call $symbol (i32.const ,(runtime-symbol-id 'store-value))) (local.get $condition) (i32.const 7)))
@@ -608,6 +609,8 @@
       (call $signal-condition (local.get $condition)) (call $debug-condition (local.get $condition))))
   #@(if (i32.and (i32.eqz (ref.eq (global.get $transfer-target) (local.get $use)))
                  (i32.eqz (ref.eq (global.get $transfer-target) (local.get $store)))) (then (throw $transfer)))
+  ;; Both restarts unwind SIGNAL-CONDITION while its handler cluster is disabled.
+  #@(global.set $handlers (local.get $handlers))
   #@(call $arity (global.get $transfer-values) (i32.const 1) (i32.const 1))
   #@(local.set $value (call $car (global.get $transfer-values)))
   #@(global.set $restarts (local.get $restarts))

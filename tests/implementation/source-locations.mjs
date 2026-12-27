@@ -290,6 +290,25 @@ function checkChoiceMarkers(vm) {
     }
     assert.deepEqual(run(name), done, name);
   }
+
+  // One returning callback and one local path join before an independent
+  // choice. Both CAR and CDR must see the live map on the callback path.
+  const sides = callbackMarkers(vm, 'capture-side');
+  for (const [part, local, fresh] of [['head', 11, 33], ['tail', 22, 44]]) {
+    const name = 'callback-' + part, bad = 'bad-' + name;
+    const answer = n => '(' + n + ' :' + part.toUpperCase() + ')\n';
+    assert.deepEqual(sides.run('local-' + part), [answer(local), 0]);
+    assert.deepEqual(sides.run(name, sides.shorten(0)), [':REJECTED\n', 1]);
+    assert.deepEqual(sides.run(bad, sides.shorten(0)), [':REJECTED\n', 1]);
+    const [report, hits] = sides.run(bad, sides.replaceMap, failure);
+    assert.equal(hits, 1);
+    const site = report.primary;
+    assert.equal(site?.source, 'charge-parts.lisp', report.text);
+    assert.equal(programs.get('charge-parts').slice(site.start, site.end),
+      '(select-charge key expected head-p pair fallback)', report.text);
+    assert.deepEqual(sides.run(name, sides.replaceMap), [answer(fresh), 1]);
+    assert.deepEqual(sides.run(name), [answer(fresh), 1]);
+  }
 }
 
 async function rejectImages(vm, {at, set}, invalid) {

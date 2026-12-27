@@ -162,6 +162,16 @@
     (check "(let [a (make-inspector :a) b (make-inspector :b)]
               [(inspect-item a) (inspect-item b) (inspect-item (with-meta a {:copy true}))])"
            "[:a :b :a]")
+    ;; Reenter the same protocol from two throwable proxies at one site.
+    ;; Each method must see its own capture and the original condition.
+    (check "(let [wrap (fn [item] (proxy [RuntimeException Inspectable] [\"box\"]
+                                    (inspect-item [] [this (inspect-item item)])))
+                  a (wrap (make-inspector :first))
+                  b (wrap (reify Inspectable (inspect-item [_] :second)))
+                  [x v] (inspect-item a)
+                  [y w] (try (throw b) (catch RuntimeException e (inspect-item e)))]
+              [(identical? a x) v (identical? b y) w])"
+           "[true :first true :second]")
     (evaluate "(defrecord Parcel [x])")
     (check "[(type saved-parcel) Parcel saved-parcel]" "[user.Parcel user.Parcel #user.Parcel{:x nil}]")
     (check "[(instance? Parcel saved-parcel) (= saved-parcel (->Parcel nil)) (inspect-item saved-parcel)]"

@@ -3350,6 +3350,133 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       }
       return 0;
     }
+    // Validate a single path through a narrow direct worker on physical
+    // i31 arguments and an i31 arithmetic result. Only the runtime knows
+    // which operation codes have that contract. It must also admit every
+    // read slot, the live map and the live literal at each use.
+    let loopBudget = 65536;
+    function loopWorker(body) {
+      if (body.length > 512 || (loopBudget -= body.length) < 0) return;
+      const reader = new CoreReader(body), locals = [-1,0,1,2,3], stack = [], blocks = [];
+      const used = new Set();
+      // The four origins and one immediate are the only operand sources.
+      // The result, a known true predicate and the type literal are distinct.
+      const literal = 4, result = 5, truth = 6, type = 7;
+      let n = 0, code = 0, left, right = 0, immediate, reads = 0, poll = 0, highest = 0, slot = 0, checked = false;
+      try {
+        for (let groups = reader.word(); groups--; ) {
+          const count = reader.word();
+          if (reader.byte() !== 111 || locals.length + count > 64) return;
+          locals.length += count;
+        }
+        while (reader.position < body.length) {
+          const op = reader.byte();
+          if (op === 32) {
+            const origin = locals[reader.word()];
+            if (origin === undefined) return;
+            if (origin >= 0 && origin < literal) reads |= 1 << origin;
+            stack.push(origin);
+          } else if (op === 33 || op === 34) {
+            const local = reader.word();
+            if (!local || !stack.length) return;
+            locals[local] = stack.at(-1);
+            if (op === 33) stack.pop();
+          } else if (op === 65) {
+            // The engine has validated the signed i32 encoding. The fifth
+            // group, if present, already contains the sign bit.
+            let b, value = 0, shift = 0;
+            do {
+              b = reader.byte();
+              value |= (b & 127) << shift;
+              shift += 7;
+            } while (b >= 128);
+            if (shift < 32 && (b & 64)) value |= -1 << shift;
+            if (body[reader.position] === 251) {
+              if (reader.byte() !== 251 || reader.word() !== 28 ||
+                  reader.byte() !== 251 || reader.word() !== 27 ||
+                  value !== (value << 1 >> 1) || immediate !== undefined && value !== immediate) return;
+              immediate = value;
+              stack.push(literal);
+            } else stack.push(value);
+          } else if (op === 66) {
+            const b = reader.byte();
+            if (b !== 0 && b !== 127) return;
+            stack.push(b);
+          } else if (op === 2) {
+            const t = reader.byte();
+            if (t !== 64 && t !== 111) return;
+            blocks.push(stack.length + (t === 111));
+          } else if (op === 11) {
+            if (blocks.pop() !== stack.length) return;
+          } else if (op === 209) {
+            // REF.IS_NULL of the proven true result followed by BR_IF.
+            if (stack.pop() !== truth || reader.byte() !== 13 || reader.word() >= blocks.length) return;
+          } else if (op === 12) {
+            // Follow only a forward exit that discards no stack values.
+            // Consume each skipped instruction, including its immediates,
+            // through the selected block's END before examining the rest.
+            let depth = reader.word() + 1;
+            if (blocks[blocks.length - depth] !== stack.length) return;
+            blocks.length -= depth;
+            while (depth) {
+              const next = reader.byte();
+              if (next === 11) depth--;
+              else if (next === 65 || next === 66) { while (reader.byte() >= 128) {} }
+              else if (next >= 2 && next <= 4) {
+                if (![64,111].includes(reader.byte())) return;
+                depth++;
+              } else if (nativeOperand[next] === 2) reader.word();
+              else if (nativeOperand[next] !== 1) return;
+            }
+          } else if (op === 16 || op === 18) {
+            const target = functions[reader.word()];
+            if (target?.module !== 'm') return;
+            const name = target.name;
+            used.add(name);
+            if (name === 'return1') {
+              if (op !== 18 && reader.byte() !== 15 &&
+                  (blocks.length || body[reader.position - 1] !== 11 || reader.position !== body.length)) return;
+              const answer = stack.pop();
+              if (stack.length || !!slot !== checked ||
+                  (n ? answer !== result : !(answer >= 0 && answer < literal))) return;
+              return {used, args:[n,code,n ? left : answer,right,immediate ?? 0,reads,poll,highest,slot]};
+            }
+            if (op !== 16) return;
+            if (name === 'site' || name === 'literal') {
+              const index = stack.pop();
+              if (stack.pop() !== -1) return;
+              if (name === 'site') {
+                if (!(index > 0 && index <= 4096)) return;
+                highest = Math.max(highest, index);
+              } else {
+                if (slot || !(index >= 0 && index < 255)) return;
+                slot = index + 1;
+                stack.push(type);
+              }
+            } else if (name === 'poll') {
+              if (poll++) return;
+            } else if (name === 'integer-p-inline') {
+              const source = stack.pop();
+              if (!(source >= 0 && source <= result)) return;
+              stack.push(truth);
+            } else if (name === 'standard-call1' || name === 'standard-call2' || name === 'ieee-binary') {
+              if (n) return;
+              n = name === 'standard-call1' ? 1 : 2;
+              if (n === 2) right = stack.pop();
+              left = stack.pop();
+              code = stack.pop();
+              if (!(left >= 0 && left <= literal && right >= 0 && right <= literal)) return;
+              stack.push(result);
+            } else if (name === 'typep-integer-range') {
+              if (!n || !slot || checked || stack.pop() !== 127 || stack.pop() !== 0 ||
+                  stack.pop() !== type || stack.pop() !== result || stack.pop() !== 2) return;
+              checked = true;
+              stack.push(truth);
+            } else return;
+          } else return;
+        }
+      } catch {}
+    }
     const projections = new Map();
     const scalarPackets = new Map(), checkedPackets = new Map();
     function firstIngress(reader) {
@@ -3426,7 +3553,8 @@ function nativeDirectProofs(bytes, compact, imports, exports, saved) {
       const index = functions.length + worker, origin = projection(index, width);
       const discard = ignoresFirst(bodies[worker]);
       const leaf = leafSites(bodies[worker]);
-      if (origin || discard || leaf) projections.set(index, {width, origin, discard, leaf});
+      const loop = width === 4 && loopWorker(bodies[worker]);
+      if (origin || discard || leaf || loop) projections.set(index, {width, origin, discard, leaf, loop});
     }
     return {named, compact: certified, projections, scalarPackets, checkedPackets, functionExports};
   } catch {
@@ -3493,7 +3621,12 @@ function attachRoot(vm, fn, entry, arity, usage, certified) {
     if (!certified) return vm["core-attach-direct-root-usage"](fn, entry, arity, usage);
   }
   const attached = vm[certified ? "core-native-attach-certified-root" : "native-attach-direct-root"](fn, entry, arity);
+  if (certified) bindLoopWorker(vm, entry, attached);
   return certified && typeof usage === "number" ? vm["native-set-argument-usage"](attached, usage) : attached;
+}
+function bindLoopWorker(vm, worker, code) {
+  const loop = projectionAuthorities.get(vm)?.get(worker)?.loop;
+  if (loop) vm['core-install-loop-worker'](code, ...loop.args);
 }
 const scalarOwnerBridge = hostBridge([externref, i32], [i32]);
 const scalarPacketBridge = hostBridge([funcref, funcref], [i32]);
@@ -3537,6 +3670,7 @@ function bindArityDescriptors(vm) {
     if (!code) {
       code = vm['core-make-arity-code'](worker, module, arity, usage);
       codes.set(key, code);
+      bindLoopWorker(vm, worker, code);
     }
     return code;
   }}}).exports.service);
@@ -3709,8 +3843,10 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed, prepa
   const exact = name => typeof imports.m[name] === 'function' && imports.m[name] === vm['native-' + name];
   if (candidates) {
     const returns = exact('return1'), leaf = returns && exact('site') && exact('eq-test');
-    for (const [index, proof] of candidates)
+    for (const [index, proof] of candidates) {
+      if (proof.loop && ![...proof.loop.used].every(exact)) proof.loop = null;
       known.set(entry(index), leaf ? proof : returns ? {...proof, leaf:0} : {discard:proof.discard});
+    }
   }
   if (scalars) for (const [packet, {target, mask}] of scalars)
     packets.set(entry(packet), {worker:entry(target), mask});

@@ -245,7 +245,18 @@
   (progv '(*soundness-rows*) nil
     (assert (eq :done (funcall worker 0 0 #'identity)))
     (assert (handler-case (progn (funcall worker 0 257 #'identity) nil)
-              (unbound-variable (c) (eq (cell-error-name c) '*soundness-rows*)))))
+              (unbound-variable (c) (eq (cell-error-name c) '*soundness-rows*))))
+    ;; Resume a native SPECIAL read twice in one handler's extent.
+    ;; Only STORE-VALUE supplies the array for the following iteration.
+    (let ((reads 0) (visits nil) (stored (make-array '(1 3) :initial-element t)))
+      (handler-bind
+          ((unbound-variable
+             (lambda (c)
+               (when (eq (cell-error-name c) '*soundness-rows*)
+                 (if (= (incf reads) 1) (invoke-restart 'use-value next)
+                     (invoke-restart 'store-value stored))))))
+        (assert (eq :done (funcall worker 0 3 (lambda (i) (push i visits))))))
+      (assert (and (= reads 2) (equal visits '(2 1)) (eq *soundness-rows* stored)))))
   (assert (= 17 (catch 'hit (funcall worker 0 257 (lambda (i) (throw 'hit i)))))))
 
 ;; The same typed reader sees a packed slot change across a block boundary
@@ -676,3 +687,105 @@
     (assert (equal (nreverse seen)
                    (loop :for index :from start :below limit
                          :collect (list index (unless (= index start) (1- index))))))))
+
+;; The checked arm and its ordinary fallback share the update. A
+;; callback observes the previous value, including on an inclusive
+;; last step or after transition to a larger representation.
+(let* ((source '(lambda (start end visit slow)
+                  (do ((i start (if (integerp i) (1+ i) (funcall slow i)))
+                       (previous nil (funcall visit i)))
+                      ((not (if (and (integerp i) (integerp end))
+                                 (<= i end)
+                                 (funcall slow i end)))
+                       (values previous i)))))
+       (wire (emit-hir-code (lower-source-to-hir source))))
+  (dolist (worker (list (compile-native source) (compile-native-hir wire)))
+    (dolist (start '(-2 1073741822 9223372036854775806 1/2))
+      (let ((seen nil) (steps 0) (comparisons 0) (limit (+ start 3)))
+        (flet ((slow (i &optional bound)
+                 (if bound (progn (incf comparisons) (<= i bound))
+                     (progn (incf steps) (1+ i)))))
+          (assert (equal (multiple-value-list
+                          (funcall worker start limit
+                                   (lambda (i) (push i seen) (values i :extra)) #'slow))
+                         (list limit (1+ limit))))
+          (assert (equal (reverse seen) (list start (1+ start) (+ start 2) limit)))
+          (assert (= steps (if (integerp start) 0 4)))
+          (assert (= comparisons (if (integerp start) 0 5))))))))
+
+;; A missed guard can repair a dynamic binding and a shared field on
+;; different turns. Only the next turn can use the new observations.
+(let* ((source '(lambda (n seed pair tag miss)
+                  (declare (special *soundness-loop-owner*))
+                  (do ((i 0 (if (integerp i) (1+ i) (funcall miss i :step)))
+                       (sum seed (if (and (eq *soundness-loop-owner* tag)
+                                          (eq (car pair) tag))
+                                     (+ sum i) (funcall miss i sum))))
+                      ((not (if (and (integerp i) (integerp n))
+                                 (< i n) (funcall miss i :test)))
+                       (values sum i)))))
+       (wire (emit-hir-code (lower-source-to-hir source)))
+       (*soundness-loop-owner* nil) (pair (list nil)) (alias pair)
+       (tag (list :key)) (n 1025) (total (/ (* n (1- n)) 2)))
+  (declare (special *soundness-loop-owner*))
+  (dolist (worker (list (compile-native source) (compile-native-hir wire)))
+    (let ((seen nil))
+      (flet ((miss (i sum)
+               (push (list i sum) seen)
+               (ecase i
+                 (0 (setq *soundness-loop-owner* tag))
+                 (1 (setf (car alias) tag)))
+               (values (- sum 3) :ignored)))
+        (setf *soundness-loop-owner* nil (car alias) nil)
+        (assert (equal (multiple-value-list (funcall worker n 7 pair tag #'miss))
+                       (list total n)))
+        (assert (equal seen '((1 4) (0 7))))
+        (assert (equal (multiple-value-list (funcall worker n 5 pair tag #'miss))
+                       (list (+ total 5) n)))
+        (assert (equal (multiple-value-list (funcall worker 0 7 42 tag #'miss)) '(7 0)))
+        (assert (handler-case (progn (funcall worker 1 7 42 tag #'miss) nil)
+                  (type-error () t)))
+        (assert (= (funcall worker 3 0 pair tag #'miss) 3))
+        (assert (equal seen '((1 4) (0 7))))))))
+
+;; A private cell can still change in a parallel update. Its original
+;; value cannot justify subsequent reads through an alias.
+(let ((worker (compile-native
+               '(lambda (n left right tag miss)
+                  (do ((i n (1- i)) (x left y) (y right x)
+                       (sum 0 (if (eq (car x) tag) (+ sum i) (funcall miss i sum))))
+                      ((<= i 0) (values sum x y))))))
+      (left (list :hit)) (right (list :other)) (seen nil))
+  (multiple-value-bind (sum x y)
+      (funcall worker 9 left right :hit
+               (lambda (i sum) (push i seen) (values (- sum i) :extra)))
+    (assert (and (= sum 5) (eq x right) (eq y left) (equal seen '(2 4 6 8))))))
+
+;; The next iteration must use the current callback, including changes
+;; made by the previous call. Keep discarded values, overflow and
+;; nonlocal exits on the same path as an ordinary primary-value call.
+(let* ((source '(lambda (n start cell)
+                  (do ((i 0 (1+ i))
+                       (x start (funcall (car cell) x)))
+                      ((>= i n) (values x i)))))
+       (wire (emit-hir-code (lower-source-to-hir source)))
+       (inc (compile-native '(lambda (x) (1+ x))))
+       (reverse-args (compile-native '(lambda (x) (- 19 x))))
+       (scale (compile-native '(lambda (x) (* -3 x)))))
+  (dolist (worker (list (compile-native source) (compile-native-hir wire)))
+    (let* ((cell (list inc)) (alias cell) (seen nil))
+      (dolist (start '(1073741806 9223372036854775806 -4.5d0 3/2))
+        (assert (equal (multiple-value-list (funcall worker 41 start cell))
+                       (list (+ start 41) 41))))
+      (setf (car cell) scale)
+      (assert (= (funcall worker 37 2 cell) (* 2 (expt -3 37))))
+      (setf (car alias) (lambda (old)
+                          (push old seen)
+                          (when (= old 2) (setf (car alias) reverse-args))
+                          (values (1+ old) :discarded)))
+      (assert (equal (multiple-value-list (funcall worker 1024 0 cell)) '(16 1024)))
+      (assert (equal seen '(2 1 0)))
+      (setf (car alias) (lambda (x) (when (= x 3) (throw 'leave x)) (1+ x)))
+      (assert (= (catch 'leave (funcall worker 42 0 cell)) 3))
+      (setf (car alias) inc)
+      (assert (= (funcall worker 4099 0 cell) 4099)))))

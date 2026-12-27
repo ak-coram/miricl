@@ -555,11 +555,19 @@
                       ,pair
                       (if (eql ,key #\?) *missing-charge* (request-charge ,pair)))))
        (values (car ,item) nil (cdr ,item) :tail))))
+;; Both paths can reach either consumer at this single source location.
+(defmacro select-charge (key expected head-p pair fallback)
+  (let ((item (gensym)))
+    `(let ((,item (if (eql ,key ,expected) ,pair (request-charge ,fallback))))
+       (if ,head-p (values (car ,item) :head) (values (cdr ,item) :tail)))))
 
 ;;; charge-parts
 (defun charge-parts (key expected pair)
   (declare (optimize (debug 1)) (notinline request-charge))
   (charge-choice key expected pair))
+(defun charge-side (key expected head-p pair fallback)
+  (declare (optimize (debug 1)) (notinline request-charge))
+  (select-charge key expected head-p pair fallback))
 
 ;;; resolve-charge
 (defun resolve-charge (key pair fallback)
@@ -571,6 +579,10 @@
              (js:callback #'identity)
              (invoke-restart 'use-value fallback)))))
     (multiple-value-list (charge-parts key 1 pair))))
+(defun checked-side (key head-p fallback)
+  (declare (notinline charge-side))
+  (handler-case (multiple-value-list (charge-side key 1 head-p '(11 . 22) fallback))
+    (program-error () :rejected)))
 
 ;;; capture-parts
 (progn (js:callback #'charge-parts) (values))
@@ -586,6 +598,21 @@
 (handler-case (resolve-charge #\? nil '(11 . 22)) (program-error () :rejected))
 ;;; bad-restart-choice
 (handler-case (resolve-charge #\? nil 7) (program-error () :rejected))
+
+;;; capture-side
+(progn (js:callback #'charge-side) (values))
+;;; local-head
+(checked-side 1 t nil)
+;;; local-tail
+(checked-side 1 nil nil)
+;;; callback-head
+(checked-side 2 t '(33 . 44))
+;;; callback-tail
+(checked-side 2 nil '(33 . 44))
+;;; bad-callback-head
+(checked-side 2 t 7)
+;;; bad-callback-tail
+(checked-side 2 nil 7)
 
 ;;; capture
 (progn (js:callback #'invoice) (values))
