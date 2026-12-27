@@ -1,0 +1,5 @@
+(defun mcp-adjust (x)
+  (declare (optimize (debug 0)))
+  (1+ x))
+(compile 'mcp-adjust)
+(mcp-adjust 41)

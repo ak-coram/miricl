@@ -39,6 +39,11 @@ Read the hash directly with =(:qualifier *clojure-version*)=. If the
 runtime was built with local changes or without Git metadata, the
 qualifier is =nil= and the version is =0.0.0=.
 
+To use [[file:../mcp/README.org][miricl-mcp]] with a stdio client, run =miriclj --mcp= in the
+project directory. The default REPL uses the launcher's Clojure image.
+Use =miriclj --dev-server --mcp --directory goclj= to serve the development
+app and attach its live Clojure VM when the page connects.
+
 Run =miriclj --help= to list the options.
 Set =NODE= to choose a Node.js executable. Put =--node-arg= at the
 beginning of the command for each [[file:../README.org::*Pass options to Node.js][Node.js flag]]. The last command

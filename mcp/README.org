@@ -1,0 +1,211 @@
+#+title: miricl-mcp
+
+* Start a server
+
+Give your MCP client one of these stdio commands in a trusted project.
+Each command uses Node.js 26. The launchers carry the server, the
+development bridge and their own language image.
+
+| Command | Use |
+|---------+-----|
+| =miricl --mcp= | Work in Common Lisp with the launcher's ASDF and Quicklisp image. |
+| =miriclj --mcp= | Work in Clojure with the launcher's Clojure image. |
+| =miricl --dev-server --mcp --directory gocl= | Serve and attach to the Common Lisp development app. |
+| =miriclj --dev-server --mcp --directory goclj= | Serve and attach to the Clojure development app. |
+| =node mcp/server.mjs= | Work on the compiler from the miricl checkout, including host and guest comparisons. |
+
+For a client that uses JSON configuration, a Common Lisp project can use
+
+#+begin_src json
+{
+  "mcpServers": {
+    "miricl-mcp": {"command": "miricl", "args": ["--mcp"]}
+  }
+}
+#+end_src
+
+The launchers use the working directory or =--directory PATH= as the
+project root. The checkout server uses its own checkout and requires
+=miricl-interpreter.wasm=. Set =MIRICL_BUILD_DIR= for a separate build
+directory. The controller runs the Common Lisp protocol in an isolated
+instance. The Node host handles stdio, processes and files.
+
+These tools execute arbitrary code, including startup code in selected
+images. A client can change application state, access files and interact
+with a browser page. Keep the project, clients and local machine trusted.
+Requests and results persist under =build/kernel-repl/NAME/INSTANCE=.
+Treat those files like source and logs. Stopping a session leaves its
+records in place for later retrieval.
+
+* Start, reuse and compare
+
+Call =repl_sessions= before starting another VM. Pass =name= to check
+just one session. Look at =kind=, =state=, =instance=, =version=,
+=imageId=, =changed= and the current =request= or =lastId=.
+Names use lowercase ASCII letters, digits and hyphens.
+
+With either launcher, =repl_start= needs only a name. The checkout
+server also needs a kind. For example, these arguments start a
+precompiled guest from a specific development image.
+
+#+begin_src json
+{"name":"candidate","kind":"native","image":"build/candidate/miricl.wasm"}
+#+end_src
+
+| Kind | Where | Session |
+|------+-------+---------|
+| =native= | miricl or checkout | Precompiled Wasm compiler, default with miricl. |
+| =interpreter= | miricl or checkout | Use an image as loaded. The checkout defaults to the compiler-free interpreter. |
+| =miriclj= | miriclj or checkout | Native Clojure evaluation, default with miriclj. |
+| =miriclj-hir= | miriclj or checkout | Clojure HIR evaluation. |
+| =wasm= | checkout | Load compiler sources into the cold image once. |
+| =host= | checkout | Load miricl through Quicklisp on SBCL. |
+| =sbcl=, =ecl=, =ccl=, =miser= | checkout | Plain native implementations, each with its own process. |
+
+The checkout uses =miricl.wasm=, =miricl-cold.wasm= and
+=build/miriclj/site/miriclj-image.wasm.gz= for the corresponding
+guest kinds. Override guest images with a project-relative =.wasm= or
+=.wasm.gz= file. Set =SBCL=, =ECL=, =CCL= or =MISER= to an executable
+path when it is outside PATH. =MIRICL_SBCL_DYNAMIC_SPACE_SIZE= defaults
+to 8192 MiB. =QUICKLISP_SETUP= selects the host's setup file.
+
+To own a session from a terminal and allow MCP clients to use it, run
+
+#+begin_src sh
+node mcp/server.mjs start candidate native build/candidate/miricl.wasm
+#+end_src
+
+The command prints the ready session as JSON and stays in the foreground.
+Use Ctrl+C to stop it. The [[file:../scripts/kernel-repl.md][kernel REPL commands]] share the same queue.
+
+Use =repl_eval= with exactly one of =code= or =file=. The latter captures
+a UTF-8 project file at submission time. Supply =instance= from the
+session to prevent accidental evaluation after a restart. Supply a
+unique =key= with that instance for changes that must run only once.
+
+#+begin_src json
+{"name":"candidate","instance":"<instance>","key":"load-1","file":"example.lisp","waitMs":0}
+#+end_src
+
+A pending reply has an =id=. Poll =repl_result=, including after
+reconnecting. A timeout leaves the work running. If the connection
+failed before a receipt arrived, the same key and input recover its ID
+in the live instance. Changing the input under that key is an error.
+
+#+begin_src json
+{"name":"candidate","id":"<id>","waitMs":5000}
+#+end_src
+
+Read =structuredContent= in the tool reply. Once =pending= is false,
+check =error= before using the result. Common Lisp sessions print
+returned values to =output=. Clojure reports the last printed value
+as =value=, the current =namespace= and any side output separately in
+=output=. For example, a Clojure session evaluating the following
+request returns the string =42= in =value=.
+
+#+begin_src json
+{"name":"clj","code":"(+ 19 23)"}
+#+end_src
+
+The =host= kind loads each request as a temporary Lisp file. Put
+the package declaration in that file. Plain native REPLs retain
+the current package between requests. To load a file that depends
+on its original location, call =load= in the session with that path.
+
+=waitMs= defaults to 5000 for submissions and 0 for result lookup.
+Use =repl_compare= to evaluate one source in order in multiple sessions
+of the same language. Each VM keeps its own state. Review the individual
+results. A pending evaluation leaves the remaining names in =notStarted=.
+
+#+begin_src json
+{"names":["reference","candidate"],"code":"(multiple-value-list (floor -7 3))"}
+#+end_src
+
+Use =repl_inspect= on a miricl compiler session started through this
+server. The summary identifies the installed entry and direct worker
+when present. The =entry= and =worker= views disassemble the installed
+code without recompiling the function.
+
+#+begin_src json
+{"name":"candidate","package":"CL-USER","symbol":"EXAMPLE","view":"worker","contains":"call","limit":20}
+#+end_src
+
+To review large results, specify =field= (=output=, =value=, =backtrace=
+or =error=), a literal =contains= filter, a zero-based =offset= into
+matching lines and a =limit=. All are optional. A zero limit counts the
+lines. Use =window.nextOffset= for the next page. Filtered results include
+one-based source line numbers. The complete result stays available by ID.
+
+Use =repl_stop= with =name= and =instance= to stop a managed session.
+Check =stopped= or poll =repl_sessions= while the queue drains. Closing
+a client leaves named sessions available for reuse. A development server
+requested directly on the command line closes with that stdio connection.
+
+* Browser applications
+
+=dev_start= serves an existing app from a project-relative directory.
+
+#+begin_src json
+{"directory":"gocl"}
+#+end_src
+
+The directory supplies the default name. Open the returned loopback URL
+or pass ="browser":"headless"= to launch an isolated Chromium process.
+Set =CHROMIUM= to select its executable. Override =name=, =page=,
+=httpPort= or =websocketPort= to run other apps alongside the first one.
+The defaults are =dev.html= if present, otherwise =index.html= with
+development enabled, HTTP 8000 and WebSocket 4006.
+
+The app should already use its local =miricl-loader.mjs= with =dev=
+enabled. Only the MCP server wraps that module as it serves it. The
+wrapper delegates to the original loader and attaches the VM when its
+development WebSocket connects. An independent loopback stream carries
+requests and structured replies. Ordinary terminal output stays separate.
+App files, images and the ordinary =--dev-server= command stay unchanged.
+
+Check =repl_sessions= for =browser.state= and =browser.id=. Connected
+means the VM is available. App-specific initialization can still be
+running. A request submitted before a page connects fails immediately.
+Use =repl_eval= on the session, optionally passing =browserId= to require
+a particular page. Each accepted request stays bound to that connection.
+A disconnect during evaluation can leave its effects unknown. Inspect
+the state before retrying.
+
+=dev_reload= requires =name=, =instance= and =browserId=. It discards the
+page's live state. The result names the new browser connection after the
+same tab reconnects. Poll the receipt for a slow reload. If a replacement
+cannot start, use =repl_stop= to release the server. Stopping a managed
+headless session closes its browser. Manually opened windows stay open.
+
+* Versions and measurements
+
+The version comes from the running Lisp implementation. A development
+revision can be null. Clojure sessions also report =clojureVersion=,
+including the qualifier from =*clojure-version*= when present.
+=imageId= hashes the uncompressed input image, so unnamed builds can
+be distinguished.
+
+=changed= compares the loaded image file and, in checkout compiler
+sessions, the top-level Lisp and system sources with their launch-time
+contents. It cannot establish which sources produced an image or track
+live redefinitions. Start a fresh session to select a rebuilt image.
+=server.restartRequired= concerns the MCP controller itself.
+
+Use =image_size= with =file= and optionally =baseline= to compare raw,
+gzip and Brotli sizes and section byte counts. A supplied gzip file
+retains its actual compressed size.
+
+* Checks
+
+Use existing matching builds. The default check uses the interpreter.
+Select only installed implementations and prepared browser apps.
+
+#+begin_src sh
+just test-mcp
+just test-mcp interpreter sbcl ecl ccl miser host native wasm miriclj miriclj-hir
+just test-mcp-launchers
+just test-mcp-launchers build/launchers pwsh
+just test-mcp-launchers build/npm npm
+just test-mcp-browser gocl goclj
+node tests/mcp-browser.mjs --launchers gocl goclj
+#+end_src

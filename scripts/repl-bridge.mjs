@@ -3,6 +3,7 @@
 import net from 'node:net';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {Readable} from 'node:stream';
 import {extractComponentCore} from './miricl-loader.mjs';
 import {checkPorts} from './host-loopback.mjs';
 
@@ -17,7 +18,7 @@ export async function replCompilerImage(interpreterPath) {
 }
 
 export async function startReplBridge(component, {devServer = false, tcpBridge = false, directory = '.',
-  tcpPort = 4005, websocketPort = 4006, httpPort = 8000, editorPorts = []} = {}) {
+  tcpPort = 4005, websocketPort = 4006, httpPort = 8000, editorPorts = [], developmentFiles, privateDirectory} = {}) {
   const ports = [websocketPort, ...(tcpBridge ? [tcpPort] : []), ...(devServer ? [httpPort] : [])];
   checkPorts(editorPorts, ports);
   const authorized = new Set(editorPorts);
@@ -285,7 +286,23 @@ export async function startReplBridge(component, {devServer = false, tcpBridge =
       const directory = handles.get(handle).path;
       return task(async () => {
         try {
-          const file = await fs.realpath(path.resolve(directory, relative));
+          // A managed development host can supply its connection module
+          // without writing generated files into the application directory.
+          const extra = directory === root && developmentFiles?.(relative);
+          if (extra instanceof Uint8Array) {
+            const descriptor = {
+              stat: () => ({isFile: () => true, size: extra.length}),
+              createReadStream: ({start}) => Readable.from([extra.subarray(start)], {objectMode: false}),
+              close: async () => {},
+            };
+            if (!closed) result(out, allocate({kind: 'file', descriptor}));
+            return;
+          }
+          const file = await fs.realpath(path.resolve(directory, extra || relative));
+          if (privateDirectory && (file === privateDirectory || file.startsWith(privateDirectory + path.sep)))
+            throw Error('Private session files.');
+          if (developmentFiles && file !== root && !file.startsWith(root + path.sep))
+            throw Error('Path outside the served directory.');
           const descriptor = await fs.open(file, 'r');
           if (closed) { await descriptor.close(); return; }
           result(out, allocate({kind: 'file', descriptor, path: file}));

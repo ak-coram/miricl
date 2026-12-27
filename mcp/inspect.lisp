@@ -1,0 +1,65 @@
+;;;; Install one callback at startup. Inspections neither read user forms
+;;;; nor run the target, compile a copy or enter the listener's history.
+(defpackage #:miricl-inspect (:use #:cl))
+(in-package #:miricl-inspect)
+
+(let ((service (js:module "miricl-inspect")))
+  (labels
+      ((lookup (package-name name)
+         (let ((package (or (find-package package-name) (find-package (string-upcase package-name))
+                            (error "Unknown package ~S" package-name))))
+           (multiple-value-bind (symbol status) (find-symbol name package)
+             (unless status
+               (multiple-value-setq (symbol status) (find-symbol (string-upcase name) package)))
+             (unless status (error "No symbol ~S in package ~S" name package-name))
+             (unless (and (fboundp symbol) (not (special-operator-p symbol)) (not (macro-function symbol)))
+               (error "~S does not name a function" symbol))
+             (values symbol status))))
+       (listing (view snapshot debug size)
+         (unless (fboundp 'miricl-compiler::disassemble-native)
+           (error "This image has no native disassembler"))
+         ;; A retained selection includes the entry's source map, if any.
+         ;; Other views require the actual installed function index.
+         (if (and debug (equal view "entry"))
+             (miricl-compiler::disassemble-native (car debug) (cdr debug))
+             (let ((index (js:from-js (js:property snapshot view)))
+                   (bytes (js:from-js (js:property snapshot "bytes"))))
+               (unless (and (realp index) (<= 0 index #xffffffff) (= index (truncate index)))
+                 (error "No installed Wasm ~A index available for this function" view))
+               (unless (and (stringp bytes)
+                            (or (equal view "worker") (null size) (= size (length bytes))))
+                 (error "No matching installed module bytes available for this function"))
+               ;; The host transports one code unit per byte.
+               (miricl-compiler::disassemble-native (map 'vector #'char-code bytes) (truncate index)))))
+       (inspect-name (package-name name view)
+         (unless (member view '("summary" "entry" "worker") :test #'equal)
+           (error "Unknown inspection view ~S" view))
+         (multiple-value-bind (symbol status) (lookup package-name name)
+           (let* ((function (symbol-function symbol))
+                  (size (miricl-compiler::compiler-primitive 26 function))
+                  (debug (miricl-compiler::compiler-primitive 32 function))
+                  (selection (cdr debug))
+                  (home (symbol-package symbol))
+                  (metadata (js:object
+                             "actualPackage" (if home (package-name home) js:+null+)
+                             "symbolName" (symbol-name symbol)
+                             "symbolStatus" (string-downcase (symbol-name status))
+                             "compiled" (not (null (compiled-function-p function)))
+                             "moduleBytes" (or size js:+null+)
+                             "debugEntryIndex" (or (if (consp selection) (car selection) selection)
+                                                   js:+null+)))
+                  (snapshot (js:invoke service "describe" (js:callback function) metadata)))
+             (unless (equal view "summary")
+               (listing view snapshot debug size)))))
+       (dispatch (package-name name view)
+         (handler-case
+             (js:object "output"
+               (with-output-to-string (out)
+                 (let ((*standard-output* out) (*print-circle* t))
+                   (inspect-name (js:from-js package-name) (js:from-js name) (js:from-js view)))))
+           (error (condition) (js:object "output" "" "error" (princ-to-string condition))))))
+    (js:invoke service "listen" (js:callback #'dispatch :async t))
+    (values)))
+
+(in-package #:cl-user)
+(values)

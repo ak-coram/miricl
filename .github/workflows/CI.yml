@@ -236,6 +236,10 @@ jobs:
           npm ci --ignore-scripts
           node --unhandled-rejections=strict tests/implementation.mjs miricl.wasm miricl-repl.wasm
           node tests/implementation/js-dependencies.mjs
+      - name: Check MCP requests, session reuse and installed code inspection
+        run: |
+          node tests/mcp.mjs interpreter native
+          node tests/mcp-control.mjs
 
   browser-modules:
     name: Browser modules and Quicklisp
@@ -1291,6 +1295,7 @@ jobs:
         run: |
           just test-launcher "$TEST_SHELL"
           just test-miriclj-launcher "$TEST_SHELL"
+          just test-mcp-launchers build/launchers "$TEST_SHELL"
       - name: Check both language servers with upstream lspdev
         if: matrix.check == 'lsp'
         run: just test-miricl-lsp test-miriclj-lsp
@@ -1391,6 +1396,7 @@ jobs:
         run: |
           node tests/launcher.mjs "$RUNNER_TEMP/npm-bin/bin" npm
           node miriclj/tests/launcher.mjs "$RUNNER_TEMP/npm-bin/bin" npm
+          just test-mcp-launchers build/npm npm
       - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux'
         with:
@@ -1428,6 +1434,8 @@ jobs:
           chmod +x build/launchers/miricl build/launchers/miriclj
           just test-gocl test-goclj
           node tests/go-dependencies.mjs
+      - name: Check browser evaluation and reload through both MCP launchers
+        run: node tests/mcp-browser.mjs --launchers gocl goclj
       - name: Test Raft replication and the packaged browser demo
         env: *bundled-app-statistics
         run: just test-raftclj

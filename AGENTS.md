@@ -20,6 +20,77 @@ more useful as declared and inferred type information improves.
 
 Full ANSI Common Lisp compliance is important.
 
+# Development tools
+
+Prefer the local MCP tools when available. Discover the enabled tools
+at the start of the task. The [miricl-mcp guide](mcp/README.org) covers
+startup, tool arguments, return fields and tests. Use the same project
+directory across clients so they can find the same sessions.
+
+## Editor and live Lisp sessions
+
+- Use `lispm` for the user's Emacs state. Check `getCurrentSelection`,
+  `getOpenEditors`, `checkDocumentDirty` and `getDiagnostics` as relevant.
+  Read a modified buffer with `read_buffer` before editing. Preserve
+  unsaved changes. If LispM is offline when needed, ask the user to start
+  it in Emacs and continue independent work.
+- Use `miricl-mcp` for repeatable experiments. Begin with `repl_sessions`.
+  Check the project, kind, instance, heartbeat, version, imageId, changed
+  inputs and loaded definitions before reusing a session. An unconfirmed
+  session needs a fresh liveness check. A pending request may still be
+  executing. In multi-agent work the coordinator owns shared REPLs and
+  the workload token. Hand off the name, instance, loaded state, outstanding
+  request IDs and browser ID if relevant. Workers attach to those sessions.
+- The checkout server runs with `node mcp/server.mjs`. For `repl_start`,
+  choose `host` for the SBCL cross-compiler, `wasm` for interpreted compiler
+  sources in a cold VM, `native` for an existing precompiled Wasm compiler
+  or `interpreter` for an image as loaded. Use `sbcl`, `ecl`, `ccl` or
+  `miser` for plain native Lisp and `miriclj` or `miriclj-hir` for Clojure.
+  The packaged `miricl --mcp` and `miriclj --mcp` default to their own
+  images. Without MCP use the [shared file queue](scripts/kernel-repl.md).
+- For a specific build, pass a project-relative `image` to `repl_start`.
+  Development versions can be null. Compare image IDs even when revision
+  strings agree. A changed file on disk does not update the live compiler.
+  Start a distinct session for a rebuilt image and retain the baseline.
+  Refresh the MCP client connection if `server.restartRequired` is true.
+- Use `repl_eval` with `name`, `instance` and either `code` or a UTF-8
+  project `file`. Put longer experiments in ignored build files. Give a
+  stateful request a unique `key`. Use `waitMs: 0` for slow work and poll
+  `repl_result` with the original name and ID. If the receipt was lost,
+  repeat the identical input with the same instance and key. Never
+  resubmit blindly. Check the actual result and live state after errors.
+  Close only sessions you own with `repl_stop` and the matching instance.
+- Use `slynkmcp` when the task concerns an existing SLY/Slynk image.
+  Confirm its identity with `lisp_connection_info` before working in it.
+  Use `lisp_arglist`, `lisp_find_definition`, `lisp_macroexpand` and
+  `lisp_describe_symbol` for discovery. A configured Slynk client still
+  needs a running listener. Avoid mutating an unrelated editor session.
+
+## Comparisons and browser checks
+
+- `repl_compare` evaluates one input sequentially in the named sessions
+  of a single language. Check each result and `notStarted`. Printed
+  representations can differ. ANSI semantics govern Common Lisp behavior.
+- Use `repl_inspect` with separate package and symbol names in a miricl
+  compiler session. Start with `summary`, then request `entry` and `worker`
+  for the installed code. For long results use `field`, `contains`,
+  `offset` and `limit` on the call or later on `repl_result` by ID.
+  Compare matching artifacts with `image_size` using `file` and `baseline`.
+- Use `hexana` on local Wasm files. Start with `summarize_module` and
+  `list_required_proposals`. Use `functions_for_indices`,
+  `disassemble_function` and `get_function_call_graph` on the module that
+  actually contains the worker. Use `wasm-mcp` for specification lookups
+  such as `instruction_get` and `type_get`. Confirm support in the target
+  runtime and retain the project's stable-feature policy.
+- For a prepared browser app use `dev_start` with `{"directory":"gocl"}`
+  or `{"directory":"goclj","browser":"headless"}`. An existing combined
+  `--dev-server --mcp` launcher already owns a development session.
+  Check `repl_sessions` for `browser.state` equal to `connected`, then pass
+  `browser.id` as `browserId` to `repl_eval`. Check app readiness in the
+  page before relying on its state. `dev_reload` discards live page state
+  and returns a replacement ID. Recheck the app after reload. A lost
+  connection during evaluation leaves effects uncertain.
+
 # Implementation language and bootstrap
 
 Keep miricl independent of miriclj. Miriclj may use miricl facilities.

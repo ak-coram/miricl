@@ -22,6 +22,7 @@ export async function runMiricl(asset) {
     [['--swank-port', 'swank'], ['--slynk-port', 'slynk']]);
   if (asset) serverFlags.set('--lsp-port', 'lsp');
   let lsp = false, stdio = false, clientPid, lspArgs = 0;
+  let mcp = false, mcpArgs = 0;
   const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: [], editorPorts: []};
   let automatic = 0;
   function addServer(kind, port) {
@@ -59,7 +60,8 @@ export async function runMiricl(asset) {
     }
     if (arg === '--browser-repl') { browserRepl = true; continue; }
     if (arg === '--repl-bridge') { options.tcpBridge = true; continue; }
-    if (arg === '--dev-server') { options.devServer = true; continue; }
+    if (asset && arg === '--mcp' && !mcp) { mcp = true; mcpArgs++; continue; }
+    if (arg === '--dev-server') { options.devServer = true; mcpArgs++; continue; }
     if (arg === '--native') { options.native = true; continue; }
     if (arg === '--full-trace') { options.fullTrace = true; continue; }
     if (arg === '--no-strip') { options.noStrip = true; continue; }
@@ -152,6 +154,7 @@ export async function runMiricl(asset) {
       '--entry': 'entryPoints', '--keep': 'keep', '--report': 'report', '--output': 'output', '--tcp-port': 'tcpPort',
       '--websocket-port': 'websocketPort', '--http-port': 'httpPort', '--editor-port': 'editorPorts'}[name];
     if (key) {
+      if (['directory', 'httpPort', 'websocketPort'].includes(key)) mcpArgs += arg.includes('=') ? 1 : 2;
       const value = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
       if (value === undefined) throw new Error(`Missing value for ${name}.`);
       if (key === 'bundle' && options.bundle) throw new Error('Specify --bundle only once.');
@@ -176,6 +179,15 @@ export async function runMiricl(asset) {
     if (arg.startsWith('-')) throw new Error(`Unknown option: ${arg}`);
     if (image !== undefined) throw new Error(`Unexpected argument: ${arg}`);
     image = arg;
+  }
+  if (mcp) {
+    if (args.length !== mcpArgs || (!options.devServer && (options.httpPort || options.websocketPort)))
+      throw Error('Use --mcp with optional --directory and --dev-server, optionally with HTTP and WebSocket ports.');
+    // Resolve the executable before switching to the MCP project root.
+    process.argv[1] = path.resolve(process.argv[1]);
+    if (options.directory !== undefined) process.chdir(options.directory);
+    const {runMcp} = await import('data:text/javascript;base64,' + asset('mcp').toString('base64'));
+    return runMcp(asset, options);
   }
   // Explicit images use the ordinary Node loader and their own matching libraries.
   const embedded = image === undefined ? asset : null;
@@ -280,7 +292,9 @@ export async function runMiricl(asset) {
   --swank-port PORT          Load Swank and start its local server for SLIME
   --slynk-port PORT          Load Slynk and start its local server for SLY`}
 
-  ${asset ? `--lsp [--stdio]            Serve LSP on stdin/stdout, optionally with --clientProcessId PID
+  ${asset ? `--mcp                      Serve miricl-mcp on stdin/stdout in the current directory
+  --dev-server --mcp         Also serve the browser app and attach its development VM
+  --lsp [--stdio]            Serve LSP on stdin/stdout, optionally with --clientProcessId PID
   --lsp-port PORT            Serve LSP on loopback alongside the REPL
   --lint PATH...             Check files or recursively scan directories for ${JSON.parse(asset('lint')).extensions.join(', ')}
                              Use alone after any --node-arg flags. Exit status is

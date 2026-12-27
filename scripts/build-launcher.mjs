@@ -8,11 +8,12 @@ import {rolldown} from 'rolldown';
 import {isBuiltin} from 'node:module';
 import {notices} from './prepare-js.mjs';
 import {extractComponentCore, loadMiricl} from './miricl-loader.mjs';
+import {bundle} from './build-adapter.mjs';
 
 const libraryLoader = new URL('./launcher-image.lisp', import.meta.url);
 
 export async function writeLauncher(directory, name, files, notice = '') {
-  files = {...files, libraryLoader: await fs.readFile(libraryLoader),
+  files = {...files, ...await mcpAssets(name), libraryLoader: await fs.readFile(libraryLoader),
     lintClient: await fs.readFile(new URL('./launcher-lint.lisp', import.meta.url)), npm: await npmWorker()};
   // Single quotes delimit this argument in both shells. Backticks inside
   // avoid embedded double quotes in Windows PowerShell native arguments.
@@ -87,7 +88,7 @@ while ($i -lt $args.Count) {
 $guestArgs = @()
 if ($i -lt $args.Count) { $guestArgs = $args[$i..($args.Count - 1)] }
 # LSP options can appear in any order. Keep binary frames out of the text pipeline.
-$stdio = $i -lt $args.Count -and $args[$i] -cmatch '^--(lsp|stdio|clientProcessId(=.*)?)$'
+$stdio = ($i -lt $args.Count -and $args[$i] -cmatch '^--(lsp|stdio|clientProcessId(=.*)?)$') -or ($guestArgs -ccontains '--mcp')
 if ($MyInvocation.ExpectingInput -and !$stdio) {
   $input | & $node @nodeArgs -e $code -- $PSCommandPath @guestArgs
 } else {
@@ -97,6 +98,27 @@ exit $LASTEXITCODE
 `;
   await fs.mkdir(directory, {recursive: true});
   await fs.writeFile(path.join(directory, name), wrapper + payload, {mode: 0o755});
+}
+
+// Load the controller only on --mcp. It reuses the terminal image and the
+// existing development bridge. No host Lisp or checkout files are needed.
+async function mcpAssets(name) {
+  const cl = name === 'miricl';
+  const read = file => fs.readFile(new URL(file, import.meta.url));
+  const plugins = cl ? [{
+    name: 'miricl-only',
+    resolveId(id) { if (id === '../miriclj/kernel-repl.mjs') return '\0guest'; },
+    load(id) { if (id === '\0guest') return 'export const miricljKinds = {}'; },
+  }] : [];
+  return {
+    mcp: await bundle('../mcp/server.mjs', {node: true, plugins}),
+    mcpProtocol: await read('../mcp/protocol.lisp'),
+    mcpVersion: await read('kernel-version.lisp'),
+    mcpClient: await read('../mcp/browser-client.mjs'),
+    mcpLoader: await read('../mcp/browser-loader.mjs'),
+    mcpLanguage: cl ? 'export const guestOptions = () => ({})' : await read('../miriclj/browser-mcp.mjs'),
+    ...(cl ? {mcpNative: await read('kernel-native.lisp'), mcpInspect: await read('../mcp/inspect.lisp')} : {}),
+  };
 }
 
 // Load once without a host filesystem. Each terminal restores the definitions

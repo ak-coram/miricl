@@ -131,6 +131,20 @@ test-launcher shell='sh':
 test-miriclj-launcher shell='sh':
     {{ quote(node) }} miriclj/tests/launcher.mjs build/launchers {{ quote(shell) }}
 
+# Check named MCP sessions without rebuilding their images.
+[positional-arguments]
+test-mcp *kinds:
+    {{ quote(node) }} tests/mcp.mjs "$@"
+
+test-mcp-launchers directory='build/launchers' mode='sh':
+    {{ quote(node) }} tests/mcp-launcher.mjs {{ quote(directory) }} {{ quote(mode) }}
+
+# Use the existing development apps with a local Chromium.
+[positional-arguments]
+test-mcp-browser *apps:
+    {{ quote(node) }} tests/mcp-control.mjs
+    {{ quote(node) }} tests/mcp-browser.mjs "$@"
+
 # Build the pinned upstream checker once, or select a binary with LSPDEV.
 _lspdev:
     @if [[ {{ quote(lspdev) }} == {{ quote(lspdev_binary) }} ]]; then \

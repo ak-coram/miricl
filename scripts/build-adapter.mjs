@@ -5,7 +5,7 @@ import path from 'node:path';
 import {gzipImage} from './image-gzip.mjs';
 import {rolldown} from 'rolldown';
 
-async function bundle(input, {plugins, define, inline = false, node = false} = {}) {
+export async function bundle(input, {plugins, define, inline = false, node = false} = {}) {
   const build = await rolldown({
     input: path.resolve(import.meta.dirname, input),
     platform: 'neutral',

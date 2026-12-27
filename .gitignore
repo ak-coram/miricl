@@ -18,6 +18,7 @@ ansi-compiler-results.html
 !/benchmarks/cl-bench
 !/benchmarks/the-cost-of-nothing
 /.cache/
+/.codex/config.toml
 /deps/
 /runtime/
 /miricl.js

@@ -4,16 +4,20 @@ the host REPL and its clients have separate sandbox `/tmp` directories.
 
 ```sh
 node scripts/kernel-repl.mjs start runtime-host host
-node scripts/kernel-repl.mjs start runtime-source wasm miricl-interpreter.wasm
+node scripts/kernel-repl.mjs start runtime-source wasm miricl-cold.wasm
 node scripts/kernel-repl.mjs start compiler-measurement native miricl.wasm
 node scripts/kernel-repl.mjs submit runtime-host build/kernel-migration/experiment.lisp
 node scripts/kernel-repl.mjs result runtime-host REQUEST-ID
 ```
 
 `start` stays running. Run `submit` and `result` as separate commands; no
-interactive tool input is needed. Each host request uses LOAD with printing
-enabled and catches errors at the request boundary. Use explicit output files
-for long disassemblies. Queue files/results/logs are in `build/kernel-repl/NAME`.
+interactive tool input is needed. A project host uses LOAD with printing
+enabled and catches errors at the request boundary. Plain `sbcl`, `ecl`,
+`ccl` and `miser` sessions retain package and REPL history. The
+[miricl-mcp server](../mcp/README.org) uses this queue and can also start
+miriclj sessions, inspect live native functions and page through output.
+Results and logs live in `build/kernel-repl/NAME/INSTANCE`. Keep the full
+request ID printed by `submit` for retries. Each boot gets a fresh inbox.
 Use a unique session name. SBCL loads MIRICL through ASDF once; `SBCL` and
 `QUICKLISP_SETUP` override its executable/setup path. Its compilation cache
 needs the same filesystem access as an ordinary project build.

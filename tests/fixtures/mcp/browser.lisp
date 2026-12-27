@@ -1,0 +1,6 @@
+(let* ((document (js:global "document"))
+       (app (js:invoke document "getElementById" "app"))
+       (title (js:from-js (js:property document "title"))))
+  (js:invoke app "setAttribute" "data-mcp-result" title)
+  (write-line title)
+  (+ 19 23))

@@ -471,6 +471,18 @@ Use distinct ports from 1 to 65535. If you change the WebSocket port,
 set the page's =dev.url= to match, for example
 ~{dev: {url: "ws://127.0.0.1:5006/repl"}}~ for =--websocket-port 5006=.
 
+*** Use an MCP client
+
+Configure a stdio client to run =miricl --mcp= in the project directory.
+Use =miricl --dev-server --mcp --directory gocl= to serve an existing
+development app and attach its browser VM as well. The server writes the
+URL to standard error. Open it and check =repl_sessions= for a connected
+page. Only use this with trusted clients and projects. The client can
+execute arbitrary code in the running application.
+
+See [[file:mcp/README.org][miricl-mcp]] for tool calls, image selection and the checkout server
+that also runs the source compiler and native Common Lisp implementations.
+
 ** Build miricl from source
 
 Install Git, [[https://just.systems/][just]], Node.js 26, SBCL, Quicklisp and the [[https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.1][Wasmtime 52.0.1 C API]]

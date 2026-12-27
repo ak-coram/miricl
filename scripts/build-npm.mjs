@@ -12,8 +12,8 @@ if (!/^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(version) ||
 const repo = 'https://github.com/ak-coram/miricl';
 for (const name of ['miricl', 'miriclj']) {
   const cl = name === 'miricl';
-  const description = cl ? 'Common Lisp for WebAssembly with ASDF, Quicklisp, Swank, Slynk and LSP'
-                         : 'Clojure for WebAssembly with nREPL and LSP';
+  const description = cl ? 'Common Lisp for WebAssembly with ASDF, Quicklisp, Swank, Slynk, MCP and LSP'
+                         : 'Clojure for WebAssembly with nREPL, MCP and LSP';
   const launcher = await fs.readFile(path.join(directory, name), 'utf8');
   const lines = launcher.split(/\r?\n/);
   const notice = [];
@@ -34,7 +34,8 @@ for (const name of ['miricl', 'miriclj']) {
     files.set(key, key === 'main' ? raw : bytes);
   }
   for (const key of ['main', 'language', 'image', 'command', 'startup', 'bridge', 'npm',
-                     'libraryLoader', 'editors', 'lint', 'lintClient', ...cl ? [] : ['compiler']])
+                     'libraryLoader', 'editors', 'lint', 'lintClient', 'mcp', 'mcpProtocol', 'mcpVersion',
+                     'mcpClient', 'mcpLoader', 'mcpLanguage', ...cl ? ['mcpNative', 'mcpInspect'] : ['compiler']])
     if (!files.has(key)) throw Error(`Missing ${key} in ${name}.`);
   const editors = JSON.parse(gunzipSync(files.get('editors')));
   for (const kind of cl ? ['swank', 'slynk', 'lsp'] : ['lsp'])
