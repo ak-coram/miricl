@@ -107,7 +107,6 @@ function readStage(record) {
     const result = outcomes.get(family);
     if (kind === 'decision-coverage') increment(result.coverage, detail, count);
     else {
-      result.observed = true;
       const [base, variant] = detail.split(/\/(.*)/, 2);
       if (base === 'applied') {
         result.applied = add(result.applied, count);
@@ -118,7 +117,18 @@ function readStage(record) {
         if (variant) increment(result.rejectedVariants, detail, count);
       }
     }
-    if (kind === 'decision-coverage' && detail === 'measured') result.observed = true;
+  }
+  // Check each stage before aggregating. Missing outcomes in one stage
+  // must not cancel missing coverage in another. A measured function
+  // can contain zero or many candidates.
+  for (const [family, result] of outcomes) {
+    const measured = result.coverage.get('measured') ?? 0;
+    const candidates = add(result.applied, result.rejected);
+    if (candidates !== measured && (!measured || coverageLabels[family]?.perCandidate)) {
+      const incomplete = empty();
+      incomplete.coverage.set('incomplete-counts', 1);
+      outcomes.set(family, incomplete);
+    } else result.observed = measured > 0;
   }
   return {record, outcomes, counters};
 }
@@ -356,6 +366,7 @@ const branchCoverage = {
   'optimization-barrier': 'HIR functions with an optimization barrier',
   'analysis-budget': 'HIR functions excluded by the analysis budget',
 };
+const candidateCoverage = measured => ({measured, perCandidate: true});
 const coverageLabels = {
   'constant-branch': branchCoverage,
   'lexical-inline': {measured: 'Source HIR units examined for lexical calls'},
@@ -368,13 +379,18 @@ const coverageLabels = {
     'planner-unavailable': 'Functions where the planner was unavailable',
   },
   'native-tail-call': {measured: 'Native functions whose reachable tail-call sites were audited'},
-  'raw-integer-operand': {measured: 'Emitted nonliteral integer operand reads'},
-  'integer-recurrences': {measured: 'Structured loop regions visited by the range planner'},
+  'raw-integer-operand': candidateCoverage('Emitted nonliteral integer operand reads'),
+  'integer-recurrences': candidateCoverage('Structured loop regions visited by the range planner'),
+  'private-iteration': candidateCoverage('Surviving bodies checked for a private iteration'),
+  'cursor-prefix': candidateCoverage('Loops checked for a cursor prefix in surviving bodies'),
+  'loop-arithmetic': candidateCoverage('Fixed binary calls checked for standalone loop arithmetic'),
 };
 
 function coverageList(family, row, escape) {
   if (!row.coverage.size) return '—';
-  const labels = Object.hasOwn(coverageLabels, family) ? coverageLabels[family] : {};
+  const labels = {'incomplete-counts': 'Stages excluded because coverage and decision counts disagree',
+    budget: 'Bodies excluded by the scan budget',
+    ...Object.hasOwn(coverageLabels, family) && coverageLabels[family]};
   return `<ul class="counts">${[...row.coverage].sort(([a], [b]) =>
     (a === 'measured' ? -1 : b === 'measured' ? 1 : a.localeCompare(b)))
     .map(([item, count]) => `<li>${escape(Object.hasOwn(labels, item) ? labels[item] : humanize(item))} <b>${formatCount(count)}</b></li>`).join('')}</ul>`;
@@ -382,7 +398,7 @@ function coverageList(family, row, escape) {
 
 function workloadStatus(row) {
   const measured = row.stages.filter(stage => stage.record.status === 'complete' && stage.observed).length;
-  if (measured) return `${formatCount(measured)} stage${measured === 1 ? '' : 's'} observed`;
+  if (measured) return `${formatCount(measured)} of ${formatCount(row.stages.length)} stage${row.stages.length === 1 ? '' : 's'} observed`;
   if (row.coverage.size) return 'Coverage only';
   if (!row.stages.length) return 'No stage in this view';
   if (row.stages.every(stage => stage.record.status === 'cached')) return 'Cached build';
@@ -419,7 +435,7 @@ function renderStages(family, workload, escape, title = `${workload.name} by pha
       : stage.observed ? 'observed' : stage.coverage.size ? 'coverage only' : 'no family coverage';
     return `<tr><th scope="row">${escape(record.phase)}<small>${escape([compilerWorkload, decisionModes[mode] ?? mode, status].filter(Boolean).join(' · '))}</small>
       ${record.failure || record.reason ? `<small>${escape(record.failure ?? record.reason)}</small>` : ''}</th>
-      ${metricCells(stage, escape)}<td>${outcomeList(stage, escape)}</td>${family ? `<td>${coverageList(family, stage, escape)}</td>` : ''}</tr>`;
+      ${record.status === 'complete' ? metricCells(stage, escape) : '<td colspan="4" class="muted-cell">Excluded</td>'}<td>${outcomeList(stage, escape)}</td>${family ? `<td>${coverageList(family, stage, escape)}</td>` : ''}</tr>`;
   }).join('')}</tbody></table></div></details>`;
 }
 
@@ -557,6 +573,7 @@ export function renderDecisionViews(model, escape) {
   return `<section id="decisions"><h2>Optimization decisions</h2>
 <p>Sort by fewest applications of a rule or by fewest apps using it. Each app counts once per row, even across phases. Compare apps with a positive count, apps with candidates and apps where the pass was observed. Applied rate divides applied decisions by candidates.</p>
 <p>Totals include completed compiler collections in the latest attempt, excluding stages marked “none”. Native, Portable and Mixed filter by the recorded stage label. A zero requires an observation. Missing, cached, skipped and incomplete collections cannot establish zero uses.</p>
+<p>Check pass coverage by application and phase before interpreting a zero. For passes measuring individual candidates, coverage must match applied plus rejected decisions in each stage. A measured zero applies only to the observed work.</p>
 <p class="muted">Counts include dependencies and incidental compilation in the hosting VM. Different passes examine different candidates. Counts alone cannot establish unique sites, runtime frequency or speedup.</p></section>
 <div class="toolbar" id="decision-controls" hidden>
 <label>Mode <select id="decision-mode">${Object.entries(decisionModes).map(([mode, label]) => `<option value="${mode}"${mode === defaultMode ? ' selected' : ''}>${label}</option>`).join('')}</select></label>

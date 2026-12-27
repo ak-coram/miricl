@@ -187,6 +187,12 @@ The default is =(optimize (space 2) (speed 1))=. Packaging uses SPACE 3
 for the shipped compiler and runtime kernels. SAFETY and DEBUG follow
 their lexical scopes through deferred work and inlining.
 
+Direct native compilation, sealed modules, files and bundles share the
+application optimizer. Decisions depend on the verified graph, available
+facts and policy. Whole-program analysis can establish additional facts.
+Linked bootstrap and runtime workers have a narrower import interface
+and cannot use application services such as live scheduler globals.
+
 | Control | Consequence |
 |---------+-------------|
 | SPACE and SPEED | Guide growth and sharing. Higher SPEED permits larger expansions. |
@@ -404,8 +410,8 @@ or a sole rest parameter can expand even for single-list APPLY or
 single-group MULTIPLE-VALUE-CALL. List validation, arity and permitted
 rest sharing still apply.
 
-Direct native compilation from source can move a single-use anonymous
-callback into a [[*Mapping and quantifiers][checked traversal]]. The standard operator and the closure
+Native compilation can move a single-use anonymous callback into a
+[[*Mapping and quantifiers][checked traversal]]. The standard operator and the closure
 must each serve only their respective operand of that call. The compiler
 checks ownership and uses on the completed graph and charges the caller
 for all selected sites together. The callback needs one to four required
@@ -413,8 +419,8 @@ parameters, acyclic control flow, a single return and no nested closures.
 Dynamic binding requires a straight-line callback. Each visit binds
 fresh parameters and observes the original captured locations.
 DEBUG 2 or 3, NOTINLINE and insufficient budgets retain the call.
-Only private native units receive these loops. Public HIR, file compilation
-and sealed modules keep their ordinary lowering.
+The compiler works on a private graph, copying borrowed HIR before
+rewriting it. Public and portable HIR keep ordinary calls.
 
 *** Value groups
 
@@ -480,6 +486,14 @@ stay in the loop.
 A private quoted-list cursor can supply a certified length through a
 terminating test, including NOT and NULL inversions. General mutable
 traversal supplies no such length.
+
+For small loops the Wasm backend can copy one guarded iteration with
+list reads, fresh conses, simple queries and integer updates. The copy
+can change locals but cannot call Lisp, signal or publish a write.
+A check covers only the tested value and its unchanged copies. A miss
+discards fresh cells and restores all overwritten inputs live at the
+loop header, including those needed only on another exit. Ordinary
+code retries the iteration with the original checkpoints.
 
 For private integer cells a bounded audit joins the initializer and every
 store. A literal counter and limit can bound updates to accumulators if
@@ -600,17 +614,6 @@ and array.set in source order. This preserves dependencies through
 overlapping ranges, including reads of earlier writes. A failed check
 leaves the ordinary loop to perform any partial writes and signal at
 the original access. Polymorphic AREF can retain a packed alternative.
-
-For small list loops the Wasm backend can group bounded CAR and CDR
-paths, fresh list construction, simple queries and integer updates.
-Queries include a symbol's name or home package, a vector's active
-length, an array's shape and a character's code. A check covers only
-the tested value and its unchanged copies. The selected path can
-change locals and build fresh conses with shared elements or tails.
-It cannot call Lisp or write shared state. A failed check discards
-unpublished cells and restores every overwritten input live at the
-loop header, including those needed only on another exit. Ordinary
-code retries the iteration and handles promotion, errors and termination.
 
 An integer accumulator can also add or subtract array elements or
 their character codes along one axis or in row-major order. Each group
@@ -938,18 +941,10 @@ Fresh source lowering resolves direct calls after macro expansion and
 lexical lookup. DEFUN permits recursive-call consistency. A lexical call
 requires the exact binding and proof of closure initialization across
 all aliases and writes. NOTINLINE keeps the call out of line. Below
-DEBUG 2 a fixed-arity tail call can become a loop if it forwards every
-value without dynamic restoration. A backedge evaluates all arguments
-before rebinding private parameter cells and retains a checkpoint.
-Captured parameters and escaping exits prevent this rewrite.
-
-Under the caller's [[*Inlining][inlining policy]], a single-use LABELS sibling can
-move into its caller, turning mutual recursion into a local loop.
-The closure must have no other observers or nested closures. Surviving
-captures must be available at the caller's closure creation. Direct
-native compilation can also move a local loop with no live captures
-into its sole enclosing tail call. Both moves preserve fresh bindings,
-scoped checks, source locations and the entry checkpoint.
+DEBUG 2 a fixed-arity self tail call can become a loop if it forwards
+every value without dynamic restoration. A backedge evaluates all
+arguments before rebinding private parameter cells and retains a
+checkpoint. Captured parameters and escaping exits prevent this rewrite.
 
 Remaining direct DEFUN and resolved lexical self calls can enter the
 executing function's fixed worker. Eligible tail calls replace the caller
@@ -1084,13 +1079,18 @@ a live observation remain synchronous.
 Structured loops can prepay bounded work with a token for the current
 scheduler epoch. Interrupt enqueue to the running thread, segment entry,
 external callback entry and refill invalidate credit. Polls separated
-by nontrapping private work can share a credit check. An iteration can
-defer source markers across private work when the live map admits
-every skipped site. After a call, the next iteration can reuse the call site
-only if the active frame still holds that exact map and location. Both
-paths publish the exit site before any observer. A failed check or
-insufficient credit retains the original observations in order. The slow path
-checkpoints before reserving again and leaves a unit for service.
+by nontrapping private work can share a credit check. A private loop
+with a fixed checkpoint count can defer markers when the live map
+admits every skipped site. It publishes the exit site before any
+observer. A failed check or insufficient credit retains the original
+observations in order. The slow path checkpoints before reserving
+again and leaves a unit for service.
+
+The late loop pass budgets analysis and growth per executable body.
+Every owner of a shared body must permit each rewrite. Source markers
+need a validated live map. Only modules retaining the token helper
+pay for importing and binding the live globals during installation.
+
 The source and HIR interpreters share a private token. Application
 checkpoints still clear multiple-value state. A paid repeat can share
 a known clear until unknown effects intervene. A scheduling poll restores
@@ -1145,6 +1145,10 @@ unary and binary operators also require canonical callable identity.
 On immediate operands, eligible arithmetic, comparison and binary logical
 calls can prepay their entry checkpoints when no service is possible.
 Otherwise ordinary dispatch handles those checkpoints.
+Inside loops a guarded binary addition, subtraction or multiplication
+can check both evaluated operands and the result for an immediate i31
+representation. A miss retains the original call and its checkpoint.
+
 For immediate integers and a nonzero divisor, rounding adjusts a single
 truncated quotient and remainder together. The quotient can promote or
 convert to floating point. The remainder stays exact even when the caller
@@ -1184,31 +1188,26 @@ validated magnitude, LOGBITP reads the selected digit. Negative values
 need a borrow only if a lower digit is nonzero. Even a short digit array
 uses the magnitude representation.
 
-**** From BYTE to LDB
+**** Byte fields
 
-1. Inference bounds a successful LDB result for a direct BYTE of small
-   literal width at position zero. It audits single-use forwarding in
-   one block. The ordinary checked producer can remain.
-2. Fusion can eliminate a private BYTE for widths through 63 and
-   nonnegative i31 positions. At zero position a sum or shift can join
-   the extraction. The compiler audits intermediate uses and preserves
-   evaluated inputs and surviving results. The runtime checks live
-   bindings, scalar representations, debugger and checkpoint state.
-   A miss runs the original operations in order.
-3. Independent of fusion, LDB, LDB-TEST and MASK-FIELD share a checked
-   word extractor for fields through 64 bits. Signed scalars extend by
-   sign and unsigned words by zero. Wider integers can supply windows
-   within their low word after digit validation. MASK-FIELD also needs
-   its shifted result to fit. Other fields use the arbitrary-precision
-   kernel.
+BYTE returns a fresh bytespec. Consumers read its current fields after
+checkpoints. For a literal width through 63 at position zero, inference
+can bound a successful LDB result by auditing single-use forwarding
+within one block. With an exact integer snapshot, the compiler can
+then use a mask while retaining BYTE and the LDB checkpoints.
 
-Ordinary BYTE returns a fresh bytespec. Each consumer reads its current
-fields after checkpoints. Scalar boxes require consistent signs and no
-digit storage. Bignums require valid signs and limbs. Larger magnitudes
-use framed validation. DPB shifts replacement bits and DEPOSIT-FIELD
-uses bits in place. Both preserve outside bits and validate zero-width
-destinations. Wide inputs and sign-bit updates use the general kernel
-with live counts rechecked after potential service.
+LDB, LDB-TEST and MASK-FIELD share a checked word extractor for fields
+through 64 bits. Signed scalars extend by sign and unsigned words by
+zero. Wider integers can supply windows within their low word after
+digit validation. MASK-FIELD also needs its shifted result to fit.
+Other fields use the arbitrary-precision kernel.
+
+Scalar boxes require consistent signs and no digit storage. Bignums
+require valid signs and limbs. Larger magnitudes use framed validation.
+DPB shifts replacement bits and DEPOSIT-FIELD uses bits in place. Both
+preserve outside bits and validate zero-width destinations. Wide inputs
+and sign-bit updates use the general kernel with live counts rechecked
+after potential service.
 
 *** Bignums and ratios
 
@@ -1334,13 +1333,6 @@ Short list lengths require every CDR through the NIL terminator. The
 flat VECTOR and MAKE-ARRAY paths establish shape independently of the
 elements. Selecting an element requires an in-range literal index and
 a known initializer. Repeated slots share the same initial reference.
-
-At a join of distinct constructors, each predecessor can supply a field
-through the existing value slot if every use agrees on the selection.
-The same rule applies to fixed arguments and results across a complete
-set of private module calls. Exported and escaping functions keep their
-public representations. Ambiguous transfers, conflicting observations
-or an incomplete audit keep the ordinary representation.
 
 Liveness can remove construction while retaining operand effects,
 required checks, service points and out-of-line calls. These obligations
@@ -1519,21 +1511,16 @@ directly when [[*Private objects and field reads][every returned spine is privat
 skipping destructive collection when the result is unused. Quantifiers
 stop at the decisive predicate and SOME preserves its successful value.
 
-The loop pass groups complete visits whose checkpoints cannot run Lisp.
-One list, simple vector or strong hash table can feed an immediate
-integer sum, difference or product. Explicit hash iterators need a
-verified success test. A mapper can append or store each arithmetic
-result with the other operand held fixed. A [[*Stream transfers][flat string input stream]]
-can supply character codes or advance a counter per successful read.
-The accumulator and stream position advance together, even when a
-closure shares the accumulator. The pass checks that skipped temporaries
-are dead when ordinary traversal resumes.
-
+The loop pass can group complete cursor visits within a scheduler
+grant. A list, simple vector or strong hash table can feed an immediate
+integer sum, difference or product. A mapper can store each result
+or append it to a list. A [[*Stream transfers][flat string input stream]] can supply character
+codes or advance a counter. The accumulator and cursor advance together.
 Single-sequence quantifiers can group continuing visits for fixed
-comparisons and type tests. Vector scans recheck active storage and
-displacement on each grant. Each group checks the live cursor, callable
-and source locations. Ordinary traversal handles the decisive predicate,
-the first uncertain visit, service and exhaustion.
+comparisons and type tests. Each group checks the live cursor, callable,
+storage and source locations. Ordinary traversal resumes at the first
+uncertain or decisive visit, service or exhaustion. Skipped temporaries
+must be dead when traversal resumes.
 
 REDUCE with canonical addition or subtraction can combine an exact
 integer prefix of a list or vector. Each strip checks the live cursors
@@ -2312,10 +2299,6 @@ ordinary HIR units to native initializer closures. Nested loads preserve
 the unit's dynamic context and traversal checkpoints. An eager build can use a
 verified nullary literal return below DEBUG 2 while retaining the
 entry checkpoint, literal identity and original output module.
-Final native bundles use the [[*Loop proofs][loop planner]] to group iterations within
-the current work allowance. Direct native compilation can also rewrite
-individual polls to check the scheduler epoch. Bundles avoid the extra
-global imports and installation work for that rewrite.
 
 *** Packed startup data
 
@@ -2959,15 +2942,21 @@ costs that affect the [[*Module layout and relocation][complete module]].
 | Which lexical calls inline? | Resolved direct calls reaching the lowering continuation and reasons for declining. | Coverage counts successfully lowered source units. |
 | Which checked integer plans apply? | Preliminary widths, executable proofs, counts and emitted i32 or i64 arithmetic. | One application per HIR site across worker copies. Successful emission publishes decisions and selection exclusions. |
 | Which integer loops get grouped? | One outcome per structured loop region the native range planner visits. Accepted groups report their width and the features that survive code size checks. | Features can overlap. Counts precede body sharing and pruning and say nothing about runtime guard hits. |
+| Which late loop rewrites survive? | One outcome per body examined for a private iteration, loop examined for a cursor prefix or binary call examined for guarded arithmetic. | Counts shared bodies once after pruning. Discards superseded trials. Skipped bodies supply no candidate count. |
 | Where do raw integers come from? | Nonliteral reads by i64 operand handling and checked-copy comparisons. | Separate bodies can count the same source operand. |
 | Which calls transfer in tail position? | Reachable calls forwarding their exact result to an adjacent return, jump or BLOCK return. | Coverage counts examined HIR functions. Builtin fallback can call and return. |
 | How much do body passes save? | Incoming and resulting body sizes including locals. | Counts bodies reaching re-encoding and combines passes. |
 | How much does outlining save? | Total body bytes before and after, including helpers. | Excludes section framing, signatures and later passes. |
 
-The compiler report sums decisions across completed build phases and
-counts each application using a rule once. It separates compiler and
-diagnostic workloads. Missing observations stay distinct from measured
-zeros. Raw counters can include retries and use the units of each pass.
+The compiler report sums decisions across completed phases with explicit
+pass coverage and counts each application using a rule once. Coverage
+can measure enclosing functions or individual candidates. For the latter,
+each phase needs one outcome per measured candidate. Cached, incomplete
+or unobserved work supplies no evidence of zero uses. Compiler and
+diagnostic workloads stay separate. Raw counters can include retries.
+Native unit counters distinguish file and bundle emission, temporary
+initializer emission and reuse. Only final emission contributes decisions
+when a bundle compiles an initializer twice.
 
 *** Implementation limits
 

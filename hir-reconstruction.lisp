@@ -6,7 +6,7 @@
   (declare (optimize (safety 3)))
   (hir-code-to-unit-checked (validate-hir-code payload)))
 
-(defun hir-code-to-unit-checked (payload)
+(defun hir-code-to-unit-checked (payload &optional (optimize-p t))
   ;; PAYLOAD is the private decoded snapshot obtained at wire ingestion.
   (let* ((literals (svref payload 0))
          (descriptors (svref payload 1)) (count (length descriptors))
@@ -199,7 +199,9 @@
       ;; integrity checks on the reconstruction algorithm.
       (verify-hir-code-operands unit captured)
       (verify-hir-code-dominance unit)
-      (optimize-hir-checked unit)
+      ;; A private copy for emission has already passed through the source
+      ;; pipeline. Still validate the snapshot, without replaying decisions.
+      (when optimize-p (optimize-hir-checked unit))
       unit)))
 
 (defun verify-hir-code-operands (unit &optional reconstruct-captures)

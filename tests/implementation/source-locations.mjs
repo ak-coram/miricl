@@ -147,20 +147,21 @@ function checkLiveMap(vm) {
   const {fn, replace, table, at, set, copy} = locationTable(vm);
   const observer = capturedFunction(vm, 'capture-stack');
   const core = vm.vm;
-  const marked = () => core['native-call1'](observer, null) !== null;
-  const current = () => core['native-site-current'](fn, 1, 1);
+  const mapAt = index => core['native-call1'](observer, index);
   const count = at(table, 3), other = copy();
   const [depth, saved] = core['native-frame-enter-ready'](fn);
   try {
     core['native-site'](fn, 1);
-    assert.equal(current(), 1);
+    assert.equal(core['native-sites-valid'](fn, 1), 1);
     set(table, 3, 0);
-    assert.equal(current(), 0);
-    set(table, 3, count);
+    assert.equal(core['native-sites-valid'](fn, 1), 0);
+    // Keep the old map invalid until the repeated marker publishes its
+    // replacement. Observe the actual index and map through the debugger.
     replace(other);
-    assert.equal(current(), 0);
+    assert.equal(core['native-sites-valid'](fn, 1), 1);
     core['native-site'](fn, 1);
-    assert.equal(current(), 1);
+    assert.equal(mapAt(1), other);
+    set(table, 3, count);
     // Change the arity to obtain a disposable owner. The supplied entry
     // has the direct signature and is never invoked.
     const sibling = core['native-attach-direct-root'](fn, core['native-call4'], 0);
@@ -171,17 +172,17 @@ function checkLiveMap(vm) {
     fields.write(10, null);
     assert.equal(fields.read()[13], null);
     assert.equal(core['native-sites-valid'](sibling, 1), 0);
-    assert.equal(current(), 1);
+    assert.equal(mapAt(1), other);
     core['native-site'](observer, 0);
-    assert.ok(marked());
+    assert.equal(mapAt(1), other);
     replace(null);
     core['native-site'](fn, 1);
-    assert.ok(!marked());
+    assert.equal(mapAt(null), null);
     replace(table);
     core['native-site'](fn, 1);
-    assert.ok(marked());
+    assert.equal(mapAt(1), table);
     core['native-site'](fn, 0);
-    assert.ok(!marked());
+    assert.equal(mapAt(null), null);
   } finally {
     set(table, 3, count);
     replace(table);

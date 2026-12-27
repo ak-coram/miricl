@@ -1218,7 +1218,8 @@ With STRIP NIL, retain every definition and compact only the representation."
     (multiple-value-bind (bytes literals debug)
         (emit-native-module-checked
           (make-hir-unit :functions (loop for pair in ordered append (cdr pair)))
-          (mapcar #'second ordered) t nil nil :ranges)
+          (mapcar #'second ordered) t nil nil :disposable)
+      (compiler-statistic :planning/native-unit :file)
       (let ((code (map 'string #'code-char bytes)))
         (when debug (setf (svref debug 0) code))
         (loop for pair in ordered for index from 0 for vector in literals do
@@ -1258,7 +1259,10 @@ With STRIP NIL, retain every definition and compact only the representation."
     (error "This host cannot execute native initializers."))
   (or (constant-initializer-function hir)
       (multiple-value-bind (bytes literals debug)
-          (emit-native-module-checked hir nil)
+          ;; The final module emits this initializer again. Keep provisional
+          ;; code out of the retained decisions even for eager installation.
+          (let ((*compilation-statistics* nil)) (emit-native-module-checked hir nil))
+        (compiler-statistic :planning/native-unit :eager)
         (let ((miricl-debugger::*phase* :link))
           (multiple-value-bind (function native) (compiler-primitive 17 bytes literals nil)
             (unless native (error "This host cannot execute native initializers."))
@@ -1313,6 +1317,7 @@ With STRIP NIL, retain every definition and compact only the representation."
                                                   (and (= (aref miricl::%fasl-states id) 4)
                                                        (native (aref miricl::%fasl-values id))))
                                                 (cdr record))))))
+          (compiler-statistic :planning/native-unit :reuse)
           (return-from prepare-native-unit
             (values nil nil nil nil 0 count miricl::%fasl-records))))
       ;; Only a mixed unit with ordinary portable code needs wrappers
@@ -1377,7 +1382,8 @@ With STRIP NIL, retain every definition and compact only the representation."
           (multiple-value-bind (code literals debug)
               (emit-native-module-checked
                 (make-hir-unit :functions (loop for group in (nreverse functions) append group))
-                entries t nil nil :ranges)
+                entries t nil nil :disposable)
+            (compiler-statistic :planning/native-unit :bundle)
             (values code literals debug (mapcar #'car recipes) initializer-count count)))
         (values nil nil nil nil initializer-count count))))
 

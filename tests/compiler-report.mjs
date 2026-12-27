@@ -38,32 +38,36 @@ assert.deepEqual(sourceCoverageIds, new Set(decisionIds));
 const arithmetic = 'checked-integer-arithmetic', branch = 'constant-branch', inline = 'lexical-inline';
 const decide = (family, detail, count) => ({rule: 'decision/' + family, detail, count});
 const coverage = (family, detail, count) => ({rule: 'decision-coverage/' + family, detail, count});
+const measured = (family, detail, count) => [coverage(family, 'measured', count), decide(family, detail, count)];
 const stage = (workload, phase, counters, overrides = {}) => ({
   kind: 'compiler-statistics', schemaVersion: 1, id: workload + '/' + phase,
   job: 'application-' + workload, attempt: '1', workload, phase, counters, status: 'complete',
   collectionKind: 'compiler', compilationMode: 'native', ...overrides,
 });
 const records = [
-  stage('alpha', 'abandoned first attempt', [decide(arithmetic, 'applied', 80)]),
+  stage('alpha', 'abandoned first attempt', measured(arithmetic, 'applied', 80)),
   stage('alpha', 'native build', [decide(arithmetic, 'other-call', 8), decide(arithmetic, 'applied', 2),
-    coverage(arithmetic, 'measured', 3), decide(inline, 'applied', 4)], {attempt: '2'}),
-  stage('alpha', 'mixed setup', [decide(arithmetic, 'applied', 3)], {attempt: '2', compilationMode: 'mixed'}),
-  stage('beta', 'native build', [decide(arithmetic, 'applied', 1), coverage(branch, 'measured', 2)]),
-  stage('beta', 'incomplete pass', [decide(arithmetic, 'other-call', 10)], {status: 'failed'}),
+    coverage(arithmetic, 'measured', 3), ...measured(inline, 'applied', 4)], {attempt: '2'}),
+  stage('alpha', 'mixed setup', measured(arithmetic, 'applied', 3), {attempt: '2', compilationMode: 'mixed'}),
+  stage('beta', 'native build', [...measured(arithmetic, 'applied', 1), coverage(branch, 'measured', 2)]),
+  stage('beta', 'incomplete pass', measured(arithmetic, 'other-call', 10), {status: 'failed'}),
   stage('gamma', 'native build', [coverage(arithmetic, 'debug', 12)]),
+  // Matching totals in different phases cannot establish candidate coverage.
+  stage('gamma', 'missing outcomes', [coverage('raw-integer-operand', 'measured', 2)]),
+  stage('gamma', 'missing coverage', [decide('raw-integer-operand', 'applied', 2), decide(arithmetic, 'applied', 1)]),
   stage('lem', 'native build', [], {status: 'skipped'}),
-  stage('lem', 'portable ASDF', [decide(branch, 'unknown-test', 7)],
+  stage('lem', 'portable ASDF', measured(branch, 'unknown-test', 7),
     {compilationMode: 'portable', recordType: 'measurement'}),
-  stage('lem', 'artifact size', [decide(branch, 'applied', 200)],
+  stage('lem', 'artifact size', measured(branch, 'applied', 200),
     {compilationMode: 'portable', collectionKind: 'measurement', recordType: 'measurement'}),
-  stage('compiler-bootstrap', 'bootstrap native functions', [decide(branch, 'unknown-test', 5)], {workloadScope: 'compiler'}),
-  stage('compiler-bootstrap', 'sealed compiler module', [decide(arithmetic, 'applied', 23)], {workloadScope: 'compiler'}),
-  stage('compiler-replay', 'Frozen compiler sources (SPACE 2)', [decide(branch, 'applied', 2), decide(arithmetic, 'other-call', 4)],
+  stage('compiler-bootstrap', 'bootstrap native functions', measured(branch, 'unknown-test', 5), {workloadScope: 'compiler'}),
+  stage('compiler-bootstrap', 'sealed compiler module', measured(arithmetic, 'applied', 23), {workloadScope: 'compiler'}),
+  stage('compiler-replay', 'Frozen compiler sources (SPACE 2)', [...measured(branch, 'applied', 2), ...measured(arithmetic, 'other-call', 4)],
     {workloadScope: 'compiler'}),
-  stage('compiler-replay', 'failed replay', [decide(arithmetic, 'applied', 50)],
+  stage('compiler-replay', 'failed replay', measured(arithmetic, 'applied', 50),
     {workloadScope: 'compiler', status: 'failed'}),
-  stage('compiler-decisions', 'smoke test', [decide(arithmetic, 'applied', 42)], {workloadScope: 'diagnostic'}),
-  stage('rerun-without-artifact', 'old artifact', [decide(arithmetic, 'applied', 55)]),
+  stage('compiler-decisions', 'smoke test', measured(arithmetic, 'applied', 42), {workloadScope: 'diagnostic'}),
+  stage('rerun-without-artifact', 'old artifact', measured(arithmetic, 'applied', 55)),
   stage('legacy', '</th><script>INJECTION</script>', [{rule: 'optimization/hir-constant-branch', detail: '', count: 5}],
     {collectionKind: undefined, compilationMode: undefined, timingIncludesCollection: true}),
 ];
@@ -89,6 +93,7 @@ assert.deepEqual(outcomes(view('native').groups.find(group => group.id === 'inte
 assert.equal(rule('native', arithmetic).total.reasons.get('other-call'), 8);
 assert.equal(rule('native', arithmetic).total.coverage.get('debug'), 12);
 assert.equal(app('native', arithmetic, 'gamma').observed, false);
+assert.equal(app('native', 'raw-integer-operand', 'gamma').observed, false);
 assert.equal(app('native', arithmetic, 'clysm').jobResult, 'success');
 assert.equal(app('native', branch, 'beta').observed, true);
 assert.deepEqual(outcomes(app('native', branch, 'beta')), [0, 0, 0]);
@@ -131,6 +136,7 @@ assert.match(html, /alpha by phase/);
 assert.match(html, /Top rejection reason/);
 assert.match(html, /Fewest opportunities/);
 assert.match(html, /Superseded by a newer job attempt/);
+assert.match(html, /Stages excluded because coverage and decision counts disagree/);
 assert.match(html, /compiler-statistics\.json" download/);
 assert.doesNotMatch(html, /<script>INJECTION/);
 new Script(html.split('<script>').at(-1).split('</script>')[0]);
@@ -228,7 +234,7 @@ assert.match(historicalOnly, /optimization\/hir-constant-branch/);
 const raw = (rule, count, detail = '') => ({rule, detail, count});
 const recurrence = 'integer-recurrences', features = 'optimization/' + recurrence;
 const shift = 'optimization/inline-shift';
-const excluded = [decide(recurrence, 'applied/i64', 90), raw(features, 90, 'numeric-worker'), raw(shift, 90, 'left')];
+const excluded = [...measured(recurrence, 'applied/i64', 90), raw(features, 90, 'numeric-worker'), raw(shift, 90, 'left')];
 const bundled = ['gocl', 'goclj', 'raftclj'].map(name => stage(name, 'prior build', excluded, {job: 'bundled-apps'}));
 const failedBundle = {name: 'React counters, Go studies and raftclj', run_attempt: 2, conclusion: 'failure'};
 assert.deepEqual(latestStageRecords(bundled, [failedBundle]), []);
@@ -243,12 +249,13 @@ const usageReport = {...report, jobs: [failedBundle], records: [
   stage('alpha', 'source', [decide(recurrence, 'applied/i31', 3), coverage(recurrence, 'measured', 3),
     raw(features, 2, 'reference-callback'), raw(features, 2, 'affine-pair'), raw(shift, 1, 'left')]),
   stage('alpha', 'bundle', [decide(recurrence, 'applied/i31', 1), decide(recurrence, 'no-plan', 2),
-    raw(features, 1, 'affine-pair'), raw(shift, 2, 'left'), raw(shift, 1, 'right')], {compilationMode: 'mixed'}),
-  stage('beta', 'source', [decide(recurrence, 'no-plan', 4), raw(shift, 1, 'right')]),
+    coverage(recurrence, 'measured', 3), raw(features, 1, 'affine-pair'), raw(shift, 2, 'left'), raw(shift, 1, 'right')],
+    {compilationMode: 'mixed'}),
+  stage('beta', 'source', [...measured(recurrence, 'no-plan', 4), raw(shift, 1, 'right')]),
   stage('beta', 'failed bundle', [raw(shift, 8, 'left')], {status: 'failed'}),
-  stage('compiler-bootstrap', 'bootstrap', [decide(recurrence, 'applied/i31', 7), raw(shift, 7, 'right')],
+  stage('compiler-bootstrap', 'bootstrap', [...measured(recurrence, 'applied/i31', 7), raw(shift, 7, 'right')],
     {workloadScope: 'compiler'}),
-  stage('fixtures', 'coverage', [decide(recurrence, 'applied/i64', 1), raw(features, 1, 'numeric-worker')],
+  stage('fixtures', 'coverage', [...measured(recurrence, 'applied/i64', 1), raw(features, 1, 'numeric-worker')],
     {workloadScope: 'diagnostic'}),
 ]};
 const usageViews = buildDecisionViews(usageReport).views;
@@ -293,9 +300,9 @@ const taggedViews = buildDecisionViews({...report, jobs: [], records: [
   stage('alpha', 'source', [coverage(arithmetic, 'measured', 1), decide(arithmetic, 'applied/i32', 2),
     coverage(operand, 'measured', 1), decide(operand, 'object-extraction', 1),
     coverage(tail, 'measured', 1), decide(tail, 'applied/direct', 1)]),
-  stage('beta', 'untagged', [decide(arithmetic, 'applied', 1), decide(tail, 'applied', 1)],
+  stage('beta', 'untagged', [...measured(arithmetic, 'applied', 1), ...measured(tail, 'applied', 1)],
     {compilationMode: 'mixed'}),
-  stage('fixtures', 'variants', [decide(arithmetic, 'applied/i64', 7), decide(operand, 'applied/checked-copy', 3)],
+  stage('fixtures', 'variants', [...measured(arithmetic, 'applied/i64', 7), ...measured(operand, 'applied/checked-copy', 3)],
     {workloadScope: 'diagnostic'}),
 ]}).views;
 const tagged = (mode, family, detail) => variantRow(taggedViews.find(view => view.mode === mode), family, detail);
@@ -316,7 +323,7 @@ const sizePair = (input, output, batches) => [
 ];
 const family = 'checked-integer-arithmetic';
 const sizeReport = {...report, jobs: [], records: [
-  stage('alpha', 'worker emission', [decide(family, 'applied/i64', 5), decide(family, 'applied', 1),
+  stage('alpha', 'worker emission', [coverage(family, 'measured', 2), decide(family, 'applied/i64', 5), decide(family, 'applied', 1),
     decide(family, 'applied/f32', 2), decide(family, 'applied/character', 4),
     decide(family, 'wrapper/identity', 2), decide(family, 'wrapper', 1),
     raw('optimization/character-code-fusion', 3),
@@ -328,11 +335,12 @@ const sizeReport = {...report, jobs: [], records: [
     [raw('lowering/wasm-input-bytes', 99, 'source'), raw('lowering/wasm-output-bytes', 50, 'target')]),
   stage('beta', 'incomplete batch', [raw('optimization/unboxed-result-read', 1234), ...sizePair(90, 0, 2)], {status: 'failed'}),
   stage('beta', 'artifact only', sizePair(490, 20, 4), {collectionKind: 'measurement'}),
-  stage('beta', 'portable batch', [...sizePair(10, 0, 1), coverage('raw-integer-operand', 'measured', 4)],
+  stage('beta', 'portable batch', [...sizePair(10, 0, 1), coverage(family, 'measured', 1)],
     {compilationMode: 'portable'}),
-  stage('beta', 'mixed worker emission', [decide(family, 'applied/f64', 3)], {compilationMode: 'mixed'}),
+  stage('beta', 'mixed worker emission', [...measured(family, 'applied/f64', 3), ...measured(operand, 'object-extraction', 4)],
+    {compilationMode: 'mixed'}),
   stage('compiler-bootstrap', 'compiled batch',
-    [decide(family, 'applied/character', 7), raw('optimization/unboxed-result-read', 21), ...sizePair(50, 44, 1)],
+    [...measured(family, 'applied/character', 7), raw('optimization/unboxed-result-read', 21), ...sizePair(50, 44, 1)],
     {workloadScope: 'compiler'}),
 ]};
 const enriched = buildDecisionViews(sizeReport);

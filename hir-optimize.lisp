@@ -66,7 +66,7 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
             (remhash input cells)))))
     cells))
 
-(defun hir-tail-reference-p (value function binding target sources)
+(defun hir-tail-reference-p (value function binding sources)
   ;; A code fact alone cannot distinguish two instances of a closure.
   ;; Require the very cell captured from the defining LABELS contour.
   (let ((source (hir-value-producer value)))
@@ -74,11 +74,11 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
          (if binding
              (and (eq :cell-read (hir-instruction-opcode source))
                   (eq (hir-binding-owner binding) (hir-function-parent function))
-                  (eq (hir-local-function (hir-binding-local binding)) target)
+                  (eq (hir-local-function (hir-binding-local binding)) function)
                   (let* ((init (first (gethash value sources)))
                          (closure (and init (hir-value-producer init))))
                     (and (%hir-instruction-p closure) (eq :closure (hir-instruction-opcode closure))
-                         (eq target (first (hir-instruction-attributes closure)))))
+                         (eq function (first (hir-instruction-attributes closure)))))
                   (let ((capture (hir-value-producer (first (hir-instruction-inputs source)))))
                     (and (%hir-instruction-p capture) (eq :capture (hir-instruction-opcode capture))
                          (destructuring-bind (index identity) (hir-instruction-attributes capture)
@@ -90,8 +90,7 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
                   (not (eq (second (hir-instruction-attributes source)) 'notinline)))))))
 
 (defun hir-tail-context-p (function block call arity index fuel)
-  ;; A DEFUN has an implicit BLOCK. Share the same full-value forwarding
-  ;; and dynamic environment checks at launchers and recursive edges.
+  ;; Full-value forwarding can pass through the implicit BLOCK.
   (let* ((inputs (hir-instruction-inputs call))
          (end (hir-block-terminator block)) (kind (hir-instruction-opcode end))
          (next (first (hir-instruction-attributes end))))
@@ -102,18 +101,8 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
              (and next (member kind '(:jump :block-return))
                   (native-tail-forward-p next block t nil fuel))))))
 
-(defun hir-tail-call (candidate block binding target arity index sources fuel)
-  (let* ((function (first candidate)) (call (car (last (hir-block-instructions block))))
-         (ref (second (hir-instruction-inputs call))))
-    (and (eq call (gethash ref (cdr (third candidate))))
-         (hir-only-use-p index ref call 1)
-         (hir-tail-reference-p ref function binding target sources)
-         (hir-tail-context-p function block call arity index fuel)
-         call)))
-
-(defun hir-self-tail-plan (candidate barriers sources fuel &optional backedges (spent 0))
-  (destructuring-bind (function binding definition blocks &rest sibling-info) candidate
-    (declare (ignore sibling-info))
+(defun hir-self-tail-plan (candidate barriers sources fuel)
+  (destructuring-bind (function binding definition blocks) candidate
     (let ((parameters (hir-function-parameters function))
           (*hir-inline-growth-policy* (hir-function-optimization-policy function)))
       (when (or (gethash function barriers) (>= (hir-function-debug-level function) 2)
@@ -124,46 +113,47 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
       (let* ((entry (hir-function-entry function)) (body (hir-block-instructions entry))
              (arity (length parameters)) (check (pop body))
              (index (hir-instruction-use-index function fuel))
-             (environment (hir-function-environment function)) (cells nil) (sites backedges)
-             (growth (- (hir-inline-limit :growth) 24 spent)))
+             (environment (hir-function-environment function)) (cells nil) (sites nil)
+             (growth (- (hir-inline-limit :growth) 24)))
         (unless (and index (eq entry (first (hir-function-blocks function)))
                      (null (hir-block-predecessors entry)) check
                      (eq (hir-instruction-opcode check) :check-arguments)
                      (equal (hir-instruction-attributes check) (list arity arity)))
           (return-from hir-self-tail-plan nil))
-        (let ((prefix (hir-block-instructions entry)))
+        (let ((private (hir-private-cells function barriers)))
           ;; Only the original entry checks arity and allocates these cells.
           ;; Per-activation inner bindings and scoped checks stay in the loop.
-          (let ((private (hir-private-cells function barriers)))
-            (dotimes (i arity)
-              (let ((arg (pop body)) (cell (pop body)))
-                (unless (and arg cell (eq :argument (hir-instruction-opcode arg))
-                             (eql i (first (hir-instruction-attributes arg)))
-                             (eq :cell-new (hir-instruction-opcode cell))
-                             (hir-only-use-p index (hir-instruction-output arg) cell 0)
-                             (gethash (hir-instruction-output cell) private))
-                  (return-from hir-self-tail-plan nil))
-                (push (hir-instruction-output cell) cells))))
+          (dotimes (i arity)
+            (let ((arg (pop body)) (cell (pop body)))
+              (unless (and arg cell (eq :argument (hir-instruction-opcode arg))
+                           (eql i (first (hir-instruction-attributes arg)))
+                           (eq :cell-new (hir-instruction-opcode cell))
+                           (hir-only-use-p index (hir-instruction-output arg) cell 0)
+                           (gethash (hir-instruction-output cell) private))
+                (return-from hir-self-tail-plan nil))
+              (push (hir-instruction-output cell) cells)))
           ;; An uncaptured implicit block has no runtime extent.
           (when (and (second body) (eq :block-enter (hir-instruction-opcode (first body)))
                      (eq :block-environment (hir-instruction-opcode (second body)))
                      (not (hir-target-captured-p (first (hir-instruction-attributes (first body))))))
             (setq environment (hir-instruction-output (second body)) body (cddr body)))
           (dolist (block blocks)
-            (let ((call (hir-tail-call candidate block binding function arity index sources fuel)))
-              (when call (push (cons block call) sites))))
+            (let* ((call (car (last (hir-block-instructions block))))
+                   (ref (second (hir-instruction-inputs call))))
+              (when (and (eq call (gethash ref (cdr definition)))
+                         (hir-only-use-p index ref call 1)
+                         (hir-tail-reference-p ref function binding sources)
+                         (hir-tail-context-p function block call arity index fuel))
+                (push (cons block call) sites))))
           ;; Charge each inserted write and its fresh register, plus
           ;; control and polling. No callee body is copied.
           (when (and sites (not (minusp (decf (car fuel) (* (length sites) (+ 2 (* 2 arity))))))
                      (<= (* (length sites) 6 (1+ arity)) growth))
-            ;; A sibling splice can remove the first instruction after
-            ;; the prologue. Only retain the stable prologue length.
-            (list function definition environment (length (ldiff prefix body)) (nreverse cells) sites)))))))
+            (list function definition environment body (nreverse cells) sites)))))))
 
 (defun hir-install-self-tail (plan mode)
-  (destructuring-bind (*hir-function* definition environment prefix cells sites) plan
+  (destructuring-bind (*hir-function* definition environment body cells sites) plan
     (let* ((entry (hir-function-entry *hir-function*))
-           (body (nthcdr prefix (hir-block-instructions entry)))
            (header (make-hir-block-record 1 nil body (hir-block-terminator entry) nil environment))
            (removed (make-hash-table :test 'eq)) (values (hir-function-values *hir-function*)))
       (setf (hir-block-instructions entry) (ldiff (hir-block-instructions entry) body)
@@ -208,146 +198,20 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
             finally (setf (hir-function-value-count *hir-function*) id))
       (hir-refresh-predecessors *hir-function*))))
 
-(defun hir-closure-owners (unit fuel &optional slots)
-  ;; A move requires one closure site and no descendants. For a LABELS
-  ;; binding also count the closure slots and cell reads in the entire
-  ;; unit. A direct read of the owner's cell is an independent observer.
+(defun hir-closure-owners (unit fuel)
+  ;; A movable callback has one closure site and no descendants.
   (let ((owners (make-hash-table :test 'eq)))
-    (flet ((record (table key value)
-             (setf (gethash key table) (if (gethash key table) :shared value))))
-      (dolist (function (hir-unit-functions unit))
-        (when (minusp (decf (car fuel) (1+ (hir-function-block-count function))))
-          (return-from hir-closure-owners nil))
-        (setf (gethash (hir-function-parent function) owners) :parent)
-        (when slots
-          (dolist (slot (hir-function-captures function))
-            (when (minusp (decf (car fuel))) (return-from hir-closure-owners nil))
-            (record slots slot function)))
-        (dolist (block (hir-function-blocks function))
-          (dolist (ins (hir-block-instructions block))
-            (when (minusp (decf (car fuel))) (return-from hir-closure-owners nil))
-            (case (hir-instruction-opcode ins)
-              (:closure (record owners (first (hir-instruction-attributes ins)) ins))
-              (:capture
-               (when slots
-                 (let ((slot (second (hir-instruction-attributes ins))))
-                   (when (%hir-binding-p slot) (record slots (hir-binding-cell slot) ins)))))
-              (:cell-read
-               (when slots (setf (gethash (first (hir-instruction-inputs ins)) slots) :shared))))))))
+    (dolist (function (hir-unit-functions unit))
+      (when (minusp (decf (car fuel) (1+ (hir-function-block-count function))))
+        (return-from hir-closure-owners nil))
+      (setf (gethash (hir-function-parent function) owners) :parent)
+      (dolist (block (hir-function-blocks function))
+        (dolist (ins (hir-block-instructions block))
+          (when (minusp (decf (car fuel))) (return-from hir-closure-owners nil))
+          (when (eq :closure (hir-instruction-opcode ins))
+            (let ((child (first (hir-instruction-attributes ins))))
+              (setf (gethash child owners) (if (gethash child owners) :shared ins)))))))
     owners))
-
-(defun hir-sibling-installation (binding closure parent-index)
-  ;; HIR-LOCAL-CALLEE-FLOW already proved initialization, the absence of
-  ;; other writes and the identity of every alias. The closure value must
-  ;; itself have just this use, and the result of a store must be dead.
-  (let* ((cell (hir-binding-cell binding))
-         (use (gethash (hir-instruction-output closure) (car parent-index)))
-         (ins (and (consp use) (car use))))
-    (and ins
-         (or (and (eq (hir-value-producer cell) ins) (eql (cdr use) 0))
-             (and (eq (hir-instruction-opcode ins) :cell-write) (eql (cdr use) 1)
-                  (eq (first (hir-instruction-inputs ins)) cell)
-                  (not (gethash (hir-instruction-output ins) (car parent-index)))))
-         ins)))
-
-(defun hir-sibling-tail-plan (candidate records owners slots parent-index barriers sources fuel)
-  ;; A sibling with one incoming call can disappear into its caller.
-  ;; Follow those edges once, retaining the original calls to shared
-  ;; functions. An edge back to the surviving owner uses the same private
-  ;; parameter and environment proof as an ordinary recursive call.
-  (let* ((root (first candidate)) (closure (gethash root owners))
-         (parent-block (gethash closure (cdr parent-index)))
-         (pending (list (list root nil))) (members nil) (moves nil) (backedges nil)
-         (removed (make-hash-table :test 'eq)) (positions (make-hash-table :test 'eq))
-         (before (make-hash-table :test 'eq)) (captures nil) (inputs nil)
-         (growth (+ 24 (sixth candidate))) (cost (car fuel)) (budget 65536) (work 65536)
-         (blocks 0) (values 0))
-    (unless parent-block (return-from hir-sibling-tail-plan nil))
-    (loop while pending do
-      (destructuring-bind (function path) (pop pending)
-        (let* ((entry (gethash function records))
-               (index (hir-instruction-use-index function fuel)))
-          (unless (and index (not (gethash function barriers)) (< (hir-function-debug-level function) 2)
-                       (< (ash (hir-function-optimization-policy function) -4) 3)
-                       (<= (incf blocks (hir-function-block-count function)) 128)
-                       (<= (incf values (hir-function-value-count function)) 512)
-                       (not (nthcdr 64 (hir-function-captures function))))
-            (return-from hir-sibling-tail-plan nil))
-          (push function members)
-          (dolist (site (fifth entry))
-            (let* ((block (car site)) (*hir-size-policy* (cdr site))
-                   (call (car (last (hir-block-instructions block))))
-                   (ref (second (hir-instruction-inputs call))) (read (hir-value-producer ref))
-                   (alias (first (hir-instruction-inputs read))) (binding (hir-lexical-identity alias))
-                   (target (hir-local-function (hir-binding-local binding)))
-                   (child (gethash target owners)) (back (eq root target))
-                   (parameters (and target (hir-function-parameters target)))
-                   (install (and (%hir-instruction-p child)
-                                 (eq parent-block (gethash child (cdr parent-index)))
-                                 (eq function (gethash binding slots))
-                                 (eq (hir-value-producer alias) (gethash (hir-binding-cell binding) slots))
-                                 (hir-sibling-installation binding child parent-index))))
-              (when (and (or back install) (hir-only-use-p index alias read 0)
-                         (not (nthcdr 16 parameters)) (not (intersection parameters lambda-list-keywords))
-                         (hir-tail-call entry block binding target (length parameters) index sources fuel))
-                (setq budget (min budget (hir-inline-limit :growth))
-                      work (min work (hir-inline-limit :work)))
-                (setf (gethash alias removed) t)
-                (cond (back (push (cons block call) backedges))
-                      (t
-                       (let* ((start (hir-function-entry target))
-                              (check (first (hir-block-instructions start)))
-                              (arity (length parameters)) (chain (cons binding path)))
-                         (unless (and (not (gethash binding removed))
-                                      (null (hir-block-predecessors start)) check
-                                      (eq (hir-instruction-opcode check) :check-arguments)
-                                      (equal (hir-instruction-attributes check) (list arity arity)))
-                           (return-from hir-sibling-tail-plan nil))
-                         ;; Only a proved-to-disappear body earns full
-                         ;; credit. Charge the poll, jump and argument copies.
-                         (incf growth (+ 16 (* 6 arity)))
-                         (dolist (item (list ref (hir-instruction-output call) binding (hir-binding-cell binding)
-                                             (hir-instruction-output child) (hir-instruction-output install)
-                                             (hir-function-environment target)))
-                           (setf (gethash item removed) t))
-                         (push (list block call target chain) moves)
-                         (push (list target chain) pending))))))))))
-    (unless moves (return-from hir-sibling-tail-plan nil))
-    ;; Rebuild the closure from the surviving capture instructions. A
-    ;; reverse reference to the owner can name a cell allocated *after*
-    ;; its closure. Only a consumed backedge may discard that dependence.
-    (dolist (ins (hir-block-instructions parent-block))
-      (when (minusp (decf (car fuel))) (return-from hir-sibling-tail-plan nil))
-      (when (eq ins closure) (return))
-      (setf (gethash ins before) t))
-    (dolist (function (nreverse members))
-      (let ((operands (hir-instruction-inputs (gethash function owners))))
-        (dolist (block (hir-function-blocks function))
-          (dolist (ins (hir-block-instructions block))
-            (when (minusp (decf (car fuel))) (return-from hir-sibling-tail-plan nil))
-            (when (and (eq :capture (hir-instruction-opcode ins))
-                       (not (gethash (hir-instruction-output ins) removed)))
-              (destructuring-bind (index identity) (hir-instruction-attributes ins)
-                (when (minusp (decf (car fuel) (1+ index))) (return-from hir-sibling-tail-plan nil))
-                (let* ((operand (nth index operands)) (source (hir-value-producer operand)))
-                  (unless (and (eq identity (hir-lexical-identity operand)) (not (gethash identity removed)))
-                    (return-from hir-sibling-tail-plan nil))
-                  (unless (gethash identity positions)
-                    ;; The two closure sites share a block. Inputs defined
-                    ;; outside it already dominate both of them.
-                    (when (and (eq parent-block (gethash source (cdr parent-index)))
-                               (not (gethash source before)))
-                      (return-from hir-sibling-tail-plan nil))
-                    (unless (eq function root) (incf growth 12))
-                    (setf (gethash identity positions) (hash-table-count positions))
-                    (push identity captures) (push operand inputs)))))))))
-    (let ((self (when (or backedges (fourth candidate))
-                  (hir-self-tail-plan candidate barriers sources fuel backedges growth))))
-      (when (and (or (not backedges) self) (not (minusp (car fuel)))
-                 (<= (+ (seventh candidate) (- cost (car fuel))) work)
-                 (<= (+ growth (if self (+ 24 (* 6 (1+ (length (fifth self))) (length (sixth self)))) 0))
-                     budget))
-        (list root closure (nreverse moves) self (nreverse captures) (nreverse inputs) positions removed)))))
 
 (defun hir-moved-location (origin operators)
   ;; Preserve coordinates, macro expansions, nested inline names and
@@ -361,105 +225,6 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
             (setf (svref entry 12) (subseq names (max 0 (- (length names) 12)))))))
     (list* 'hir-location *hir-function* entry)))
 
-(defun hir-move-sibling (move &optional launching)
-  (destructuring-bind (caller call child *hir-inlining*) move
-    (let* ((actuals (hir-instruction-inputs call)) (entry (hir-function-entry child))
-           (environment (hir-function-environment child))
-           (*hir-size-policy* (hir-function-optimization-policy child))
-           (origins (make-hash-table :test 'eq)) (operators nil))
-      (hir-note-optimization-policy)
-      (setf (hir-function-debug-level *hir-function*)
-              (max (hir-function-debug-level *hir-function*) (hir-function-debug-level child)))
-      ;; The exact argument count is known. Keep argument expressions in
-      ;; their original positions and poll before entering the moved body.
-      (setf (hir-block-instructions entry) (cdr (hir-block-instructions entry))
-            (hir-instruction-opcode call) :poll (hir-instruction-effect call) :control
-            (hir-instruction-inputs call) nil (hir-instruction-output call) nil
-            (hir-instruction-attributes call) nil
-            (hir-block-terminator caller)
-              (make-hir-instruction-record :jump nil nil (list entry) (hir-instruction-origin call)
-                                           :control (hir-instruction-safety-level call)))
-      (dolist (binding (hir-function-bindings child)) (setf (hir-binding-owner binding) *hir-function*))
-      (dolist (value (hir-function-values child)) (setf (hir-value-owner value) *hir-function*))
-      (dolist (block (hir-function-blocks child))
-        (when (eq environment (hir-block-environment block)) (setf (hir-block-environment block) (first actuals)))
-        (dolist (ins (cons (hir-block-terminator block) (hir-block-instructions block)))
-          (let ((origin (hir-instruction-origin ins)) (attrs (hir-instruction-attributes ins)))
-            (when (hir-location-p origin)
-              (unless operators (setq operators (hir-inline-operators)))
-              (setf (hir-instruction-origin ins)
-                (or (gethash origin origins)
-                    (setf (gethash origin origins) (hir-moved-location origin operators)))))
-            (when (eq environment (first (hir-instruction-inputs ins)))
-              (setf (first (hir-instruction-inputs ins)) (first actuals)))
-            (case (hir-instruction-opcode ins)
-              ;; Preserve each parameter's own scoped assertion and the
-              ;; fresh binding cell allocated on every dynamic invocation.
-              (:argument (hir-copy-instruction ins (nth (first attrs) (cddr actuals))))
-              (:block-enter (setf (hir-target-owner (first attrs)) *hir-function*))))))
-      (setf (hir-function-blocks *hir-function*)
-              (nconc (hir-function-blocks *hir-function*) (hir-function-blocks child))
-            (hir-function-bindings *hir-function*)
-              (nconc (hir-function-bindings *hir-function*) (hir-function-bindings child))
-            (hir-function-values *hir-function*)
-              (nconc (hir-function-values *hir-function*) (hir-function-values child)))
-      (compiler-statistic (if launching :optimization/hir-entry-tail :optimization/hir-sibling-tail)))))
-
-(defun hir-refresh-siblings (function removed &optional positions)
-  (flet ((deleted (item) (gethash item removed)))
-    (setf (hir-function-bindings function) (delete-if #'deleted (hir-function-bindings function))
-          (hir-function-values function) (delete-if #'deleted (hir-function-values function)))
-    (loop with id = 0 for value in (hir-function-values function)
-          do (setf (hir-value-id value) id) (incf id)
-          finally (setf (hir-function-value-count function) id))
-    (loop with id = 0 for block in (hir-function-blocks function) do
-      (setf (hir-block-id block) id
-            (hir-block-instructions block)
-              (delete-if (lambda (ins) (deleted (hir-instruction-output ins))) (hir-block-instructions block)))
-      (incf id)
-      (when positions
-        (dolist (ins (hir-block-instructions block))
-          (when (eq (hir-instruction-opcode ins) :capture)
-            (let ((attrs (hir-instruction-attributes ins)))
-              (setf (first attrs) (gethash (second attrs) positions))))))
-      finally (setf (hir-function-block-count function) id)))
-  (hir-refresh-predecessors function))
-
-(defun hir-sibling-tails (unit candidates mode barriers sources)
-  (let* ((fuel (list 65536)) (slots (make-hash-table :test 'eq))
-         (owners (hir-closure-owners unit fuel slots))
-         (records (make-hash-table :test 'eq)) (parents (make-hash-table :test 'eq))
-         (claimed (make-hash-table :test 'eq)) (deleted (make-hash-table :test 'eq))
-         (all (make-hash-table :test 'eq)) (plans nil))
-    (unless owners (return-from hir-sibling-tails nil))
-    (dolist (candidate candidates) (setf (gethash (first candidate) records) candidate))
-    ;; Deferred lexical bodies are discovered in use order. Finish the
-    ;; whole bounded audit before editing even the first closure site.
-    (dolist (candidate (reverse candidates))
-      (let* ((root (first candidate)) (parent (hir-function-parent root)))
-        (when (and (fifth candidate) (not (gethash root claimed))
-                   (%hir-instruction-p (gethash root owners)))
-          (let* ((index (or (gethash parent parents)
-                            (setf (gethash parent parents) (hir-instruction-use-index parent fuel))))
-                 (plan (and index (hir-sibling-tail-plan candidate records owners slots index barriers sources fuel))))
-            (when (minusp (car fuel)) (return-from hir-sibling-tails nil))
-            (when (and plan (notany (lambda (move) (gethash (third move) claimed)) (third plan)))
-              (push plan plans)
-              (setf (gethash root claimed) t)
-              (dolist (move (third plan))
-                (setf (gethash (third move) claimed) t (gethash (third move) deleted) t)))))))
-    (when plans
-      (dolist (plan plans)
-        (destructuring-bind (*hir-function* closure moves self captures inputs positions removed) plan
-          (maphash (lambda (item flag) (setf (gethash item all) flag)) removed)
-          (dolist (move moves) (hir-move-sibling move))
-          (setf (hir-function-captures *hir-function*) captures (hir-instruction-inputs closure) inputs)
-          (hir-refresh-siblings *hir-function* removed positions)
-          (when self (hir-install-self-tail self mode))))
-      (maphash (lambda (parent index) (declare (ignore index)) (hir-refresh-siblings parent all)) parents)
-      (setf (hir-unit-functions unit) (delete-if (lambda (f) (gethash f deleted)) (hir-unit-functions unit)))
-      claimed)))
-
 (defun hir-self-tail-loops (unit candidates mode)
   ;; Only fresh source lowering has the transient direct-call tables. Resolve
   ;; all lexical targets on the unchanged graph before installing any loops.
@@ -470,26 +235,12 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
       ;; budgets on that full alias audit and independent function plans.
       (let ((sources (when (some #'second candidates) (make-hash-table :test 'eq))))
         (when sources (hir-local-callee-flow unit barriers sources nil 196608))
-        (when (some #'fifth candidates)
-          (let ((claimed (hir-sibling-tails unit candidates mode barriers sources)))
-            (when claimed
-              (setq barriers (hir-optimization-barriers unit 65536))
-              (unless barriers (return-from hir-self-tail-loops nil))
-              (dolist (candidate candidates)
-                (let ((binding (second candidate)))
-                  (when (and binding (gethash (first candidate) claimed)
-                             (not (gethash (hir-binding-cell binding) barriers)))
-                    (setf (hir-binding-captured-p binding) nil))))
-              (setq candidates (remove-if (lambda (item) (gethash (first item) claimed)) candidates))
-              (when (some #'second candidates)
-                (clrhash sources)
-                (hir-local-callee-flow unit barriers sources nil 196608)))))
         (dolist (candidate candidates)
           (when (minusp (decf remaining)) (return))
           (let* ((allowance (min 4096 remaining)) (fuel (list allowance))
-                 (plan (and (fourth candidate) (hir-self-tail-plan candidate barriers sources fuel))))
+                 (plan (hir-self-tail-plan candidate barriers sources fuel)))
             (decf remaining (- allowance (max 0 (car fuel))))
-            ;; Later exhaustion cannot invalidate a complete sibling plan.
+            ;; Later exhaustion cannot invalidate a complete plan.
             (when (and plan (not (minusp (car fuel)))) (push plan plans))))
         (dolist (plan plans) (hir-install-self-tail plan mode))))))
 
@@ -936,10 +687,8 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
   (verify-hir-code-dominance unit)
   (optimize-hir-checked unit))
 
-;; One-use mapping closures. Only COMPILE-NATIVE-SOURCE owns the whole
-;; lowered graph. Retain the lexical growth decision with the completed
-;; call, before leaving its declaration contour. Use the original binder
-;; and actual capture locations, including lexical function bindings.
+;; Discover one-use mapping closures on the completed graph. A declaration
+;; on the reference takes precedence over a later global proclamation.
 (defun hir-note-native-walk (call)
   (let* ((inputs (hir-instruction-inputs call))
          (ref (hir-value-producer (second inputs)))
@@ -947,8 +696,8 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
                     (first (hir-instruction-attributes ref)))))
     (when (and (member name '(mapc mapl mapcar maplist mapcan mapcon map map-into some every notany notevery maphash))
                (standard-function-name-p name) (not (nthcdr 8 inputs))
-               (< *hir-debug-level* 2) (not (eq (hir-reference-policy name) 'notinline))
-               (not (eq (second (hir-instruction-attributes ref)) 'notinline)))
+               (eq name (native-scalar-call-name inputs))
+               (every (lambda (value) (eq :single (hir-value-kind value))) (cdr inputs)))
       (let* ((op (if (eq name 'map)
                      (let ((type (and (third inputs) (hir-value-producer (third inputs)))))
                        (if (and (%hir-instruction-p type) (eq :constant (hir-instruction-opcode type)))
@@ -985,7 +734,8 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
          (blocks (hir-function-blocks child))
          (order (if (cdr blocks) (hir-forward-blocks child) blocks)) (end nil) (keys nil))
     (unless (and (= (length order) (hir-function-block-count child))
-                 (eq (first order) entry) check (eq :check-arguments (hir-instruction-opcode check))
+                 (eq (first order) entry) (null (hir-block-parameters entry))
+                 check (eq :check-arguments (hir-instruction-opcode check))
                  (or template (let ((arity (length (hir-function-parameters child))))
                                 (equal (hir-instruction-attributes check) (list arity arity)))))
       (return-from hir-walk-flow nil))
@@ -1131,9 +881,8 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
           (push (cons old new) bindings)
           (when (and param (not merge))
             (let ((copy (first (hir-block-parameters new))))
-              (when plan
-                (setf (hir-value-type copy) (hir-value-type param)
-                      (hir-value-declaration copy) (hir-value-declaration param)))
+              (setf (hir-value-type copy) (hir-value-type param)
+                    (hir-value-declaration copy) (hir-value-declaration param))
               (push (cons param copy) bindings)))))
       (hir-emit :poll nil nil nil :control)
       (dolist (old order)
@@ -1448,109 +1197,42 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
         (loop for item in (hir-function-blocks *hir-function*) for id from 0 do (setf (hir-block-id item) id))
         (hir-refresh-predecessors *hir-function*)))))
 
-(defun hir-local-entry-plan (group owners barriers sources fuel)
-  ;; A completed recursive loop may now have just one external caller.
-  ;; Recheck the surviving graph. An old capture is removable only when
-  ;; no instruction or terminator in the child can still observe it.
-  (destructuring-bind (parent growth work sites) group
-    (let* ((site (car sites)) (ref (second site)) (binding (third site))
-           (*hir-size-policy* (fourth site)) (cost (car fuel))
-           (child (hir-local-function (hir-binding-local binding)))
-           (closure (gethash child owners)) (cell (hir-binding-cell binding))
-           (read (hir-value-producer ref))
-           (params (and child (hir-function-parameters child))) (arity (length params))
-           (removed (make-hash-table :test 'eq)))
-      (unless (and child (null (cdr sites)) (%hir-instruction-p closure)
-                   (eq parent (hir-function-parent child)) (eq parent (hir-value-owner ref))
-                   (eq cell (first (hir-instruction-inputs read)))
-                   (eq (first (gethash ref sources)) (hir-instruction-output closure))
-                   (not (gethash parent barriers)) (not (gethash child barriers))
-                   (< (hir-function-debug-level parent) 2) (< (hir-function-debug-level child) 2)
-                   (< (ash (hir-function-optimization-policy child) -4) 3)
-                   (<= (+ (hir-function-block-count parent) (hir-function-block-count child)) 128)
-                   (<= (+ (hir-function-value-count parent) (hir-function-value-count child)) 512)
-                   (<= arity 16) (not (intersection params lambda-list-keywords))
-                   (<= (+ growth 16 (* 6 arity)) (hir-inline-limit :growth))
-                   (not (hir-forward-blocks child)))
-        (return-from hir-local-entry-plan nil))
-      (let* ((index (hir-instruction-use-index parent fuel))
-             (inner (and index (hir-instruction-use-index child fuel)))
-             (install (and inner (hir-sibling-installation binding closure index)))
-             (use (and install (gethash ref (car index))))
-             (call (and (consp use) (car use)))
-             (block (and call (gethash call (cdr index))))
-             (entry (hir-function-entry child)) (check (first (hir-block-instructions entry))))
-        (unless (and block (eq (hir-instruction-opcode call) :call) (eql (cdr use) 1)
-                     (eq call (car (last (hir-block-instructions block))))
-                     (hir-tail-context-p parent block call arity index fuel)
-                     (not (hir-block-predecessors entry)) check
-                     (eq (hir-instruction-opcode check) :check-arguments)
-                     (equal (hir-instruction-attributes check) (list arity arity)))
-          (return-from hir-local-entry-plan nil))
-        (dolist (item (list ref (hir-instruction-output call) binding cell (hir-instruction-output closure)
-                            (hir-instruction-output install) (hir-function-environment child)))
-          (setf (gethash item removed) t))
-        (dolist (b (hir-function-blocks parent))
-          (dolist (ins (cons (hir-block-terminator b) (hir-block-instructions b)))
-            (when (minusp (decf (car fuel) (1+ (length (hir-instruction-inputs ins)))))
-              (return-from hir-local-entry-plan nil))
-            (when (and (member cell (hir-instruction-inputs ins))
-                       (not (or (eq ins read) (eq ins install) (eq ins closure))))
-              (return-from hir-local-entry-plan nil))))
-        (dolist (b (hir-function-blocks child))
-          (dolist (ins (hir-block-instructions b))
-            (when (minusp (decf (car fuel))) (return-from hir-local-entry-plan nil))
-            (when (eq :capture (hir-instruction-opcode ins))
-              (when (gethash (hir-instruction-output ins) (car inner))
-                (return-from hir-local-entry-plan nil))
-              (setf (gethash (hir-instruction-output ins) removed) t))))
-        (when (<= (+ work (- cost (car fuel))) (hir-inline-limit :work))
-          (list parent (list block call child (list binding)) removed))))))
-
-(defun hir-local-entries (unit entries)
-  (let* ((fuel (list 65536)) (owners (hir-closure-owners unit fuel))
-         (barriers (and owners (hir-optimization-barriers unit 65536)))
-         (sources (make-hash-table :test 'eq)) (plans nil) (deleted (make-hash-table :test 'eq)))
+(defun hir-refresh-captures (unit removed)
+  ;; A surviving closure or an intervening parent can still need the same
+  ;; lexical location. Only a complete post-splice audit can release it.
+  (let ((barriers (hir-optimization-barriers unit 65536)))
     (when barriers
-      (hir-local-callee-flow unit barriers sources nil 196608)
-      (dolist (group entries)
-        (when (minusp (decf (car fuel))) (return-from hir-local-entries nil))
-        (let ((plan (hir-local-entry-plan group owners barriers sources fuel)))
-          (when (minusp (car fuel)) (return-from hir-local-entries nil))
-          (when plan (push plan plans))))
-      (dolist (plan plans)
-        (destructuring-bind (*hir-function* move removed) plan
-          (hir-move-sibling move t)
-          (hir-refresh-siblings *hir-function* removed)
-          (setf (gethash (third move) deleted) t)))
-      (when plans (setf (hir-unit-functions unit)
-                        (delete-if (lambda (f) (gethash f deleted)) (hir-unit-functions unit)))))))
+      (dolist (captures removed)
+        (dolist (binding captures)
+          (when (and (%hir-binding-p binding) (not (gethash (hir-binding-cell binding) barriers)))
+            (setf (hir-binding-captured-p binding) nil)))))
+    barriers))
 
-(defun hir-native-walks (unit groups)
-  (let ((entries nil) (walks nil) (removed nil))
-    (dolist (group groups)
-      (if (eq (car group) :catch)
-          (push (cdr group) removed)
-          (let ((ordinary (remove-if (lambda (site) (eq (first site) :entry)) (fourth group))))
-            (cond (ordinary (push (list (first group) (second group) (third group) ordinary) walks))
-                  ((null (cdr (fourth group))) (push group entries))))))
-    ;; Recheck after lowering all siblings. A surviving closure or an
-    ;; intervening parent can still need the very same lexical location.
-    (when removed
-      (let ((barriers (hir-optimization-barriers unit 65536)))
-        (when barriers
-          (dolist (captures removed)
-            (dolist (binding captures)
-              (when (and (%hir-binding-p binding) (not (gethash (hir-binding-cell binding) barriers)))
-                (setf (hir-binding-captured-p binding) nil)))))))
-    (when entries (hir-local-entries unit entries))
-    (setq groups (nreverse walks))
-    (unless groups (return-from hir-native-walks nil)))
+(defun hir-walk-groups (unit)
+  ;; Use the same retained policy and bounded work per function for fresh
+  ;; and reconstructed HIR. No source reconstruction or macro replay.
+  (let ((groups nil) (*hir-inline-growth-policy* nil))
+    (when (some (lambda (f) (and (hir-function-parent f) (not (hir-function-name f))))
+                (hir-unit-functions unit))
+      (dolist (function (hir-unit-functions unit))
+        (when (< (hir-function-debug-level function) 2)
+          (let ((*hir-function* function) (*hir-size-policy* (hir-function-optimization-policy function))
+                (*hir-inline-work* 0) (*hir-owner-walks* nil))
+            (dolist (block (hir-function-blocks function))
+              (dolist (ins (hir-block-instructions block))
+                (when (eq :call (hir-instruction-opcode ins)) (hir-note-native-walk ins))))
+            (when *hir-owner-walks*
+              (push (list function 0 *hir-inline-work* *hir-owner-walks*) groups))))))
+    groups))
+
+(defun hir-native-walks (unit groups entries)
   (let* ((fuel (list 65536)) (owners (hir-closure-owners unit fuel))
          (removed (make-hash-table :test 'eq)) (candidates nil) (plans nil) (barriers nil))
     ;; Reject any child with descendants or more than one closure site.
     ;; Finish the bounded audit on the original graph before splicing.
     (unless owners (return-from hir-native-walks nil))
+    (dolist (entry (or entries (list (first (hir-unit-functions unit)))))
+      (setf (gethash entry owners) :entry))
     (dolist (group groups)
       (when (minusp (decf (car fuel))) (return-from hir-native-walks nil))
       (when (and (not barriers) (some (lambda (site) (member (second site) '(mapcan mapcon))) (fourth group)))
@@ -1563,14 +1245,38 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
         (dolist (entry (cdr plan))
           (let* ((site (cdr entry)) (child (seventh site)))
             (setf (gethash child removed) t)
-            (dolist (binding (hir-function-captures child))
-              (when (%hir-binding-p binding) (push binding candidates)))
+            (push (hir-function-captures child) candidates)
             (hir-install-native-walk site (car entry) (car plan)))))
       (setf (hir-unit-functions unit) (remove-if (lambda (f) (gethash f removed)) (hir-unit-functions unit)))
-      ;; A surviving sibling keeps its actual shared location. Refresh only
-      ;; the captures we removed, and only on a complete post-splice audit.
-      (let ((barriers (hir-optimization-barriers unit 65536)))
+      (let ((barriers (hir-refresh-captures unit candidates)))
         (when barriers
-          (dolist (binding candidates)
-            (unless (gethash (hir-binding-cell binding) barriers)
-              (setf (hir-binding-captured-p binding) nil))))))))
+          (dolist (plan plans)
+            (let ((owner (car plan)))
+              (unless (gethash owner barriers)
+                (hir-forward-private-cells owner (hir-private-cells owner barriers)))))))
+      t)))
+
+(defun hir-prepare-walks (unit entries sealed ownership)
+  ;; Splice only on a private graph. The public emitter borrows its input,
+  ;; the sealed module returns its HIR, and an eager initializer is reused.
+  ;; Snapshot just these cases when they actually contain candidates.
+  ;; Final file factories keep the identities in their literal and call maps.
+  (let ((groups (hir-walk-groups unit)) (original unit) (roots entries) (authority sealed))
+    (when groups
+      (when (or (not ownership) (eq sealed unit))
+        (let* ((*location-dictionary* nil)
+               ;; Some verified graphs have no compact encoding, for
+               ;; example a discarded constant with no output register.
+               (copy (handler-case
+                         (hir-code-to-unit-checked
+                           (validate-hir-code (emit-hir-code-checked unit nil nil nil)) nil)
+                       (hir-code-input-error () (return-from hir-prepare-walks (values unit entries sealed)))))
+               (index (make-hash-table :test 'eq)))
+          (loop for f in (hir-unit-functions unit) for g in (hir-unit-functions copy)
+                do (setf (gethash f index) g))
+          (setq entries (mapcar (lambda (entry) (gethash entry index)) entries)
+                sealed (when (eq sealed unit) copy) unit copy groups (hir-walk-groups copy))))
+      (let ((*hir-location* nil) (*hir-inline-policy* nil) (*hir-named-definition* nil))
+        (when (hir-native-walks unit groups entries)
+          (return-from hir-prepare-walks (values unit entries sealed)))))
+    (values original roots authority)))

@@ -110,8 +110,8 @@
   (assert (= (funcall inline 41) (funcall retained 41) 42)))
 
 ;; The compiler can group iterations even with a callback on an integer.
-;; Passing a fresh pair to the callback keeps the scalar arithmetic rewrite
-;; observable. NOTINLINE must veto that rewrite in every case.
+;; A fresh pair escapes to the callback. NOTINLINE keeps the addition
+;; out of line, so the recurrence cannot replace it with integer operations.
 (dolist (policy '(inline notinline))
   (dolist (callback '(nil :value :pair))
     (miricl-compiler:with-compilation-statistics (statistics)
@@ -124,7 +124,7 @@
                                 (:value '((funcall visit a)))
                                 (:pair '((funcall visit (cons a b)))))))))
              (rows (miricl-compiler:compilation-statistics-report statistics))
-             (rewrite (assoc :optimization/loop-arithmetic rows))
+             (outcome (second (assoc :decision/integer-recurrences rows)))
              (visits nil))
         (assert (= (if callback
                        (funcall worker 5 7 (lambda (item) (push item visits)))
@@ -138,13 +138,10 @@
         (when (eq policy 'inline)
           (assert (= 1 (loop for (rule detail count) in rows
                              when (eq rule :decision/integer-recurrences) sum count)))
-          (let ((outcome (second (assoc :decision/integer-recurrences rows))))
-            (case callback
-              ((nil) (assert (eq outcome :applied/i31)))
-              (:pair (assert (not (member outcome '(:applied/i31 :applied/i64))))
-                     (assert (null (assoc :optimization/integer-recurrences rows)))))))
-        (cond ((eq policy 'notinline) (assert (null rewrite)))
-              ((eq callback :pair) (assert rewrite)))))))
+          (unless callback (assert (eq outcome :applied/i31))))
+        (when (or (eq policy 'notinline) (eq callback :pair))
+          (assert (not (member outcome '(:applied/i31 :applied/i64))))
+          (assert (null (assoc :optimization/integer-recurrences rows))))))))
 
 ;; The same group can retain several optional paths, independent of
 ;; which path the live callback takes. Exercise held and indirect calls.
@@ -200,6 +197,44 @@
          (check-entry (function &optional nativep)
            (when nativep (assert (compiled-function-p function)))
            (assert (equal (multiple-value-list (funcall function)) expected))))
+    ;; Compile the same marked source through all three application routes.
+    ;; A native input exercises reuse, so only convert fresh portable code.
+    (with-open-file (stream source :direction :output :if-exists :supersede)
+      (dolist (form '((defun diagnostic-sum-list (input seed)
+                       (do ((tail input (cdr tail))
+                            (total seed (+ total (car tail))))
+                           ((endp tail) total)))
+                      (defun diagnostic-sum-table (input seed)
+                       (with-hash-table-iterator (next input)
+                         (loop
+                           (multiple-value-bind (present key value) (next)
+                             (declare (ignore key))
+                             (unless present (return seed))
+                             (incf seed value)))))))
+        (write form :stream stream :readably t)
+        (terpri stream)))
+    (let ((miricl-compiler:*compile-fasl-initializers* nil))
+      (assert (compile-file source :output-file portable :verbose nil)))
+    (dolist (phase '(:direct :file :bundle :reuse))
+      (miricl-compiler:with-compilation-statistics (statistics)
+        (ecase phase
+          (:direct (let ((miricl-compiler:*compile-evaluations* t)) (load source :verbose nil)))
+          (:file (let ((miricl-compiler:*compile-fasl-initializers* t))
+                   (assert (compile-file source :output-file native :verbose nil))))
+          (:bundle (miricl-compiler:compile-native-bundle portable native))
+          (:reuse (miricl-compiler:compile-native-bundle native portable)))
+        (unless (eq phase :direct) (check-decision statistics :planning/native-unit phase phase))
+        (dolist (rule '(:decision/private-iteration :decision/cursor-prefix :decision/loop-arithmetic))
+          (if (eq phase :reuse)
+              (assert (not (assoc rule (miricl-compiler:compilation-statistics-report statistics))))
+              (check-decision statistics rule :applied phase))))
+      (unless (eq phase :direct) (load (if (eq phase :reuse) portable native) :verbose nil))
+      (let ((table (make-hash-table)) (items '(1 2 3/2 4)))
+        (loop for item in items for key from 0 do (setf (gethash key table) item))
+        (loop for name in '(diagnostic-sum-list diagnostic-sum-table) for input in (list items table)
+              do (assert (equal (multiple-value-list (funcall (fdefinition name) input 5))
+                                (list (reduce #'+ items :initial-value 5))))
+                 (fmakunbound name))))
     (dolist (directive '(nil inline notinline))
       (let* ((decision (if (eq directive 'notinline) :notinline :applied))
              (definitions

@@ -96,8 +96,8 @@
     (assert (equal (reverse seen) '((0 1 nil) (1 2 nil) (2 3 nil)))))
   (values))
 
-;; A grouped walk must undo the first PUSH before retrying an exit
-;; or a failed CDDR. The same tail is both an element and the final link.
+;; Each row is pushed once, including the row that exits before CDDR.
+;; The same tail is both an element and the final link.
 (let* ((walk (miricl-compiler:compile-native
                '(lambda (rows tail)
                   (dolist (row rows (values))

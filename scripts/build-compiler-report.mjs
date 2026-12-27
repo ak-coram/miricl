@@ -132,10 +132,12 @@ export function renderCompilerReport(input) {
     return record.recordType === 'measurement' ? 'Artifact measurement' : 'Complete';
   };
   const metric = value => integer(value) ? number(value) : '—';
+  const nativeUnits = record => record.counters.filter(row => row.rule === 'planning/native-unit')
+    .map(row => `${escape(row.detail)} ${number(row.count)}`).join(' · ');
   const stageRows = report.records.map(record => `<tr data-stage data-workload="${escape(record.workload)}">
     <th>${escape(record.workload)}<small>${escape(record.phase)}</small></th>
     <td>${escape(status(record))}${record.failure ? `<small class="error">${escape(record.failure)}</small>` : ''}${record.reason ? `<small>${escape(record.reason)}</small>` : ''}</td>
-    <td>${escape(decisionModes[compilationMode(record)] ?? compilationMode(record))}</td>
+    <td>${escape(decisionModes[compilationMode(record)] ?? compilationMode(record))}<small>${nativeUnits(record)}</small></td>
     <td>${Number.isFinite(record.elapsedMs) ? `${number(Math.round(record.elapsedMs))} ms${record.timingIncludesCollection ? '<small>collection enabled</small>' : ''}` : '—'}</td>
     <td>${metric(record.runtimeBytes)}</td><td>${metric(record.inputBytes)}</td><td>${metric(record.outputBytes)}</td>
     <td>${escape(record.job || 'not recorded')}${record.attempt ? `<small>attempt ${escape(record.attempt)}</small>` : ''}</td></tr>`).join('\n');

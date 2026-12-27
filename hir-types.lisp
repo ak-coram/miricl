@@ -1410,52 +1410,6 @@ name proves semantics, never identity of its runtime function object."
              (return (and (standard-function-name-p name) name))))
           (otherwise (return nil)))))))
 
-(defun hir-literal-byte-field-chain (ldb function barriers fuel &optional direct-counts-p (max-width 63))
-  "Find a candidate literal BYTE chain and its counts before auditing uses."
-  (labels ((charge ()
-             (when (minusp (decf (car fuel)))
-               (return-from hir-literal-byte-field-chain nil)))
-           (count-value (value)
-             (if direct-counts-p
-                 (let ((producer (hir-value-producer value)))
-                   (charge)
-                   (when (and (%hir-instruction-p producer)
-                              (eq (hir-instruction-opcode producer) :constant))
-                     (first (hir-instruction-attributes producer))))
-                 (hir-primary-constant value)))
-           (binary-call-p (instruction name)
-             (let* ((inputs (hir-instruction-inputs instruction))
-                    (reference (second inputs)))
-               (and (eq (hir-instruction-opcode instruction) :call)
-                    (eq (hir-standard-operation-leaf reference) name)
-                    (not (eq (second (hir-instruction-attributes (hir-value-producer reference))) 'notinline))
-                    (cdddr inputs) (null (cddddr inputs))
-                    (eql (standard-function-result-count name 2) 1)))))
-    (unless (and (< (hir-function-debug-level function) 2) (not (gethash function barriers))
-                 (binary-call-p ldb 'ldb))
-      (return-from hir-literal-byte-field-chain nil))
-    (let ((consumer ldb) (value (third (hir-instruction-inputs ldb)))
-          (uses nil) (width nil) (position nil))
-      (dotimes (depth 32)
-        (charge)
-        (let ((producer (hir-value-producer value)))
-          (unless (and (%hir-instruction-p producer) (not (gethash value barriers)))
-            (return-from hir-literal-byte-field-chain nil))
-          (push (cons value consumer) uses)
-          (case (hir-instruction-opcode producer)
-            ((:copy :primary) (setq consumer producer value (first (hir-instruction-inputs producer))))
-            (:call
-             (when (binary-call-p producer 'byte)
-               (let ((inputs (hir-instruction-inputs producer)))
-                 (setq width (count-value (third inputs))
-                       position (count-value (fourth inputs)))
-                 (when (and (typep width 'integer) (<= 0 width max-width)
-                            (typep position '(integer 0 #x3fffffff)))
-                   (return))))
-             (return-from hir-literal-byte-field-chain nil))
-            (otherwise (return-from hir-literal-byte-field-chain nil)))))
-      (when width (values uses width position)))))
-
 (defun hir-instruction-use-index (function fuel)
   ;; Index instruction owners and unique operand uses, including terminators.
   ;; An unknown or exhausted audit never supplies an apparently private use.
@@ -1651,31 +1605,52 @@ to inline and does not discharge service, runtime checks or cleanup."
       (unless (member name '(reverse nreverse revappend nreconc)) (setq heads (nreverse heads)))
       (list heads tail links))))
 
-(defun hir-literal-byte-field-type (ldb function barriers fuel &optional details indexes)
-  "Prove a successful LDB result from an unexposed literal BYTE in its block.
-With DETAILS, return the private use chain and width instead of the type."
-  (multiple-value-bind (uses width position)
-      (hir-literal-byte-field-chain ldb function barriers fuel)
-    (when (and uses (eql position 0))
-      (let* ((index (if indexes
-                        (multiple-value-bind (cached present) (gethash function indexes)
-                          (if present cached
-                              (setf (gethash function indexes)
-                                    (hir-instruction-use-index function fuel))))
-                        (hir-instruction-use-index function fuel)))
-             (block (and index (gethash ldb (cdr index)))))
-        ;; Validated SSA orders each definition before its use. The index
-        ;; includes terminators and closure operands as potential observers.
-        (when (and block
-                   (loop for edge in uses
-                         for value = (car edge)
-                         for consumer = (cdr edge)
-                         for use = (gethash value (car index))
-                         always (and (eq block (gethash (hir-value-producer value) (cdr index)))
-                                     (consp use) (eq consumer (car use))
-                                     (= (cdr use) (if (eq consumer ldb) 2 0)))))
-          (if details (values uses width)
-              (list 'integer 0 (1- (ash 1 width)))))))))
+(defun hir-literal-byte-field-type (ldb function barriers fuel indexes)
+  "Prove a successful LDB result from an unexposed literal BYTE in its block."
+  (flet ((binary-call-p (instruction name)
+           (let* ((inputs (hir-instruction-inputs instruction))
+                  (reference (second inputs)))
+             (and (eq (hir-instruction-opcode instruction) :call)
+                  (eq (hir-standard-operation-leaf reference) name)
+                  (not (eq (second (hir-instruction-attributes (hir-value-producer reference))) 'notinline))
+                  (cdddr inputs) (null (cddddr inputs))
+                  (eql (standard-function-result-count name 2) 1)))))
+    (unless (and (< (hir-function-debug-level function) 2) (not (gethash function barriers))
+                 (binary-call-p ldb 'ldb))
+      (return-from hir-literal-byte-field-type nil))
+    (let ((consumer ldb) (value (third (hir-instruction-inputs ldb))) (uses nil) (width nil))
+      (dotimes (depth 32)
+        (when (minusp (decf (car fuel))) (return-from hir-literal-byte-field-type nil))
+        (let ((producer (hir-value-producer value)))
+          (unless (and (%hir-instruction-p producer) (not (gethash value barriers)))
+            (return-from hir-literal-byte-field-type nil))
+          (push (cons value consumer) uses)
+          (case (hir-instruction-opcode producer)
+            ((:copy :primary) (setq consumer producer value (first (hir-instruction-inputs producer))))
+            (:call
+             (when (binary-call-p producer 'byte)
+               (let ((inputs (hir-instruction-inputs producer)))
+                 (setq width (hir-primary-constant (third inputs)))
+                 (when (and (typep width '(integer 0 63)) (eql (hir-primary-constant (fourth inputs)) 0))
+                   (return))))
+             (return-from hir-literal-byte-field-type nil))
+            (otherwise (return-from hir-literal-byte-field-type nil)))))
+      (when width
+        (let* ((index (multiple-value-bind (cached present) (gethash function indexes)
+                        (if present cached
+                            (setf (gethash function indexes) (hir-instruction-use-index function fuel)))))
+               (block (and index (gethash ldb (cdr index)))))
+          ;; Validated SSA orders each definition before its use. The index
+          ;; includes terminators and closure operands as potential observers.
+          (when (and block
+                     (loop for edge in uses
+                           for value = (car edge)
+                           for consumer = (cdr edge)
+                           for use = (gethash value (car index))
+                           always (and (eq block (gethash (hir-value-producer value) (cdr index)))
+                                       (consp use) (eq consumer (car use))
+                                       (= (cdr use) (if (eq consumer ldb) 2 0)))))
+            (list 'integer 0 (1- (ash 1 width)))))))))
 
 (defun hir-integer-identity (name left right)
   "Return :LEFT or :RIGHT when integer types prove a binary result is that operand."
@@ -2257,7 +2232,7 @@ an exact closed set of arity-matched callers can be absent from this map."
 
 (defun infer-hir-types-checked (unit roots rootsp &optional entries proven-only callee-facts operation-facts guard-facts certificates barrier-facts boundary-facts)
   "Internal inference kernel; UNIT and ROOTS have passed the public boundary.
-Return primary type facts, executable branch premises and open functions.
+Return primary type facts, executable branch premises and required values.
 Optional metadata is internal: it must describe this same owned UNIT and must
 be discarded after mutation. The public inference boundary accepts no maps."
   (declare (type hir-unit unit) (type list roots entries))
@@ -2356,7 +2331,7 @@ be discarded after mutation. The public inference boundary accepts no maps."
                            (when primitive
                              (setf (svref (the simple-vector (node value)) 4)
                                (or (and (eq primitive 'ldb) (plusp (car byte-field-fuel))
-                                        (hir-literal-byte-field-type producer function barriers byte-field-fuel nil
+                                        (hir-literal-byte-field-type producer function barriers byte-field-fuel
                                           (or byte-field-indexes
                                               (setq byte-field-indexes (make-hash-table :test 'eq)))))
                                    primitive))
@@ -2503,4 +2478,4 @@ be discarded after mutation. The public inference boundary accepts no maps."
               (setf (gethash value facts) next)
               (dolist (user (svref record 2))
                 (when (eq (svref (the simple-vector user) 3) t) (schedule user)))))))
-      (values facts guards escaped required))))
+      (values facts guards required))))

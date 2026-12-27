@@ -512,35 +512,6 @@
   #@(br_if $miss (i32.gt_u (local.get $index) (local.get $count)))
   (native-site-word-wat '$map '(i32.const 4)))
 
-;; This is a pure query. It never sets a location or grants a future
-;; permission. The bare slot must already have the requested index and
-;; exact live map, and every intervening marker must be valid in it.
-(define-runtime-function $native-site-current (($owner externref) ($expected i32) ($index i32)) (i32)
-  (:export-raw "native-site-current")
-  (:locals ($function (ref $native-located-function)) ($slot i32)
-           ($map (ref $vector)) ($count i32))
-  #@(drop (block $unlocated (result (ref null any))
-    (local.set $function (br_on_cast_fail $unlocated (ref null any) (ref $native-located-function)
-      (any.convert_extern (local.get $owner))))
-    (drop (block $ordinary (result (ref null eq))
-      (block $miss
-        (br_if $miss (i32.eqz (global.get $backtrace-depth)))
-        (local.set $slot ,(backtrace-slot-wat))
-        (br_if $miss (i32.eqz (ref.eq (local.get $function)
-          (array.get $objects (global.get $backtrace-frames) (local.get $slot)))))
-        (br_if $miss (ref.eq (local.get $function)
-          (struct.get $native-located-function $debug-code (local.get $function))))
-        (br_if $miss (i32.or (i32.eqz (local.get $expected))
-                             (i32.gt_u (local.get $expected) (local.get $index))))
-        (br_if $miss (i32.eqz (ref.eq (ref.i31 (local.get $expected))
-          (array.get $objects (global.get $backtrace-frames) (i32.add (local.get $slot) (i32.const 2))))))
-        ,(native-site-map-wat)
-        (return (ref.eq (local.get $map)
-          (array.get $objects (global.get $backtrace-frames) (i32.add (local.get $slot) (i32.const 1))))))
-      (ref.null eq)))
-    (ref.null any)))
-  #@(i32.const 0))
-
 (define-runtime-function $native-site (($owner externref) ($index i32)) ()
   (:export-raw "native-site")
   ;; Check the actual owner and its live map, even on a repeated site.
@@ -9891,40 +9862,11 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       (native-canonical-binding-identity-wat `(i32.const ,id) `(i32.const ,(* 2 id)))
       #@(br_if $miss (i32.ne (call $native-builtin-id (local.get $binding)) (i32.const ,id))))))
 
-(defun native-low-field-operand-wat (raw result)
-  (runtime-wat-sequence
-    #@(local.set $operand (any.convert_extern (local.get ,raw)))
-    #@(br_if $miss (i32.eqz (ref.test (ref null eq) (local.get $operand))))
-    #@(local.set $object (ref.cast (ref null eq) (local.get $operand)))
-    (wat-decode-scalar-integer '$object result '$miss)))
-
-(defun native-low-field-guards-wat ()
-  (runtime-wat-sequence
-    #@(br_if $miss (global.get $debug-evaluating))
-    #@(local.set $bindings (struct.get $symbol-index $dense (global.get $standard-function-bindings)))
-    (native-canonical-binding-wat 'byte)
-    (native-canonical-binding-wat 'ldb)))
-
 (defun native-bounded-work-debit-wat (units)
   (wat-fragment (miricl-cross::thread-work-gate-wat
       `(br_if $miss (i32.or (i32.le_s (global.get $thread-budget) ,units)
                            (i32.eqz (ref.is_null (global.get $thread-pending)))))
       `(global.set $thread-budget (i32.sub (global.get $thread-budget) ,units)))))
-
-(defun native-low-field-debit-wat ()
-  ;; BYTE and LDB each visit CALL2 and fixed APPLY. Debit only if none of the
-  ;; four checkpoints can service the queue.
-  (native-bounded-work-debit-wat '(i32.const 4)))
-
-(defun native-low-field-mask-wat (value)
-  (wat-fragment #@(i64.and (local.get ,value)
-    (i64.sub (i64.shl (i64.const 1) (i64.extend_i32_u (local.get $width))) (i64.const 1)))))
-
-(defun native-low-field-commit-wat (value)
-  (runtime-wat-sequence
-    (native-low-field-debit-wat)
-    #@(call $clear-values)
-    #@(return (extern.convert_any (call $int64 ,(native-low-field-mask-wat value))))))
 
 (define-runtime-function $native-byte-literals (($width i32) ($position i32)) (externref)
   (:export-raw "native-byte-literals")
@@ -9964,34 +9906,6 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
     ,(native-bounded-work-debit-wat '(i32.const 1))
     (return_call $fixed-byte-apply (local.get $binding) (local.get $id) (local.get $a) (local.get $b)))
   #@(return_call $native-standard-call2 (local.get $code) (local.get $left) (local.get $right)))
-
-(define-runtime-function $native-literal-byte-extract
-    (($width i32) ($position i32) ($raw-value externref)) (externref)
-  (:export-raw "native-literal-byte-extract")
-  (:locals ($bindings (ref $objects)) ($binding :nullable-object)
-           ($operand (ref null any)) ($object :nullable-object)
-           ($value i64) ($shifted i64) ($spec externref))
-  ;; The unsigned bounds also reject negative raw metadata before narrowing.
-  (wat-fail-when #@(i32.or
-    (i32.gt_u (local.get $width) (i32.const 63))
-    (i32.gt_u (local.get $position) (i32.const 1073741823))) :malformed-form)
-  #@(block $miss
-    ,(native-low-field-guards-wat)
-    ,(native-low-field-operand-wat '$raw-value '$value)
-    ;; Shifting by 63 produces the sign bits for every higher position.
-    (local.set $shifted
-      (i64.shr_s (local.get $value) (i64.extend_i32_u
-        (select (local.get $position) (i32.const 63)
-          (i32.lt_u (local.get $position) (i32.const 63))))))
-    ,(native-low-field-commit-wat '$shifted))
-  ;; The probe has left the checkpoint budget and Lisp values alone.
-  ;; Resolve LDB after BYTE returns, with LDB's ordinary checked ingress.
-  #@(local.set $spec (call $native-standard-call2
-    (i32.const ,(1+ (runtime-symbol-id 'byte)))
-    (extern.convert_any (ref.i31 (local.get $width)))
-    (extern.convert_any (ref.i31 (local.get $position)))))
-  #@(return_call $native-standard-call2 (i32.const ,(1+ (runtime-symbol-id 'ldb)))
-    (local.get $spec) (local.get $raw-value)))
 
 (define-runtime-function $native-standard-call3
     (($code i32) ($a externref) ($b externref) ($c externref)) (externref)
@@ -11096,8 +11010,8 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
       ,(wat-fail-when #@(i64.ne (struct.get $walk $index (local.get $previous)) (i64.const 0)) :malformed-form)
       (local.set $n (struct.get $walk $limit (local.get $previous)))
       (local.set $output (struct.get $walk $output (local.get $previous)))
-      ;; MAP attaches a fresh output to its last input, preserving its
-      ;; projection and the arithmetic loop's single advancing cursor.
+      ;; MAP attaches the output to the last input, whose cursor
+      ;; already carries the shortest length across all inputs.
       (if (i32.eq (local.get $mode) (i32.const 5))
         (then
           ,(wat-fail-when #@(i32.or (i32.eqz (ref.is_null (local.get $output)))
@@ -11802,7 +11716,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   #@(global $native-debug-data (mut (ref null $native-bytes)) (ref.null $native-bytes))
   #@(global $native-debug-module (mut (ref null $native-bytes)) (ref.null $native-bytes))
   ($native-location-code) ($native-debug-wrap) ($native-debug-attach) ($native-debug-close) ($native-location-map)
-  ($native-site-slow) ($native-site) ($native-site-current) ($native-sites-valid) ($native-debug-info)
+  ($native-site-slow) ($native-site) ($native-sites-valid) ($native-debug-info)
   ($native-required-arity) ($native-wide-call) ($native-make-arity-code) ($native-arity-code-for) ($core-intern-restored-arity) ($native-code-usage) ($native-narrow-entry) ($native-attach-code) ($native-attach-direct) ($native-attach-direct-root) ($core-attach-direct-root-usage) ($native-attach-certified-root) ($native-shared-argument) ($native-set-argument-usage) ($native-attach-direct-usage) ($native-direct-apply) ($native-ordinary-list) ($native-direct-apply-ready) ($native-shared-entry)
   #@(global $native-argument-empty (mut (ref null eq)) (ref.null eq))
   #@(global $native-ingress-transfer (mut (ref null $objects)) (ref.null $objects))
@@ -11917,7 +11831,7 @@ Unknown identity, arity or result count leaves the ordinary evaluator path."
   ($native-float-pair) ($native-float-flow) ($native-float-transport)
   ($native-float-combine) ($native-float-range)
   ($native-scalar-box)
-  ($native-byte-literals) ($native-word-field) ($native-literal-byte-extract)
+  ($native-byte-literals) ($native-word-field)
   ($native-canonical-aref-p) ($native-check-aref-miss) ($native-primary-apply-ready)
   ($native-aref-low-word) ($native-aref-low-word64) ($native-aref-snapshot) ($native-aref-snapshot64)
   ($native-aref-snapshot-worker) ($native-aref-float-snapshot) ($native-set-aref-int64)

@@ -613,7 +613,7 @@
   (assert (equal (nreverse seen) '(0 1 2))))
 
 ;; Failed arithmetic consumes the character but leaves the accumulator
-;; unchanged. Another closure can repair it before the next grouped read.
+;; unchanged. Another closure can repair it before the next read.
 (let ((worker (compile-native
                '(lambda (stream seed)
                   (values (lambda ()
@@ -629,8 +629,8 @@
     (funcall repair 7)
     (assert (= (funcall run) (funcall observe) (- (char-code #\C) (- (char-code #\B) 7))))))
 
-;; A grouped name read can signal on a later element. Check the original
-;; datum and retry across the boundary for bignum promotion.
+;; SYMBOL-NAME can signal on a later element. Check the offending datum
+;; and retry with valid input that promotes the sum to a bignum.
 (let ((walk (compile-native
              '(lambda (items total)
                 (dolist (item items (values total items))
@@ -644,8 +644,8 @@
       (assert (and (eq items original)
                    (= total (+ seed (reduce #'+ items :key (lambda (item) (length (symbol-name item)))))))))))
 
-;; A grouped cursor must leave the first overflowing or invalid term to
-;; ordinary arithmetic. Equal values make the boundary independent of order.
+;; Both hash traversals must promote the sum and reject invalid terms.
+;; Equal values make the promotion boundary independent of visit order.
 (let ((table (make-hash-table))
       (explicit (compile-native
                  '(lambda (table total)

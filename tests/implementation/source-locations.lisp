@@ -618,12 +618,12 @@
 (progn (js:callback #'invoice) (values))
 
 ;;; capture-stack
-(defun invoice-site-present (ignored)
-  (declare (ignore ignored))
+(defun invoice-site-map (expected-index)
   (let ((frame (assoc 'invoice (miricl-debugger::%active-stack))))
     (assert frame)
-    (not (null (cdr frame)))))
-(progn (js:callback #'invoice-site-present) (values))
+    (assert (eql (cadr frame) expected-index))
+    (cddr frame)))
+(progn (js:callback #'invoice-site-map) (values))
 
 ;;; file
 (defmacro pair-cost (x) (list '+ x x))

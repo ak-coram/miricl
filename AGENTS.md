@@ -117,13 +117,14 @@ lowering at positive SAFETY when they establish its obligations. Treat
 SAFETY 0 as a separate policy that can also admit declaration-only facts
 where the language and compiler permit them.
 
-Keep the engine small enough to ship with the compiler. Treat it as a
-long-term investment: retain useful generic rules with modest image cost even
-when mostly untyped examples show little immediate gain. Iterate primarily on
-the compiled compiler compiling a fixed original compiler-source corpus;
-validate and instantiate its output without installing further compiler
-generations. Measure speed and generated size, use typed regression cases,
-and periodically compare full Maxima, FriCAS, ACL2 and Coalton compilations.
+Keep the engine small enough to ship with the compiler. Retain inexpensive
+general proof rules that may become more useful as type information improves.
+Apply the application evidence requirement below to new optimizations that
+consume those proofs. Use typed regression cases during development.
+At major milestones, measure speed and generated size with the compiled
+compiler compiling a fixed corpus of original compiler sources. Validate
+and instantiate its output without installing further compiler generations.
+Periodically compare full Maxima, FriCAS, ACL2 and Coalton compilations.
 
 # Common Lisp semantics
 
@@ -413,13 +414,18 @@ declarations from actual dispatch classes, and measure genuine guard hits as
 well as subclass misses. Match native helper coverage, helper sealing domains
 and policies between candidates, not just the outer drivers.
 
-For optimization work use a quick feedback loop: analyze the actual
-code and disassembly, reproduce the gap with a small representative
-benchmark, then iterate on one generic mechanism using persistent
-sessions. Preserve the original workload and its success criterion. At
-significant milestones, rerun the original unscaled workloads,
-matching precompiled compiler and relevant applications, with the
-appropriate semantic checks and complete image-size measurements. A
+Keep the feedback loop small while prototyping optimizations. Start with
+existing application statistics and the actual code and disassembly.
+Reproduce the gap with a small representative case and iterate on one
+generic mechanism in persistent sessions. Run focused semantic checks
+throughout. Preserve the original workload and its success criterion.
+
+Reserve expensive checks for major milestones. Integrate promising
+prototypes provisionally so they can share one checkpoint. Keep changes
+separable so their effects can be measured and individual optimizations
+removed. Compare matched precompiled builds, complete image sizes and
+application corpus results. Rerun the original unscaled workloads.
+Use cl-bench and the Clojure benchmarks to check for large regressions. A
 diagnostic gain does not establish an improvement to the original
 workload. Use large remaining gaps to investigate structural
 calling-convention, representation or lowering costs rather than only
@@ -446,9 +452,8 @@ replacement custom discriminator, rather than continuing through an earlier
 default branch. Prefer runtime-owned selection to unauthenticated stored
 targets or caller-supplied skip masks.
 
-Do full compiler builds at meaningful checkpoints and full application rebuilds
-less frequently. Reuse an existing native application bundle for runtime-only
-experiments, and rebuild the application after measured changes justify it.
+Reuse an existing native application bundle for runtime-only experiments.
+Rebuild the application after measured changes justify it.
 
 Keep compiler optimizations generic: derive them from Common Lisp
 semantics, types, values, and control/data flow. Libraries and
@@ -459,14 +464,38 @@ Do not game benchmarks. Target costs shared by ordinary programs at the
 default compiler levels. Measure the original workload alongside independent
 cases that vary inputs, control flow and observable effects while exercising
 the mechanism being optimized. Report gains from eliminating or replacing
-work separately from gains in performing that work. Justify a specialization
-with evidence of broader applicability before integrating it.
+work separately from gains in performing that work.
 
-Retain useful, correct type-based optimizations when image-size growth is
-modest, even if existing tests or mostly untyped workloads show no immediate
-speedup. Evaluate their benefits on sufficiently typed code and larger
-applications. Keep measuring compilation time, application performance and
-image size, and report the tradeoffs.
+Share optimization decisions across direct compilation, files and
+bundles. The same facts and policy should yield the same decisions.
+Whole-program analysis can enable additional optimizations when it
+establishes more facts. Evaluate speed, size and compilation cost
+across the entire implementation, including shared runtime support.
+
+At major checkpoints, verify which passes ran on fresh application
+code and which build paths the instrumentation covered. Use small
+representative checks of accepted and declined decisions, reusing
+existing tests where possible. Before using a zero to justify removal,
+confirm that the pass could apply and the report captured its outcomes.
+A missing denominator, disabled pass, cached input or incomplete
+collection cannot establish zero uses.
+
+At the checkpoint, retain a new or extended optimization only if the
+application corpus demonstrates its usefulness. Identify the applications
+and code paths that benefit. Remove optimizations whose benefits in
+application performance, compilation time or generated size do not
+justify their cost in the default image and the added complexity.
+Report regressions as well as gains. Evaluate the number of applications
+that benefit, the number of sites optimized and the application rate
+(applied decisions divided by candidates considered). Report both counts
+with the rate. A high rate on a handful of candidates can have little
+impact, and a rare site can dominate execution. Separate retries and
+provisional plans from retained transformations. Leave the rate unknown
+when the candidate count is missing.
+
+Compiler bootstrap, typed fixtures and standalone benchmarks can guide
+investigation and expose regressions. Alone they do not establish an
+application benefit.
 
 Prefer direct Wasm implementations for performance-critical functions,
 especially frequently used primitives and allocation or traversal
