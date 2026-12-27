@@ -217,7 +217,13 @@ Generate only source forms here; the compiler-free guest needs no contract table
     %dispatch-cache-permitted-p %quote %coerce
     nreverse (setf cdr) replace %debug-form-p
     miricl-debugger::%origin miricl-debugger::%remember
-    miricl-debugger::%location miricl-debugger::%steps))
+    miricl-debugger::%location miricl-debugger::%steps
+    ;; *PROMPT-SUSPEND* captures SUSPEND-TO-PROMPT during library load,
+    ;; before the factories run. Keep that entry and its identity intact.
+    call-with-continuation-prompt resume-continuation
+    miricl-core::%prompt-enter miricl-core::%prompt-park
+    miricl-core::%prompt-drive miricl-core::%prompt-retire
+    miricl-core::%prompt-protect miricl-core::%prompt-bind))
 
 (defun compiler-library-definition-p (form private)
   (when (and (consp form) (eq (car form) 'defun))

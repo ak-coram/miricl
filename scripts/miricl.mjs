@@ -537,6 +537,8 @@ class JavaScriptHost {
   #printers = new WeakMap();
   #prettyDocuments = new WeakMap();
   #inspectors = new Map();
+  #nativeTypes;
+  #linkedEntries;
 
   get depth() { return this.vm['javascript-depth'].value; }
   set depth(value) { this.vm['javascript-depth'].value = value; }
@@ -791,6 +793,47 @@ class JavaScriptHost {
   list(value, convert = x => this.toJS(x)) {
     const result = [];
     for (let tail = value; tail !== null; tail = this.link(1, tail)) result.push(convert(this.link(0, tail)));
+    return result;
+  }
+
+  // Follow the installed function and its direct-call descriptor. Each
+  // index is local to its own module, including after image restoration.
+  nativeCode(binding, worker) {
+    const vm = this.vm;
+    if (!vm['core-object-type']) return {};
+    const types = this.#nativeTypes ??= coreLayout(vm).types;
+    const read = object => {
+      if (!object || typeof object === 'number') return;
+      const layout = types[vm['core-object-type'](object)], slot = layout?.entry;
+      if (!(slot > 0)) return;
+      const fields = layout.read(object), fn = fields[slot];
+      return {fn, index: coreEntryIndex(fn), module: fields[slot - 1],
+        direct: layout.signature.startsWith('eiR', slot) ? fields[slot + 2] : null};
+    };
+    const main = read(binding), direct = read(main?.direct);
+    const result = {entry: main?.index ?? null, worker: direct?.index ?? null};
+    const target = worker ? direct : main;
+    if (!target) return result;
+    if (target.module === null) {
+      // Only a reference from this instance identifies the linked image.
+      if (!this.#linkedEntries) {
+        this.#linkedEntries = new Set();
+        for (const name of ['core-compiler-functions', 'core-frontend-functions']) {
+          const table = vm[name];
+          for (let i = 0; table && i < table.length; i++) this.#linkedEntries.add(table.get(i));
+        }
+      }
+      if (this.#linkedEntries.has(target.fn) && this.owner.imageBase) {
+        result.linked = true;
+        result.bytes = this.owner.imageBase;
+      }
+    } else {
+      const code = types[vm['core-native-bytes-type'].value];
+      if (vm['core-object-type'](target.module) === code.type) {
+        const bytes = result.bytes = new Uint8Array(code.length(target.module));
+        for (let i = 0; i < bytes.length; i++) bytes[i] = code.read(target.module, i);
+      }
+    }
     return result;
   }
 
@@ -1250,6 +1293,15 @@ class JavaScriptHost {
         try { name = builtin?.('node:os').hostname(); }
         catch { return null; }
         return name ? this.makeText(name) : null;
+      }
+      case 61: {
+        const {entry, worker, bytes} = this.nativeCode(a, b !== null);
+        if (!bytes) return null;
+        // Give the Lisp decoder a fresh vector, never writable module storage.
+        const type = this.#nativeTypes[this.vm['core-vector-type'].value];
+        const data = type.create(bytes.length);
+        for (let i = 0; i < bytes.length; i++) type.set(data, i, bytes[i]);
+        return this.link(2, data, this.makeInteger(BigInt(b === null ? entry : worker)));
       }
       default: throw new RangeError('Unknown JavaScript bridge operation.');
     }

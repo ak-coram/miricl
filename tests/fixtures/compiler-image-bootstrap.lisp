@@ -1,0 +1,53 @@
+;;;; Reproduce early source replay in a disposable compiler VM.
+(in-package :cl-user)
+(setq miricl-compiler:*compile-evaluations* nil)
+(declaim (optimize (debug 0)))
+
+(defvar *stop-bootstrap* nil)
+(defmacro check-bootstrap-progress ()
+  ;; During native compilation of the writer, the first block is installed
+  ;; and calls to the remaining helper still run in the HIR interpreter.
+  (when (and *stop-bootstrap*
+             (gethash 'bootstrap-read miricl-compiler::*native-compiler-functions*))
+    (assert (miricl-compiler::compiler-primitive 44 (fdefinition 'bootstrap-helper)))
+    (throw 'bootstrap-stop :interrupted))
+  nil)
+
+(defun bootstrap-read (cell) (car cell))
+(defun (setf bootstrap-read) (value cell)
+  (check-bootstrap-progress)
+  (rplaca cell (bootstrap-helper value))
+  value)
+(defun bootstrap-helper (value) value)
+
+(in-package :miricl-compiler)
+(let* ((getter 'cl-user::bootstrap-read)
+       (writer (list 'setf getter))
+       (helper 'cl-user::bootstrap-helper)
+       (old-writer (fdefinition writer))
+       (old-helper (fdefinition helper))
+       (*image-sources* nil)
+       (*image-runtime-sources* nil)
+       (*native-runtime-image-functions* nil)
+       (*native-compiler-functions* (make-hash-table :test 'equal))
+       (*native-compiler-seeds* (list getter writer helper))
+       (*native-compiler-blocks* (list (list getter)))
+       (*image-kernel-ranges* '((1 . 2))))
+  (let ((cl-user::*stop-bootstrap* t))
+    (assert (eq :interrupted (catch 'cl-user::bootstrap-stop
+                                (bootstrap-compiler-native-functions)))))
+  (let ((first-native (fdefinition getter))
+        (sources *image-sources*))
+    (assert (compiler-primitive 26 first-native))
+    (assert (eq old-writer (fdefinition writer)))
+    (assert (eq old-helper (fdefinition helper)))
+    (bootstrap-compiler-native-functions)
+    (assert (eq first-native (fdefinition getter)))
+    (assert (eq sources *image-sources*))
+    (assert (equal (mapcar #'first sources) *native-compiler-seeds*))
+    (assert (compiler-primitive 26 (fdefinition (list 'setf getter))))
+    (assert (eq old-helper (fdefinition helper)))
+    (let ((cell (list 17)))
+      (assert (= 42 (funcall (fdefinition writer) 42 cell)))
+      (assert (= 42 (funcall first-native cell))))))
+:bootstrap-recovered

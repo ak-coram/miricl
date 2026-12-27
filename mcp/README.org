@@ -124,7 +124,11 @@ results. A pending evaluation leaves the remaining names in =notStarted=.
 Use =repl_inspect= on a miricl compiler session started through this
 server. The summary identifies the installed entry and direct worker
 when present. The =entry= and =worker= views disassemble the installed
-code without recompiling the function.
+code without recompiling the function. For a function linked into the
+runtime, =linked= is true and =moduleId= identifies the running Wasm
+module, excluding any saved Lisp graph. The inspector uses the original
+module even if the image file has changed. A standalone worker can have
+a different =moduleId= from its entry.
 
 #+begin_src json
 {"name":"candidate","package":"CL-USER","symbol":"EXAMPLE","view":"worker","contains":"call","limit":20}

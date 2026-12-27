@@ -1,0 +1,36 @@
+;; A block can start with several consecutive source markers, including a
+;; clear. Check cold and repeated calls, including both sides of a service
+;; boundary, and reject malformed blocks before either execution path.
+(let* ((wire (emit-hir-code (compile-to-hir
+              '(lambda (x) (declare (optimize (debug 0))) (values (1+ x) nil :last)))))
+       (descriptor (svref (svref wire 1) 0))
+       (blocks (unpack-hir-blocks (svref descriptor 5)))
+       (entry (svref blocks (svref descriptor 3)))
+       (code (svref entry 2))
+       (op (position :location *hir-code-operations* :key #'first))
+       (markers (map 'string #'code-char (list op 1 op 0 op 1))))
+  (setf (svref descriptor 6)
+        (vector #() #() #() (pack-location-map 0 (vector nil) 1 nil nil)))
+  (labels ((write-code (new)
+             (setf (svref entry 2) new
+                   (svref descriptor 5) (pack-hir-blocks blocks)))
+           (reject (new)
+             (write-code new)
+             (assert (handler-case (progn (load-hir-code wire) nil)
+                       (hir-code-input-error (c) (plusp (length (hir-code-error-reason c)))))))
+           (check (new)
+             (write-code new)
+             (let ((fn (load-hir-code wire)))
+               (dotimes (i 17)
+                 (assert (equal (multiple-value-list (funcall fn i))
+                                (list (1+ i) nil :last)))))))
+    (check code)
+    (reject (concatenate 'string code markers))
+    (reject markers)
+    (dolist (bad '((2) (255 255 255 255 7) (255 255 255 255 8)))
+      (reject (concatenate 'string (map 'string #'code-char (cons op bad)) code)))
+    (dolist (repeats '(1 84 85 86 170 171))
+      (check (concatenate 'string
+               (apply #'concatenate 'string (make-list repeats :initial-element markers)) code)))
+    (check code)
+    t))

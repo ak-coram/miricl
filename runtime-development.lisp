@@ -495,7 +495,7 @@
     (local.set $handlers (global.get $handlers))
     (local.set $dynamic (global.get $dynamic-variables))
     (local.set $target (call $system-restart (call $symbol (i32.const ,(runtime-symbol-id 'store-value)))
-      (local.get $condition) (i32.const 5)))
+      (local.get $condition) (i32.const 5) (ref.null eq)))
     (block $failed (try_table (catch $transfer $failed)
       (call $signal-condition (local.get $condition)) (call $debug-condition (local.get $condition))))
     (global.set $restarts (local.get $restarts))

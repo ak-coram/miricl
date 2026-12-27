@@ -475,6 +475,28 @@
 
 (define-runtime-section set-frame-location-wat (source)
   (active-frame-wat)
+  ;; As for native sites, keep a bare HIR owner's map and index in its
+  ;; ring slot until a diagnostic or displacement needs a wrapper.
+  ;; Only an immediate count can take this path without running Lisp.
+  #@(block $ordinary
+    (br_if $ordinary (i32.eqz (ref.eq (local.get $frame) (local.get $function))))
+    (if (local.get $index)
+      (then
+        (local.set $map (br_on_null $ordinary ,source))
+        (br_if $ordinary (i32.ne (array.len (local.get $map)) (i32.const 5)))
+        (local.set $raw (array.get $vector (local.get $map) (i32.const 3)))
+        (br_if $ordinary (i32.eqz (ref.test (ref i31) (local.get $raw))))
+        (local.set $count (i31.get_u (ref.cast (ref i31) (local.get $raw))))
+        (br_if $ordinary (i32.gt_u (local.get $count) (i32.const 4096)))
+        (br_if $ordinary (i32.gt_u (local.get $index) (local.get $count)))
+        (array.set $objects (global.get $backtrace-frames)
+          (i32.add (local.get $slot) (i32.const 2)) (ref.i31 (local.get $index)))))
+    ;; A zero marker clears the map, leaving the old immediate unreachable.
+    (if (i32.eqz (ref.eq (local.get $map) (array.get $objects (global.get $backtrace-frames)
+        (i32.add (local.get $slot) (i32.const 1)))))
+      (then (array.set $objects (global.get $backtrace-frames)
+        (i32.add (local.get $slot) (i32.const 1)) (local.get $map))))
+    (return))
   #@(local.set $frame (call $materialize-backtrace-frame (local.get $slot)))
   (write-frame-location-wat source))
 
@@ -3478,8 +3500,7 @@
 (define-runtime-function $native-restart-signal
     (($environment externref) ($mode i32) ($arguments externref) ($restarts externref)) (externref)
   (:export-raw "native-restart-signal")
-  (:locals ($args :nullable-object) ($control :nullable-object) ($condition :nullable-object)
-           ($saved :nullable-object) ($values :nullable-object) ($thrown i32) ($operator i32)
+  (:locals ($args :nullable-object) ($values :nullable-object) ($operator i32)
            ($scalar i32) ($associated :nullable-object))
   (wat-fail-when #@(i32.and (local.get $mode) (i32.const -12)) :malformed-form)
   #@(local.set $scalar (i32.ge_u (local.get $mode) (i32.const 8)))
@@ -3488,37 +3509,14 @@
   #@(call $check-apply-list (local.get $args))
   #@(local.set $associated (call $control-restarts (call $native-checked-value (local.get $restarts))))
   #@(call $control-environment (local.get $environment))
-  #@(if (i32.eq (local.get $mode) (i32.const 3))
-    (then (call $arity (local.get $args) (i32.const 2) (i32.const 2147483647))
-      (local.set $control (call $car (local.get $args))) (local.set $args (call $cdr (local.get $args)))))
-  #@(call $arity (local.get $args) (i32.const 1) (i32.const 2147483647))
-  #@(local.set $condition (call $coerce-condition (call $car (local.get $args)) (call $cdr (local.get $args))
-    (call $symbol (if (result i32) (i32.eqz (local.get $mode))
-      (then (i32.const ,(runtime-symbol-id 'simple-condition)))
-      (else (if (result i32) (i32.eq (local.get $mode) (i32.const 2))
-        (then (i32.const ,(runtime-symbol-id 'simple-warning)))
-        (else (i32.const ,(runtime-symbol-id 'simple-error)))))))))
   #@(local.set $operator (if (result i32) (i32.eqz (local.get $mode))
     (then (i32.const ,(runtime-symbol-id 'signal)))
     (else (if (result i32) (i32.eq (local.get $mode) (i32.const 1))
       (then (i32.const ,(runtime-symbol-id 'error)))
       (else (if (result i32) (i32.eq (local.get $mode) (i32.const 2))
         (then (i32.const ,(runtime-symbol-id 'warn))) (else (i32.const ,(runtime-symbol-id 'cerror)))))))))
-  #@(local.set $args (call $cons (local.get $condition) (ref.null eq)))
-  #@(if (i32.eq (local.get $mode) (i32.const 3))
-    (then (local.set $args (call $cons (local.get $control) (local.get $args)))))
-  #@(local.set $saved (global.get $restart-associations))
-  #@(global.set $restart-associations (call $cons (call $cons (local.get $condition)
-    (local.get $associated)) (local.get $saved)))
-  #@(block $returned
-    (block $failed
-      (try_table (catch $transfer $failed)
-        (local.set $values (call $control-result
-          (call $apply (call $symbol (local.get $operator)) (local.get $args)) (local.get $scalar)))
-        (br $returned)))
-    (local.set $thrown (i32.const 1)))
-  #@(global.set $restart-associations (local.get $saved))
-  #@(if (local.get $thrown) (then (throw $transfer)))
+  #@(local.set $values (call $control-result
+    (call $restart-signal (local.get $operator) (local.get $args) (local.get $associated)) (local.get $scalar)))
   #@(call $clear-values) #@(extern.convert_any (local.get $values)))
 
 (define-runtime-function $native-throw (($environment externref) ($tag externref) ($values externref)) ()

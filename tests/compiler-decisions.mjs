@@ -23,7 +23,8 @@ try {
     }
     const applied = detail => detail === 'applied' || detail.startsWith('applied/');
     for (const family of ['constant-branch', 'lexical-inline', 'checked-integer-arithmetic',
-      'native-tail-call', 'raw-integer-operand', 'integer-recurrences']) {
+      'native-tail-call', 'raw-integer-operand', 'integer-recurrences',
+      'terminal-landing', 'control-result', 'restart-signal-result']) {
       assert.ok(has(`decision/${family}`, applied), `${family} applies`);
       assert.ok(has(`decision/${family}`, detail => !applied(detail)), `${family} records a rejection`);
       assert.ok(has(`decision-coverage/${family}`, detail => detail === 'measured'), `${family} records coverage`);
@@ -32,6 +33,25 @@ try {
     assert.ok(has('decision/native-tail-call', detail => detail === 'debug-policy'), 'tail call debug veto');
     const groups = rows.filter(row => row.rule === 'decision/integer-recurrences');
     const total = items => items.reduce((sum, row) => sum + row.count, 0);
+    for (const [family, outcomes] of [
+      ['terminal-landing', ['applied/forward', 'applied/loop', 'landing-work', 'debug-policy']],
+      ['control-result', ['applied/primary', 'applied/discard', 'full-result']],
+      ['restart-signal-result', ['applied/primary', 'applied/discard', 'full-result']],
+    ]) {
+      const rule = 'decision/' + family, coverage = 'decision-coverage/' + family;
+      for (const outcome of outcomes)
+        assert.ok(has(rule, detail => detail === outcome), `${family} records ${outcome}`);
+      assert.ok(has(coverage, detail => detail === 'modules'), family);
+      assert.equal(total(rows.filter(row => row.rule === rule)),
+        total(rows.filter(row => row.rule === coverage && row.detail === 'measured')), family);
+    }
+    for (const [rule, mode] of [
+      ['control-discard', 'restart-case'], ['control-primary', 'handler-case'],
+      ['restart-full', 'error'], ['restart-full', 'signal'],
+      ['restart-discard', 'signal'], ['restart-primary', 'signal'],
+    ]) assert.ok(has('lowering/' + rule, detail => detail === mode), `${rule} records ${mode}`);
+    for (const site of ['control', 'restart-signal', 'block-match'])
+      assert.ok(has(`lowering/${site}-sites`, detail => detail === ''), `${site} survives pruning`);
     const accepted = total(groups.filter(row => applied(row.detail)));
     assert.equal(total(groups), total(rows.filter(row =>
       row.rule === 'decision-coverage/integer-recurrences' && row.detail === 'measured')));

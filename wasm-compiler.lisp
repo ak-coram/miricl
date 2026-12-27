@@ -117,6 +117,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-proven-integer-arithmetic* nil)
 (defvar *native-integer-arithmetic-emissions* nil)
 (defvar *native-tail-decisions* nil)
+(defvar *native-control-decisions* nil)
 (defvar *native-recurrence-decisions* nil)
 (defvar *wasm-proven-cell-types* nil)
 (defvar *wasm-proven-integer-operands* nil)
@@ -3064,8 +3065,7 @@ exhausted work budgets keep every incoming value group."
       (native-compute-integer-width value)))
 
 (defun native-observe-raw-integer-operand (outcome)
-  (native-decision-statistic :decision-coverage/raw-integer-operand :measured)
-  (native-decision-statistic :decision/raw-integer-operand outcome))
+  (record-native-candidate :decision/raw-integer-operand :decision-coverage/raw-integer-operand outcome))
 
 (defun emit-native-unboxed-integer (operand end)
   ;; Only unconditional scalar reads pass their block's terminator. A
@@ -6831,8 +6831,12 @@ resolve exact field sources. Commit only after the whole owner is audited."
              (wasm-call (if primary "native-primary-call" "native-call")))))
       ((:control-call :restart-signal)
        (wasm-get (first inputs))
-       (wasm-integer (hir-control-selector (first attributes)
-                       (hir-result-demand live (native-value-slot *wasm-scalar-groups* output))))
+       (let ((demand (hir-result-demand live (native-value-slot *wasm-scalar-groups* output))))
+         (wasm-integer (hir-control-selector (first attributes) demand))
+         (when *native-decision-statistics*
+           (let ((body (gethash *wasm-current-function* *native-control-decisions*)))
+             (unless (cdr body) (setf (cdr body) (make-hash-table :test 'eq)))
+             (setf (gethash instruction (cdr body)) demand))))
        (if (eq (hir-instruction-opcode instruction) :restart-signal)
            (progn (wasm-list (cddr inputs) nil) (wasm-get (second inputs)) (wasm-call "native-restart-signal"))
            (progn
@@ -13392,23 +13396,26 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (wasm-byte #x0b))
       t)))
 
-(defun native-terminal-landing-p (function targets)
+(defun native-terminal-landing-rejection (function targets)
   ;; The handler may leave TRY_TABLE only after retiring its one token.
   ;; Each succeeding edge, including polls, runs in the entry environment.
-  ;; Bound the walk by the number of blocks even for cyclic input.
-  (and targets (not (cdr targets)) (not *wasm-debug*)
-       (loop repeat (hir-function-block-count function)
+  ;; The caller has at least one captured target. Report the first failed
+  ;; obligation, including cycles which exhaust the block count.
+  (cond ((cdr targets) :multiple-targets)
+        (*wasm-debug* :debug-policy)
+        (t
+         (loop repeat (hir-function-block-count function)
              for block = (hir-target-block (first targets)) then next
              for end = (hir-block-terminator block)
              for next = (first (hir-instruction-attributes end))
              for value = (first (hir-block-parameters block))
-             unless (and value (eq (hir-value-kind value) :multiple)
-                         (eq value (hir-forwarded-result end))
-                         (null (hir-block-instructions block))
-                         (eq (native-environment-root (hir-block-environment block) function 32)
-                             (hir-function-environment function)))
-               return nil
-             unless next return (eq (hir-instruction-opcode end) :return))))
+             unless (and value (eq (hir-value-kind value) :multiple)) return :no-group
+             when (hir-block-instructions block) return :landing-work
+             unless (eq value (hir-forwarded-result end)) return :non-forwarding-edge
+             unless (eq (native-environment-root (hir-block-environment block) function 32)
+                        (hir-function-environment function)) return :non-entry-environment
+             unless next return (unless (eq (hir-instruction-opcode end) :return) :non-forwarding-edge)
+             finally (return :cycle)))))
 
 (defun native-function-plan (function)
   (declare (type simple-vector function))
@@ -13419,7 +13426,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (acyclic (or forward (and targets (hir-forward-blocks function))))
         ;; Keep the exceptional root for all value and environment analyses.
         ;; Only the emitted ordinary graph has a single entry.
-        (terminal (and targets (native-terminal-landing-p function targets)
+        (rejection (and targets (native-terminal-landing-rejection function targets)))
+        (terminal (and targets (not rejection)
                        (if acyclic
                            (cons acyclic (make-array (hir-function-block-count function) :initial-element nil))
                            (native-loop-plan function (member (hir-function-entry function) blocks) t))))
@@ -13459,6 +13467,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (next-blocks (when dispatch (make-array (hir-function-block-count function) :initial-element nil))))
     (declare (type (unsigned-byte 32) count) (type (or null simple-vector) next-blocks) (type list targets blocks literals)
              (type hash-table literal-locals) (type (or null simple-vector) locals))
+    (when targets
+      (compiler-statistic :planning/terminal-landing
+        (cond (rejection rejection) ((null terminal) :failed-layout)
+              (acyclic :forward) (t :loop))))
     (when (and reused (setq reused (native-predicate-aliases function blocks reused)))
       (setq *wasm-reused-values* reused
             *wasm-live-values* (native-live-values function *wasm-dynamic-bindings* blocks targets)))
@@ -13715,6 +13727,15 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
      (setf (gethash function *wasm-function-relocations*) nil))
    (compiler-statistic :lowering/function-control
      (cond ((or structured terminal) :structured) (forward :forward) (t :dispatcher)))
+   ;; Re-emitting a caller replaces all its sites, even those now absent.
+   ;; Read the layout from the plan in use. A speculative query may have
+   ;; filled the plan cache with statistics disabled.
+   (when *native-decision-statistics*
+     (setf (gethash function *native-control-decisions*)
+           (list (when targets
+                   (cond ((null terminal) (or (native-terminal-landing-rejection function targets) :failed-layout))
+                         ((some #'identity (cdr terminal)) :applied/loop)
+                         (t :applied/forward))))))
    (when *wasm-unboxed-values*
      (loop for record across *wasm-unboxed-values* when record do (setf (svref record 3) nil)))
    (when *native-tail-decisions* (native-observe-tail-candidates function blocks))
@@ -17883,6 +17904,38 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                 (record :decision-coverage/loop-arithmetic :decision/loop-arithmetic
                         :optimization/loop-arithmetic calls guarded)))))))
 
+(defun record-native-control-result (instruction demand)
+  ;; A RESTART-CASE thunk can forward the whole group to its caller even
+  ;; when the surrounding control call discards it. Keep the two separate.
+  (let ((mode (first (hir-instruction-attributes instruction)))
+        (outcome (case demand (:primary :applied/primary) (:discard :applied/discard) (t :full-result))))
+    (if (eq (hir-instruction-opcode instruction) :restart-signal)
+        (progn
+          (record-native-candidate :decision/restart-signal-result :decision-coverage/restart-signal-result outcome)
+          (native-decision-statistic
+            (case demand (:primary :lowering/restart-primary) (:discard :lowering/restart-discard)
+                         (t :lowering/restart-full))
+            (nth mode '(signal error warn cerror))))
+        (progn
+          (record-native-candidate :decision/control-result :decision-coverage/control-result outcome)
+          (native-decision-statistic
+            (case demand (:primary :lowering/control-primary) (:discard :lowering/control-discard)
+                         (t :lowering/control-full))
+            (nth mode '(catch handler-bind handler-case unwind-protect restart-bind restart-case
+                        with-condition-restarts progv)))))))
+
+(defun record-native-control-decisions ()
+  ;; A successful module with no sites establishes pass coverage too.
+  (dolist (rule '(:decision-coverage/terminal-landing :decision-coverage/control-result
+                  :decision-coverage/restart-signal-result))
+    (native-decision-statistic rule :modules))
+  (maphash (lambda (function body)
+             (declare (ignore function))
+             (when (car body)
+               (record-native-candidate :decision/terminal-landing :decision-coverage/terminal-landing (car body)))
+             (when (cdr body) (maphash #'record-native-control-result (cdr body))))
+           *native-control-decisions*))
+
 (defun record-native-checked-call-sites (decoded live used)
   ;; Count static sites in the surviving bodies before outlining can share
   ;; their code. Reuse the pruner's decoded references and import numbering.
@@ -17891,6 +17944,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                     ("native-compact-call-captured" :optimization/compact-call :captured)
                     ("native-compact-tail" :optimization/compact-call :tail)
                     ("native-scalar-ingress" :optimization/scalar-argument-entry :five-slots)
+                    ("native-control" :lowering/control-sites nil)
+                    ("native-restart-signal" :lowering/restart-signal-sites nil)
+                    ("native-block-match" :lowering/block-match-sites nil)
                     ("native-keyword-position" :optimization/keyword-position-reuse :packet)))
       (let ((index (native-import-position (first spec))))
         (when (and index (aref used index))
@@ -18320,7 +18376,8 @@ the named-entry format for hosts that translate individual Wasm workers."
           (:retry-declared-integer-guards
            (compiler-statistic :proof/declared-integer-guard :emission-retry)
            (setq *wasm-declared-integer-guards* nil))
-          (otherwise (return (values-list result))))))))
+          (otherwise (return (values-list result))))
+        (compiler-statistic :planning/native-emission-retry result)))))
 
 (defun native-outline-bodies (bodies)
   ;; Final function/import numbers are stable here. Helpers stay private and
@@ -18706,6 +18763,7 @@ the named-entry format for hosts that translate individual Wasm workers."
          (*native-integer-arithmetic-emissions*
            (and *native-decision-statistics* (make-hash-table :test 'eq)))
          (*native-tail-decisions* (and *native-decision-statistics* (make-hash-table :test 'eq)))
+         (*native-control-decisions* (and *native-decision-statistics* (make-hash-table :test 'eq)))
          (*native-recurrence-decisions* (and *native-decision-statistics* (make-hash-table :test 'eq)))
          (*wasm-named-recursion* named-recursion)
          (*wasm-bound-recursion-arity* nil)
@@ -18994,11 +19052,12 @@ the named-entry format for hosts that translate individual Wasm workers."
                        (native-decision-statistic :decision-coverage/native-tail-call :measured)
                        (native-decision-statistic :decision/native-tail-call outcome)))
                  *native-tail-decisions*)
+        (record-native-control-decisions)
         (maphash (lambda (function decisions)
                    (declare (ignore function))
                    (dolist (decision decisions)
-                     (native-decision-statistic :decision-coverage/integer-recurrences :measured)
-                     (native-decision-statistic :decision/integer-recurrences (car decision))
+                     (record-native-candidate :decision/integer-recurrences
+                                              :decision-coverage/integer-recurrences (car decision))
                      (dolist (feature (cdr decision))
                        (native-decision-statistic :optimization/integer-recurrences feature))))
                  *native-recurrence-decisions*)

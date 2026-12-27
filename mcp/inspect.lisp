@@ -3,7 +3,9 @@
 (defpackage #:miricl-inspect (:use #:cl))
 (in-package #:miricl-inspect)
 
-(let ((service (js:module "miricl-inspect")))
+(let ((service (js:module "miricl-inspect"))
+      ;; The bridge primitive lives in the runtime's private symbol bank.
+      (javascript (miricl-compiler::compiler-primitive 10 1 "%%JAVASCRIPT")))
   (labels
       ((lookup (package-name name)
          (let ((package (or (find-package package-name) (find-package (string-upcase package-name))
@@ -15,22 +17,15 @@
              (unless (and (fboundp symbol) (not (special-operator-p symbol)) (not (macro-function symbol)))
                (error "~S does not name a function" symbol))
              (values symbol status))))
-       (listing (view snapshot debug size)
+       (listing (view function debug size)
          (unless (fboundp 'miricl-compiler::disassemble-native)
            (error "This image has no native disassembler"))
-         ;; A retained selection includes the entry's source map, if any.
-         ;; Other views require the actual installed function index.
-         (if (and debug (equal view "entry"))
-             (miricl-compiler::disassemble-native (car debug) (cdr debug))
-             (let ((index (js:from-js (js:property snapshot view)))
-                   (bytes (js:from-js (js:property snapshot "bytes"))))
-               (unless (and (realp index) (<= 0 index #xffffffff) (= index (truncate index)))
-                 (error "No installed Wasm ~A index available for this function" view))
-               (unless (and (stringp bytes)
-                            (or (equal view "worker") (null size) (= size (length bytes))))
-                 (error "No matching installed module bytes available for this function"))
-               ;; The host transports one code unit per byte.
-               (miricl-compiler::disassemble-native (map 'vector #'char-code bytes) (truncate index)))))
+         (let* ((worker (equal view "worker"))
+                (code (or (and (not worker) debug)
+                          (funcall javascript 61 function worker nil))))
+           (unless (and code (or worker (null size) (= size (length (car code)))))
+             (error "No matching installed Wasm ~A available for this function" view))
+           (miricl-compiler::disassemble-native (car code) (cdr code))))
        (inspect-name (package-name name view)
          (unless (member view '("summary" "entry" "worker") :test #'equal)
            (error "Unknown inspection view ~S" view))
@@ -47,10 +42,10 @@
                              "compiled" (not (null (compiled-function-p function)))
                              "moduleBytes" (or size js:+null+)
                              "debugEntryIndex" (or (if (consp selection) (car selection) selection)
-                                                   js:+null+)))
-                  (snapshot (js:invoke service "describe" (js:callback function) metadata)))
+                                                   js:+null+))))
+             (js:invoke service "describe" (js:callback function) metadata)
              (unless (equal view "summary")
-               (listing view snapshot debug size)))))
+               (listing view function debug size)))))
        (dispatch (package-name name view)
          (handler-case
              (js:object "output"

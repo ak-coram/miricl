@@ -128,7 +128,12 @@ function readStage(record) {
       const incomplete = empty();
       incomplete.coverage.set('incomplete-counts', 1);
       outcomes.set(family, incomplete);
-    } else result.observed = measured > 0;
+    } else {
+      // Some candidate passes also report successful module visits.
+      // This distinguishes zero sites from a cached or unobserved pass.
+      result.observed = measured > 0 ||
+        (Boolean(coverageLabels[family]?.modules) && result.coverage.get('modules') > 0);
+    }
   }
   return {record, outcomes, counters};
 }
@@ -367,6 +372,7 @@ const branchCoverage = {
   'analysis-budget': 'HIR functions excluded by the analysis budget',
 };
 const candidateCoverage = measured => ({measured, perCandidate: true});
+const emissionCoverage = measured => ({...candidateCoverage(measured), modules: 'Successfully emitted native modules'});
 const coverageLabels = {
   'constant-branch': branchCoverage,
   'lexical-inline': {measured: 'Source HIR units examined for lexical calls'},
@@ -379,6 +385,9 @@ const coverageLabels = {
     'planner-unavailable': 'Functions where the planner was unavailable',
   },
   'native-tail-call': {measured: 'Native functions whose reachable tail-call sites were audited'},
+  'control-result': emissionCoverage('Emitted control instructions'),
+  'restart-signal-result': emissionCoverage('Emitted restart signaling instructions'),
+  'terminal-landing': emissionCoverage('Emitted functions with captured exits'),
   'raw-integer-operand': candidateCoverage('Emitted nonliteral integer operand reads'),
   'integer-recurrences': candidateCoverage('Structured loop regions visited by the range planner'),
   'private-iteration': candidateCoverage('Surviving bodies checked for a private iteration'),

@@ -73,13 +73,21 @@ scope, outside the code that parses their definitions. A factory that
 needs no named exit can use a plain lambda to avoid retaining an implicit
 block. Closures still share the binding cells of their enclosing scope.
 
-The host cross-compiler emits runtime kernels. For self-compilation the
-image builder captures the shipping sources in file order before installing
-native code. The interpreted compiler inside Wasm compiles small sealed
-blocks for the frontend, analysis, emitter and manifest writer under a
-temporary speed policy. Other definitions remain callable in the interpreter.
-The resulting native compiler compiles the original corpus as one sealed
-payload with the image policy and ordinary Wasm optimizer.
+The host cross-compiler emits runtime kernels. The temporary interpreter
+loads compiler definitions as source while it builds the HIR frontend.
+Once the frontend is ready, the image builder saves the original compiler
+and runtime sources in file order. It compiles each compiler definition
+to HIR inside Wasm. Calls follow the global bindings as native functions
+replace their interpreted versions.
+
+Under a temporary speed policy the interpreted compiler builds native
+blocks and individual kernels for the frontend, analysis, emitter and
+manifest writer. The installer needs the source of each group, so the
+builder restores its source functions just before compilation. On exit it
+restores any remaining temporary HIR bindings. A retry keeps completed
+native kernels. The resulting native compiler compiles the original
+corpus as one sealed payload with the image policy and ordinary Wasm
+optimizer.
 
 Ordinary DEFUNs supply =*native-compiler-seeds*=, including evaluation, file
 compilation and disassembly. Runtime primitives and generated structure
@@ -958,6 +966,12 @@ green thread. A successful resume consumes the handle before reentry.
 The handler runs outside the suspended bindings, and the resumed segment
 sees the resumer's live outer bindings. Abandonment revokes the handle
 before cleanup. Live prompts prevent image saving.
+
+The precompiled image installs the prompt driver, resume operation and
+binding and cleanup helpers as native library functions. The compiler-free
+image loads the same Lisp definitions. Both keep the original
+=SUSPEND-TO-PROMPT= function because the driver recognizes suspension
+by function identity.
 
 Private native source lowering moves small straight-line =CATCH= bodies
 into the caller below DEBUG 2. A runtime target on the usual catch chain
@@ -2151,9 +2165,12 @@ The complete class precedence list can exclude an extra method for a
 particular receiver. An unknown writer value cannot exclude an EQL
 specialization.
 
-A primary-value direct call can pass a captured callee, designator and
-up to seven evaluated key/value pairs positionally. Full demand and
-NOTINLINE retain ordinary dispatch. The runtime matches the supplied
+A native primary-value direct call can pass a captured callee, designator
+and up to seven evaluated key/value pairs positionally. Full demand and
+NOTINLINE retain ordinary native dispatch. The HIR interpreter can use
+the same constructor plans after resolving a primary-value call to the
+live MAKE-INSTANCE generic function. It copies the operands before the
+application checkpoint and keeps them for fallback. The runtime matches the supplied
 keys in order and rechecks class bindings and protocols before copying
 an eligible template. Each call checks supplied values against every
 destination slot's type before exposing the instance. A failed check
@@ -2886,7 +2903,9 @@ and literals. Code literals, debugger forms, files and REPL history have
 separate lifetimes.
 
 An executable marker selects a location in the current activation.
-The portable interpreter reads the marker in its block. Native code calls
+In decoded HIR blocks the interpreter keeps a leading marker with its
+following instruction. It still publishes the location before the second
+interrupt check, reading the current source map on every visit. Native code calls
 the site import, and the final module decoder finds surviving markers
 after rewriting and relocation. A shared directory supplies the initial
 map for each native function. Installed functions hold their live maps
@@ -2949,7 +2968,12 @@ supplies generic and method lambda lists independently of DEBUG.
 Docstrings follow DOCUMENTATION independently of location retention.
 
 DISASSEMBLE handles retained HIR. =disassemble-native= accepts the emitted
-bytes and actual function index without changing policy. HIR debugging
+bytes and actual function index without changing policy. When a native
+listing was omitted, a JavaScript host with the native decoder can also
+show the installed entry and direct worker at DEBUG 0. Each uses its own
+module bytes. For a linked function the host matches the function reference
+against the running instance's tables before using the loaded image.
+WASI uses retained listings. HIR debugging
 uses live lexical cells, copied and checked frame metadata, checked writes
 and ordinary nonlocal cleanup. Adjacent sites in one function can share
 a checked scope description when bindings, targets, types and macro

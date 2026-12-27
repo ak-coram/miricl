@@ -108,18 +108,28 @@ async function paging(call, request, full) {
 async function inspect(call, target) {
   const compiled = await complete(call, await call('repl_eval', {...target, file: fixtures + 'inspect.lisp'}));
   assert.match(compiled.output, /\b42\b/, compiled.error);
-  const lookup = async (view, symbol = 'mcp-adjust') => complete(call,
-    await call('repl_inspect', {...target, package: 'CL-USER', symbol, view}));
+  const lookup = async (view, symbol = 'mcp-adjust', pkg = 'CL-USER') => complete(call,
+    await call('repl_inspect', {...target, package: pkg, symbol, view}));
   assert.match((await lookup('summary', 'mcp-unknown-function')).error, /mcp-unknown-function/i);
   const summary = await lookup('summary');
   assert.equal(summary.symbolName, 'MCP-ADJUST', summary.error);
   assert(summary.compiled && summary.moduleBytes > 0);
-  for (const view of ['entry', 'worker']) {
-    const listing = await lookup(view);
-    assert(Number.isInteger(summary[view]), view);
-    assert.equal(listing[view], summary[view], listing.error);
-    assert.match(listing.output, /\(func\b/);
-    assert.match(listing.output, new RegExp('function ' + summary[view] + '\\b'));
+  const linked = await lookup('summary', 'join-thread', 'MIRICL-THREADS');
+  assert.equal(linked.linked, true, linked.error);
+  assert.notEqual(linked.moduleId, summary.moduleId);
+  const plain = await complete(call, await call('repl_eval',
+    {...target, file: fixtures + 'disassemble.lisp'}));
+  assert(!plain.error, plain.error);
+  for (const fn of [linked, summary]) {
+    for (const view of ['entry', 'worker']) {
+      const listing = await lookup(view, fn.symbolName, fn.actualPackage);
+      assert(Number.isInteger(fn[view]), view);
+      assert.equal(listing[view], fn[view], listing.error);
+      assert.equal(listing.moduleId, fn.moduleId);
+      assert.match(listing.output, /\(func\b/);
+      assert.match(listing.output, new RegExp('function ' + fn[view] + '\\b'));
+      assert.match(plain.output, new RegExp('function ' + fn[view] + '\\b'));
+    }
   }
 }
 
@@ -130,10 +140,12 @@ async function session(kind, image) {
   const target = {name};
   try {
     const receipt = await c.call('repl_start', {name, kind, image, waitMs: 0});
-    target.instance = receipt.instance;
     assert(receipt.id && receipt.instance && typeof receipt.pending === 'boolean', receipt.error);
     const ready = await complete(c.call, receipt);
+    // Failed startups release their own locks. Attempting to stop them
+    // in FINALLY would mask the original diagnostic.
     assert.equal(ready.state, 'ready', ready.error);
+    target.instance = receipt.instance;
     assert.equal(ready.kind, kind);
     assert.match(ready.implementation, /\S/);
     if (!ready.image) assert.match(ready.version, /\S/);
@@ -204,8 +216,8 @@ async function compare(call, image) {
   let started;
   try {
     started = await call('repl_start', {name: peer, kind: 'interpreter', image});
-    const ready = await complete(call, started);
-    assert.equal(ready.state, 'ready', ready.error);
+    started = await complete(call, started);
+    assert.equal(started.state, 'ready', started.error);
     const run = names => call('repl_compare', {names, file});
     assert((await run([name, name])).error);
     assert((await run([name, name + '-missing'])).error);
@@ -216,7 +228,8 @@ async function compare(call, image) {
     assert.match(results[0].output, /counter=32\b/);
     assert.match(results[1].output, /counter=101\b/);
   } finally {
-    if (started?.instance) assert((await call('repl_stop', {name: peer, instance: started.instance})).stopped);
+    if (started?.instance && !started.error)
+      assert((await call('repl_stop', {name: peer, instance: started.instance})).stopped);
     await fs.rm(peerQueue, {recursive: true, force: true});
   }
 }

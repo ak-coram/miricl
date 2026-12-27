@@ -35,14 +35,15 @@ try {
   check('(load "/soundness-constructor-callback.lisp")');
   check('(soundness-constructor-callback::check-writer)');
   check('(soundness-constructor-callback::check-initfunction)');
-  check('(soundness-constructor-callback::check-compiled-initfunction-writer)');
   check('(soundness-constructor-callback::check-shared-resume)');
-  check('(soundness-constructor-callback::check-compiled-initfunction-redefinition)');
   check('(soundness-constructor-callback::check-default-redefinition)');
   check('(soundness-constructor-callback::check-shared-arguments)');
-  check('(soundness-constructor-callback::check-nested-shared-initialize)');
-  check('(soundness-constructor-callback::check-compiled-sites)');
-  check('(soundness-constructor-callback::check-compiled-site-arities)');
+  for (const compiler of ['compile-native', 'compile-hir']) {
+    for (const test of ['compiled-initfunction-writer', 'compiled-initfunction-redefinition',
+      'nested-shared-initialize', 'compiled-sites', 'compiled-site-arities', 'indirect-constructor']) {
+      check(`(soundness-constructor-callback::check-${test} #'miricl-compiler:${compiler})`);
+    }
+  }
   const coreFields = (object, runtime = vm) => {
     const type = runtime.vm['core-object-type'](object);
     const reader = Object.keys(runtime.vm).find(name => name.startsWith(`core-read:${type}:`));
@@ -5296,6 +5297,7 @@ try {
             (compile-native-hir (emit-hir-code rebuilt)))))`);
   console.log('Soundness: retained code preserves parallel loop transfers, effects and values, and rejects malformed metadata with recovery.');
   check(await fs.readFile(new URL('./soundness-hir-call-inputs.lisp', import.meta.url), 'utf8'));
+  check(await fs.readFile(new URL('./soundness-hir-locations.lisp', import.meta.url), 'utf8'));
   check(await fs.readFile(new URL('./soundness-hir-control.lisp', import.meta.url), 'utf8'));
   check(await fs.readFile(new URL('./soundness-hir-block-return.lisp', import.meta.url), 'utf8'));
 

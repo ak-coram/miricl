@@ -43,6 +43,12 @@ BODY retains its normal values. Read counters with COMPILATION-STATISTICS-REPORT
   (let ((*compilation-statistics* *native-decision-statistics*))
     (record-compilation-statistic rule detail amount)))
 
+(defun record-native-candidate (rule coverage outcome)
+  ;; For passes whose coverage unit is one candidate, each successful
+  ;; module contributes exactly one outcome per measured site.
+  (native-decision-statistic coverage :measured)
+  (native-decision-statistic rule outcome))
+
 (defun record-compilation-size (rules input output)
   (record-compilation-statistic (first rules) nil input)
   (record-compilation-statistic (second rules) nil output)

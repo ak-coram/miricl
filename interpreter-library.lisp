@@ -112,10 +112,19 @@
                      (write-line "; Packed Lisp code size unavailable.")))
                 (size (format t "; Wasm module: ~D bytes (literal data excluded).~%" size))
                 (t (write-line "; Size unavailable for this runtime entry."))))
-        (unless source
-          (let ((code (%%compile 32 function)))
-            ;; Compiler-free images retain the native entry and size display.
-            (when (and code (fboundp 'miricl-compiler::disassemble-native))
-              (miricl-compiler::disassemble-native (car code) (cdr code)))))
+        (when (and (not source) (fboundp 'miricl-compiler::disassemble-native))
+          ;; Prefer the retained listing and source map. Without one, a JS
+          ;; host can recover both installed entries even at DEBUG 0.
+          (flet ((show (code)
+                   (when code
+                     (miricl-compiler::disassemble-native (car code) (cdr code)))))
+            (let ((code (%%compile 32 function)))
+              (cond (code (show code))
+                    ((js:available-p)
+                     (show (%%javascript 61 function nil nil))
+                     (let ((worker (%%javascript 61 function t nil)))
+                       (when worker
+                         (write-line "; Direct worker")
+                         (show worker))))))))
         (when closure (write-line "; Lexical environment retained."))))
     nil))

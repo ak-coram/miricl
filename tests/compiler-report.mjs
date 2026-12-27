@@ -232,6 +232,31 @@ assert.match(historicalOnly, /No application decisions were observed in this mod
 assert.match(historicalOnly, /optimization\/hir-constant-branch/);
 
 const raw = (rule, count, detail = '') => ({rule, detail, count});
+// Count each logical choice once. A provisional plan or a retained
+// physical copy cannot supply a missing decision or its denominator.
+for (const [family, variant, reason, event] of [
+  ['terminal-landing', 'forward', 'landing-work', 'planning/terminal-landing'],
+  ['control-result', 'discard', 'full-result', 'lowering/control-sites'],
+  ['restart-signal-result', 'primary', 'full-result', 'lowering/restart-signal-sites'],
+]) {
+  const visited = coverage(family, 'modules', 1);
+  const decisions = [visited, ...measured(family, 'applied/' + variant, 2), ...measured(family, reason, 1)];
+  const native = buildDecisionViews({...report, jobs: [], records: [
+    stage('fresh', 'source', [...decisions, raw(event, 7)]),
+    stage('empty', 'no sites', [visited]),
+    stage('reuse', 'bundle', decisions, {status: 'cached'}),
+    stage('partial', 'file', decisions, {status: 'partial'}),
+    stage('mismatch', 'file', [...decisions, coverage(family, 'measured', 1)]),
+    stage('raw', 'provisional', [raw(event, 2)]),
+  ]}).views.find(view => view.mode === 'native');
+  const row = native.groups.flatMap(group => group.decisions).find(item => item.family === family);
+  assert.deepEqual(outcomes(row.total), [3, 2, 1]);
+  assert.equal(row.total.appliedVariants.get(variant), 2);
+  assert.equal(row.total.reasons.get(reason), 1);
+  assert.equal(row.total.coverage.get('incomplete-counts'), 1);
+  assert.deepEqual(row.apps.filter(app => app.observed).map(app => app.name).sort(), ['empty', 'fresh']);
+  assert.equal(row.events.find(item => item.rule === event).count, 9);
+}
 const recurrence = 'integer-recurrences', features = 'optimization/' + recurrence;
 const shift = 'optimization/inline-shift';
 const excluded = [...measured(recurrence, 'applied/i64', 90), raw(features, 90, 'numeric-worker'), raw(shift, 90, 'left')];

@@ -2833,9 +2833,10 @@
     (local.set $i (i32.add (local.get $i) (i32.const 2))) (br $move-loop)))
   #@(call $node (i32.const 23) (i32.const 0) (struct.get $constructor-site $class (local.get $row)) (local.get $descriptor) (local.get $values)))
 
-;; Fixed callers pass one or three checked operands directly. Only cold
-;; construction, residual entry and wide calls need an argument packet.
-;; Both callers validate every operand and take the entry checkpoint.
+;; Fixed native calls pass one or three operands directly. HIR and wide
+;; native calls supply an owned packet. A sole key and its value also
+;; travel separately for the direct match and store. Every caller checks
+;; all operands and takes the entry checkpoint before this lookup.
 (define-runtime-function $constructor-site-call
     (($owner :nullable-object) ($designator :nullable-object) ($key :nullable-object)
      ($value :nullable-object) ($count i32) ($packet (ref null $objects))) (:nullable-object)

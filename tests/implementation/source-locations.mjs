@@ -91,19 +91,20 @@ function locationTable(vm, capture = 'capture', method = false) {
   // The method adapter holds the compiled body that owns its source map.
   const fn = method ? fields(entry)[8] : entry;
   const owner = record(core, fn), header = owner.read();
-  const info = header.length === 7 && at(at(at(header[4], 1), 0), 6);
+  const descriptor = header.length === 7 && at(at(header[4], 1), 0);
+  const info = descriptor && at(descriptor, 6);
   const [, , , , indices, maps] = info ? [] : fields(header[11]);
   const ordinal = header[12];
   const table = info ? at(info, 3) : header[13];
   if (!info) assert.equal(table, at(maps, ordinal));
-  const replace = value => owner.write(13, value);
   const set = core['core-set:' + id], make = core['core-new:' + id], length = core['core-array:' + id + ':r'];
-  const copy = () => {
-    const result = make(length(table));
-    for (let i = 0; i < length(table); i++) set(result, i, at(table, i));
+  const replace = value => info ? set(info, 3, value) : owner.write(13, value);
+  const copy = (original = table) => {
+    const result = make(length(original));
+    for (let i = 0; i < length(original); i++) set(result, i, at(original, i));
     return result;
   };
-  const view = {fn, table, info, maps, indices, ordinal, at, set, make, length, replace, copy};
+  const view = {fn, table, descriptor, info, maps, indices, ordinal, at, set, make, length, replace, copy};
   if (method) return view;
   const marker = fields(header[6])[1];
   const metadata = fields(marker)[5];
@@ -216,13 +217,21 @@ function checkLoopMarkers(vm) {
 // Change the live map during the first callback. When replacing it,
 // invalidate only the old copy and keep it invalid through diagnostics.
 function callbackMarkers(vm, capture) {
-  const {replace, table, at, set, copy} = locationTable(vm, capture);
+  const {replace, table, at, set, copy, descriptor, info} = locationTable(vm, capture);
   const count = at(table, 3), replacement = copy();
   const shorten = i => () => set(table, 3, i);
   const replaceMap = () => {
     replace(replacement);
     set(table, 3, 0);
   };
+  // A portable function reaches the map through a separate debug vector.
+  // Both links can change while the callback has control.
+  const replaceDebug = info && (() => {
+    const debug = copy(info);
+    set(debug, 3, replacement);
+    set(descriptor, 6, debug);
+    set(table, 3, 0);
+  });
   function run(name, change, check = submit) {
     const callback = vm.javascript.callback;
     let calls = 0;
@@ -237,10 +246,11 @@ function callbackMarkers(vm, capture) {
     } finally {
       vm.javascript.callback = callback;
       set(table, 3, count);
+      if (info) set(descriptor, 6, info);
       replace(table);
     }
   }
-  return {count, shorten, replaceMap, run};
+  return {count, shorten, replaceMap, replaceDebug, replace, run};
 }
 
 // Compare a small limit with a wide one, stopping both at the fourth
@@ -248,7 +258,7 @@ function callbackMarkers(vm, capture) {
 // effect in either path.
 function checkCallbackMarkers(vm) {
   submit(vm, 'visit-charges', 'visits.lisp');
-  const {count, shorten, replaceMap, run} = callbackMarkers(vm, 'capture-visits');
+  const {count, shorten, replaceMap, replaceDebug, replace, run} = callbackMarkers(vm, 'capture-visits');
   const done = ['(3 NIL :DONE :TAIL)\n', 4];
   assert.deepEqual(run('short-visits'), done);
   for (let i = 0; i <= count; i++) {
@@ -257,6 +267,11 @@ function checkCallbackMarkers(vm) {
     assert.deepEqual(run('short-visits', shorten(i)), ordinary, 'Changed map count ' + i);
   }
   assert.deepEqual(run('short-visits', replaceMap), done);
+  if (replaceDebug) {
+    const digits = vm.vm['core-new:' + vm.vm['core-digits-type'].value](1);
+    assert.deepEqual(run('short-visits', () => replace(digits)), [':REJECTED\n', 1]);
+    assert.deepEqual(run('short-visits', replaceDebug), done);
+  }
   const report = failure(vm, 'failed-visit');
   const site = report.frames.find(row => row.site?.source === 'visits.lisp')?.site;
   assert.ok(site, report.text);
@@ -552,6 +567,7 @@ async function checkSession(image, native) {
     assert.equal(submit(vm, 'packed-locations'), 'T\n');
     if (native) assert.equal(submit(vm, 'detached-locations'), 'T\n');
     assert.equal(submit(vm, 'hir-validation'), 'T\n');
+    checkCallbackMarkers(vm);
     if (native) {
       assert.equal(submit(vm, 'native-validation'), 'T\n');
       submit(vm, 'portable');
@@ -561,7 +577,6 @@ async function checkSession(image, native) {
       assert.equal(submit(vm, 'loop-closures').trim().split('\n').at(-1), '(2 NIL 4)');
       checkLoopMarkers(vm);
       checkMethodMarkers(vm);
-      checkCallbackMarkers(vm);
       checkChoiceMarkers(vm);
     }
   } finally {vm.close();}

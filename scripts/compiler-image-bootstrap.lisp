@@ -4,14 +4,49 @@
 (defvar *image-sources* nil)
 (defvar *image-runtime-sources* nil)
 
+(defun install-image-kernels (kernels)
+  ;; Library replay installs source functions before the HIR frontend is
+  ;; available. Compile each seed independently so calls see later native
+  ;; replacements through the global bindings.
+  (let ((temporary (make-hash-table :test 'equal)))
+    (flet ((restore (name)
+             (let ((entry (gethash name temporary)))
+               (when (and entry (eq (fdefinition name) (cdr entry)))
+                 (setf (fdefinition name) (car entry))
+                 (remhash name temporary)))))
+      (unwind-protect
+          (progn
+            (let ((*gensym-counter* *gensym-counter*))
+              (dolist (entry *image-sources*)
+                (let ((name (first entry)))
+                  (unless (gethash name *native-compiler-functions*)
+                    (let ((original (fdefinition name))
+                          (hir (handler-case (compile-hir-in-environment (second entry) nil name)
+                                 (error (condition)
+                                   (error "Cannot prepare compiler seed ~S: ~A" name condition)))))
+                      (setf (gethash name temporary) (cons original hir)
+                            (fdefinition name) hir))))))
+            ;; FUNCTION-LAMBDA-EXPRESSION cannot recover source from HIR.
+            ;; Restore the whole block just as the native installer needs it.
+            (dolist (name kernels)
+              (unless (gethash name *native-compiler-functions*)
+                (dolist (member (or (assoc name *native-compiler-blocks* :test #'equal) (list name)))
+                  (restore member))
+                (multiple-value-bind (installed unsupported) (install-compiler-kernels (list name))
+                  (unless (and (null unsupported) (equal installed (list name)))
+                    (error "Compiler kernel installation failed for ~S: ~S" name unsupported))))))
+        ;; Leave completed native installations intact, including on retry.
+        (dolist (entry *image-sources*) (restore (first entry)))))))
+
 (defun bootstrap-compiler-native-functions ()
   ;; Keep the original sources across a retry, including functions already
   ;; installed by a partially successful run.
   (unless *image-sources*
     (setq *image-sources*
       (mapcar (lambda (name)
-                (let ((source (compiler-function-source name)))
-                  (unless source (error "Missing original compiler source for ~S." name))
+                (multiple-value-bind (source captured) (compiler-function-source name)
+                  (unless (and source (not captured))
+                    (error "Compiler image function has no closed source: ~S" name))
                   (list name (compiler-source-policy source))))
               *native-compiler-seeds*)))
   (unless *image-runtime-sources*
@@ -33,11 +68,13 @@
          (*compiler-bootstrapping* :image-kernels))
     (progv (list (compiler-primitive 10 1 "%SIZE-DEFAULT-POLICY"))
         (list (native-size-policy '((declare (optimize (speed 3) (space 1)))) (compiler-primitive 52 nil)))
-      (multiple-value-bind (installed unsupported) (install-compiler-kernels kernels)
-        (unless (and (null unsupported) (equal installed kernels)
-                     (every (lambda (name) (and (gethash name *native-compiler-functions*)
-                                                (compiled-function-p (fdefinition name)))) kernels))
-          (error "Compiler kernel installation failed: ~S" unsupported)))))
+      (install-image-kernels kernels)
+      ;; HIR also satisfies COMPILED-FUNCTION-P. Both dynamic hosts retain
+      ;; the byte size of the actual native module on its installed entries.
+      (loop for name in kernels do
+        (unless (and (gethash name *native-compiler-functions*)
+                     (plusp (or (compiler-primitive 26 (fdefinition name)) 0)))
+          (error "Compiler kernel ~S has no installed native code." name)))))
   (values))
 
 (defun bootstrap-compiler-image (&optional (output "/compiler-image.lisp"))

@@ -9,7 +9,7 @@
 (defun backtrace-slot-wat (&optional (depth '(i32.sub (global.get $backtrace-depth) (i32.const 1))))
   `(i32.mul (i32.and ,depth (i32.const 511)) (i32.const 3)))
 
-;; A non-null map denotes a native site published on an unwrapped owner.
+;; A non-null map denotes a native or HIR site on an unwrapped owner.
 ;; Replacement discards the map. A stale i31 index retains no roots.
 (define-runtime-function $replace-backtrace-frame (($slot i32) ($replacement :nullable-object)) ()
   #@(array.set $objects (global.get $backtrace-frames) (local.get $slot) (local.get $replacement))

@@ -59,8 +59,8 @@
   ((left :type symbol :initform (funcall *compute*))
    (right :type symbol :initform (funcall *compute*))))
 
-(defun check-compiled-initfunction-writer ()
-  (let ((worker (miricl-compiler:compile-native
+(defun check-compiled-initfunction-writer (compiler)
+  (let ((worker (funcall compiler
                  '(lambda () (values (make-instance 'paired-record))))))
     (let ((*compute* (lambda () :warm)))
       (dotimes (i 12) (funcall worker)))
@@ -120,8 +120,8 @@
 
 (defclass changing-record (computed-record) ())
 
-(defun check-compiled-initfunction-redefinition ()
-  (let ((worker (miricl-compiler:compile-native
+(defun check-compiled-initfunction-redefinition (compiler)
+  (let ((worker (funcall compiler
                  '(lambda (p) (values (make-instance 'changing-record :payload p))))))
     (let ((*compute* (lambda () 1)))
       (dotimes (i 12) (funcall worker i)))
@@ -223,10 +223,10 @@
   (:default-initargs :serial 4))
 (defvar *site-calls* 0)
 
-(defun check-nested-shared-initialize ()
+(defun check-nested-shared-initialize (compiler)
   ;; A warmed constructor must observe a new SHARED-INITIALIZE method
   ;; installed by INITIALIZE-INSTANCE on the very same call.
-  (let* ((worker (miricl-compiler:compile-native
+  (let* ((worker (funcall compiler
                   '(lambda (x) (values (make-instance 'site-child :p x :p 9)))))
          (hook nil)
          (before
@@ -252,11 +252,11 @@
 (defclass wide-record (site-child)
   ((a :initarg :a) (b :initarg :b) (c :initarg :c) (d :initarg :d) (e :initarg :e)))
 
-(defun check-compiled-site-arities ()
+(defun check-compiled-site-arities (compiler)
   (let ((keys '(:p :p :q :a :b :c :d :e))
         (slots '(payload payload q a b c d e)))
-    (dolist (pairs '(0 3 7 8) t)
-      (let ((worker (miricl-compiler:compile-native
+    (dolist (pairs '(0 1 2 3 7 8) t)
+      (let ((worker (funcall compiler
                      `(lambda (probe)
                         (values (make-instance (funcall probe 0)
                                   ,@(loop for key in keys for i from 1 to pairs
@@ -279,19 +279,19 @@
                       do (assert (= (slot-value object slot)
                                     (+ (* trial 10) (if (= i 2) 1 i))))))))))))
 
-(defun check-compiled-sites ()
+(defun check-compiled-sites (compiler)
   (let* ((class (find-class 'site-record))
          (child (find-class 'site-child))
-         (literal (miricl-compiler:compile-native
+         (literal (funcall compiler
                     '(lambda (p) (values (make-instance 'site-record :q :fixed :p p)))))
-         (keyed (miricl-compiler:compile-native
+         (keyed (funcall compiler
                   '(lambda (key x)
                      (values (make-instance 'site-record (funcall key) x :q :fixed :p 17)))))
-         (dynamic (miricl-compiler:compile-native
+         (dynamic (funcall compiler
                     '(lambda (probe)
                        (values (make-instance (funcall probe 0)
                                               :p (funcall probe 1) :p (funcall probe 2))))))
-         (with-unknown (miricl-compiler:compile-native
+         (with-unknown (funcall compiler
                          '(lambda (class allow)
                             (values (make-instance class :unknown 1 :allow-other-keys allow)))))
          (seen nil) (*site-calls* 0))
@@ -360,7 +360,7 @@
         (remove-method #'shared-initialize method)))
     (assert (and (eq (slot-value (funcall literal 20) 'q) :fixed) (= *site-calls* 1)))
     (let ((designator (funcall literal 21))
-          (full (miricl-compiler:compile-native
+          (full (funcall compiler
                  '(lambda (object) (make-instance object :p 23))))
           (method (eval '(defmethod make-instance ((object site-record) &key p)
                            (incf *site-calls*)
@@ -372,3 +372,27 @@
                 (equal (multiple-value-list (funcall full designator)) '(23 21))
                 (= *site-calls* 3))
         (remove-method #'make-instance method)))))
+
+;; The same indirect call can alternate between MAKE-INSTANCE and an
+;; unrelated function. Check rejection and recovery on the warmed site.
+(defun check-indirect-constructor (compiler)
+  (let ((construct (funcall compiler
+                     '(lambda (fn class key value)
+                        (values (funcall fn class key value)))))
+        (mispaired (funcall compiler
+                     '(lambda (fn class) (values (funcall fn class :q)))))
+        (class (find-class 'site-record)))
+    (dotimes (i 17)
+      (let ((object (funcall construct #'make-instance class :p i)))
+        (assert (= i (slot-value object 'payload) (slot-value object 'mirror)))))
+    (assert (handler-case (progn (funcall mispaired #'make-instance class) nil)
+              (error () t)))
+    (assert (handler-case (progn (funcall construct #'make-instance class :unknown 2) nil)
+              (error () t)))
+    (assert (equal (multiple-value-list
+                     (funcall construct
+                              (lambda (x key v) (values (list x key v) :more))
+                              3 :k 5))
+                   '((3 :k 5))))
+    (let ((object (funcall construct #'make-instance class :q nil)))
+      (and (null (slot-value object 'q)) (not (slot-boundp object 'payload))))))

@@ -232,6 +232,10 @@
       (then
         (local.set $report (call $car (call $property-cell (call $cdr (struct.get $obj $c (ref.cast (ref $obj) (local.get $x))))
           (call $symbol (i32.const ,(runtime-symbol-id :report-function))))))
+        ;; CERROR's CONTINUE restart keeps (control . arguments).
+        (if (i32.and (i32.eq (call $value-n (local.get $x)) (i32.const 4))
+                     (i32.eqz (ref.is_null (local.get $report))))
+          (then (drop (call $print-format (call $car (local.get $report)) (call $cdr (local.get $report)))) (return)))
         (if (i32.eq (call $tag (local.get $report)) (i32.const 10))
             (then (call $print-text (local.get $report)) (return)))
         (if (i32.eqz (ref.is_null (local.get $report)))

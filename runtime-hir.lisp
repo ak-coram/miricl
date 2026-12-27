@@ -24,18 +24,28 @@
   ;; Both decoders retain the instruction's two high SAFETY bits.
   '(i32.lt_u (local.get $header) (i32.const 192)))
 
-(defun hir-primary-call-wat (&optional arity)
+(defun hir-eval-apply-wat (name)
+  `(call $eval-apply ,name ,(hir-list-inputs 2) ,(hir-ieee-mode)))
+
+(defun hir-primary-call-wat (arity)
   ;; Reuse the native backend's checked, redefinition-aware small-call entries.
-  ;; Only CALL-PRIMARY may discard additional values. Debugger evaluation and
-  ;; larger calls retain the general application path.
-  (let ((fallback `(call $eval-apply ,(hir-input 1) ,(hir-list-inputs 2) ,(hir-ieee-mode))))
-    (if arity
-      `(if (result (ref null eq)) (i32.or (global.get $debug-evaluating)
-                                    (call $ieee-dispatch-p ,(hir-input 1) ,(hir-ieee-mode)))
-         (then ,fallback)
-         (else ,(apply #'hir-native (intern (format nil "$NATIVE-CALL~D" arity) :miricl)
-           (hir-input 1) (loop for i below arity collect (hir-input (+ 2 i))))))
-      fallback)))
+  ;; Only CALL-PRIMARY may discard additional values. Keep the actual callee
+  ;; across the application checkpoint, including in an indirect call.
+  (let* ((name '(local.get $value))
+         (fallback (hir-eval-apply-wat name)))
+    `(block $primary (result (ref null eq))
+       (local.set $value ,(hir-input 1))
+       ,@(when (or (null arity) (oddp arity))
+           `((if (call $hir-constructor-p ,name (local.get $count) (local.get $link))
+               (then (br $primary (call $hir-constructor ,name (local.get $registers)
+                 (local.get $decoded) (local.get $count) ,(hir-ieee-mode)))))))
+       ,(if arity
+          `(if (result (ref null eq)) (i32.or (global.get $debug-evaluating)
+                                        (call $ieee-dispatch-p ,name ,(hir-ieee-mode)))
+             (then ,fallback)
+             (else ,(apply #'hir-native (intern (format nil "$NATIVE-CALL~D" arity) :miricl)
+               name (loop for i below arity collect (hir-input (+ 2 i))))))
+          fallback))))
 (defun hir-wat-sequence (&rest forms)
   (apply #'runtime-wat-sequence
     (mapcar (lambda (form) (if (consp form) (wat-string form) form)) (remove nil forms))))
@@ -73,6 +83,46 @@
     (if (local.get $groups) (then (drop (call $hir-values (local.get $value)))))
     (local.set $list (call $cons (local.get $value) (local.get $list))) (br $next)))
   #@(local.get $list))
+
+(define-runtime-function $hir-constructor-p
+    (($name :nullable-object) ($count i32) ($link (ref null $debug-link))) (i32)
+  ;; COUNT includes the environment and callee. Match the native constructor
+  ;; ABI (one designator and up to seven key/value pairs). Other arities,
+  ;; including an unpaired key, retain their ordinary application checks.
+  #@(block $miss
+    (br_if $miss (i32.ne (call $native-function-header-code (local.get $name)) (i32.const 2147483645)))
+    (br_if $miss (i32.eqz (i32.and (local.get $count) (i32.const 1))))
+    (br_if $miss (i32.gt_u (local.get $count) (i32.const 17)))
+    (br_if $miss (global.get $debug-evaluating))
+    (br_if $miss (i32.eqz (ref.is_null (local.get $link))))
+    (br_if $miss (ref.is_null (global.get $constructor-plans)))
+    (return (ref.eq (local.get $name) (call $function-binding ,(clos-library-reference 'make-instance)))))
+  #@(i32.const 0))
+
+(define-runtime-function $hir-constructor
+    (($name :nullable-object) ($registers (ref $objects)) ($decoded (ref $digits)) ($count i32)
+     ($ieee i32)) (:nullable-object)
+  (:locals ($packet (ref $objects)) ($i i32) ($key :nullable-object) ($value :nullable-object))
+  ;; Consume every checked input before service can reuse decoder scratch.
+  ;; A three-argument hit compares its sole key directly, even with a packet.
+  #@(local.set $count (i32.sub (local.get $count) (i32.const 2)))
+  #@(local.set $packet (array.new_default $objects (local.get $count)))
+  #@(local.set $i (local.get $count))
+  #@(loop $next
+    (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+    (array.set $objects (local.get $packet) (local.get $i) ,(hir-input '(i32.add (local.get $i) (i32.const 2))))
+    (br_if $next (local.get $i)))
+  #@(if (i32.eq (local.get $count) (i32.const 3))
+    (then (local.set $key (array.get $objects (local.get $packet) (i32.const 1)))
+          (local.set $value (array.get $objects (local.get $packet) (i32.const 2)))))
+  #@(if (global.get $thread-active) (then (call $thread-checkpoint)))
+  ;; Only the runtime's live owner and protocol checks authorize a hit.
+  ;; A miss owes no further entry checkpoint and retains all arguments.
+  #@(block $done (result (ref null eq))
+    (br_on_non_null $done (call $constructor-site-call (local.get $name)
+      (array.get $objects (local.get $packet) (i32.const 0)) (local.get $key) (local.get $value)
+      (local.get $count) (local.get $packet)))
+    (call $apply-ready-mode (local.get $name) (local.get $packet) (local.get $ieee))))
 
 (define-runtime-function $hir-capture-vector
     (($registers (ref $objects)) ($decoded (ref $digits)) ($count i32)) (:nullable-object)
@@ -172,7 +222,7 @@
      ($bytes :nullable-object) ($words (ref $digits))) ((ref null $objects))
   (:locals ($map (ref $objects)) ($inputs (ref $digits))
            ($other i32) ($stamp i32) ($recent i32) ($bit i32) ($pc i32) ($start i32)
-           ($header i32) ($output i32) ($count i32) ($a i32) ($b i32))
+           ($header i32) ($output i32) ($count i32) ($a i32) ($b i32) ($marker i32))
   ;; Only small, revisited blocks enter the cache. Cold or larger blocks use
   ;; the ordinary checked reader; these are memory limits, not program limits.
   #@(if (i32.gt_u (call $simple-string-length (local.get $bytes)) (i32.const 1024))
@@ -193,9 +243,17 @@
   #@(local.set $map (array.new_default $objects (call $simple-string-length (local.get $bytes))))
   #@(block $done (loop $decode (br_if $done (i32.ge_u (local.get $pc) (call $simple-string-length (local.get $bytes))))
     (local.set $start (local.get $pc))
-    (call $hir-read-instruction (local.get $bytes) (local.get $pc) (local.get $words))
-    (local.set $b) (local.set $a) (local.set $count)
-    (local.set $output) (local.set $header) (local.set $pc)
+    ;; Block entries always start at PC zero. Keep a leading LOCATION on
+    ;; its successor, indexed by the marker's PC. Encode index+1 so an
+    ;; explicit clear survives. A second marker executes as an ordinary op.
+    (local.set $marker (i32.const 0))
+    (loop $read
+      (call $hir-read-instruction (local.get $bytes) (local.get $pc) (local.get $words))
+      (local.set $b) (local.set $a) (local.set $count)
+      (local.set $output) (local.set $header) (local.set $pc)
+      (if (i32.and (i32.eqz (local.get $marker)) (i32.eq (i32.and (local.get $header) (i32.const 63))
+            (i32.const ,(position :location miricl-compiler::*hir-code-operations* :key #'first))))
+        (then (local.set $marker (i32.add (local.get $a) (i32.const 1))) (br $read))))
     (local.set $inputs (if (result (ref $digits)) (local.get $count)
       (then (array.new_default $digits (local.get $count))) (else (global.get $hir-empty-inputs))))
     (array.copy $digits $digits (local.get $inputs) (i32.const 0) (local.get $words) (i32.const 0) (local.get $count))
@@ -209,7 +267,7 @@
               (i64.shl (i64.extend_i32_u (local.get $output)) (i64.const 30)))))
         (i64.or (i64.extend_i32_u (local.get $a))
           (i64.shl (i64.extend_i32_u (local.get $b)) (i64.const 32)))
-        (local.get $inputs)))
+        (local.get $inputs) (local.get $marker)))
     (br $decode)))
   ;; Construction neither calls Lisp nor yields. Publish only complete maps.
   ;; Successful admissions alternate destinations, including in a full set.
@@ -478,19 +536,32 @@
   #@(ref.null eq))
 
 (define-runtime-function $set-frame-location
-    (($function :nullable-object) ($source (ref null $vector)) ($index i32)) ()
-  (:locals ($map (ref null $vector)) ($frame :nullable-object) ($slot i32) ($count i32))
+    (($function :nullable-object) ($descriptor (ref null $vector)) ($index i32)) ()
+  (:locals ($map (ref null $vector)) ($frame :nullable-object) ($slot i32) ($count i32)
+           ($raw :nullable-object) ($debug (ref $vector)) ($source (ref null $vector)))
+  ;; A callback can replace the source map. Read both live links even
+  ;; when repeating a site. Only the implicit block clear has no map.
+  #@(if (i32.eqz (ref.is_null (local.get $descriptor)))
+    (then
+      (local.set $debug (call $vector-data (array.get $vector (local.get $descriptor) (i32.const 6))))
+      ,(wat-fail-when #@(i32.le_u (call $vector-length (local.get $debug)) (i32.const 3)) :malformed-form)
+      (local.set $source (call $vector-data (array.get $vector (local.get $debug) (i32.const 3))))))
   (set-frame-location-wat '(local.get $source)))
+
+(defun hir-publish-location-wat (index)
+  `(call $set-frame-location (local.get $function) (local.get $descriptor)
+     (local.tee $location ,index)))
+
+(defun hir-tick-wat ()
+  `(block
+    (local.set $ticks (i32.add (local.get $ticks) (i32.const 1)))
+    (if (i32.eqz (i32.and (local.get $ticks) (i32.const 255)))
+      (then ,(interpreter-checkpoint-wat)))))
 
 (defun hir-operation-wat (opcode &optional call-arity)
   (let ((result nil) (effects nil))
     (case opcode
-      (:location
-       (push '(local.set $location (local.get $a)) effects)
-       (push `(call $set-frame-location (local.get $function)
-                (call $vector-data (call $vector-slot (call $vector-data
-                  (array.get $vector (local.get $descriptor) (i32.const 6))) (i32.const 3)))
-                (local.get $a)) effects))
+      (:location (push (hir-publish-location-wat '(local.get $a)) effects))
       ((:debug-step :debug-resume)
        (push `(call $hir-debug-site (local.get $link)
          (if (result (ref null eq)) (local.get $a)
@@ -537,7 +608,7 @@
        (push `(array.set $vector (call $require-cell ,(hir-input 0)) (i32.const 1)
                 (local.tee $value ,(hir-input 1))) effects)
        (setf result '(local.get $value)))
-      (:call (setf result `(call $value-list ,(hir-primary-call-wat))))
+      (:call (setf result `(call $value-list ,(hir-eval-apply-wat (hir-input 1)))))
       (:call-primary (setf result (hir-primary-call-wat call-arity)))
       (:capture (setf result '(array.get $vector (local.get $captures) (local.get $a))))
       (:closure (setf result `(call $hir-function (local.get $payload) (local.get $a)
@@ -653,9 +724,7 @@
     (block $failed
       (try_table (catch $transfer $failed)
         (loop $next
-          (local.set $ticks (i32.add (local.get $ticks) (i32.const 1)))
-          (if (i32.eqz (i32.and (local.get $ticks) (i32.const 255)))
-            (then ,(interpreter-checkpoint-wat)))
+          ,(hir-tick-wat)
           (if (local.get $enter)
             (then
               ;; Every block starts a new run, including nonlocal landings.
@@ -704,6 +773,13 @@
                 (then (call $hir-invalid (call $int (local.get $pc)) ,(wat-text-literal "invalid HIR decoder bounds"))))
               (local.set $instruction (ref.cast (ref $hir-decoded-instruction)
                 (array.get $objects (local.get $cache) (local.get $pc))))
+              ;; Preserve both service points, including a possible stop
+              ;; after the marker. Only the private instruction survives
+              ;; across that stop, never shared decoder scratch.
+              (if (local.tee $a (struct.get $hir-decoded-instruction $marker (local.get $instruction)))
+                (then
+                  ,(hir-publish-location-wat '(i32.sub (local.get $a) (i32.const 1)))
+                  ,(hir-tick-wat)))
               (local.set $info (struct.get $hir-decoded-instruction $info (local.get $instruction)))
               (local.set $attributes (struct.get $hir-decoded-instruction $attributes (local.get $instruction)))
               (local.set $decoded (struct.get $hir-decoded-instruction $inputs (local.get $instruction)))
@@ -924,7 +1000,8 @@
   #@(global $location-first (mut i32) (i32.const 0))
   #@(global $location-size (mut i32) (i32.const 0))
   #@(global $location-weight (mut i32) (i32.const 0))
-  #@(type $hir-decoded-instruction (struct (field $info i64) (field $attributes i64) (field $inputs (ref $digits))))
+  #@(type $hir-decoded-instruction (struct (field $info i64) (field $attributes i64)
+    (field $inputs (ref $digits)) (field $marker i32)))
   #@(global $hir-empty-inputs (ref $digits) (array.new_default $digits (i32.const 0)))
   #@(global $hir-cache-keys (ref $objects) (array.new_default $objects (i32.const 64)))
   #@(global $hir-cache-maps (ref $objects) (array.new_default $objects (i32.const 64)))
@@ -937,7 +1014,8 @@
       (+ (if (eql (second spec) (third spec)) (second spec) 255)
          (if (fifth spec) 256 0) (* 512 (fourth spec))
          (* 2048 (second spec)) (* 32768 (if (third spec) (1+ (third spec)) 0)))))
-  ($hir-invalid) ($hir-lisp-value) ($hir-context) ($hir-values) ($hir-input-list) ($hir-capture-vector) ($hir-word)
+  ($hir-invalid) ($hir-lisp-value) ($hir-context) ($hir-values) ($hir-input-list)
+  ($hir-constructor-p) ($hir-constructor) ($hir-capture-vector) ($hir-word)
   ($hir-read-instruction) ($hir-cached-block) ($hir-read-instruction-primitive)
   ($hir-unpack-blocks)
   ($hir-control-data)

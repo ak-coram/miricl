@@ -210,7 +210,15 @@
                            (multiple-value-bind (present key value) (next)
                              (declare (ignore key))
                              (unless present (return seed))
-                             (incf seed value)))))))
+                             (incf seed value)))))
+                      (defun diagnostic-escape (visit items)
+                        (block done
+                          (funcall visit (lambda () (return-from done (values-list items))))
+                          (values :normal items)))
+                      (defun diagnostic-receive (visit)
+                        (handler-case (values 1 nil 3)
+                          (:no-error (a b c) (funcall visit a b c)))
+                        (values (restart-case (signal "normal") (recover () :other)) :end))))
         (write form :stream stream :readably t)
         (terpri stream)))
     (let ((miricl-compiler:*compile-fasl-initializers* nil))
@@ -224,11 +232,25 @@
           (:bundle (miricl-compiler:compile-native-bundle portable native))
           (:reuse (miricl-compiler:compile-native-bundle native portable)))
         (unless (eq phase :direct) (check-decision statistics :planning/native-unit phase phase))
-        (dolist (rule '(:decision/private-iteration :decision/cursor-prefix :decision/loop-arithmetic))
+        (dolist (item '((:decision/private-iteration :applied)
+                        (:decision/cursor-prefix :applied)
+                        (:decision/loop-arithmetic :applied)
+                        (:decision/terminal-landing :applied/forward)
+                        (:decision/control-result :applied/discard)
+                        (:decision/control-result :applied/primary)
+                        (:decision/restart-signal-result :full-result)))
           (if (eq phase :reuse)
-              (assert (not (assoc rule (miricl-compiler:compilation-statistics-report statistics))))
-              (check-decision statistics rule :applied phase))))
+              (assert (not (assoc (first item) (miricl-compiler:compilation-statistics-report statistics))))
+              (check-decision statistics (first item) (second item) phase))))
       (unless (eq phase :direct) (load (if (eq phase :reuse) portable native) :verbose nil))
+      (let ((seen nil) (items '(1 nil 3)))
+        (assert (equal (multiple-value-list (funcall 'diagnostic-escape #'funcall items)) items))
+        (assert (equal (multiple-value-list
+                         (funcall 'diagnostic-receive (lambda (&rest args) (setq seen args))))
+                       '(nil :end)))
+        (assert (equal seen items))
+        (fmakunbound 'diagnostic-escape)
+        (fmakunbound 'diagnostic-receive))
       (let ((table (make-hash-table)) (items '(1 2 3/2 4)))
         (loop for item in items for key from 0 do (setf (gethash key table) item))
         (loop for name in '(diagnostic-sum-list diagnostic-sum-table) for input in (list items table)
@@ -575,5 +597,54 @@
     (assert (equal (multiple-value-list
                     (funcall tail (lambda (value) (values value :retained)) 42))
                    '(42 :retained)))))
+
+;; The ordinary path can contain a loop. The exceptional path can still
+;; return immediately unless debug policy requires the dispatcher.
+(dolist (debug '(0 1 2))
+  (let ((worker (miricl-compiler:compile-native
+                  `(lambda (visit items)
+                     (declare (optimize (debug ,debug)))
+                     (block done
+                       (let ((n 3))
+                         (tagbody again
+                           (when (plusp (decf n)) (go again))))
+                       (funcall visit (lambda () (return-from done (values-list items))))
+                       (values :normal items))))))
+    (assert (equal (multiple-value-list (funcall worker #'funcall '(1 nil 3))) '(1 nil 3)))
+    (assert (equal (multiple-value-list (funcall worker #'identity nil)) '(:normal nil)))))
+
+;; The first worker forwards the whole result. The second has work to
+;; do on both the ordinary edge and the matched transfer.
+(dolist (wrap '(nil t))
+  (let* ((body '(block done
+                  (restart-case (signal "normal") (recover () :other))
+                  (funcall visit (lambda () (return-from done (values-list items))))
+                  (values (handler-case (values :normal 42)
+                            (:no-error (value count) (values value count))))))
+         (worker (miricl-compiler:compile-native
+                   `(lambda (visit items) ,(if wrap (list 'list body) body)))))
+    (assert (equal (multiple-value-list (funcall worker #'funcall '(1 nil 3)))
+                   (if wrap '((1)) '(1 nil 3))))
+    (assert (equal (funcall worker #'identity nil) (if wrap '(:normal) :normal)))))
+
+;; The clause receives every argument and returns multiple values. The
+;; signaling instruction itself never returns through the normal path.
+(let ((worker (miricl-compiler:compile-native
+                '(lambda (condition)
+                   (handler-bind ((error (lambda (c) (invoke-restart (find-restart 'recover c) 40 nil 2))))
+                     (restart-case (error condition)
+                       (recover (a b c) (values (+ a c) b))))))))
+  (assert (equal (multiple-value-list (funcall worker (make-condition 'simple-error))) '(42 nil))))
+
+;; Ordinary RESTART-CASE signaling thunks forward their entire result.
+;; Exercise both reduced demands with the frontend's own private form.
+(let* ((form (miricl-compiler::hir-restart-expression '(signal condition) nil nil nil))
+       (worker (miricl-compiler:compile-native
+                 `(lambda (condition) ,(copy-tree form) (values ,form :end))))
+       (condition (make-condition 'simple-condition))
+       (seen nil))
+  (handler-bind ((simple-condition (lambda (actual) (push actual seen))))
+    (assert (equal (multiple-value-list (funcall worker condition)) '(nil :end))))
+  (assert (equal seen (list condition condition))))
 
 (values)

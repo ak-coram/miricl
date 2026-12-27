@@ -55,3 +55,14 @@ try {
   assert.equal(vm.evaluate('(find-package :miricl-ansi-compiler)').output, 'NIL\n');
   console.log('ANSI compiler rejects interpreted kernels and failed compiler state before installing the RT hook.');
 } finally {vm.close();}
+
+// Exercise the real guest image builder on a small collection of source
+// functions without installing another compiler generation.
+const guest = await Miricl.instantiate(fs.readFileSync(binary));
+try {
+  const evaluate = path => guest.evaluate(fs.readFileSync(new URL(path, import.meta.url), 'utf8'), {eof: true});
+  guest.evaluate('(setq miricl-compiler:*compile-evaluations* :interpreted)');
+  evaluate('../scripts/compiler-image-bootstrap.lisp');
+  assert.match(evaluate('fixtures/compiler-image-bootstrap.lisp').output, /:BOOTSTRAP-RECOVERED\s*$/);
+  console.log('Image bootstrap prepares HIR, restores interrupted definitions and keeps installed native kernels.');
+} finally {guest.close();}

@@ -124,3 +124,93 @@
 (let ((*uses* 0))
   (list (estimate 10 :cout 3 :allow-other-keys t :allow-other-keys nil)
         *uses* (estimate 5 :count 3 :count 7) *uses* (charge 3 4)))
+
+;;; @source-cerror
+;; A DEFUN with retained source locations goes through portable HIR even
+;; when automatic compilation is off. Exercise the source evaluator too.
+(declaim (optimize (debug 0)))
+
+;;; @cerror
+;; A condition instance keeps its own arguments. A type or format control
+;; shares the supplied arguments with the report for CONTINUE.
+(defun check-cerror-arguments ()
+  (let ((original (make-condition 'simple-error :format-control "Reason ~A"
+                                 :format-arguments '("old")))
+        (other (make-condition 'simple-error :format-control "Unrelated"))
+        (events nil))
+    (flet ((note (event value) (push event events) value)
+           (check (actual reason report)
+             (assert (find-restart 'recover-here actual))
+             (assert (not (find-restart 'recover-here other)))
+             (assert (search reason (princ-to-string actual)))
+             (assert (search report (princ-to-string (find-restart 'continue actual)))))
+           (rejected (control datum)
+             (handler-case (restart-case (cerror control datum)
+                             (recover-here () nil))
+               (type-error (c) (and (eql 17 (type-error-datum c))
+                                    (plusp (length (princ-to-string c))))))))
+      (assert
+       (equal '(:selected 7)
+              (multiple-value-list
+               (handler-bind ((error (lambda (actual)
+                                       (assert (eq actual original))
+                                       (check actual "Reason old" "Retry here 7")
+                                       (invoke-restart 'recover-here 7))))
+                 (restart-case (cerror (note :control "Retry ~A~* ~D")
+                                       (note :datum original)
+                                       (note :first "here") (note :second :test-function)
+                                       (note :third 7))
+                   (recover-here (n)
+                     (assert (not (find-restart 'recover-here)))
+                     (values :selected n)))))))
+      (assert (equal (reverse events) '(:control :datum :first :second :third)))
+      (assert (rejected 17 "valid datum"))
+      (assert (rejected "valid control" 17))
+      (assert (handler-case (restart-case (warn (make-condition 'simple-warning) :extra)
+                              (recover-here () nil))
+                (type-error (c) (plusp (length (princ-to-string c))))))
+      (macrolet ((correct (&rest args) (cons 'cerror args)))
+        (handler-bind ((simple-error (lambda (c)
+                                       (check c "typed" "Retry typed")
+                                       (continue c))))
+          (assert (equal '(nil)
+                         (multiple-value-list
+                          (restart-case (correct (formatter "Retry ~*~A")
+                                                 'simple-error :format-control "typed")
+                            (recover-here () :wrong)))))))
+      (assert (not (find-restart 'recover-here)))
+      ;; Leave from the formatter while the handler prints the restart.
+      (restart-bind ((continue (lambda () :outer)))
+        (let ((previous (find-restart 'continue)) (printing nil))
+          (flet ((show (c)
+                   (setq printing t)
+                   (princ-to-string (find-restart 'continue c)))
+                 (leave (stream &rest args)
+                   (declare (ignore stream))
+                   (throw 'report (and printing (first args)))))
+            (assert (eq :printed
+                        (catch 'report
+                          (handler-bind ((simple-error #'show))
+                            (restart-case (cerror #'leave original :printed)
+                              (recover-here () :wrong)))))))
+          (assert (eq previous (find-restart 'continue)))
+          (assert (not (find-restart 'recover-here)))))
+      (handler-bind ((simple-error (lambda (c)
+                                     (check c "Reason 9" "Retry 9")
+                                     (continue c))))
+        (restart-case (cerror (make-array 9 :element-type 'character :fill-pointer 8
+                                          :initial-contents "Retry ~A!")
+                              "Reason ~A" 9)
+          (recover-here () (error "Unexpected clause"))))
+      (handler-bind ((simple-error (lambda (c)
+                                     (assert (eq c original))
+                                     (assert (search "Plain 4" (princ-to-string (find-restart 'continue c))))
+                                     (continue c))))
+        (cerror "Plain ~A" original 4))
+      t)))
+
+;;; @check-cerror
+(check-cerror-arguments)
+;;; @file-cerror
+(fmakunbound 'check-cerror-arguments)
+(load (compile-file "/cerror.lisp" :verbose nil))

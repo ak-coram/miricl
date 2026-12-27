@@ -75,6 +75,14 @@ async function exercise(path, mode) {
     assert.equal(run('unpublished'), 'T');
     assert.equal(run('generic-ok'), '6');
     assert.equal(run('ok'), '(10 1 15 1 12)');
+    if (mode === 'source') run('source-cerror');
+    run('cerror');
+    assert.equal(run('check-cerror'), 'T', `${mode} CERROR`);
+    if (mode !== 'source') {
+      vm.mountFile('/cerror.lisp', samples.get('cerror'));
+      run('file-cerror');
+      assert.equal(run('check-cerror'), 'T', `${mode} COMPILE-FILE CERROR`);
+    }
   } finally {vm.close();}
 }
 await exercise(interpreter, 'source');
