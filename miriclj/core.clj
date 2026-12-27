@@ -1108,4 +1108,36 @@
                          result (get lookup k))))
              #{} (if small-x yrel xrel)))))
 
+(ns miriclj)
+
+(defmacro prompt-body
+  "Closed producer with a single let-bound suspension. Optionally enclose
+   the let in try/finally, then binding. Other code runs as ordinary calls."
+  [params body]
+  (let [p (when (vector? params) (first params))
+        bound? (and (list? body) (= 'binding (first body)))
+        bindings (when bound? (second body))
+        region (if bound? (nth body 2 nil) body)
+        protected? (and (list? region) (= 'try (first region)))
+        cleanup (when protected? (nth region 2 nil))
+        site (if protected? (second region) region)
+        pair (when (and (list? site) (= 'let (first site))) (second site))
+        x (when (vector? pair) (first pair))
+        call (when (vector? pair) (second pair))]
+    (when-not (and (simple-symbol? p) (not= p '&) (= 1 (count params))
+                   (or (not bound?) (and (= 3 (count body)) (vector? bindings)))
+                   (or (not protected?) (and (= 3 (count region)) (list? cleanup)
+                                             (= 'finally (first cleanup))))
+                   (simple-symbol? x) (not= x '&) (not= p x) (= 2 (count pair))
+                   (list? call) (= 3 (count call))
+                   (= 'miriclj/suspend-to-prompt (first call)) (= p (second call)))
+      (throw (ex-info "Expected a direct let-bound suspension, optionally inside binding and try/finally" {})))
+    ;; Evaluate the binding initializers first, then the operator and its
+    ;; request. No Clojure invocation remains active at the point of parking.
+    `(miriclj.internal/closed-producer
+       ~(when bound? `(fn [~p] ~(miriclj.internal/var-bindings-form bindings)))
+       (fn [~p] [~(first call) ~(nth call 2)])
+       (fn [~p ~x] (try (do ~@(nnext site))))
+       ~(when protected? `(fn [~p] (try (do ~@(next cleanup))))))))
+
 (ns user)

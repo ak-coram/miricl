@@ -29,6 +29,7 @@
           collect (list name 'i32 '(i32.const 0)))
     '(($debug-step-depth i32 (i32.const -1))
       ($value-count i32 (i32.const 1))
+      ($prompt-scope (ref null $prompt-scope) (ref.null $prompt-scope))
       ($reader-standard-syntax i32 (i32.const 1))
       ($reader-object-present i32 (i32.const 1))
       ($circle-table (ref null eq) (ref.null eq))
@@ -358,7 +359,7 @@
       ;; Do not recursively deliver the remaining queue while entering this
       ;; callback. A nonlocal exit there could otherwise discard a callback
       ;; already removed from the queue. WITH-INTERRUPTS can explicitly nest.
-      (drop (call $thread-interrupt-scope (call $car (local.get $pending)) (i32.const 0)))))
+      (drop (call $thread-interrupt-scope (call $car (local.get $pending)) (i32.const 0) (i32.const 1)))))
   #@(if (i32.le_s (global.get $thread-budget) (i32.const 0))
     (then
       (call $poll-epoch-advance)
@@ -516,10 +517,12 @@
   #@(if (ref.eq (global.get $current-thread) (local.get $thread))
     (then (call $thread-enter (i32.const 0)))))
 
-(define-runtime-function $thread-interrupt-scope (($function :nullable-object) ($enable i32)) (:nullable-object)
+(define-runtime-function $thread-interrupt-scope
+    (($function :nullable-object) ($enable i32) ($interrupt i32)) (:nullable-object)
   (:locals ($mask i32) ($result :nullable-object) ($thrown i32)
-           ($scope-snapshot (ref $objects)))
+           ($scope-snapshot (ref $objects)) ($outer (ref null $prompt-scope)))
   #@(local.set $mask (global.get $thread-mask))
+  #@(local.set $outer (global.get $prompt-scope))
   ;; Establish the transfer handler before enabling delivery. Restore the mask
   ;; directly in Wasm before any cleanup safepoint can deliver another interrupt.
   (wat-dynamic-call
@@ -528,8 +531,78 @@
         (if (result i32) (local.get $enable)
           (then (i32.and (local.get $mask) (i32.const -3)))
           (else (i32.or (local.get $mask) (i32.const 2)))))
+      ;; An interrupt may run its own prompt. Hide the interrupted key
+      ;; while still preventing a save of the live outer computation.
+      #@(if (i32.and (local.get $interrupt) (i32.eqz (ref.is_null (local.get $outer))))
+        (then (global.set $prompt-scope (struct.new_default $prompt-scope))))
       #@(call $callback0 (local.get $function)))
-    :cleanup #@(global.set $thread-mask (local.get $mask))))
+    :cleanup #@(block
+      (global.set $prompt-scope (local.get $outer))
+      (global.set $thread-mask (local.get $mask)))))
+
+;; Only the running thread's innermost scope can grant access. Its key is
+;; the prompt during production, a fresh handle during the handler, and
+;; NIL after the handler leaves. The guest frame alone conveys no grant.
+(define-runtime-function $live-prompt
+    (($frame :nullable-object) ($handler i32)) ((ref null $prompt-scope))
+  (:locals ($scope (ref $prompt-scope)) ($key (ref eq)))
+  #@(block $absent
+    (local.set $scope (br_on_null $absent (global.get $prompt-scope)))
+    (local.set $key (br_on_null $absent (struct.get $prompt-scope $key (local.get $scope))))
+    (br_if $absent (i32.eqz (ref.eq (local.get $frame) (struct.get $prompt-scope $frame (local.get $scope)))))
+    (br_if $absent (i32.ne (global.get $javascript-depth) (struct.get $prompt-scope $depth (local.get $scope))))
+    (br_if $absent (global.get $debug-internal))
+    (br_if $absent (i32.eq (local.get $handler)
+      (ref.eq (local.get $key) (struct.get $prompt-scope $prompt (local.get $scope)))))
+    (return (local.get $scope)))
+  #@(ref.null $prompt-scope))
+
+(define-runtime-function $thread-prompt
+    (($operation i32) ($a :nullable-object) ($b :nullable-object)) (:nullable-object)
+  (:locals ($outer (ref null $prompt-scope)) ($scope (ref $prompt-scope))
+           ($frame :nullable-object) ($key :nullable-object) ($handler i32)
+           ($scope-snapshot (ref $objects)) ($result :nullable-object) ($thrown i32))
+  #@(if (i32.eq (local.get $operation) (i32.const 24))
+    (then (return (call $bool (i32.eqz (ref.is_null (global.get $prompt-scope)))))))
+  (wat-fail-when #@(i32.gt_u (local.get $operation) (i32.const 23)) :unsupported)
+  ;; Check a producer (22) or consume a resumption (23). No service or
+  ;; guest code can intervene between the identity check and the switch.
+  #@(if (i32.ge_u (local.get $operation) (i32.const 22))
+    (then
+      (local.set $handler (i32.eq (local.get $operation) (i32.const 23)))
+      (block $invalid
+        (local.set $scope (br_on_null $invalid (call $live-prompt (local.get $b) (local.get $handler))))
+        (br_if $invalid (i32.eqz (ref.eq (local.get $a) (struct.get $prompt-scope $key (local.get $scope)))))
+        (if (local.get $handler)
+          (then (struct.set $prompt-scope $key (local.get $scope)
+            (struct.get $prompt-scope $prompt (local.get $scope)))))
+        (return (call $symbol (i32.const 1))))
+      (return (ref.null eq))))
+  ;; Enter a prompt (20) or a handler (21). The caller supplies a frame
+  ;; and a prototype. Always issue a new identity, even for a reused
+  ;; prototype, and recheck the active frame after class finalization.
+  #@(local.set $frame (call $car (local.get $b)))
+  (wat-fail-when #@(i32.ne (call $tag (local.get $frame)) (i32.const 23)) :malformed-form)
+  (wat-fail-when #@(i32.ne (call $tag (local.get $a)) (i32.const 8)) :malformed-form)
+  #@(local.set $key (call $structure-copy (call $cdr (local.get $b))))
+  #@(local.set $outer (global.get $prompt-scope))
+  #@(local.set $scope
+    (if (result (ref $prompt-scope)) (i32.eq (local.get $operation) (i32.const 20))
+      (then (struct.new $prompt-scope
+        (local.get $frame) (local.get $key) (ref.null eq) (global.get $javascript-depth)))
+      (else
+        ,(wat-fail-when #@(ref.is_null (call $live-prompt (local.get $frame) (i32.const 0))) :control-error)
+        (ref.as_non_null (local.get $outer)))))
+  (wat-dynamic-call
+    (runtime-wat-sequence
+      #@(struct.set $prompt-scope $key (local.get $scope) (local.get $key))
+      #@(global.set $prompt-scope (local.get $scope))
+      #@(call $callback1 (local.get $a) (local.get $key)))
+    ;; Revoke before any Lisp cleanup can service another callback. A
+    ;; handler shares its prompt's scope, so a transfer never revives K.
+    :cleanup #@(block
+      (struct.set $prompt-scope $key (local.get $scope) (ref.null eq))
+      (global.set $prompt-scope (local.get $outer)))))
 
 (define-runtime-function $thread-operation (($operation i32) ($a :nullable-object) ($b :nullable-object)) (:nullable-object)
   (:locals ($thread (ref $green-thread)) ($old i32) ($scan :nullable-object) ($result :nullable-object)
@@ -560,7 +633,9 @@
       (global.set $thread-mask (i32.or (local.get $old) (call $natural-count (local.get $a))))
       (return (call $int (local.get $old)))))
   #@(if (i32.eq (local.get $operation) (i32.const 19))
-    (then (return_call $thread-interrupt-scope (local.get $a) (i32.eqz (ref.is_null (local.get $b))))))
+    (then (return_call $thread-interrupt-scope (local.get $a) (i32.eqz (ref.is_null (local.get $b))) (i32.const 0))))
+  #@(if (i32.ge_u (local.get $operation) (i32.const 20))
+    (then (return_call $thread-prompt (local.get $operation) (local.get $a) (local.get $b))))
   #@(if (i32.eq (local.get $operation) (i32.const 11))
     (then (local.set $scan (global.get $threads))
       (loop $all
@@ -607,6 +682,9 @@
   #@(ref.null eq))
 
 (define-runtime-section thread-runtime-wat ()
+  #@(type $prompt-scope (struct (field $frame (ref null eq)) (field $prompt (ref null eq))
+    (field $key (mut (ref null eq))) (field $depth i32)))
+  #@(global $prompt-scope (mut (ref null $prompt-scope)) (ref.null $prompt-scope))
   (runtime-wat-forms (list `(type $thread-context (struct
     ,@(loop for (name type initial) in *thread-state* collect
       `(field ,type))))))
@@ -657,4 +735,4 @@
   ($thread-set-state) ($thread-arm) ($thread-disarm) ($thread-notify) ($thread-wake) ($thread-park)
   ($thread-note-deadline) ($thread-expire) ($thread-next) ($thread-delay)
   ($thread-run) ($thread-failed) ($thread-id) ($thread-main-state) ($thread-retire)
-  ($thread-interrupt-scope) ($thread-operation))
+  ($thread-interrupt-scope) ($live-prompt) ($thread-prompt) ($thread-operation))

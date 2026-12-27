@@ -36,9 +36,9 @@
             (setf (aref workers i) direct)))))))
 
 (defun repl-runtime-imports (bytes imports)
-  ;; Reuse the host's checked namespace mapping, including the conservative
-  ;; poll globals. Only names change. In particular, retain every original
-  ;; type, import index, exception tag and function body.
+  ;; Use the host's checked names for functions and tags. Keep the distinct
+  ;; poll names even when two globals have the same ordinary binding. A
+  ;; component requires unique import names within each core module.
   (if (null imports) bytes
       (multiple-value-bind (start payload end) (wasm-section-bounds bytes 2 0)
         (declare (ignore start))
@@ -47,10 +47,11 @@
             (miricl-compiler::with-wasm-bytes
               (miricl-compiler::wasm-u32 (native-link-integer reader))
               (dolist (import imports)
-                (native-link-name reader)
-                (native-link-name reader)
-                (miricl-compiler::wasm-name "runtime")
-                (miricl-compiler::wasm-name (car import))
+                (let* ((namespace (native-link-name reader))
+                       (name (native-link-name reader))
+                       (poll-p (string= namespace "p")))
+                  (miricl-compiler::wasm-name (if poll-p namespace "runtime"))
+                  (miricl-compiler::wasm-name (if poll-p name (car import))))
                 (let ((offset (native-link-reader-position reader)))
                   (ecase (native-link-byte reader)
                     (0 (native-link-integer reader))

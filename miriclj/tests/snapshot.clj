@@ -14,6 +14,9 @@
 (def held-error (ex-info "market" {:fruit :pear}))
 (def ticket-matcher (re-matcher #"([A-Z]+)-([0-9]+)" "AX-1 BZ-22"))
 (defn saved-lookup [key] (get basket key))
+(def saved-producer
+  (miriclj/prompt-body [p]
+    (let [x (miriclj/suspend-to-prompt p 41)] (inc x))))
 
 ;; Save a shared tail just before crossing into the next vector block.
 (def held-cursors

@@ -50,6 +50,24 @@
 (defun hir-code-error (object reason)
   (error 'hir-code-input-error :datum object :reason reason))
 
+(defun hir-control-shape-p (opcode mode count)
+  ;; Semantic HIR always contains an operation alone. Control operands are
+  ;; environment, body, normal receiver, payload, then binding records.
+  (and (typep mode '(unsigned-byte 3))
+       (if (eq opcode :restart-signal)
+           (and (< mode 4) (>= count (if (= mode 3) 4 3)))
+           (and (>= count 4)
+                (case mode
+                  ((0 3) (= count 4))
+                  ((1 2) (evenp count))
+                  ((4 5) (zerop (mod (- count 4) 3)))
+                  ((6 7) (= count 6)))))))
+
+(defun hir-control-selector (mode demand)
+  ;; Bit 3 asks for a scalar at the final receiver. A discarded scalar
+  ;; uses the same transport and needs no projection or value packet.
+  (if demand (+ mode 8) mode))
+
 (defun read-hir-code-instruction (code pc scratch)
   (multiple-value-bind (next native) (compiler-primitive 45 code pc scratch)
     (if native next (read-hir-code-instruction-lisp code pc scratch))))
@@ -775,7 +793,7 @@
                (debug (copy-hir-debug-info (svref function 6) registers (svref function 4) fi t
                                            pool (logand 3 (svref function 9))))
                (locations (hir-code-location-map debug))
-               (block-copy blocks) (bytes 0) (max-inputs 0) (targets nil) (single-calls 0))
+               (exposed nil) (bytes 0) (max-inputs 0) (targets nil) (single-calls 0))
           (unless (< (svref function 3) (length blocks)) (hir-code-error function "entry block out of range"))
           (loop for i from 0 below (length (svref function 7)) by 2 do
             (let ((register (svref (svref function 7) i)))
@@ -791,11 +809,23 @@
                            (typep (svref block 1) '(unsigned-byte 31)) (<= (svref block 1) registers)
                            (typep (svref block 2) 'simple-string))
                 (hir-code-error block "invalid block descriptor"))
+              (when (zerop (svref block 1)) (setq exposed t))
               (incf bytes (length (svref block 2)))))
           (when (> registers (+ bytes (length blocks) 1))
             (hir-code-error registers "register count exceeds encoded program"))
+          ;; The wire has no capture flags. A retained local token (e.g.
+          ;; DEBUG 2) needs no landing restore. Only track exposure when
+          ;; some block omits its environment, including debugger exits.
+          (when exposed
+            (setq exposed (make-array registers :initial-element nil))
+            (loop with previous for site across (svref debug 2) for scope = (svref site 4)
+                  unless (eq previous scope) do
+              (setq previous scope)
+              (loop for i from 0 below (length scope) by 4 do
+                (when (member (svref scope i) '(5 7))
+                  (setf (svref exposed (svref scope (1+ i))) t)))))
           (dotimes (bi (length blocks))
-            (let* ((code (svref (svref block-copy bi) 2)) (pc 0) (end (length code)) (terminated nil)
+            (let* ((code (svref (svref blocks bi) 2)) (pc 0) (end (length code)) (terminated nil)
                    (scratch (make-array (+ 6 (length code)) :initial-element 0)))
               (labels ((bounded (n limit reason)
                          (unless (< n limit) (hir-code-error n reason)) n))
@@ -811,7 +841,14 @@
                     (setq max-inputs (max max-inputs count))
                     (when (eq (first spec) :call-primary) (incf single-calls))
                     ;; A count is bounded by bytes remaining before looping.
-                    (dotimes (i count) (bounded (svref scratch (+ i 6)) registers "register out of range"))
+                    (dotimes (i count)
+                      (let ((input (bounded (svref scratch (+ i 6)) registers "register out of range")))
+                        ;; A closure or any other escape can return through
+                        ;; the token. Only direct local uses are exempt.
+                        (when (and exposed (not (eq (first spec) :block-environment))
+                                   (not (and (eq (first spec) :block-return)
+                                             (= i 1) (plusp (svref scratch 4)))))
+                          (setf (svref exposed input) t))))
                     (let ((a (when (plusp (fourth spec)) (svref scratch 4)))
                           (b (when (> (fourth spec) 1) (svref scratch 5))))
                       (case (first spec)
@@ -850,21 +887,19 @@
                         (:check-keywords
                          (bounded b (length literals) "keyword descriptor out of range")
                          (setf (svref literals b) (copy-hir-keyword-check (svref literals b))))
-                        (:control-call
-                         (unless (and (<= 0 a 7)
-                                      (case a
-                                        ((0 3) (= count 4))
-                                        ((1 2) (evenp (- count 4)))
-                                        ((4 5) (zerop (mod (- count 4) 3)))
-                                        ((6 7) (= count 6))))
-                           (hir-code-error a "invalid control operation or operands")))
-                        (:restart-signal
-                         (unless (and (<= 0 a 3) (>= count (if (= a 3) 4 3)))
-                           (hir-code-error a "invalid restart operation or operands"))))
+                        ((:control-call :restart-signal)
+                         (unless (and (< a 16) (hir-control-shape-p (first spec) (logand a 7) count))
+                           (hir-code-error a "invalid control operation or operands"))
+                         (when (>= a 8) (incf single-calls))))
                       (when (sixth spec) (setq terminated t)))))
                 (unless terminated (hir-code-error code "block has no terminator")))))
+          ;; A use may precede the entry in packed block order.
+          (when exposed
+            (loop for (landing token) on targets by #'cddr do
+              (when (and (svref exposed token) (zerop (svref (svref blocks landing) 1)))
+                (hir-code-error :block-enter "captured landing requires a dynamic environment"))))
           (setf (svref copy fi) (vector (svref function 0) registers (svref function 2)
-            (svref function 3) (svref function 4) block-copy
+            (svref function 3) (svref function 4) blocks
             debug
             max-inputs (coerce (nreverse targets) 'simple-vector) (copy-seq (svref function 7))
             (copy-hir-parameters (svref function 8)) single-calls

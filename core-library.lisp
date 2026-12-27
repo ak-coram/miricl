@@ -13,6 +13,8 @@ created, and an explicit :HASH-FUNCTION overrides the registered hash."
 
 (defun save-image (filename &key toplevel)
   "Save the current image to FILENAME. Run the optional function TOPLEVEL after restore."
+  (when (miricl-threads::%thread 24)
+    (error "Cannot save an image while a continuation prompt is active."))
   (unless (miricl-js:available-p)
     (error "Saving a Miricl image requires the JavaScript host."))
   (let ((path (merge-pathnames filename))

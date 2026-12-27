@@ -423,7 +423,7 @@
                                       $structure-class-index $structure-slot-index-data
                                       $method-worker $method-binding $method-target $native-scalar-function $initialization-check $constructor-site $initialization-bundle)
                          :test #'string-equal)) *core-types*))
-        (excluded '($green-thread $thread-context $thread-scratch-block $javascript-value $diagnostic-input)))
+        (excluded '($green-thread $thread-context $thread-scratch-block $prompt-scope $javascript-value $diagnostic-input)))
     (runtime-wat-forms
       (append
         (core-root-functions types)
@@ -559,7 +559,7 @@
                      (return (i32.const ,(if (member name excluded :test #'string-equal) -1 id))))))
             (i32.const -1))
           (func (export "core-checkpoint-safe") (result i32)
-            (i32.and (i32.eqz (global.get $suspended-threads))
+            (i32.and (i32.and (ref.is_null (global.get $prompt-scope)) (i32.eqz (global.get $suspended-threads)))
               (i32.and (ref.is_null (call $cdr (global.get $threads))) (i32.eqz (call $loopback-active)))))
           ,@(loop for (array global type-export copy-export) in
                   '(($native-bytes $core-native-bytes-type "core-native-bytes-type" "core-native-code")

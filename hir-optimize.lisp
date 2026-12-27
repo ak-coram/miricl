@@ -25,7 +25,8 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
     (values (unless cyclic order) order seen)))
 
 (defun hir-optimization-barriers (unit &optional fuel)
-  ;; Derive capture/landing facts from the graph, not client-maintained flags.
+  ;; Structural captures are barriers independently of client flags. Include
+  ;; every registered landing too, even when its last closure disappeared.
   (let ((barriers (make-hash-table :test 'eq)))
     (dolist (function (hir-unit-functions unit))
       (when (and fuel (minusp (decf fuel (1+ (hir-function-block-count function)))))
@@ -38,11 +39,15 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
       (dolist (block (hir-function-blocks function))
         (dolist (instruction (hir-block-instructions block))
           (when (and fuel (minusp (decf fuel))) (return-from hir-optimization-barriers nil))
-          (when (eq (hir-instruction-opcode instruction) :capture)
-            (let ((identity (second (hir-instruction-attributes instruction))))
-              (if (%hir-binding-p identity)
-                  (setf (gethash (hir-binding-cell identity) barriers) t)
-                  (setf (gethash (hir-target-owner identity) barriers) t)))))))
+          (case (hir-instruction-opcode instruction)
+            (:block-enter
+             (when (hir-target-captured-p (first (hir-instruction-attributes instruction)))
+               (setf (gethash function barriers) t)))
+            (:capture
+             (let ((identity (second (hir-instruction-attributes instruction))))
+               (if (%hir-binding-p identity)
+                   (setf (gethash (hir-binding-cell identity) barriers) t)
+                   (setf (gethash (hir-target-owner identity) barriers) t))))))))
     barriers))
 
 (defun hir-private-cells (function barriers)

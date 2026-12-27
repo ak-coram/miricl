@@ -546,6 +546,44 @@ explicitly to test the generated code.
 (load "/wasm-compiler.lisp")
 #+end_src
 
+** Suspend and resume a computation
+
+Use =miricl:call-with-continuation-prompt= to let a handler answer
+requests from a producer. Each call creates a fresh prompt. In this
+example the handler resumes the producer with 20, receives 21 back
+and doubles it. The whole expression returns 42.
+
+#+begin_src lisp
+(miricl:call-with-continuation-prompt
+  (miricl:prompt-body (p)
+    (let ((x (miricl:suspend-to-prompt p :input)))
+      (1+ x)))
+  (lambda (k request)
+    (assert (eq request :input))
+    (* 2 (miricl:resume-continuation k 20))))
+#+end_src
+
+Pass =prompt-body= directly as the producer and use a lexical variable
+for the prompt. Write a suspension as an expression on its own or as
+the sole initializer of a final, declaration-free lexical =let=. Both
+the direct call above and =(funcall #'miricl:suspend-to-prompt p :input)=
+work. A final =progn=, =unwind-protect= or =miricl:with-prompt-binding=
+can enclose these expressions. A suspension inside an ordinary callback
+or an unsupported enclosing form signals =control-error=.
+
+The handler runs outside the suspended part of the producer. A call to
+=resume-continuation= supplies all its arguments after the handle as
+the values of the suspension. Passing no arguments after the handle
+supplies zero values. A second request invokes the same handler with a
+fresh handle, and its result goes back to the innermost resumer.
+
+Use each handle once, on the same green thread, before its handler
+returns. If the handler leaves without resuming, the producer's pending
+cleanups run inside out. Suspending alone runs no cleanup. Use
+=(miricl:with-prompt-binding (*name* value) ...)= to keep a special
+binding across suspensions. Other bindings active around the resume
+remain visible. Save the image after leaving the prompt.
+
 ** JavaScript interop
 
 The =MIRICL-JS= package has the nickname =JS=. Try these forms in the

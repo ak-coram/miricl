@@ -430,6 +430,7 @@ function checkRetainedText(vm) {
 function checkDefault(vm) {
   for (const [call, program, path, spelling] of [
     ['failed-price', 'default', 'ordinary.lisp', '(+ #|ordinary-U88c|# qty 2)'],
+    ['caught-error', 'default', 'ordinary.lisp', '(1+ qty)'],
     ['lexical-error', 'lexical', 'discount.lisp', '(+ price 5)'],
     ['inline-error', 'inline', 'inline-tax.lisp', '(+ n 5)'],
   ]) {

@@ -841,12 +841,17 @@
 
 (define-runtime-function $protected-eval (($args :nullable-object) ($env :nullable-object)) (:nullable-object)
   (:locals ($values :nullable-object) ($target :nullable-object) ($function :nullable-object)
-           ($condition :nullable-object) ($error i32) ($symbol i32) ($thrown i32))
+           ($condition :nullable-object) ($error i32) ($symbol i32) ($thrown i32)
+           ($primary :nullable-object) ($secondary :nullable-object) ($tertiary :nullable-object) ($count i32))
   (wat-arity 1 2147483647)
+  ;; Preserve the count and the entire secondary spine through cleanup.
+  ;; A supplied wide array must be checked inside the protected extent.
   #@(block $returned
     (block $failed
       (try_table (catch $transfer $failed)
-        (local.set $values (call $value-list (call $eval (call $car (local.get $args)) (local.get $env))))
+        (local.set $primary (call $eval (call $car (local.get $args)) (local.get $env)))
+        (call $capture-values-list)
+        (local.set $count) (local.set $values) (local.set $tertiary) (local.set $secondary)
         (br $returned)))
     (local.set $thrown (i32.const 1))
     (local.set $target (global.get $transfer-target))
@@ -863,7 +868,8 @@
       (global.set $last-condition (local.get $condition))
       (global.set $error (local.get $error))
       (global.set $unbound-symbol (local.get $symbol)) (throw $transfer)))
-  #@(call $return-values (local.get $values)))
+  #@(call $restore-values (local.get $secondary) (local.get $tertiary) (local.get $values) (local.get $count))
+  #@(if (result (ref null eq)) (local.get $count) (then (local.get $primary)) (else (ref.null eq))))
 
 (define-runtime-function $go-eval (($args :nullable-object) ($env :nullable-object)) (:nullable-object)
   (:locals ($name :nullable-object) ($binding :nullable-object) ($entry :nullable-object))
@@ -942,6 +948,17 @@
     (define-condition #@(return (call $define-condition (local.get $args) (local.get $env))))
     (unwind-protect #@(return (call $protected-eval (local.get $args) (local.get $env))))
     ((assert check-type) #@(return (call $check-assert (local.get $id) (local.get $args) (local.get $env))))
+    ;; Binding callbacks run in place and never transfer to a local target.
+    (handler-bind
+      (wat-arity 1 2147483647)
+      #@(local.set $new (call $handler-bindings (call $car (local.get $args)) (local.get $env) (ref.null eq) (i32.const 0)))
+      #@(global.set $handlers (call $cons (local.get $new) (global.get $handlers)))
+      #@(return (call $body (call $cdr (local.get $args)) (local.get $env) (local.get $env))))
+    (restart-bind
+      (wat-arity 1 2147483647)
+      #@(local.set $new (call $restart-bindings (call $car (local.get $args)) (local.get $env) (ref.null eq) (i32.const 0)))
+      #@(global.set $restarts (call $prepend-list (local.get $new) (global.get $restarts)))
+      #@(return (call $body (call $cdr (local.get $args)) (local.get $env) (local.get $env))))
     (with-condition-restarts
       (wat-arity 2 2147483647)
       #@(local.set $name (call $eval (call $car (local.get $args)) (local.get $env)))
@@ -988,11 +1005,6 @@
           (local.set $env (call $cons (call $environment-binding (i32.const 9) (i32.sub (i32.const -1) (call $id (local.get $name)))
             (local.get $target) (ref.null eq) (ref.null eq) (local.get $name)) (local.get $env)))
           (global.set $targets (call $cons (local.get $target) (global.get $targets))))))
-    (handler-bind
-      (wat-arity 1 2147483647)
-      #@(local.set $new (call $handler-bindings (call $car (local.get $args)) (local.get $env) (ref.null eq) (i32.const 0)))
-      #@(global.set $handlers (call $cons (local.get $new) (global.get $handlers)))
-      #@(return (call $body (call $cdr (local.get $args)) (local.get $env) (local.get $env))))
     (handler-case
       (wat-arity 1 2147483647)
       #@(local.set $new (call $handler-bindings (call $cdr (local.get $args)) (local.get $env) (local.get $target) (i32.const 1)))
@@ -1009,15 +1021,10 @@
         (ref.null eq) (local.get $target)))
       #@(global.set $handlers (call $cons (call $cons (local.get $new) (ref.null eq)) (global.get $handlers)))
       #@(local.set $body (local.get $args)))
-    ((restart-bind restart-case)
+    (restart-case
       (wat-arity 1 2147483647)
-      #@(local.set $new (call $restart-bindings
-        (if (result (ref null eq)) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'restart-case)))
-          (then (call $cdr (local.get $args))) (else (call $car (local.get $args))))
-        (local.get $env) (local.get $target) (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'restart-case)))))
-      #@(global.set $restarts (call $prepend-list (local.get $new) (global.get $restarts)))
-      #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'restart-bind)))
-          (then (return (call $body (call $cdr (local.get $args)) (local.get $env) (local.get $env))))))
+      #@(local.set $new (call $restart-bindings (call $cdr (local.get $args)) (local.get $env) (local.get $target) (i32.const 1)))
+      #@(global.set $restarts (call $prepend-list (local.get $new) (global.get $restarts))))
     (with-simple-restart
       (wat-arity 1 2147483647)
       #@(local.set $spec (call $car (local.get $args)))

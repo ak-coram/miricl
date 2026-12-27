@@ -481,6 +481,41 @@ The scoped forms accept the same options and return =nil= if the
 lock is unavailable. Match each successful explicit acquisition with
 =release-lock= or =release-recursive-lock= on the owning thread.
 
+* Scoped continuations
+
+=miriclj/call-with-continuation-prompt= calls its first argument with a
+fresh prompt. To suspend, pass a =miriclj/prompt-body= directly as that
+argument. The handler receives a one-shot continuation and the request.
+
+#+begin_src clojure
+(miriclj/call-with-continuation-prompt
+  (miriclj/prompt-body [p]
+    (let [x (miriclj/suspend-to-prompt p :input)]
+      (inc x)))
+  (fn [k request]
+    (assert (= request :input))
+    (* 2 (miriclj/resume-continuation k 20))))
+;; => 42
+#+end_src
+
+Here =resume-continuation= supplies 20 for =x= and returns 21 to the
+handler. The handler's result completes the call. A resume supplies one
+value, which can be =nil=, =false= or a vector.
+
+Use the single =let= binding shown above, with distinct simple names for
+the prompt and result. The call reads =miriclj/suspend-to-prompt= before
+evaluating the request, even with direct linking. A replacement function
+runs as an ordinary call. You can wrap the =let= in =try= with a =finally=
+clause and put =binding= around either form. The handler runs outside
+those bindings. Resumption restores the same binding cells above the
+handler's current bindings. Cleanup runs once on exit, including when
+the handler leaves without resuming.
+
+Only the active handler on the same green thread can resume the
+continuation. An ordinary function can return normally as the body.
+Trying to suspend inside an ordinary call, reuse a continuation, or
+perform a prompt operation in =dosync= raises a catchable exception.
+
 * Built-in type names
 
 Miriclj prints built-in language types with =clojure.lang= names.

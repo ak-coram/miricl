@@ -112,8 +112,7 @@ ingress; empty VALUES has no function primary. This is not an escape certificate
                (let* ((target (first (hir-instruction-attributes instruction)))
                       (parameter (and target (first (hir-block-parameters target)))))
                  (when parameter
-                   (push (if (eq (hir-instruction-opcode instruction) :jump) (first inputs) (third inputs))
-                         (gethash parameter sources))))))))))
+                   (push (hir-forwarded-result instruction) (gethash parameter sources))))))))))
     sources))
 
 (defun hir-local-callee-flow (unit barriers sources &optional owner (fuel 65536))
@@ -380,11 +379,10 @@ Recompute after any HIR mutation."
                  (target (and (member opcode '(:jump :block-return))
                               (first (hir-instruction-attributes end)))))
             (when target
-              (push (if (eq opcode :jump) (first (hir-instruction-inputs end))
-                        (third (hir-instruction-inputs end)))
+              (push (hir-forwarded-result end)
                     (gethash (first (hir-block-parameters target)) incoming)))))
-        ;; Structural capture edges, rather than client-maintained capture
-        ;; flags, prevent certifying local-only incoming groups at landing pads.
+        ;; A structural capture or a registered landing adds an unknown
+        ;; exceptional input, independent of the ordinary predecessors.
         (when (gethash function barriers)
           (dolist (block (hir-function-blocks function))
             (dolist (parameter (hir-block-parameters block))
@@ -2352,7 +2350,7 @@ be discarded after mutation. The public inference boundary accepts no maps."
                      (let ((exit (second (hir-instruction-attributes producer))))
                        (when (%hir-target-p exit) (setq target (hir-target-block exit)))))))
                (when (and target (hir-block-parameters target))
-                 (edge (if (eq opcode :jump) (first inputs) (third inputs))
+                 (edge (hir-forwarded-result terminator)
                        (first (hir-block-parameters target)))))))))
       ;; Guard premises schedule revisits but never contribute to a join.
       (maphash (lambda (value premises)

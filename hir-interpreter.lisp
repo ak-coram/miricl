@@ -118,14 +118,18 @@
       (let ((producer (hir-value-producer value)))
         (when (%hir-instruction-p producer)
           (let ((opcode (hir-instruction-opcode producer)))
-            (when (case opcode
-                    (:cell-new (and (eq (hir-value-kind value) :single)
-                                    (eq (hir-value-kind (first (hir-instruction-inputs producer))) :single)
-                                    (not (gethash value captured))))
-                    (:call (eq (hir-value-type value) t))
-                    (:block-enter (and (< debug 2) (eq (hir-value-type value) t)
-                                       (not (gethash value captured)))))
-              (setf (svref candidates (hir-value-id value)) opcode))))))
+            (case opcode
+              ((:call :control-call :restart-signal)
+               (when (and (eq (hir-value-type value) t) (not (hir-value-declaration value))
+                          (or (eq opcode :call) (< debug 2)))
+                 (setf (svref candidates (hir-value-id value)) :discard)))
+              ((:cell-new :block-enter)
+               (when (and (not (gethash value captured))
+                          (if (eq opcode :cell-new)
+                              (and (eq (hir-value-kind value) :single)
+                                   (eq (hir-value-kind (first (hir-instruction-inputs producer))) :single))
+                              (and (< debug 2) (eq (hir-value-type value) t))))
+                 (setf (svref candidates (hir-value-id value)) opcode))))))))
     (dolist (block (hir-function-blocks function))
       (dolist (instruction (cons (hir-block-terminator block) (hir-block-instructions block)))
         (let ((opcode (hir-instruction-opcode instruction)) (output (hir-instruction-output instruction)))
@@ -133,19 +137,22 @@
             (push output copies))
           (loop for input in (hir-instruction-inputs instruction) for position from 0
                 for id = (hir-value-id input) for candidate = (svref candidates id) do
-            (when (and candidate
-                       (not (case candidate
-                              (:cell-new (and (zerop position) (eq opcode :cell-read)
-                                              output (eq (hir-value-kind output) :single)))
-                              ;; A CALL can return any number of values. Only
-                              ;; discard the group at untyped primary uses.
-                              (:call (and (zerop position) (eq opcode :primary)
-                                          output (eq (hir-value-type output) t)))
-                              (:block-enter
-                               (case opcode
-                                 (:block-environment (and (zerop position) (eq (hir-value-type output) t)))
-                                 (:block-return (and (= position 1) (hir-instruction-attributes instruction))))))))
-              (setf (svref candidates id) nil))))))
+            (when candidate
+              (setf (svref candidates id)
+                (case candidate
+                  ;; Start at discard. Any use other than an untyped
+                  ;; primary permanently vetoes reduction.
+                  ((:discard :primary)
+                   (hir-result-demand t (and (zerop position) (eq opcode :primary)
+                                             output (eq (hir-value-type output) t)
+                                             (not (hir-value-declaration output)))))
+                  (:cell-new (and (zerop position) (eq opcode :cell-read)
+                                  output (eq (hir-value-kind output) :single) candidate))
+                  (:block-enter
+                   (and (case opcode
+                          (:block-environment (and (zerop position) (eq (hir-value-type output) t)))
+                          (:block-return (and (= position 1) (hir-instruction-attributes instruction))))
+                        candidate)))))))))
     ;; An immutable cell can disappear while a stronger scoped assertion
     ;; stays at its read. Public HIR retains the cell for such reads.
     (dolist (value (hir-function-values function))
@@ -187,7 +194,7 @@
         (when (%hir-instruction-p producer)
           (let ((id (hir-value-id value)) (input (first (hir-instruction-inputs producer))))
             (when (case (hir-instruction-opcode producer)
-                    (:primary (eq (svref candidates (hir-value-id input)) :call))
+                    (:primary (eq (svref candidates (hir-value-id input)) :primary))
                     (:block-enter (eq (svref candidates id) :block-enter))
                     (:block-environment (eq (svref candidates (hir-value-id input)) :block-enter)))
               (setf (svref aliases id) (hir-value-id input)))))))))
@@ -277,7 +284,8 @@
                                             (notinline :function-reference-notinline)
                                             (otherwise opcode)) opcodes))
                                 (:call
-                                 (let ((primary (and output (eq (svref (svref plan 3) (hir-value-id output)) :call))))
+                                 (let ((primary (and output (member (svref (svref plan 3) (hir-value-id output))
+                                                                   '(:primary :discard)))))
                                    (cond (attributes
                                           (let ((table (gethash (first attributes) *hir-code-opcodes*)))
                                             (or (and table (gethash (if primary :call-primary :call) table))
@@ -289,6 +297,11 @@
                        (unless number (hir-code-error opcode "unsupported opcode"))
                        (unless (eq (not (null output)) (not (null (fifth spec))))
                          (hir-code-error opcode "invalid instruction result"))
+                       (when (eq opcode :block-enter)
+                         (let ((target (first attributes)))
+                           (when (and (hir-target-captured-p target)
+                                      (not (hir-block-environment (hir-target-block target))))
+                             (hir-code-error opcode "captured landing requires a dynamic environment"))))
                        (unless (and output (>= (svref aliases (hir-value-id output)) 0))
                        (when (and file-references (eq opcode :call) (eql (gethash function indices) 1))
                          (let ((target (gethash (second inputs) (cdr file-references))))
@@ -312,7 +325,12 @@
                        (case opcode
                          ((:constant :function-reference :global-read :global-write :dynamic-bind)
                           (word (literal (first attributes))))
-                         ((:argument :argument-present :rest-argument :dynamic-rest-argument :value-ref :capture :control-call :restart-signal
+                         ((:control-call :restart-signal)
+                          (let ((demand (member (svref (svref plan 3) (hir-value-id output))
+                                                '(:primary :discard))))
+                            (when demand (incf (svref plan 6)))
+                            (word (hir-control-selector (first attributes) demand))))
+                         ((:argument :argument-present :rest-argument :dynamic-rest-argument :value-ref :capture
                            :check-apply-arguments :checked-argument)
                           (word (first attributes)))
                          (:check-arguments (word (first attributes)) (word (1+ (second attributes))))

@@ -122,12 +122,13 @@ with uninterned names. Only executable parts of special forms undergo this
 processing. Native bundles can reconstruct HIR from resolved forms without
 repeating normalization.
 
-When lowering an expression to HIR, the frontend saves the source,
-lexical context and policy for each deferred continuation. The next
-operand can use the current context directly because selecting it ends
-the current task. A nested compilation has its own bindings. If control
-leaves a branch, lowering skips its pending work up to the next branch
-boundary.
+Each invocation of the HIR expression walker owns one pending request
+and a stack of deferred actions. Selecting the next operand ends the
+current task, so the operand inherits its context directly. A deferred
+action saves the source, lexical context and policy to restore on return.
+Successive arguments or arms of an IF reuse the same action record.
+An exit skips unfinished work up to the next branch boundary. Nested
+compilation has its own request and stack.
 
 Function bodies allow a documentation string among the leading declarations.
 A final string is an expression. Validation and policy selection inspect
@@ -276,10 +277,17 @@ and end in explicit transfers. Instructions carry effects, scoped safety
 and available source origins. Shared cells and captures represent mutable
 bindings. Dynamic bindings, cleanups and nonlocal targets remain explicit.
 A group of values has a distinct representation from its primary value.
+When lowering a test, each arm can branch to the same pair of successor
+blocks. A discarded expression can join its successor without passing
+a result. Pending checks, dynamic restoration and debugger observations
+keep the intermediate result where they need it.
+
 Before selecting storage, the verifier checks lexical allocations against
 their owning functions and requires writes to use assignable bindings.
 Closure operands can supply a different binding with compatible storage.
 Each forwarded control token must still name its original landing.
+A landing reachable through a closure or the debugger needs a saved
+environment to restore the bindings in force at the destination.
 
 Retained code packs block descriptors into bytes and shares an identity-keyed
 literal pool within a unit. One pass over uses, including terminators,
@@ -298,8 +306,10 @@ each capture to its allocation. The native worker can carry the value
 directly if every use reads it or forwards it into a checked closure and
 no participating frame exposes it to the debugger. A write or a possible
 alias keeps the shared cell. The HIR interpreter caches decoded code
-transiently, specializes small calls and primary results and retains
-full-value and debugger paths.
+transiently and specializes small calls and primary results. A register
+holding multiple values can refer to a caller's list. Returns and nonlocal
+transfers save the elements before cleanup can change that list, preserving
+the identity of each value.
 
 For each fixed lowering plan, native liveness starts at transfers,
 required dynamic environments and instructions whose effects must run.
@@ -854,9 +864,14 @@ cells and literal-group initializers require ordinary construction.
 
 *** Results and projections
 
-Primary or discard demand lets an adapter drop unobserved values after
-invocation. Restricting the callee itself to primary return requires a
-closed-use audit. Public and escaping entries preserve full groups.
+Native and portable code can request just the primary value when the
+consumer tests it, uses it alone or discards the result. Shared control
+operations apply that request only to the final result. A =HANDLER-CASE=
+=:NO-ERROR= clause receives all normal values, and a selected restart
+receives all invocation arguments. Cleanup preserves pending transfers
+until it completes or replaces them. Restricting the callee itself to
+primary return requires a closed-use audit. Public and escaping entries
+preserve full groups.
 A late audit can remove secondary demand for unused projections or unread
 private cells. Debug sites and captured landings remain conservative.
 
@@ -901,10 +916,11 @@ runtime workers use ordinary returns.
 Structured control handles acyclic regions and reducible natural loops.
 The [[*Simplification][shared traversal]] identifies possible loop headers. Tracing
 reachable predecessors from each latch must stop at its header without
-reaching the entry by another path. Irreducible control, captured landings
-or incomplete analysis use dense dispatch. Only entry, landings and jumps
-to blocks already placed need dispatch indices. Both layouts preserve
-block arguments, dynamic environments and backedge checkpoints.
+reaching the entry by another path. A block reached only by fallthrough
+can omit its label. Irreducible control and incomplete analysis use dense
+dispatch. Only entry, landings and jumps to blocks already placed need
+dispatch indices. Both layouts preserve block arguments, dynamic
+environments and backedge checkpoints.
 
 Uncaptured BLOCK exits can avoid runtime targets. Native emission
 tracks the active dynamic roots through each block. A join can
@@ -913,6 +929,15 @@ Captured landings keep their restores. A backedge restores before polling
 when it leaves an extent, and a return restores the caller's context when
 needed. The host can also eliminate redundant checked restores in the
 linked runtime using local and global write information.
+
+A captured exit keeps its runtime token live even when no ordinary
+instruction reads it. Below DEBUG 2, a single captured landing can
+return directly if empty blocks forward its entire result to the
+function exit in the entry environment. The ordinary body then uses
+structured control inside the transfer handler. A matching transfer
+restores the landing environment and follows the original checkpoints.
+Other transfers propagate. A landing that resumes computation, or a
+function with several captured targets, uses the dispatcher.
 
 Ordinary workers validate the primary result with the callee frame visible
 and restore dynamic scope on return or transfer. Call frames, interpreter
@@ -923,6 +948,16 @@ The native environment separately identifies the special bindings,
 package and nonlocal targets. Restoring that same environment can skip
 the writes. Other writers of these roots invalidate its identity,
 including on thread switches. Binding cells stay live.
+
+=MIRICL:PROMPT-BODY= splits a producer at explicit suspension sites.
+It packages each remaining computation as a lexical function and keeps
+supported bindings and cleanups with the suspended segment. An ordinary
+caller with unfinished work cannot be suspended through this interface.
+The runtime records the active prompt and current handler on the owning
+green thread. A successful resume consumes the handle before reentry.
+The handler runs outside the suspended bindings, and the resumed segment
+sees the resumer's live outer bindings. Abandonment revokes the handle
+before cleanup. Live prompts prevent image saving.
 
 Private native source lowering moves small straight-line =CATCH= bodies
 into the caller below DEBUG 2. A runtime target on the usual catch chain

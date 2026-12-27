@@ -122,7 +122,7 @@
     (register-core-link (symbol-key qualified) function)
     var))
 
-(defun install-extension (qualified arglists doc function)
+(defun install-extension (qualified arglists doc function &key redef)
   ;; Give host-defined extensions the same Var metadata as a written defn.
   (let* ((parameters (loop for args in arglists
                            collect (make-data :vector
@@ -130,6 +130,7 @@
                                            collect (%name :symbol (string-downcase arg))))))
          (meta (assoc-pair (assoc-pair nil (keyword-value "doc") doc)
                            (keyword-value "arglists") (make-data :list parameters))))
+    (when redef (setf meta (assoc-pair meta (keyword-value "redef") t)))
     (if (equal (subseq qualified 0 (position #\/ qualified)) "clojure.core")
         (install-core-function qualified meta function)
         (define-var qualified meta function))))
@@ -382,6 +383,15 @@
   (loop for cursor = (seq-value map) then (seq-next cursor) while cursor
         for entry = (seq-first cursor) collect (cons (require-var (entry-part entry 0)) (entry-part entry 1))))
 
+(defun call-with-binding-cells (pairs thunk)
+  ;; A resumed binding brings its existing cells above the caller's live
+  ;; bindings. Use the current *ns* cell, which SET! may have changed.
+  (let ((*var-bindings* (append pairs *var-bindings*))
+        (ns (assoc (gethash 'miriclj.user::|clojure.core/*ns*| *vars*) pairs)))
+    (if ns
+        (let ((*current-namespace* (namespace-binding-name (cdr ns)))) (invoke-value-0 thunk))
+        (invoke-value-0 thunk))))
+
 (defun call-with-var-bindings (pairs thunk)
   ;; Each entry is a fresh mutable cell. Outer cells stay live through nested
   ;; bindings of other Vars. Validators run in the calling environment.
@@ -391,11 +401,7 @@
         (raise-clj :state "Cannot dynamically bind non-dynamic Var ~A" (clj-var-qualified-name var)))
       (validate-reference (reference-state-validator (clj-var-state var)) (cdr pair))))
   (dolist (pair pairs) (mark-var-bound (car pair)))
-  (let ((*var-bindings* (append pairs *var-bindings*))
-        (ns (assoc (gethash 'miriclj.user::|clojure.core/*ns*| *vars*) pairs)))
-    (if ns
-        (let ((*current-namespace* (namespace-binding-name (cdr ns)))) (invoke-value-0 thunk))
-        (invoke-value-0 thunk))))
+  (call-with-binding-cells pairs thunk))
 
 (defun invoke-with-bindings (map thunk)
   (call-with-var-bindings (binding-pairs map) thunk))

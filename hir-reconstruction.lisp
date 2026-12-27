@@ -82,13 +82,16 @@
                   ;; block. It is not a step or an operation in semantic HIR.
                   (when (eq opcode :location)
                     (setq origin (when (plusp a) (svref origins (1- a)))))
-                  (when (eq opcode :call-primary)
+                  (when (or (eq opcode :call-primary)
+                            (and (member opcode '(:control-call :restart-signal)) (>= a 8)))
                     ;; Reconstruct ordinary semantic HIR. The shared native
                     ;; liveness pass can scalarize this pair again; consumers
                     ;; need no second set of call/type/control-flow rules.
                     (let* ((group (svref vs next-group))
-                           (call (make-hir-instruction-record :call inputs group
-                                    (when (seventh spec) (list (seventh spec))) origin :call (svref scratch 1))))
+                           (ordinary (eq opcode :call-primary))
+                           (call (make-hir-instruction-record (if ordinary :call opcode) inputs group
+                                    (if ordinary (when (seventh spec) (list (seventh spec))) (list (- a 8)))
+                                    origin :call (svref scratch 1))))
                       (incf next-group)
                       (setf (hir-value-kind group) :multiple (hir-value-producer group) call
                             (hir-instruction-opcode instruction) :primary
@@ -276,7 +279,10 @@
                               (eq (hir-target-owner target) function)
                               (hir-instruction-output instruction)
                               (eq (hir-target-token target) (hir-instruction-output instruction)))
-                   (hir-code-error opcode "lexical target owner or token does not match its block entry"))))
+                   (hir-code-error opcode "lexical target owner or token does not match its block entry"))
+                 (when (and (hir-target-captured-p target)
+                            (not (hir-block-environment (hir-target-block target))))
+                   (hir-code-error opcode "captured landing requires a dynamic environment"))))
               (:values
                (unless (every (lambda (input) (eq (hir-value-kind input) :single)) inputs)
                  (hir-code-error opcode "VALUES operands must be single values")))

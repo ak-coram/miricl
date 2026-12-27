@@ -59,6 +59,23 @@ export async function checkCountedResults(image) {
     const emptyResult = object('(lambda () (values))');
     const nilResult = object('(lambda () (values nil))');
     const fixedWorker = object('(lambda (left right) (values left nil right))');
+    // Both control transports check mode, context, thunks and binding
+    // spines, including ignored slots and nested option lists.
+    const control = vm.vm['native-control'], signal = vm.vm['native-restart-signal'];
+    const environment = vm.vm['native-environment'], hidden = foreign.private();
+    for (const flag of [0, 8]) {
+      reject(() => control(environment(), flag + 16, nilResult, null, null),
+        () => signal(environment(), flag + 4, list([token]), null),
+        () => control(hidden, flag, nilResult, null, null),
+        () => control(environment(), flag, hidden, null, null),
+        () => control(environment(), flag, nilResult, null, hidden),
+        () => control(environment(), flag + 1, nilResult, list([nilResult]), null),
+        () => control(environment(), flag + 4, nilResult, list([null, nilResult, list([null, hidden])]), null),
+        () => signal(environment(), flag, list([token]), cons(null, hidden)));
+    }
+    assert.deepEqual(vm.javascript.list(control(environment(), 0, nilResult, null, null), x => x), [null]);
+    assert.equal(control(environment(), 8, emptyResult, null, null), null);
+    assert.equal(signal(environment(), 8, list([token]), null), null);
     const fixedOperands = [fixedWorker, token, 3, null, null];
     for (const fixedCapture of [vm.vm['native-fixed-call-captured'], ieeeCapture]) {
       assert.deepEqual(fixedCapture(emptyResult, null, null, null, null, 0), [null, null, null, null, 0]);

@@ -373,6 +373,18 @@
   (if (eq (hir-value-kind value) :multiple) value
       (hir-emit :values (list value) :multiple)))
 
+(defun hir-result-demand (live primary)
+  ;; NIL retains the whole group. Neither reduced demand proves a count.
+  (if live (when primary :primary) :discard))
+
+(defun hir-forwarded-result (end)
+  ;; The result forwarded by this edge, independent of any restoration,
+  ;; token, entry or polling obligations on the way to its destination.
+  (declare (type simple-vector end))
+  (case (hir-instruction-opcode end)
+    ((:jump :return) (first (hir-instruction-inputs end)))
+    (:block-return (third (hir-instruction-inputs end)))))
+
 (defun hir-nth-value (value index)
   (declare (type simple-vector value) (type (unsigned-byte 32) index))
   (if (eq (hir-value-kind value) :multiple)
@@ -846,7 +858,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
              (return-from hir-inline-prepared-body-p nil))))
     t))
 
-(defun hir-inline-body (binding arguments)
+(defun hir-inline-body (binding arguments destination)
   (declare (type simple-vector binding) (type list arguments)
            (type fixnum *hir-inline-budget*))
   ;; Arguments have already been evaluated in the caller. Lower the body in
@@ -894,7 +906,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                              (hir-inline-prepared-body-p fallthrough variables))
                         ;; Preserve the primary or multiple result in its
                         ;; original SSA value for the caller's numeric uses.
-                        (hir-body fallthrough variables functions targets)
+                        (hir-body fallthrough variables functions targets
+                          (unless (and (consp destination) (not (eq entry *hir-dynamic*))) destination))
                         (hir-block-form (list* 'block (if (consp name) (second name) name) body)
                           variables functions targets))))
         (when (and (not (eq entry *hir-dynamic*)) (not (hir-block-terminator *hir-block*)))
@@ -986,18 +999,19 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
           (if captured (third *hir-macro-context*) functions) (fourth *hir-macro-context*))
         *hir-macro-context*)))
 
-(defun hir-body (forms variables functions targets &optional discard-results)
+(defun hir-body (forms variables functions targets &optional destination)
   (declare (type list forms variables functions targets))
-  (let ((result nil)
-        (*hir-macro-context* (if (and (consp (car forms)) (eq (caar forms) 'declare))
+  (let ((*hir-macro-context* (if (and (consp (car forms)) (eq (caar forms) 'declare))
                                 (hir-body-macro-context (cdr (pop forms)) variables functions)
                                 *hir-macro-context*)))
-    (loop for cell on forms do
-      (unless (hir-block-terminator *hir-block*)
-        (setq result (catch 'hir-path-ended
-                       (hir-form (car cell) variables functions targets discard-results cell)))))
-    (when (hir-block-terminator *hir-block*) (throw 'hir-path-ended nil))
-    (or result (hir-constant nil))))
+    ;; An escape already unwinds to the enclosing arm boundary. A completed
+    ;; test may also end the current block, but resumes its consumer normally.
+    (if forms
+        (loop for cell on forms
+              for value = (hir-form (car cell) variables functions targets
+                            (if (cdr cell) :discard destination) cell)
+              finally (return value))
+        (unless (eq destination :discard) (hir-constant nil)))))
 
 (defun hir-reference-policy (name &optional (local (cdr (assoc name *hir-inline-policy* :test #'equal))))
   ;; Save a source prohibition in portable HIR. When lowering an existing
@@ -1058,21 +1072,43 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                    (hir-function-captures child))))
     (hir-emit :closure captures :single (list child) :allocation)))
 
-(defun hir-small-membership (item elements)
+(defun hir-join (destination)
+  ;; A test lends its two forward labels directly to all normal exits.
+  ;; A discarded result needs a successor but no block argument.
+  (if (consp destination) destination (list (hir-new-block (unless destination :multiple)))))
+
+(defun hir-end-arm (join value)
+  (unless (hir-block-terminator *hir-block*)
+    (if (cdr join)
+        (hir-terminate :branch (list (hir-single value)) join)
+        (hir-terminate :jump (when (hir-block-parameters (car join)) (list (hir-multiple value))) join))))
+
+(defun hir-finish-join (join)
+  (unless (cdr join)
+    (setq *hir-block* (first join))
+    (first (hir-block-parameters *hir-block*))))
+
+(defun hir-test-blocks (test value)
+  ;; Complete every branch before exposing the graph. The labels follow
+  ;; the entire test so no arm acquires a spurious backedge.
+  (hir-end-arm test value)
+  (values (setf (first test) (hir-new-block)) (setf (second test) (hir-new-block))))
+
+(defun hir-small-membership (item elements &optional destination)
   (declare (type simple-vector item) (type list elements))
   ;; The literal tails are shared with the original quoted list. MEMBER must
   ;; return the first matching tail, not a newly allocated list or a boolean.
-  (let ((join (hir-new-block :multiple)) (eql (and elements (hir-function-reference 'eql nil))))
+  (let ((join (hir-join destination)) (eql (and elements (hir-function-reference 'eql nil))))
     (loop for tail on elements do
       (let* ((key (hir-constant (car tail)))
              (test (hir-single (hir-emit :call (list *hir-dynamic* eql item key) :multiple nil :call)))
              (yes (hir-new-block)) (no (hir-new-block)))
         (hir-terminate :branch (list test) (list yes no))
         (setq *hir-block* yes)
-        (hir-terminate :jump (list (hir-multiple (hir-constant tail))) (list join))
+        (hir-end-arm join (unless (eq destination :discard) (hir-constant tail)))
         (setq *hir-block* no)))
-    (hir-terminate :jump (list (hir-multiple (hir-constant nil))) (list join))
-    (setq *hir-block* join) (first (hir-block-parameters join))))
+    (hir-end-arm join (unless (eq destination :discard) (hir-constant nil)))
+    (hir-finish-join join)))
 
 (defun hir-membership-branches (item elements)
   (declare (type simple-vector item) (type list elements))
@@ -1131,15 +1167,15 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                 (list 'miricl::%%check-apply-arguments arguments (length names)))
             (cons 'let (cons (nreverse bindings) body))))))))
 
-(defun hir-case-form (form variables functions targets)
+(defun hir-case-form (form variables functions targets destination)
   (let ((key (hir-single (hir-form (second form) variables functions targets)))
-        (join (hir-new-block :multiple)) (default nil) (expected nil)
+        (join (hir-join destination)) (default nil) (expected nil)
         (typed (member (car form) '(typecase etypecase))))
     (loop for clauses on (cddr form) for clause = (car clauses) do
       (unless (consp clause) (error "Malformed CASE clause ~S." clause))
       (let* ((head (car clause))
              (otherwise (and (member (car form) '(case typecase)) (member head '(t otherwise))))
-             (keys (if (and (not typed) (listp head)) head (list head))))
+             (keys (if (and (not typed) (listp head)) head (list head))) (next nil))
         (when default
           (if typed (return) (error "CASE default must be last.")))
         (unless otherwise
@@ -1153,16 +1189,9 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                     (hir-terminate :branch (list test) (list yes no))
                     (values yes no))
                   (hir-membership-branches key keys))
-            (setq *hir-block* yes)
-            (let ((value (catch 'hir-path-ended (hir-body (cdr clause) variables functions targets))))
-              (unless (hir-block-terminator *hir-block*)
-                (hir-terminate :jump (list (hir-multiple value)) (list join))))
-            (setq *hir-block* no)))
-        (when otherwise
-          (setq default t)
-          (let ((value (catch 'hir-path-ended (hir-body (cdr clause) variables functions targets))))
-            (unless (hir-block-terminator *hir-block*)
-              (hir-terminate :jump (list (hir-multiple value)) (list join)))))))
+            (setq *hir-block* yes next no)))
+        (hir-end-arm join (catch 'hir-path-ended (hir-body (cdr clause) variables functions targets destination)))
+        (if next (setq *hir-block* next) (setq default t))))
     (unless default
       (if (member (car form) '(ecase etypecase))
           (progn
@@ -1171,8 +1200,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                 (hir-constant :datum) key (hir-constant :expected-type)
                 (hir-constant (cons (if typed 'or 'member) (nreverse expected)))) :multiple nil :call)
             (hir-terminate :unreachable nil nil))
-          (hir-terminate :jump (list (hir-multiple (hir-constant nil))) (list join))))
-    (setq *hir-block* join) (first (hir-block-parameters join))))
+          (hir-end-arm join (unless (eq destination :discard) (hir-constant nil)))))
+    (hir-finish-join join)))
 
 (defun hir-visible-macros (variables functions)
   ;; A new lexical binding shadows macros from an enclosing scope. Compare
@@ -1213,7 +1242,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                         (cdr (assoc name (if (= kind 9) variables functions) :test #'equal))) macros))))
       (list environment variables functions (nreverse macros)))))
 
-(defun hir-local-macros-form (form variables functions targets)
+(defun hir-local-macros-form (form variables functions targets destination)
   ;; Preserve the actual expander and its definition environment. Expanding
   ;; the whole body in the source compiler loses lexical debugger metadata.
   (let* ((environment (hir-macro-environment variables functions))
@@ -1233,7 +1262,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
         (push (list (if symbol-macro 9 10) name value
                     (cdr (assoc name (if symbol-macro variables functions)))) entries)))
     (let ((*hir-macro-context* (list local variables functions entries)))
-      (hir-form (cons 'locally (cddr form)) variables functions targets))))
+      (hir-form (cons 'locally (cddr form)) variables functions targets destination))))
 
 (defun hir-expand-parallel-places (form variables functions)
   ;; Runtime fast macro expanders encode simple places compactly. For native
@@ -1382,9 +1411,13 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
   (let* ((expanded (macroexpand form (hir-macro-environment variables functions)))
          (operator (and (consp expanded) (car expanded)))
          (mode (and (not (assoc operator functions)) (position operator '(signal error warn cerror)))))
-    (if mode (list* 'miricl::%%native-restart-signal mode restarts (cdr expanded)) expanded)))
+    ;; Preserve ordinary arity errors at an actual invocation, including
+    ;; calls inside unreachable arms. Only build well-formed private forms.
+    (when mode (compiler-source-form expanded))
+    (if (and mode (cdr expanded) (or (/= mode 3) (cddr expanded)))
+        (list* 'miricl::%%native-restart-signal mode restarts (cdr expanded)) expanded)))
 
-(defun hir-control-form (form variables functions targets)
+(defun hir-control-form (form variables functions targets destination)
   (let ((operator (car form)) (bindings nil) (no-error (hir-constant nil)) (payload nil)
         (body nil) (mode nil) (parameters nil))
     (case operator
@@ -1394,7 +1427,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
        (unless body (return-from hir-control-form (hir-constant nil))))
       (handler-bind
        (unless (cdr form) (error 'program-error))
-       (unless (second form) (return-from hir-control-form (hir-body (cddr form) variables functions targets)))
+       (unless (second form) (return-from hir-control-form (hir-body (cddr form) variables functions targets destination)))
        (dolist (binding (second form))
          (unless (= (length binding) 2) (error 'program-error))
          (push (hir-constant (first binding)) bindings)
@@ -1402,7 +1435,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
        (setq body (cddr form) mode 1))
       (handler-case
        (unless (cdr form) (error 'program-error))
-       (unless (cddr form) (return-from hir-control-form (hir-form (second form) variables functions targets)))
+       (unless (cddr form) (return-from hir-control-form (hir-form (second form) variables functions targets destination)))
        (setq body (list (second form)) mode 2)
        (dolist (clause (cddr form))
          (unless (and (consp clause) (cdr clause)) (error 'program-error))
@@ -1417,7 +1450,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
       (unwind-protect
        (unless (cdr form) (error 'program-error))
        (let ((cleanup (remove nil (cddr form))))
-         (unless cleanup (return-from hir-control-form (hir-form (second form) variables functions targets)))
+         (unless cleanup (return-from hir-control-form (hir-form (second form) variables functions targets destination)))
          (setq payload (hir-close (list* 'lambda nil cleanup) variables functions targets)
                body (list (second form)) mode 3)))
       ((restart-bind restart-case)
@@ -1472,7 +1505,10 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                   (hir-instruction-inputs closure) (list *hir-dynamic* payload)
                   (hir-instruction-attributes closure) nil
                   (hir-instruction-effect closure) :control)
-            (multiple-value-bind (group tag) (hir-walk-callback child captures nil flow nil)
+            ;; The moved instructions carry their own locations. Restore
+            ;; the enclosing CATCH site for the result and transfer check.
+            (multiple-value-bind (group tag)
+                (let ((*hir-location* nil)) (hir-walk-callback child captures nil flow nil))
               (return-from hir-control-form
                 (hir-emit :catch-result
                   (if tag (list function group tag payload *hir-dynamic*) (list function group))
@@ -1505,7 +1541,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
             (unless (hir-block-terminator *hir-block*) (hir-terminate :jump nil (list block)))
             (setq *hir-block* block))
           (unless (hir-block-terminator *hir-block*)
-            (catch 'hir-path-ended (hir-form item variables functions local)))))
+            (catch 'hir-path-ended (hir-form item variables functions local :discard)))))
     (unless (hir-block-terminator *hir-block*) (hir-terminate :jump nil (list exit)))
     (setq *hir-block* exit) (hir-constant nil)))
 
@@ -1539,7 +1575,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                variables)))))))
     (or result (hir-constant nil))))
 
-(defun hir-local-functions-form (form variables functions targets)
+(defun hir-local-functions-form (form variables functions targets destination)
   (let ((local functions) (bindings nil) (uninitialized (make-hash-table :test 'eq))
         (definitions (mapcar (lambda (definition)
                               (cons (hir-code-name (first definition)) (cdr definition))) (second form))))
@@ -1578,7 +1614,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
         (when (eq (car form) 'labels)
           (dolist (binding bindings)
             (setf (hir-local-policy (hir-binding-local binding)) *hir-inline-policy*)))
-        (let* ((result (catch 'hir-path-ended (list (hir-body body variables local targets))))
+        (let* ((result (catch 'hir-path-ended (list (hir-body body variables local targets destination))))
                (instructions (hir-block-instructions entry)) (terminator (hir-block-terminator entry)))
         ;; Only materialize function objects which survive inlining. Discover
         ;; references transitively while compiling their bodies, then insert
@@ -1636,7 +1672,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
         (unless result (throw 'hir-path-ended nil))
         (first result))))))
 
-(defun hir-multiple-value-bind-form (form variables functions targets)
+(defun hir-multiple-value-bind-form (form variables functions targets destination)
   ;; Keep the binding in this function. Expanding it to a call of an
   ;; optional/rest lambda needlessly captures every outer place
   ;; temporary in SETF and allocates a closure on each loop iteration.
@@ -1656,7 +1692,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                            (*hir-size-policy* (native-size-policy (cdddr form) *hir-size-policy*))
                            (*hir-types* (hir-type-environment local types))
                            (*hir-inline-policy* (hir-inline-environment functions policy)))
-                        (hir-body body local functions targets))))
+                        (hir-body body local functions targets
+                          (unless (and (consp destination) (not (eq entry *hir-dynamic*))) destination)))))
           (when (and (not (eq entry *hir-dynamic*)) (not (hir-block-terminator *hir-block*)))
             (hir-emit :environment-restore (list entry) nil nil :control))
           result)))))
@@ -1685,6 +1722,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
             '(values nil t)))) variables functions targets)))
 
 (defun hir-restart-signal-form (form variables functions targets)
+  (unless (hir-control-shape-p :restart-signal (second form) (1- (length form)))
+    (compiler-input-fail "restart operation" form "invalid mode or operands"))
   (let ((restarts (hir-single (hir-form (third form) variables functions targets))) (arguments nil))
     (dolist (argument (cdddr form))
       (push (hir-single (hir-form argument variables functions targets)) arguments))
@@ -1705,17 +1744,16 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
       variables functions targets)))
 
 (defun hir-while-form (form variables functions targets)
-  (let ((header (hir-new-block)))
+  (let ((header (hir-new-block)) (test (list nil nil)))
     (hir-terminate :jump nil (list header)) (setq *hir-block* header)
-    (let ((test (hir-single (hir-form (second form) variables functions targets)))
-          (body (hir-new-block)) (exit (hir-new-block)))
-      (hir-terminate :branch (list test) (list body exit))
+    (multiple-value-bind (body exit)
+        (hir-test-blocks test (hir-form (second form) variables functions targets test))
       (setq *hir-block* body)
-      (catch 'hir-path-ended (hir-body (cddr form) variables functions targets t))
+      (catch 'hir-path-ended (hir-body (cddr form) variables functions targets :discard))
       (unless (hir-block-terminator *hir-block*) (hir-terminate :jump nil (list header)))
       (setq *hir-block* exit) (hir-constant nil))))
 
-(defun hir-multiple-value-call-form (form variables functions targets)
+(defun hir-multiple-value-call-form (form variables functions targets destination)
   ;; Reuse literal APPLY inlining after exposing the complete value
   ;; group as its argument list. SETF and MULTIPLE-VALUE-BIND expansions
   ;; commonly introduce these immediately invoked closures.
@@ -1724,7 +1762,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                      (list 'apply (second form)
                        (list 'miricl::%%native-value-list (third form))) nil)))
       (when expanded
-        (return-from hir-multiple-value-call-form (hir-form expanded variables functions targets)))))
+        (return-from hir-multiple-value-call-form (hir-form expanded variables functions targets destination)))))
   (let ((function (hir-single (hir-form (second form) variables functions targets))) (groups nil))
     (dolist (child (cddr form)) (push (hir-multiple (hir-form child variables functions targets)) groups))
     (hir-emit :multiple-value-call (list* *hir-dynamic* function (nreverse groups)) :multiple nil :call)))
@@ -1807,10 +1845,10 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                         (ignore-errors (list-length elements)))))
         (when (and size (<= size 8)) (cons (second form) elements))))))
 
-(defun hir-application-form (form variables functions targets)
+(defun hir-application-form (form variables functions targets destination)
   (when (and (symbolp (car form)) (or *hir-macro-context* (not (hir-lexical-function-entry (car form) functions))))
     (multiple-value-bind (expansion expanded) (macroexpand-1 form (when *hir-macro-context* (hir-macro-environment variables functions)))
-      (when expanded (return-from hir-application-form (hir-form expansion variables functions targets)))))
+      (when expanded (return-from hir-application-form (hir-form expansion variables functions targets destination)))))
   (when (and (symbolp (car form))
              (or (special-operator-p (car form))
                  (member (car form) '(miricl::%%condition-form miricl::%%case-form
@@ -1821,7 +1859,8 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
   (let ((membership (hir-literal-membership form functions)))
     (when membership
       (return-from hir-application-form
-        (hir-small-membership (hir-single (hir-form (car membership) variables functions targets)) (cdr membership)))))
+        (hir-small-membership (hir-single (hir-form (car membership) variables functions targets))
+          (cdr membership) destination))))
   (hir-call-arguments
     (if (symbolp (car form))
         (if (and *hir-named-definition*
@@ -1831,13 +1870,12 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
         (hir-single (hir-form (car form) variables functions targets)))
     (cdr form) variables functions targets))
 
-(defun hir-form (form variables functions targets &optional discard-result cell)
+(defun hir-form (form variables functions targets &optional destination cell)
   ;; Each invocation owns the dynamic bindings used by the lowering loop.
   ;; REQUEST is the next form to dispatch in the current context. WORK
   ;; holds suspended continuations with their own saved contexts. Only
   ;; *HIR-BLOCK* follows control flow across tasks.
-  (let ((work nil) (result nil) (discarded-form (and discard-result form))
-        (request nil)
+  (let ((work nil) (result nil) (request nil) (buffer nil)
         (*hir-origin* *hir-origin*) (*hir-debug-level* *hir-debug-level*)
         (*hir-dynamic* *hir-dynamic*) (*hir-source-path* *hir-source-path*)
         (miricl-debugger::*origin* miricl-debugger::*origin*) (*hir-location* *hir-location*)
@@ -1847,20 +1885,27 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
     (declare (type list variables functions targets)
              (type (integer 0 3) *hir-safety-level*) (type (integer 0 63) *hir-size-policy*))
     (labels
-        ((defer (function &optional boundary)
-           ;; One private record holds the previous task, continuation,
-           ;; path boundary and every dynamic binding restored by the loop.
-           (let ((task (make-array 15)))
+        ((defer (action &optional forms variables functions targets destination)
+           ;; Slots 0-2 link the task, select an action and mark arm boundaries.
+           ;; Slots 3-14 restore the dynamic context. FORMS in slot 15 is
+           ;; either a cursor or the single operand of a pending action.
+           ;; Descending into children also needs the lexical context and
+           ;; destination in 16-19. Arguments use 20-23 for the callee,
+           ;; VALUES flag, inline decision and reversed results. IF uses
+           ;; 20-21 for membership and test, then the false block and join.
+           (let ((task (make-array 24)))
              (declare (type simple-vector task))
-             (setf (svref task 0) work (svref task 1) function (svref task 2) boundary
+             (setf (svref task 0) work (svref task 1) action (svref task 2) nil
                    (svref task 3) *hir-origin* (svref task 4) *hir-debug-level*
                    (svref task 5) *hir-dynamic* (svref task 6) *hir-source-path*
                    (svref task 7) miricl-debugger::*origin* (svref task 8) *hir-location*
                    (svref task 9) *hir-types* (svref task 10) *hir-inline-policy*
                    (svref task 11) *hir-inlining* (svref task 12) *hir-macro-context*
-                   (svref task 13) *hir-safety-level* (svref task 14) *hir-size-policy*)
+                   (svref task 13) *hir-safety-level* (svref task 14) *hir-size-policy*
+                   (svref task 15) forms (svref task 16) variables (svref task 17) functions
+                   (svref task 18) targets (svref task 19) destination)
              (setq work task)))
-         (lower (form variables functions targets &optional discard cell)
+         (lower (form variables functions targets &optional destination cell)
            ;; LOWER must finish its caller's task. Save all later work
            ;; before calling it so the next dispatch can inherit these
            ;; bindings directly, even across a declaration or macro scope.
@@ -1885,45 +1930,50 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
              (hir-note-optimization-policy form)
              (when site
                (hir-emit :debug-step nil nil (list site) :debug)
-               (defer (lambda ()
-                        (setf (hir-debug-site-value site) result)
-                        (unless (hir-block-terminator *hir-block*)
-                          (hir-emit :debug-resume nil nil (list (hir-debug-site-parent site)) :debug)))))
+               (defer :debug site))
              (when (> *hir-debug-level* (hir-function-debug-level *hir-function*))
                (setf (hir-function-debug-level *hir-function*) *hir-debug-level*))
              ;; Constants and resolved variables have their full emission
-             ;; context here. Leave possible symbol macros to DISPATCH.
+             ;; context here. Leave possible symbol macros to the loop.
              (when (atom form)
                (unless (and (symbolp form) form (not (eq form t)) (not (keywordp form)))
                  (return-from lower (setq result (hir-constant form))))
                (when (and (not *hir-macro-context*) (assoc form variables))
                  (return-from lower (setq result (hir-read-variable form variables)))))
-             ;; Return to the loop between forms, including macro expansions.
-             (let ((task (make-array 6)))
+             ;; One lazy buffer per invocation also handles macro expansions.
+             ;; Every submission overwrites all six fields.
+             (let ((task (or buffer (setq buffer (make-array 6)))))
                (declare (type simple-vector task))
                (setf (svref task 0) form (svref task 1) variables
                      (svref task 2) functions (svref task 3) targets
-                     (svref task 4) discard (svref task 5) projection)
+                     ;; A pending debug resume observes this result, even if a
+                     ;; nested LOCALLY subsequently lowers the DEBUG quality.
+                     (svref task 4) (and (< *hir-debug-level* 2) destination)
+                     (svref task 5) projection)
                (setq request task)))))
-      (lower form variables functions targets discard-result cell)
+      (lower form variables functions targets destination cell)
       ;; Terminal roots without a debug resume need no other workers.
       (when (or request work)
         (labels
-            ((body (forms variables functions targets)
+            ((body (forms variables functions targets destination)
                (when (and (consp (car forms)) (eq (caar forms) 'declare))
                  (setq *hir-macro-context* (hir-body-macro-context (cdr (pop forms)) variables functions))
-                 (return-from body (body forms variables functions targets)))
-               (if (null forms) (setq result (hir-constant nil))
+                 (return-from body (body forms variables functions targets destination)))
+               (if (null forms) (setq result (unless (eq destination :discard) (hir-constant nil)))
                    (progn
                      (when (cdr forms)
-                       (defer (lambda () (body (cdr forms) variables functions targets))))
-                     (lower (car forms) variables functions targets (cdr forms) forms))))
-             (arguments (forms values function variables functions targets &optional valuesp inline-decision call-policy)
+                       (defer :body forms variables functions targets destination))
+                     (lower (car forms) variables functions targets (if (cdr forms) :discard destination) forms))))
+             (arguments (forms values function variables functions targets &optional valuesp inline-decision destination)
                (if (null forms)
                    (setq result
                      (cond ((and inline-decision (null function))
                             (compiler-statistic :decision/lexical-inline :applied)
-                            (hir-inline-body inline-decision (nreverse values)))
+                            (hir-inline-body inline-decision (nreverse values) destination))
+                           ((and valuesp destination)
+                            ;; Operands have already run in order, even when
+                            ;; their primary values are unused.
+                            (unless (eq destination :discard) (or (car (last values)) (hir-constant nil))))
                            (valuesp (hir-emit :values (nreverse values) :multiple))
                            (t
                             ;; Argument evaluation can terminate this path before
@@ -1934,19 +1984,19 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                               (or (and (consp inline-decision)
                                        (hir-inline-load-call inline-decision function actuals))
                                   (hir-emit :call (list* *hir-dynamic* function actuals)
-                                    :multiple call-policy :call))))))
-                   (progn
-                     (defer (lambda ()
-                              (arguments (cdr forms) (cons (hir-single result) values)
-                                function variables functions targets valuesp inline-decision call-policy)))
+                                    :multiple nil :call))))))
+                   (let ((task (defer :arguments forms variables functions targets destination)))
+                     (declare (type simple-vector task))
+                     (setf (svref task 20) function (svref task 21) valuesp
+                           (svref task 22) inline-decision (svref task 23) nil)
                      (lower (car forms) variables functions targets nil forms))))
-             (direct-call (form variables functions targets prepared discard)
+             (direct-call (form variables functions targets prepared destination)
                (when miricl-debugger::*analysis*
                  (miricl-debugger::%analyze :call form functions variables *hir-types*))
                (let* ((name (car form))
                       (traversal
                         (and (member name '(some every notany notevery mapcar mapc mapcan map))
-                             (hir-owned-list-call form variables functions discard)))
+                             (hir-owned-list-call form variables functions (eq destination :discard))))
                       (decision (and (not traversal)
                                      functions
                                      (or (eq *hir-inline-small-functions* t) *hir-inline-file-bindings*
@@ -1961,7 +2011,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                      (not (eq name (car *hir-named-definition*)))
                                      (not (hir-lexical-function-entry name functions))
                                      (gethash name *hir-load-definitions*))))
-                 (if traversal (lower traversal variables functions targets)
+                 (if traversal (lower traversal variables functions targets destination)
                      (arguments (cdr form) nil
                        (unless (and decision (not (keywordp decision)))
                          ;; File preparation resolves macro expansion. A LABELS call
@@ -1978,31 +2028,36 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                       (not (eq (second (hir-instruction-attributes origin)) 'notinline)))
                              (funcall *hir-file-operator-references* value name))
                            value))
-                       variables functions targets nil (or decision template)))))
-             (function-call (form variables functions targets)
-               (if (or (hir-lexical-function-entry 'funcall functions)
-                       (eq (hir-reference-policy 'funcall) 'notinline))
-                   (arguments (cdr form) nil (hir-function-reference 'funcall functions) variables functions targets)
-                   (progn
-                     (when (null (cdr form)) (error 'program-error))
-                     (defer (lambda ()
-                              (arguments (cddr form) nil (hir-single result) variables functions targets)))
-                     (lower (second form) variables functions targets nil (cdr form)))))
-             (values-call (form variables functions targets)
-               (let ((call (or (hir-lexical-function-entry 'values functions)
-                               (eq (hir-reference-policy 'values) 'notinline))))
-                 (arguments (cdr form) nil (and call (hir-function-reference 'values functions))
-                   variables functions targets (not call))))
-             (apply-call (form variables functions targets)
-               (let ((expanded (unless (eq (hir-reference-policy 'apply) 'notinline)
-                                 (hir-literal-apply-form form functions))))
-                 (if expanded (lower expanded variables functions targets)
-                     (arguments (cdr form) nil (hir-function-reference 'apply functions) variables functions targets))))
+                       variables functions targets nil (or decision template) destination))))
+             (intrinsic (form variables functions targets destination)
+               ;; Prepared and ordinary calls share the same operand tasks.
+               (case (car form)
+                 (funcall
+                  (if (or (hir-lexical-function-entry 'funcall functions)
+                          (eq (hir-reference-policy 'funcall) 'notinline))
+                      (arguments (cdr form) nil (hir-function-reference 'funcall functions) variables functions targets)
+                      (progn
+                        (when (null (cdr form)) (error 'program-error))
+                        (defer :function (cdr form) variables functions targets)
+                        (lower (second form) variables functions targets nil (cdr form)))))
+                 (values
+                  (let ((call (or (hir-lexical-function-entry 'values functions)
+                                  (eq (hir-reference-policy 'values) 'notinline))))
+                    (arguments (cdr form) nil (and call (hir-function-reference 'values functions))
+                      variables functions targets (not call) nil destination)))
+                 (apply
+                  (let ((expanded (unless (eq (hir-reference-policy 'apply) 'notinline)
+                                    (hir-literal-apply-form form functions))))
+                    (if expanded (lower expanded variables functions targets destination)
+                        (arguments (cdr form) nil (hir-function-reference 'apply functions)
+                          variables functions targets))))))
              (bindings (remaining local pending sequential specials types policy forms entry
-                        functions targets debug-level safety-level size-policy)
+                        functions targets debug-level safety-level size-policy destination)
                (if remaining
                    (let* ((binding (car remaining))
                           (name (if (consp binding) (first binding) binding)))
+                     ;; A sequential binding can change the next initializer's
+                     ;; environment. Save it afresh before each LOWER.
                      (defer (lambda ()
                               (let ((value (hir-single result)))
                                 (when sequential
@@ -2012,7 +2067,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                                   local
                                   (if sequential pending (cons (cons name value) pending))
                                   sequential specials types policy forms entry functions targets
-                                  debug-level safety-level size-policy))))
+                                  debug-level safety-level size-policy destination))))
                      (lower (if (consp binding) (second binding) nil) local functions targets nil
                             (when (consp binding) (cdr binding))))
                    (progn
@@ -2021,177 +2076,195 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                      (when miricl-debugger::*analysis*
                        (miricl-debugger::%analyze :bindings (car *hir-source-path*) local))
                      (unless (eq entry *hir-dynamic*)
-                       (defer (lambda ()
-                                (unless (hir-block-terminator *hir-block*)
-                                  (hir-emit :environment-restore (list entry) nil nil :control)))))
+                       (defer :restore entry))
                      (setq *hir-macro-context* (hir-body-declaration-base forms local functions)
                            local (hir-shadow-specials local specials))
                      (let ((new-types (hir-type-environment local types))
                            (new-policy (hir-inline-environment functions policy)))
                        (setq *hir-debug-level* debug-level *hir-safety-level* safety-level
                              *hir-size-policy* size-policy *hir-types* new-types *hir-inline-policy* new-policy)
-                       (body forms local functions targets)))))
-             (dispatch ()
-               ;; Delayed continuations capture these lexical values.
-               ;; A child can replace REQUEST before they run.
-               (let* ((task request)
-                      (form (svref task 0)) (variables (svref task 1))
-                      (functions (svref task 2)) (targets (svref task 3))
-                      (discard (svref task 4)) (projection (svref task 5)))
-                 (declare (type simple-vector task))
-                 (setq request nil)
-                 (cond
-                   ;; File preparation freezes macro expansion. Preserve the
-                   ;; same intrinsic lowering as for ordinary source calls.
-                   ((and (consp form) (eql (compiler-primitive 8 form) 1))
-                    (cond
-                      ((eq (car form) 'funcall)
-                       (function-call form variables functions targets))
-                      ((eq (car form) 'values)
-                       (values-call form variables functions targets))
-                      ((eq (car form) 'apply)
-                       (apply-call form variables functions targets))
-                      (t
-                       (let ((membership (hir-literal-membership form functions)))
-                         (if membership
-                             (progn
-                               (defer (lambda () (setq result (hir-small-membership (hir-single result) (cdr membership)))))
-                               (lower (car membership) variables functions targets))
-                             (direct-call form variables functions targets t discard))))))
-                   ((and projection (not (hir-lexical-function-entry 'nth-value functions))
-                         (or (not *hir-macro-context*)
-                             (eq (macro-function 'nth-value (hir-macro-environment variables functions))
-                                 (macro-function 'nth-value))))
-                    (defer (lambda () (setq result (hir-nth-value result projection))))
-                    (lower (third form) variables functions targets nil (cddr form)))
-                   ((and *hir-macro-context* (consp form) (symbolp (car form))
-                         (let ((macro (macro-function (car form) (hir-macro-environment variables functions))))
-                           (and macro (or (not (eq (car form) 'multiple-value-bind))
-                                          (not (eq macro (macro-function 'multiple-value-bind)))))))
-                    (lower (macroexpand-1 form (hir-macro-environment variables functions)) variables functions targets))
-                   ((atom form)
-                    (multiple-value-bind (expansion expanded)
-                        (macroexpand-1 form (when *hir-macro-context* (hir-macro-environment variables functions)))
-                      (if expanded (lower expansion variables functions targets)
-                          (setq result (hir-read-variable form variables)))))
-                   ((eq (car form) 'if)
-                    (unless (<= 3 (length form) 4) (error "Malformed IF."))
-                    (let ((membership (hir-literal-membership (second form) functions)))
-                      (defer
-                        (lambda ()
-                          (multiple-value-bind (yes no)
-                              (if membership (hir-membership-branches (hir-single result) (cdr membership))
-                                  (let ((yes (hir-new-block)) (no (hir-new-block)))
-                                    (hir-terminate :branch (list (hir-single result)) (list yes no))
-                                    (values yes no)))
-                            (let ((join (hir-new-block :multiple)))
-                              (setq *hir-block* yes)
-                              (defer
-                                (lambda ()
-                                  (unless (hir-block-terminator *hir-block*)
-                                    (hir-terminate :jump (list (hir-multiple result)) (list join)))
-                                  (setq *hir-block* no)
-                                  (defer
-                                    (lambda ()
-                                      (unless (hir-block-terminator *hir-block*)
-                                        (hir-terminate :jump (list (hir-multiple result)) (list join)))
-                                      (setq *hir-block* join result (first (hir-block-parameters join)))) t)
-                                  (lower (fourth form) variables functions targets nil (cdddr form))) t)
-                              (lower (third form) variables functions targets nil (cddr form))))))
-                      (lower (if membership (car membership) (second form)) variables functions targets nil
-                             (unless membership (cdr form)))))
-                   ((eq (car form) 'progn) (body (cdr form) variables functions targets))
-                   ((eq (car form) 'locally)
-                    (let ((debug (native-debug-level (cdr form) *hir-debug-level*))
-                          (safety (native-safety-level (cdr form) *hir-safety-level*))
-                          (size (native-size-policy (cdr form) *hir-size-policy*)))
-                      (setq *hir-debug-level* debug *hir-safety-level* safety *hir-size-policy* size)
-                      (multiple-value-bind (forms specials types policy) (hir-declarations (cdr form))
-                        (setq *hir-macro-context* (hir-body-declaration-base forms variables functions))
-                        (let ((variables (hir-shadow-specials variables specials)))
-                          (setq *hir-types* (hir-type-environment variables types)
-                                *hir-inline-policy* (hir-inline-environment functions policy))
-                          (body forms variables functions targets)))))
-                   ((member (car form) '(let let*))
-                    (multiple-value-bind (forms specials types policy) (hir-declarations (cddr form))
-                      (bindings (second form) variables nil (eq (car form) 'let*) specials types policy forms
-                        *hir-dynamic* functions targets (native-debug-level (cddr form) *hir-debug-level*)
-                        (native-safety-level (cddr form) *hir-safety-level*)
-                        (native-size-policy (cddr form) *hir-size-policy*))))
-                   ((eq (car form) 'the)
-                    (unless (= (length form) 3) (error "Malformed THE."))
-                    (let ((type (copy-hir-debug-type (second form))))
-                      (defer (lambda () (setf (hir-value-type result)
-                                         (hir-intersect-types (hir-value-type result) type)))))
-                    (lower (third form) variables functions targets nil (cddr form)))
-                   ((eq (car form) 'values)
-                    (values-call form variables functions targets))
-                   ((eq (car form) 'funcall)
-                    (function-call form variables functions targets))
-                   ((eq (car form) 'apply)
-                    (apply-call form variables functions targets))
-                   ;; Keep the specialized special-operator and MEMBER lowering.
-                   ;; Their expression children re-enter this worklist frontend.
-                   ((or (and (symbolp (car form)) (special-operator-p (car form)))
-                        (member (car form) '(lambda case ecase typecase etypecase member
-                          define-condition with-simple-restart ignore-errors assert check-type
-                          handler-bind handler-case restart-bind restart-case with-condition-restarts
-                          multiple-value-bind
-                          miricl::%%condition-form miricl::%%case-form miricl::%%parallel-place-form
-                          miricl::%%list-test miricl::%%list-accumulate miricl::%%numeric-collect
-                          miricl::%%arithmetic-step miricl::%%symbol-iterate miricl::%%while
-                          miricl::%%native-restart-signal miricl::%%native-value-list
-                          miricl::%%check-apply-list miricl::%%check-apply-arguments miricl::%%checked-argument
-                          miricl::quasiquote miricl::unquote miricl::unquote-splicing)))
-                    (setq result
-                          (hir-recursive-form form variables functions targets
-                            (and (< *hir-debug-level* 2) (eq form discarded-form)))))
-                   (t
-                    (multiple-value-bind (expansion expanded)
-                        (if (and (symbolp (car form))
-                                 (or *hir-macro-context* (not (hir-lexical-function-entry (car form) functions))))
-                            (macroexpand-1 form (when *hir-macro-context* (hir-macro-environment variables functions)))
-                            (values form nil))
-                      (cond
-                        (expanded (lower expansion variables functions targets))
-                        ((symbolp (car form))
-                         (direct-call form variables functions targets nil discard))
-                        (t
-                         (defer (lambda ()
-                                  (arguments (cdr form) nil (hir-single result) variables functions targets)))
-                         (lower (car form) variables functions targets nil form)))))))))
+                       (body forms local functions targets
+                         (unless (and (consp destination) (not (eq entry *hir-dynamic*))) destination)))))))
           ;; Drain the current path under one catch. On a nonlocal exit,
           ;; discard its unfinished work up to the next branch boundary.
           (loop while (or request work) do
-            (unless (catch 'hir-path-ended
-                      (loop while (or request work) do
-                        (if request
-                            (dispatch)
-                            (let ((task work))
-                              (declare (type simple-vector task))
-                              (setq work (svref task 0)
-                                    *hir-origin* (svref task 3) *hir-debug-level* (svref task 4)
-                                    *hir-dynamic* (svref task 5) *hir-source-path* (svref task 6)
-                                    miricl-debugger::*origin* (svref task 7) *hir-location* (svref task 8)
-                                    *hir-types* (svref task 9) *hir-inline-policy* (svref task 10)
-                                    *hir-inlining* (svref task 11) *hir-macro-context* (svref task 12)
-                                    *hir-safety-level* (svref task 13) *hir-size-policy* (svref task 14))
-                              (funcall (svref task 1)))))
-                      t)
+            (unless
+                (catch 'hir-path-ended
+                  (loop while (or request work) do
+                    (if request
+                        ;; Snapshot all operands before a child replaces REQUEST.
+                        (let* ((task request)
+                               (form (svref task 0)) (variables (svref task 1))
+                               (functions (svref task 2)) (targets (svref task 3))
+                               (destination (svref task 4)) (projection (svref task 5)))
+                          (declare (type simple-vector task))
+                          (setq request nil)
+                          (cond
+                            ;; File preparation freezes macro expansion. Preserve the
+                            ;; same intrinsic lowering as for ordinary source calls.
+                            ((and (consp form) (eql (compiler-primitive 8 form) 1))
+                             (if (member (car form) '(funcall values apply))
+                                 (intrinsic form variables functions targets destination)
+                                 (let ((membership (hir-literal-membership form functions)))
+                                   (if membership
+                                       (progn
+                                         (defer :member membership variables functions targets destination)
+                                         (lower (car membership) variables functions targets))
+                                       (direct-call form variables functions targets t destination)))))
+                            ((and projection (not (hir-lexical-function-entry 'nth-value functions))
+                                  (or (not *hir-macro-context*)
+                                      (eq (macro-function 'nth-value (hir-macro-environment variables functions))
+                                          (macro-function 'nth-value))))
+                             (defer :projection projection)
+                             (lower (third form) variables functions targets nil (cddr form)))
+                            ((and *hir-macro-context* (consp form) (symbolp (car form))
+                                  (let ((macro (macro-function (car form) (hir-macro-environment variables functions))))
+                                    (and macro (or (not (eq (car form) 'multiple-value-bind))
+                                                   (not (eq macro (macro-function 'multiple-value-bind)))))))
+                             (lower (macroexpand-1 form (hir-macro-environment variables functions))
+                               variables functions targets destination))
+                            ((atom form)
+                             (multiple-value-bind (expansion expanded)
+                                 (macroexpand-1 form
+                                   (when *hir-macro-context* (hir-macro-environment variables functions)))
+                               (if expanded (lower expansion variables functions targets destination)
+                                   (setq result (hir-read-variable form variables)))))
+                            ((eq (car form) 'if)
+                             (unless (<= 3 (length form) 4) (error "Malformed IF."))
+                             (let* ((membership (hir-literal-membership (second form) functions))
+                                    (test (unless membership (list nil nil)))
+                                    (task (defer :if form variables functions targets destination)))
+                               (declare (type simple-vector task))
+                               (setf (svref task 20) membership (svref task 21) test)
+                               (lower (if membership (car membership) (second form)) variables functions targets test
+                                      (unless membership (cdr form)))))
+                            ((eq (car form) 'progn) (body (cdr form) variables functions targets destination))
+                            ((eq (car form) 'locally)
+                             (let ((debug (native-debug-level (cdr form) *hir-debug-level*))
+                                   (safety (native-safety-level (cdr form) *hir-safety-level*))
+                                   (size (native-size-policy (cdr form) *hir-size-policy*)))
+                               (setq *hir-debug-level* debug *hir-safety-level* safety *hir-size-policy* size)
+                               (multiple-value-bind (forms specials types policy) (hir-declarations (cdr form))
+                                 (setq *hir-macro-context* (hir-body-declaration-base forms variables functions))
+                                 (let ((variables (hir-shadow-specials variables specials)))
+                                   (setq *hir-types* (hir-type-environment variables types)
+                                         *hir-inline-policy* (hir-inline-environment functions policy))
+                                   (body forms variables functions targets destination)))))
+                            ((member (car form) '(let let*))
+                             (multiple-value-bind (forms specials types policy) (hir-declarations (cddr form))
+                               (bindings (second form) variables nil (eq (car form) 'let*) specials types policy forms
+                                 *hir-dynamic* functions targets (native-debug-level (cddr form) *hir-debug-level*)
+                                 (native-safety-level (cddr form) *hir-safety-level*)
+                                 (native-size-policy (cddr form) *hir-size-policy*) destination)))
+                            ((eq (car form) 'the)
+                             (unless (= (length form) 3) (error "Malformed THE."))
+                             (defer :type (copy-hir-debug-type (second form)))
+                             (lower (third form) variables functions targets nil (cddr form)))
+                            ((member (car form) '(funcall values apply))
+                             (intrinsic form variables functions targets destination))
+                            ;; Keep the specialized special-operator and MEMBER lowering.
+                            ;; Their expression children re-enter this worklist frontend.
+                            ((or (and (symbolp (car form)) (special-operator-p (car form)))
+                                 (member (car form) '(lambda case ecase typecase etypecase member
+                                   define-condition with-simple-restart ignore-errors assert check-type
+                                   handler-bind handler-case restart-bind restart-case with-condition-restarts
+                                   multiple-value-bind
+                                   miricl::%%condition-form miricl::%%case-form miricl::%%parallel-place-form
+                                   miricl::%%list-test miricl::%%list-accumulate miricl::%%numeric-collect
+                                   miricl::%%arithmetic-step miricl::%%symbol-iterate miricl::%%while
+                                   miricl::%%native-restart-signal miricl::%%native-value-list
+                                   miricl::%%check-apply-list miricl::%%check-apply-arguments miricl::%%checked-argument
+                                   miricl::quasiquote miricl::unquote miricl::unquote-splicing)))
+                             (setq result (hir-recursive-form form variables functions targets destination)))
+                            (t
+                             (multiple-value-bind (expansion expanded)
+                                 (if (and (symbolp (car form))
+                                          (or *hir-macro-context*
+                                              (not (hir-lexical-function-entry (car form) functions))))
+                                     (macroexpand-1 form
+                                       (when *hir-macro-context* (hir-macro-environment variables functions)))
+                                     (values form nil))
+                               (cond
+                                 (expanded (lower expansion variables functions targets destination))
+                                 ((symbolp (car form))
+                                  (direct-call form variables functions targets nil destination))
+                                 (t
+                                  (defer :function form variables functions targets)
+                                  (lower (car form) variables functions targets nil form)))))))
+                        ;; Pop before resuming. Only argument and IF actions
+                        ;; put the same task back, after advancing its state.
+                        (let ((task work))
+                          (declare (type simple-vector task))
+                          (setq work (svref task 0)
+                                *hir-origin* (svref task 3) *hir-debug-level* (svref task 4)
+                                *hir-dynamic* (svref task 5) *hir-source-path* (svref task 6)
+                                miricl-debugger::*origin* (svref task 7) *hir-location* (svref task 8)
+                                *hir-types* (svref task 9) *hir-inline-policy* (svref task 10)
+                                *hir-inlining* (svref task 11) *hir-macro-context* (svref task 12)
+                                *hir-safety-level* (svref task 13) *hir-size-policy* (svref task 14))
+                          (let ((action (svref task 1)) (forms (svref task 15)) (variables (svref task 16))
+                                (functions (svref task 17)) (targets (svref task 18)) (destination (svref task 19)))
+                            (case action
+                              (:debug
+                               (setf (hir-debug-site-value forms) result)
+                               (unless (hir-block-terminator *hir-block*)
+                                 (hir-emit :debug-resume nil nil (list (hir-debug-site-parent forms)) :debug)))
+                              (:restore
+                               (unless (hir-block-terminator *hir-block*)
+                                 (hir-emit :environment-restore (list forms) nil nil :control)))
+                              (:member
+                               (setq result (hir-small-membership (hir-single result) (cdr forms) destination)))
+                              (:projection (setq result (hir-nth-value result forms)))
+                              (:type
+                               (setf (hir-value-type result) (hir-intersect-types (hir-value-type result) forms)))
+                              (:body (body (cdr forms) variables functions targets destination))
+                              (:function
+                               (arguments (cdr forms) nil (hir-single result) variables functions targets))
+                              (:arguments
+                               ;; The saved parent stays the same for every operand.
+                               (let ((rest (cdr forms)) (values (cons (hir-single result) (svref task 23))))
+                                 (if rest
+                                     (progn
+                                       (setf (svref task 15) rest (svref task 23) values)
+                                       (setq work task)
+                                       (lower (car rest) variables functions targets nil rest))
+                                     (arguments nil values (svref task 20) variables functions targets
+                                       (svref task 21) (svref task 22) destination))))
+                              (:if
+                               (let ((membership (svref task 20)))
+                                 (multiple-value-bind (yes no)
+                                     (if membership (hir-membership-branches (hir-single result) (cdr membership))
+                                         (hir-test-blocks (svref task 21) result))
+                                   ;; Only the arms, never the test, catch HIR-PATH-ENDED.
+                                   (setf (svref task 20) no (svref task 21) (hir-join destination)
+                                         (svref task 1) :then (svref task 2) t)
+                                   (setq *hir-block* yes work task)
+                                   (lower (third forms) variables functions targets destination (cddr forms)))))
+                              (:then
+                               (hir-end-arm (svref task 21) result)
+                               (setq *hir-block* (svref task 20))
+                               (setf (svref task 1) :else)
+                               (setq work task)
+                               (lower (fourth forms) variables functions targets destination (cdddr forms)))
+                              (:else
+                               (hir-end-arm (svref task 21) result)
+                               (setq result (hir-finish-join (svref task 21))))
+                              (otherwise (funcall action)))))))
+                  t)
               (setq request nil)
               (loop while (and work (not (svref (the simple-vector work) 2)))
                     do (setq work (svref (the simple-vector work) 0)))
               (unless work (throw 'hir-path-ended nil))))))
       result)))
 
-(defun hir-recursive-form (form variables functions targets &optional discard-result)
+(defun hir-recursive-form (form variables functions targets destination)
   (let ((*hir-origin* (if (and *hir-debug-sites* (gethash *hir-origin* *hir-debug-sites*))
                           *hir-origin* form)))
     (hir-note-optimization-policy form)
     (when (> *hir-debug-level* (hir-function-debug-level *hir-function*))
       (setf (hir-function-debug-level *hir-function*) *hir-debug-level*))
     (cond
-      ((atom form) (hir-form form variables functions targets))
+      ((atom form) (hir-form form variables functions targets destination))
       (t
        (case (car form)
          (quote (unless (= (length form) 2) (error "Malformed QUOTE.")) (hir-constant (second form)))
@@ -2212,9 +2285,9 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
          ;; HIR-FORM owns these common forms. Normal lowering handles them
          ;; before entering this fallback; retain one implementation here too.
          ((if progn the let let* values funcall apply locally)
-          (hir-form form variables functions targets))
+          (hir-form form variables functions targets destination))
          ((catch handler-bind handler-case unwind-protect restart-bind restart-case with-condition-restarts progv)
-          (hir-control-form form variables functions targets))
+          (hir-control-form form variables functions targets destination))
          (miricl::%%condition-form
           (unless (member (second form) '(catch throw handler-bind handler-case unwind-protect
                                           restart-bind restart-case with-condition-restarts with-simple-restart
@@ -2224,18 +2297,18 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
           ;; Re-entering macro lookup here would expand the same operation
           ;; again in a lexical macro context instead of lowering it.
           (compiler-source-form (cdr form))
-          (hir-recursive-form (cdr form) variables functions targets))
+          (hir-recursive-form (cdr form) variables functions targets destination))
          (define-condition (hir-define-condition form variables functions targets))
          (miricl::%%native-restart-signal (hir-restart-signal-form form variables functions targets))
          (with-simple-restart (hir-simple-restart-form form variables functions targets))
          (ignore-errors
           (let ((condition (gensym)))
             (hir-form (list 'handler-case (cons 'progn (cdr form))
-                        (list 'error (list condition) (list 'values nil condition))) variables functions targets)))
+                        (list 'error (list condition) (list 'values nil condition))) variables functions targets destination)))
          (assert
-          (hir-form (hir-assert-form form variables functions) variables functions targets))
+          (hir-form (hir-assert-form form variables functions) variables functions targets destination))
          (check-type
-          (hir-form (hir-correctable-place-form form variables functions) variables functions targets))
+          (hir-form (hir-correctable-place-form form variables functions) variables functions targets destination))
          (throw
           (unless (= (length form) 3) (error 'program-error))
           (let* ((tag (hir-single (hir-form (second form) variables functions targets)))
@@ -2245,24 +2318,24 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
          (miricl::quasiquote
           (unless (= (length form) 2) (error 'program-error))
           (unless (fboundp 'miricl::%expand-backquote) (error "Missing backquote expansion adapter."))
-          (hir-form (miricl::%expand-backquote (second form)) variables functions targets))
+          (hir-form (miricl::%expand-backquote (second form)) variables functions targets destination))
          (miricl::%%parallel-place-form
-          (hir-form (hir-expand-parallel-places form variables functions) variables functions targets))
+          (hir-form (hir-expand-parallel-places form variables functions) variables functions targets destination))
          (miricl::%%arithmetic-step
-          (hir-form (hir-expand-arithmetic-step form discard-result) variables functions targets))
+          (hir-form (hir-expand-arithmetic-step form (eq destination :discard)) variables functions targets destination))
          ((case ecase typecase etypecase)
           (if (hir-lexical-function-entry (car form) functions)
               (hir-call-arguments (hir-function-reference (car form) functions) (cdr form) variables functions targets)
-              (hir-case-form form variables functions targets)))
+              (hir-case-form form variables functions targets destination)))
          (miricl::%%case-form
           (unless (and (integerp (second form)) (<= 0 (second form) 5)) (error 'program-error))
           (let ((expanded (cons (nth (second form) '(case typecase ecase etypecase ccase ctypecase)) (cddr form))))
             (if (< (second form) 4)
-                (hir-case-form expanded variables functions targets)
-                (hir-form (hir-correctable-place-form expanded variables functions) variables functions targets))))
+                (hir-case-form expanded variables functions targets destination)
+                (hir-form (hir-correctable-place-form expanded variables functions) variables functions targets destination))))
          (eval-when
           (if (intersection (second form) '(:execute eval))
-              (hir-body (cddr form) variables functions targets) (hir-constant nil)))
+              (hir-body (cddr form) variables functions targets destination) (hir-constant nil)))
          ((macrolet symbol-macrolet)
           (when (eq (car form) 'symbol-macrolet)
             (multiple-value-bind (body specials) (hir-declarations (cddr form))
@@ -2272,7 +2345,7 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
                   (unless (and (= (length binding) 2) (symbolp name)
                                (not (constantp name)) (not (hir-special-p name specials)))
                     (error 'program-error))))))
-          (hir-local-macros-form form variables functions targets))
+          (hir-local-macros-form form variables functions targets destination))
          (miricl::%%symbol-iterate (hir-symbol-iterate-form form variables functions targets))
          (miricl::%%while (hir-while-form form variables functions targets))
          (tagbody (hir-tagbody-form form variables functions targets))
@@ -2292,32 +2365,36 @@ and outer free declarations. Arithmetic still needs its own overflow proof."
               (hir-close (second form) variables functions targets)
               (hir-function-reference (second form) functions)))
          (lambda (hir-close form variables functions targets))
-         ((flet labels) (hir-local-functions-form form variables functions targets))
-         (multiple-value-call (hir-multiple-value-call-form form variables functions targets))
+         ((flet labels) (hir-local-functions-form form variables functions targets destination))
+         (multiple-value-call (hir-multiple-value-call-form form variables functions targets destination))
          (miricl::%%native-value-list
           (hir-emit :values-list (list (hir-multiple (hir-form (second form) variables functions targets)))
             :single))
          (multiple-value-bind
           (if (hir-lexical-function-entry (car form) functions)
               (hir-call-arguments (hir-function-reference (car form) functions) (cdr form) variables functions targets)
-              (hir-multiple-value-bind-form form variables functions targets)))
+              (hir-multiple-value-bind-form form variables functions targets destination)))
          (miricl::%%check-apply-list
           (hir-emit :check-apply-list
-            (list (hir-single (hir-form (second form) variables functions targets))) nil nil :check))
+            (list (hir-single (hir-form (second form) variables functions targets))) nil nil :check)
+          (unless (eq destination :discard) (hir-constant nil)))
          (miricl::%%check-apply-arguments
           (hir-emit :check-apply-arguments
             (list (hir-single (hir-form (second form) variables functions targets)))
-            nil (list (third form)) :check))
+            nil (list (third form)) :check)
+          (unless (eq destination :discard) (hir-constant nil)))
          (miricl::%%checked-argument
           (hir-emit :checked-argument
             (list (hir-single (hir-form (second form) variables functions targets)))
             :single (list (third form)) :read))
          (multiple-value-prog1
-          (let ((value (hir-multiple (hir-form (second form) variables functions targets))))
-            (hir-body (cddr form) variables functions targets) value))
+          (let ((value (hir-form (second form) variables functions targets
+                         (if (cddr form) (and (eq destination :discard) :discard) destination))))
+            (when (cddr form) (hir-body (cddr form) variables functions targets :discard))
+            value))
          (block (hir-block-form form variables functions targets))
          (return-from (hir-return-from-form form variables functions targets))
-         (otherwise (hir-application-form form variables functions targets)))))))
+         (otherwise (hir-application-form form variables functions targets destination)))))))
 
 (defun hir-lambda (form parent variables functions targets name &optional implicit-block)
   (declare (type (or null simple-vector) parent)
@@ -2855,10 +2932,10 @@ global definitions. Internal calls refer to this group's lexical definitions."
                (unless (and (hir-instruction-output object)
                             (eq (hir-value-kind (hir-instruction-output object)) :single))
                  (compiler-input-fail "HIR dynamic rest" object "requires a single-value output")))
-             (when (member opcode '(:dynamic-bind :block-environment))
+             (when (member opcode '(:dynamic-bind :block-enter :block-environment))
                (unless (and (hir-instruction-output object)
                             (eq (hir-value-kind (hir-instruction-output object)) :dynamic))
-                 (compiler-input-fail "HIR environment" opcode "instruction must produce a dynamic environment")))
+                 (compiler-input-fail "HIR environment" opcode "instruction must produce a dynamic environment or control token")))
              (case opcode
                (:call
                 (unless (or (null attributes) (equal attributes '(:speed)))
@@ -2898,8 +2975,8 @@ global definitions. Internal calls refer to this group's lexical definitions."
                (:debug-step (debug-site (first attributes)))
                (:debug-resume (when (first attributes) (debug-site (first attributes))))
                ((:control-call :restart-signal)
-                (unless (typep (first attributes) '(unsigned-byte 32))
-                  (compiler-input-fail "HIR control operation" attributes "expected a nonnegative operation code"))))
+                (unless (hir-control-shape-p opcode (first attributes) n)
+                  (compiler-input-fail "HIR control operation" attributes "invalid mode or operands"))))
              (when (member opcode '(:argument-present :keyword-present :keyword-argument :check-keywords))
                (unless (if (eq opcode :check-keywords)
                            (and (null (hir-instruction-output object))

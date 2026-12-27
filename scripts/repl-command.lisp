@@ -31,8 +31,15 @@
       ,(repl-terminal-instance-wat
         (when application
           (wat-fragment (with-output-to-string (out)
+            ;; Linked workers use immutable poll state. Both flags force
+            ;; the ordinary observation while retaining distinct imports.
+            (write-string #@(core instance $poll
+              (export "epoch" (global $interpreter "poll-epoch-ordinary"))
+              (export "active" (global $interpreter "poll-active-ordinary"))
+              (export "debug" (global $interpreter "poll-active-ordinary"))) out)
             (dolist (unit units)
-              (write-string #@(core instance ,unit (instantiate ,unit (with "runtime" (instance $interpreter)))) out))
+              (write-string #@(core instance ,unit (instantiate ,unit
+                (with "runtime" (instance $interpreter)) (with "p" (instance $poll)))) out))
             (write-string #@(core instance $application (instantiate $application
                 (with "runtime" (instance $interpreter)) (with "terminal" (instance $storage))
                 ,@(loop for unit in units for index from 0

@@ -60,7 +60,7 @@
   #@(ref.cast (ref $native-context) (local.get $value)))
 
 (define-runtime-function $hir-values (($value :nullable-object)) (:nullable-object)
-  #@(drop (call $hir-lisp-value (local.get $value)))
+  ;; Each caller has just admitted the root at HIR-INPUT.
   #@(call $check-apply-list (local.get $value))
   #@(local.get $value))
 
@@ -553,7 +553,7 @@
        (setf result (native-object `(call $native-control ,(hir-context-input) (local.get $a)
          (extern.convert_any ,(hir-input 1))
          (extern.convert_any (call $hir-control-data (local.get $registers) (local.get $decoded)
-           (local.get $count) (local.get $a)))
+           (local.get $count) (i32.and (local.get $a) (i32.const 7))))
          (extern.convert_any ,(hir-input 2))))))
       (:restart-signal (setf result (native-object `(call $native-restart-signal ,(hir-context-input)
         (local.get $a) (extern.convert_any ,(hir-list-inputs 2)) (extern.convert_any ,(hir-input 1))))))
@@ -569,29 +569,34 @@
          (then ,(if (eq opcode :checked-jump) `(call $hir-values ,(hir-input 0)) (hir-input 0)))
          (else (ref.null eq)))) effects)
        (push '(local.set $enter (i32.const 1)) effects))
-      (:return (push `(return (call $return-values (call $hir-values ,(hir-input 0)))) effects))
+      ;; A validated register can still contain a caller-owned list.
+      (:return (push `(return (call $snapshot-values (call $hir-values ,(hir-input 0)))) effects))
       (:block-return
        (push `(local.set $incoming (if (result (ref null eq)) (i32.eq (local.get $count) (i32.const 3))
          (then (call $hir-values ,(hir-input 2))) (else (ref.null eq)))) effects)
        (push `(local.set $value ,(hir-input 1)) effects)
        (push (wat-fail-when #@(i32.ne (call $tag (local.get $value)) (i32.const 21)) :malformed-form) effects)
+       ;; A nonlocal exit can cross arbitrary cleanup code before its
+       ;; receiver sees these values. Retain the checked elements by identity.
        (push `(if (i32.eqz (local.get $a))
-         (then (call $native-block-return (extern.convert_any ,(hir-input 1)) (extern.convert_any (local.get $incoming))))
+         (then (call $native-block-return (extern.convert_any (local.get $value))
+           (extern.convert_any (call $copy-checked-spine (local.get $incoming)))))
          (else (local.set $block (i32.sub (local.get $a) (i32.const 1)))
            (local.set $enter (i32.const 1)))) effects))
       (:throw (push `(call $native-throw ,(hir-context-input) (extern.convert_any ,(hir-input 1))
-        (extern.convert_any (call $hir-values ,(hir-input 2)))) effects))
+        (extern.convert_any (call $copy-checked-spine (call $hir-values ,(hir-input 2))))) effects))
       (:unreachable (push (wat-fail :control-error) effects)))
     (hir-wat-sequence (apply #'hir-wat-sequence (nreverse effects))
       (when result `(array.set $objects (local.get $registers)
         (local.get $output) ,result))
       ;; The dispatcher and nonlocal landing path establish one value. These
-      ;; operations only manipulate explicit registers and cannot change the
-      ;; ambient value packet. Calls still capture their results and clear it.
+      ;; operations either leave that state alone or, for the shared control
+      ;; helpers, already clear the ambient packet before returning.
       (unless (member opcode '(:location :constant :argument :argument-present :rest-argument :dynamic-rest-argument :check-arguments
                                :keyword-present :keyword-argument :check-keywords :truth
                                :values :values-list :list :value-ref :checked-argument
                                :cell-new :cell-read :cell-write :primary :copy :capture :closure
+                               :control-call :restart-signal
                                :check-apply-list :check-apply-arguments :branch :jump :checked-jump :poll))
         #@(call $clear-values))
       #@(br $next))))

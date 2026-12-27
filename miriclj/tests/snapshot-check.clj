@@ -7,6 +7,7 @@
 (assert (= held-entries (drop 13 (seq held-sibling)) (reduce conj [] held-entries)))
 
 (assert (= 42 (a/poll! saved-channel)))
+(assert (= 42 (miriclj/call-with-continuation-prompt saved-producer miriclj/resume-continuation)))
 (assert (a/offer! saved-channel 41))
 (assert (= 42 (saved-linked-increment 41)))
 (assert (= held-instant #inst "2023-11-14T22:13:20.123456789Z"))

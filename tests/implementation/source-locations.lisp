@@ -117,7 +117,13 @@
 ;;; default
 (defun ordinary-price (qty)
   (1- (+ #|ordinary-U88c|# qty 2)))
+(defun caught-price (qty)
+  (catch 'discount
+    (1+ qty)))
 (ordinary-price (no-price 4))
+
+;;; caught-error
+(caught-price "bad")
 
 ;;; inline
 (defun inline-tax (qty)

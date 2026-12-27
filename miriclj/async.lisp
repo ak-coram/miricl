@@ -459,6 +459,85 @@
 (install-var "miriclj.internal" "delay" #'new-delay)
 (install-var "miriclj.internal" "transaction" #'run-transaction)
 
+;; Translate only errors raised by the prompt protocol. The shared driver
+;; disables this hook during user calls so their exceptions keep identity.
+#+miricl
+(defun prompt-rejection (reason)
+  (if (eq reason :type)
+      (raise-clj :type "Expected a prompt or continuation handle")
+      (raise-clj :state "Inactive prompt, blocked suspension or unavailable continuation")))
+
+#+miricl
+(defun prompt-operation (name function)
+  (lambda (&rest args)
+    (unless (= 2 (length args)) (core-arity-error name args))
+    (when *transaction* (raise-clj :state "Prompt operations cannot run in a transaction"))
+    (let ((miricl-core::*prompt-rejection-hook* #'prompt-rejection))
+      (values (funcall function (first args) (second args))))))
+
+#+miricl
+(defun invoke-prompt (body handler)
+  (let ((callable (core-function "ifn?")))
+    (unless (and (truthy-p (funcall callable body)) (truthy-p (funcall callable handler)))
+      (raise-clj :type "Expected a callable prompt body and handler")))
+  ;; Preserve the identity of a directly supplied producer. Other IFn
+  ;; objects, including Vars and multimethods, use ordinary invocation.
+  (miricl:call-with-continuation-prompt
+    (if (functionp body) body (lambda (p) (invoke-value-1 body p)))
+    (lambda (k request) (invoke-value-2 handler k request))))
+
+#+miricl
+(defun run-prompt-body (p suspend bindings before after cleanup)
+  (let ((pairs (when bindings (binding-pairs (invoke-value-1 bindings p)))))
+    (labels ((finish ()
+               (call-with-binding-cells pairs (lambda () (invoke-value-1 cleanup p))))
+             (receive (packet)
+               (call-with-binding-cells pairs (lambda () (invoke-value-2 after p (car packet)))))
+             (start ()
+               ;; The macro reads the live operator before evaluating the
+               ;; request. A replacement runs normally in the initial scope.
+               (let ((site (invoke-value-1 before p)))
+                 (unless (and (kindp site :vector) (= 2 (value-count site)))
+                   (raise-clj :type "Expected a suspension operator and request"))
+                 (let ((operator (value-get site 0)) (request (value-get site 1)))
+                   (if (eq operator suspend)
+                       (let ((miricl-core::*prompt-rejection-hook* #'prompt-rejection))
+                         (miricl-core::%prompt-park p request #'receive))
+                       (invoke-value-2 after p (invoke-value-2 operator p request)))))))
+      (call-with-var-bindings pairs
+        (lambda ()
+          (if cleanup (miricl-core::%prompt-protect #'start #'finish) (start)))))))
+
+#+miricl
+(defun closed-producer (suspend bindings before after cleanup)
+  (unless (and before after) (raise-clj :type "Missing prompt request or receiver"))
+  (mapc #'check-reference-callback (list bindings before after cleanup))
+  ;; Consume the driver's direct entry before running any callback. An
+  ;; ordinary call through a wrapper cannot park that wrapper's stack.
+  (let ((self nil))
+    (setf self
+          (lambda (&rest args)
+            (unless (= 1 (length args)) (core-arity-error "prompt-body" args))
+            (unless (miricl-core::%prompt-enter self (first args)) (prompt-rejection :control))
+            (run-prompt-body (first args) suspend bindings before after cleanup)))))
+
+#+miricl
+(let ((suspend (prompt-operation "suspend-to-prompt" #'miricl:suspend-to-prompt)))
+  (install-extension "miriclj/call-with-continuation-prompt" '((body handler))
+    "Call body with a fresh prompt. Handler receives a scoped one-shot handle and the request."
+    (prompt-operation "call-with-continuation-prompt" #'invoke-prompt))
+  ;; The marker is a live operator, including in directly linked namespaces.
+  (install-extension "miriclj/suspend-to-prompt" '((prompt request))
+    "Suspend at the direct site inside prompt-body. Other callers encounter a barrier."
+    suspend :redef t)
+  (install-extension "miriclj/resume-continuation" '((handle value))
+    "Supply one value to the suspended producer and return its result to the handler."
+    (prompt-operation "resume-continuation" #'miricl:resume-continuation))
+  (install-var "miriclj.internal" "closed-producer"
+    (lambda (&rest parts)
+      (unless (= 4 (length parts)) (core-arity-error "closed-producer" parts))
+      (apply #'closed-producer suspend parts))))
+
 (defvar *tap-state* (make-reference-state))
 (defvar *tap-functions* nil)
 (defvar *tap-buffer* nil)

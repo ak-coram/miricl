@@ -122,6 +122,7 @@
                (:static-file "debugger-library.lisp")
                (:static-file "bundle-library.lisp")
                (:static-file "core-library.lisp")
+               (:static-file "prompt-library.lisp")
                (:file "runtime-clos")
                (:file "runtime-generic-functions")
                (:file "runtime-clos-defaults")

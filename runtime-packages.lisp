@@ -54,6 +54,7 @@
     (array.len (global.get $backtrace-frames)))
   #@(global.set $javascript-depth (i32.const 0))
   #@(global.set $thread-mask (i32.const 0))
+  #@(global.set $prompt-scope (ref.null $prompt-scope))
   #@(global.set $derived-type-environment (ref.null eq))
   #@(global.set $dynamic-package (ref.null eq))
   #@(global.set $dynamic-variables (ref.null eq))

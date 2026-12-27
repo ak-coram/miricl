@@ -553,3 +553,7 @@
 (let ((locks '(*unlocked-packages* with-unlocked-packages package-locked-p)))
   (setf *extension-symbols* (append *extension-symbols* locks)
         *runtime-symbols* (append *runtime-symbols* locks)))
+(let ((prompts '(call-with-continuation-prompt suspend-to-prompt resume-continuation
+                 prompt-body with-prompt-binding)))
+  (setf *extension-symbols* (append *extension-symbols* prompts)
+        *runtime-symbols* (append *runtime-symbols* prompts)))
