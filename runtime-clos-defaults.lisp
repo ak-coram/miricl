@@ -680,6 +680,7 @@
       (local.set $offset (call $dense-slot-index (ref.cast (ref $objects) (struct.get $obj $b (ref.cast (ref $obj) (local.get $object)))) (local.get $name)))
       (if (local.get $offset) (then (return (ref.i31 (local.get $offset)))))
       (return (ref.null eq))))
+  #@(call $forget-structure-properties (ref.cast (ref $obj) (local.get $object)))
   #@(call $checked-slot-cell (call $method-property-cell (ref.cast (ref $obj) (local.get $object)) (local.get $name))))
 
 (define-runtime-function $initialization-slot-cell
@@ -1660,7 +1661,8 @@
   (:locals ($object :nullable-object) ($class :nullable-object) ($layout :nullable-object)
            ($slot :nullable-object) ($name :nullable-object) ($scan :nullable-object)
            ($entry :nullable-object) ($cell :nullable-object) ($token :nullable-object)
-           ($plan (ref $objects)) ($accessor (ref $obj)) ($writer i32) ($offset i32) ($found i32))
+           ($plan (ref $objects)) ($accessor (ref $direct-function)) ($type :nullable-object)
+           ($writer i32) ($offset i32) ($found i32) ($index i32))
   #@(local.set $token (global.get $slot-access-token))
   #@(local.set $writer (i32.eq (struct.get $direct-function $mode (local.get $body)) (i32.const 12)))
   #@(local.set $object (if (result (ref null eq)) (local.get $writer)
@@ -1694,15 +1696,13 @@
       (if (i32.or (i32.eqz (local.get $found)) (i32.ge_u (local.get $offset) (i32.const 4096)))
         (then (return (ref.null eq))))))
   #@(if (i32.eqz (ref.eq (local.get $token) (global.get $slot-access-token))) (then (return (ref.null eq))))
-  #@(local.set $plan (array.new_default $objects (i32.const 8)))
-  #@(array.set $objects (local.get $plan) (i32.const 0) (local.get $token))
-  #@(array.set $objects (local.get $plan) (i32.const 1) (local.get $class))
-  #@(array.set $objects (local.get $plan) (i32.const 2) (local.get $layout))
-  #@(array.set $objects (local.get $plan) (i32.const 3) (local.get $name))
-  #@(array.set $objects (local.get $plan) (i32.const 4) (call $int (local.get $offset)))
-  #@(array.set $objects (local.get $plan) (i32.const 5) ,(clos-default-get #@(local.get $slot) :type))
-  #@(array.set $objects (local.get $plan) (i32.const 6) (local.get $cell))
-  #@(array.set $objects (local.get $plan) (i32.const 7) (local.get $slot))
+  #@(local.set $type ,(clos-default-get #@(local.get $slot) :type))
+  #@(if (i32.eqz (ref.eq (local.get $token) (global.get $slot-access-token))) (then (return (ref.null eq))))
+  ;; The public descriptor remains available to the framed operation. Only
+  ;; the checked locals supply the private location, never this array.
+  #@(local.set $plan (array.new_fixed $objects 8 (local.get $token) (local.get $class)
+    (local.get $layout) (local.get $name) (call $int (local.get $offset)) (local.get $type)
+    (local.get $cell) (local.get $slot)))
   #@(local.set $accessor (ref.cast (ref $direct-function)
     (call $direct-function (local.get $function) (local.get $gf) (local.get $plan)
       (i32.add (i32.const 15) (local.get $writer)))))
@@ -1710,11 +1710,13 @@
   ;; a dense operation outside its frame. Eviction or restore costs a miss.
   #@(if (ref.is_null (local.get $cell))
     (then
-      (local.set $offset ,(dense-accessor-owner-index-wat '$accessor))
-      (array.copy $objects $objects (global.get $dense-accessor-owners)
-        (i32.add (local.get $offset) (i32.const 1)) (global.get $dense-accessor-owners)
-        (local.get $offset) (i32.const 3))
-      (array.set $objects (global.get $dense-accessor-owners) (local.get $offset) (local.get $accessor))))
+      (local.set $index ,(dense-accessor-owner-index-wat '$accessor))
+      (array.copy $dense-accessors $dense-accessors (global.get $dense-accessor-owners)
+        (i32.add (local.get $index) (i32.const 1)) (global.get $dense-accessor-owners)
+        (local.get $index) (i32.const 3))
+      (array.set $dense-accessors (global.get $dense-accessor-owners) (local.get $index)
+        (struct.new $dense-accessor (local.get $accessor) (local.get $token) (local.get $class)
+          (local.get $layout) (local.get $name) (i32.add (local.get $offset) (i32.const 1)) (local.get $type)))))
   #@(local.get $accessor))
 
 (define-runtime-function $specialized-slot-call
@@ -1852,39 +1854,35 @@
   `(i32.and (i32.xor (i32.shr_u ,tag (i32.const 6)) ,id)
      (i32.const ,(1- *slot-access-cache-size*))))
 
-;; Only the framed operation below can populate this private cache. Its
-;; positive entries cover both directions and exclude shared slots. Check
-;; the requested key here. The accessor checks the actual class, epoch,
-;; owner, layout, slot name and value without running Lisp or servicing work.
-;; Before CALL, a hit also reserves both entry observations at commit.
+;; Only the framed operation below installs these synthetic readers. A
+;; positive entry certifies both directions on an instance slot. Compare
+;; both key components by identity before using the live dense storage.
 (define-runtime-function $cached-instance-slot
     (($writer i32) ($object :nullable-object) ($name :nullable-object) ($value :nullable-object) ($enter i32))
     (:nullable-object i32)
-  (:locals ($cache (ref $objects)) ($class :nullable-object) ($tag i32) ($kind i32) ($id i32)
-           ($entry :nullable-object) ($function (ref $direct-function)))
+  (:locals ($cache (ref $objects)) ($class :nullable-object) ($tag i32) ($id i32)
+           ($instance (ref $obj)) ($entry :nullable-object) ($plan (ref $dense-accessor)))
   #@(block $miss
     (br_if $miss (global.get $debug-evaluating))
     (local.set $cache (br_on_null $miss (global.get $slot-access-cache)))
     (br_if $miss (i32.eqz (ref.eq (global.get $slot-cache-epoch) (global.get $slot-access-token))))
-    (local.set $class (struct.get $obj $a (br_on_null $miss (call $instance-header (local.get $object)))))
+    (local.set $instance (br_on_null $miss (call $instance-header (local.get $object))))
+    (local.set $class (struct.get $obj $a (local.get $instance)))
     (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $class))))
     (local.set $tag (struct.get $obj $tag (ref.cast (ref $obj) (local.get $class))))
-    (local.set $kind (i32.and (local.get $tag) (i32.const 63)))
-    (br_if $miss (i32.and (i32.ne (local.get $kind) (i32.const 17))
-                          (i32.ne (local.get $kind) (i32.const 23))))
-    ;; NIL has ID zero. Leave malformed operands to framed validation.
+    ;; Class and name tags are immutable. NIL has ID zero. A hash
+    ;; collision alone never admits a class or a non-symbol name.
     (if (i32.eqz (ref.is_null (local.get $name)))
       (then
         (br_if $miss (i32.eqz (ref.test (ref $obj) (local.get $name))))
-        (br_if $miss (i32.ne ,(wat-header-kind '(ref.cast (ref $obj) (local.get $name))) (i32.const 6)))
         (local.set $id (struct.get $obj $n (ref.cast (ref $obj) (local.get $name))))))
     (local.set $entry (array.get $objects (local.get $cache)
       ,(slot-access-index-wat '(local.get $tag) '(local.get $id))))
-    (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $entry))))
-    (local.set $function (ref.cast (ref $direct-function) (local.get $entry)))
-    (br_if $miss (i32.eqz (ref.eq (local.get $name) (array.get $objects
-      (ref.cast (ref $objects) (struct.get $direct-function $slot (local.get $function))) (i32.const 3)))))
-    (return_call $bound-specialized-access (local.get $function) (local.get $object)
+    (br_if $miss (i32.eqz (ref.test (ref $dense-accessor) (local.get $entry))))
+    (local.set $plan (ref.cast (ref $dense-accessor) (local.get $entry)))
+    (br_if $miss (i32.eqz (ref.eq (local.get $name) (struct.get $dense-accessor $name (local.get $plan)))))
+    (br_if $miss (i32.eqz (ref.eq (local.get $class) (struct.get $dense-accessor $class (local.get $plan)))))
+    (return_call $bound-dense-slot (local.get $plan) (local.get $instance)
       (local.get $value) (local.get $writer) (local.get $enter)))
   #@(ref.null eq) #@(i32.const 0))
 
@@ -1913,7 +1911,7 @@
 (define-runtime-function $instance-slot-operation
     (($mode i32) ($object :nullable-object) ($name :nullable-object) ($value :nullable-object)) (:nullable-object)
   (:locals ($class :nullable-object) ($entry :nullable-object) ($function :nullable-object)
-           ($plan (ref null $objects)) ($index i32) ($cache (ref null $objects)) ($proof-token :nullable-object))
+           ($plan (ref $dense-accessor)) ($index i32) ($cache (ref null $objects)) ($proof-token :nullable-object))
   #@(block $general
     (br_if $general (i32.gt_u (local.get $mode) (i32.const 1)))
     (br_if $general (i32.ne (call $tag (local.get $object)) (i32.const 23)))
@@ -1931,14 +1929,13 @@
       '(struct.get $obj $tag (ref.cast (ref $obj) (local.get $class))) '(call $id (local.get $name))))
     (local.set $entry (array.get $objects (local.get $cache) (local.get $index)))
     (block $miss
-      (br_if $miss (i32.eqz (ref.test (ref $direct-function) (local.get $entry))))
-      (local.set $plan (ref.cast (ref $objects)
-        (struct.get $direct-function $slot (ref.cast (ref $direct-function) (local.get $entry)))))
-      (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $plan) (i32.const 1)) (local.get $class))))
-      (br_if $miss (i32.eqz (ref.eq (array.get $objects (local.get $plan) (i32.const 3)) (local.get $name))))
-      (return (call $specialized-slot-operation (ref.cast (ref $direct-function) (local.get $entry))
+      (br_if $miss (i32.eqz (ref.test (ref $dense-accessor) (local.get $entry))))
+      (local.set $plan (ref.cast (ref $dense-accessor) (local.get $entry)))
+      (br_if $miss (i32.eqz (ref.eq (struct.get $dense-accessor $class (local.get $plan)) (local.get $class))))
+      (br_if $miss (i32.eqz (ref.eq (struct.get $dense-accessor $name (local.get $plan)) (local.get $name))))
+      (return (call $specialized-slot-operation (struct.get $dense-accessor $function (local.get $plan))
         (local.get $object) (local.get $value) (local.get $mode))))
-    (if (if (result i32) (i32.eq (call $tag (local.get $entry)) (i32.const 7))
+    (if (if (result i32) (ref.test (ref $cons) (local.get $entry))
           (then (ref.eq (call $car (local.get $entry)) (local.get $class))) (else (i32.const 0)))
       (then (br_if $general (ref.eq (call $cdr (local.get $entry)) (local.get $name)))))
     ;; Cold probing cannot invoke overridden metadata getters and then repeat
@@ -1967,16 +1964,16 @@
       (ref.cast (ref $direct-function) (call $direct-function
         (local.get $function) (ref.null eq) (local.get $name) (i32.const 11)))
       (call $cons (local.get $object) (ref.null eq))))
-    (if (ref.is_null (local.get $entry))
-      (then (array.set $objects (local.get $cache) (local.get $index)
-        (call $cons (local.get $class) (local.get $name))) (br $general)))
-    ;; Shared value cells can be exposed through their owner's raw storage.
-    ;; Cache only owned instance locations, which are checked on every hit.
-    (br_if $general (i32.eqz (ref.is_null (array.get $objects
-      (ref.cast (ref $objects) (struct.get $direct-function $slot
-        (ref.cast (ref $direct-function) (local.get $entry)))) (i32.const 6)))))
-    (array.set $objects (local.get $cache) (local.get $index) (local.get $entry))
-    (return (call $specialized-slot-operation (ref.cast (ref $direct-function) (local.get $entry))
+    ;; Specialization may have run Lisp. Publish only to the same live
+    ;; cache, with its epoch and both key components proved at insertion.
+    (br_if $general (ref.is_null (local.get $entry)))
+    (br_if $general (i32.eqz (ref.eq (local.get $cache) (global.get $slot-access-cache))))
+    (br_if $general (i32.eqz (ref.eq (global.get $slot-cache-epoch) (global.get $slot-access-token))))
+    (local.set $plan (br_on_null $general (call $dense-accessor-plan
+      (ref.cast (ref $direct-function) (local.get $entry)) (local.get $class))))
+    (br_if $general (i32.eqz (ref.eq (struct.get $dense-accessor $name (local.get $plan)) (local.get $name))))
+    (array.set $objects (local.get $cache) (local.get $index) (local.get $plan))
+    (return (call $specialized-slot-operation (struct.get $dense-accessor $function (local.get $plan))
       (local.get $object) (local.get $value) (local.get $mode))))
   #@(return_call $instance-slot-operation-general (local.get $mode) (local.get $object) (local.get $name) (local.get $value)))
 
@@ -2959,7 +2956,12 @@
   ($clos-check-initargs-cl) ($clos-allocate-instance-cl) ($standard-allocate-storage)
   ($clos-applicable-class-key-p) ($clos-applicable-cache-hit)
   #@(global $slot-access-token (mut (ref null eq)) (ref.null eq))
-  #@(global $dense-accessor-owners (ref $objects) (array.new_default $objects (i32.const ,*dense-accessor-owner-count*)))
+  #@(type $dense-accessor (struct (field $function (ref $direct-function))
+    (field $token (ref null eq)) (field $class (ref null eq)) (field $layout (ref null eq))
+    (field $name (ref null eq)) (field $position i32) (field $type (ref null eq))))
+  #@(type $dense-accessors (array (mut (ref null $dense-accessor))))
+  #@(global $dense-accessor-owners (ref $dense-accessors)
+    (array.new_default $dense-accessors (i32.const ,*dense-accessor-owner-count*)))
   #@(global $slot-access-cache (mut (ref null $objects)) (ref.null $objects))
   #@(global $slot-cache-epoch (mut (ref null eq)) (ref.null eq))
   #@(global $slot-access-probe-epoch (mut (ref null eq)) (ref.null eq))

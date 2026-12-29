@@ -112,10 +112,10 @@ function locationTable(vm, capture = 'capture', method = false) {
   return {...view, anchor, data};
 }
 
-// A cached method can skip its own frame only while its markers remain
-// valid. Change both the live count and the map after warming dispatch.
-function checkMethodMarkers(vm) {
-  submit(vm, 'marked-method', 'method.lisp');
+// Change both the live count and the map after warming dispatch.
+// The markers must remain valid even if the frame can be omitted.
+function checkMethodMarkers(vm, level) {
+  submit(vm, 'marked-method', 'method.lisp', level);
   const {table, replace, at, set, make, copy} = locationTable(vm, 'capture-price-method', true);
   const run = () => submit(vm, 'choose-price');
   const count = at(table, 3), other = copy();
@@ -140,6 +140,23 @@ function checkMethodMarkers(vm) {
     replace(table);
   }
   assert.equal(run(), 'T\n');
+}
+
+// A two-argument method tail-calls a four-argument method. At DEBUG 2
+// both sites must survive. Keep dispatch classes unchanged on failures.
+function checkMethodFrames(vm) {
+  const text = programs.get('item-prices');
+  const expression = site => site?.source === 'items.lisp' && text.slice(site.start, site.end);
+  const checkValues = () => assert.equal(submit(vm, 'item-prices-ok'), '((12 NIL :USD) (21 NIL :USD))\n');
+  checkValues();
+  for (const [call, expected] of [['bad-net', '(+ (car row) fee)'], ['bad-gross', '(- (cdr row) fee)']]) {
+    const report = failure(vm, call);
+    const sites = report.frames.map(({site}) => expression(site));
+    assert.equal(expression(report.primary), expected, report.text);
+    assert.ok(sites.includes(expected), report.text);
+    assert.ok(sites.includes('(adjusted-price part row 1 :usd)'), report.text);
+    checkValues();
+  }
 }
 
 // A later marker must consult the live owner even in a previously
@@ -495,6 +512,10 @@ async function checkSession(image, native) {
     checkProvenance(vm);
     submit(vm, 'closure', 'subtotal.lisp');
     checkClosure(vm);
+    if (native) {
+      submit(vm, 'item-prices', 'items.lisp');
+      checkMethodFrames(vm);
+    }
     submit(vm, 'retain', 'caller.lisp');
     const nested = failure(vm, 'recursive');
     const callers = nested.frames.filter(frame => frame.name.endsWith('::TOTAL'));
@@ -527,6 +548,7 @@ async function checkSession(image, native) {
       checkPredicates(app);
       checkDefault(app);
       checkClosure(app);
+      if (native) checkMethodFrames(app);
       checkMixed(app);
       submit(app, 'replace', 'replacement.lisp');
       assert.equal(failure(app, 'invoice-error').primary.source, 'replacement.lisp');
@@ -576,7 +598,7 @@ async function checkSession(image, native) {
       await checkUnopenedChild(vm);
       assert.equal(submit(vm, 'loop-closures').trim().split('\n').at(-1), '(2 NIL 4)');
       checkLoopMarkers(vm);
-      checkMethodMarkers(vm);
+      for (const level of [1, 2]) checkMethodMarkers(vm, level);
       checkChoiceMarkers(vm);
     }
   } finally {vm.close();}

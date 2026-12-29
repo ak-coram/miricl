@@ -45,10 +45,14 @@
 (define-runtime-function $register-symbol
     (($symbol :object))
     ()
-  (:locals ($new (ref $object-pages)) ($page (ref null $objects)) ($index i32) ($id i32))
+  (:locals ($new (ref $object-pages)) ($page (ref null $objects)) ($index i32) ($id i32) ($old :nullable-object))
   #@(local.set $id (call $value-n (local.get $symbol)))
   #@(if (i32.lt_u (local.get $id) (i32.const ,(length *runtime-symbols*)))
-    (then (array.set $objects (global.get $symbols) (local.get $id) (local.get $symbol)) (return)))
+    (then
+      (local.set $old (array.get $objects (global.get $symbols) (local.get $id)))
+      (if (ref.eq (local.get $old) (local.get $symbol)) (then (return)))
+      (if (i32.eqz (ref.is_null (local.get $old))) (then (call $clear-structure-indices)))
+      (array.set $objects (global.get $symbols) (local.get $id) (local.get $symbol)) (return)))
   ;; Symbol IDs include transient gensyms. Only allocate pages containing an
   ;; identity that the host transport or unbound-variable protocol retains.
   #@(local.set $index (i32.shr_u (local.get $id) (i32.const 8)))

@@ -228,8 +228,7 @@
         (global.set $generic-metadata-proof (ref.null eq))
         (global.set $generic-dispatch-version (call $cons (ref.null eq) (ref.null eq)))
         (global.set $slot-access-token (global.get $generic-dispatch-version))
-        (array.fill $objects (global.get $structure-indices) (i32.const 0) (ref.null eq)
-          (array.len (global.get $structure-indices)))
+        (call $clear-structure-indices)
         (i32.const 0)))))
 
 ;; The image wire stores each SIMD block as two little-endian i64 words.
@@ -304,6 +303,12 @@
               `(i32.ge_u (local.get $index) (call $vector-length ,value)))) :malformed-form)))
         ,@(when packed
             (list (wat-fail-when #@(i32.gt_u (local.get $element) (i32.const 255)) :malformed-form)))
+        ;; Indexed property keys refer to the current bootstrap banks.
+        ,@(when (string-equal name '$objects)
+            `((if (i32.or (ref.eq ,value (global.get $symbols))
+                          (i32.or (ref.eq ,value (global.get $clos-library-symbols))
+                                  (ref.eq ,value (global.get $loop-library-symbols))))
+                (then (call $clear-structure-indices)))))
         (array.set ,name ,value (local.get $index) ,(core-field-write type '(local.get $element)))))))
 
 (defun core-struct-functions (name id fields)
@@ -327,11 +332,16 @@
                           (and (string-equal name '$generic-state)
                                (string-equal (second field) '$c)))))
          (value `(ref.cast (ref ,name) (any.convert_extern (local.get $object))))
+         ;; A read through the OBJ supertype also exports the underlying
+         ;; list. Revoke its private projection before exporting or writing B.
+         (expose (when (member name '($obj $class-storage) :test #'string-equal)
+                   `((call $forget-structure-properties ,value))))
          (signature (map 'string (lambda (type)
                       (let ((code (core-field-code (core-unmut type))))
                         (if (core-mut-p type) (char-upcase code) code))) types)))
     `((func (export ,(format nil "core-read:~D:~A" id signature))
         (param $object externref) (result ,@(mapcar (lambda (type) (core-external-type (core-unmut type))) types))
+        ,@expose
         ,@(loop for field in types for hidden in transient for index from 0
                 collect (core-field-read (core-unmut field)
                           (if hidden (core-field-default (core-unmut field))
@@ -351,6 +361,7 @@
       (func (export ,(format nil "core-set:~D" id)) (param $object externref)
         ,@(loop for field in types for index from 0 when (core-mut-p field)
                 collect `(param ,(core-field-variable index) ,(core-external-type (core-unmut field))))
+        ,@expose
         ,@(loop for field in types for spec in fields for hidden in transient for index from 0
                 when (core-mut-p field)
                 collect (let ((new (if hidden (core-field-default (core-unmut field))
@@ -419,8 +430,10 @@
                  ;; Runtime value carriers and executable grants belong to
                  ;; the process. Escaped values are ordinary Lisp data.
                  (member (car type) '($vector-base $bootstrap-bytes $bootstrap-names $native-prepare-key
-                                      $hir-decoded-instruction $secondary-values $generic-fixed-plan $generic-variable-plan $generic-bank $generic-owner
-                                      $structure-class-index $structure-slot-index-data
+                                      $hir-decoded-instruction $secondary-values $generic-fixed-plan $generic-variable-plan
+                                      $generic-bank $generic-owner $generic-hit $generic-hits
+                                      $dense-accessor $dense-accessors
+                                      $slot-storage $structure-class-index $structure-slot-index-data
                                       $method-worker $method-binding $method-target $native-scalar-function $initialization-check $constructor-site $initialization-bundle)
                          :test #'string-equal)) *core-types*))
         (excluded '($green-thread $thread-context $thread-scratch-block $prompt-scope $javascript-value $diagnostic-input)))

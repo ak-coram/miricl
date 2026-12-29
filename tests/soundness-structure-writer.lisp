@@ -167,6 +167,25 @@
   (a 0 :type (satisfies soundness-slot-integer-p))
   (b (progn (when *soundness-boa-init-hook* (funcall *soundness-boa-init-hook*)) 42)))
 
+;; Change the declaration in place during initialization, before
+;; exposing any raw property list. The same constructor must recover.
+(let* ((get (symbol-function (miricl-compiler::compiler-primitive 10 1 "%GET")))
+       (put (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%PUT")))
+       (ctor (symbol-function 'make-soundness-key-reentry))
+       (slots (funcall get (find-class 'soundness-boa-reentry) :slots))
+       (slot (find 'b slots :key (lambda (item) (funcall get item :name))))
+       (old (funcall get slot :type))
+       (calls 0))
+  (assert (eql (soundness-boa-reentry-b (funcall ctor :a 1)) 42))
+  (unwind-protect
+       (let ((*soundness-boa-init-hook*
+               (lambda () (incf calls) (funcall put slot :type 'string))))
+         (assert (handler-case (progn (funcall ctor :a 1) nil)
+                   (type-error (c) (eql (type-error-datum c) 42))))
+         (assert (and (= calls 1) (eq (funcall get slot :type) 'string))))
+    (funcall put slot :type old))
+  (assert (eql (soundness-boa-reentry-b (funcall ctor :a 1)) 42)))
+
 (let ((ctor (symbol-function 'make-soundness-boa-reentry)) (calls 0))
   (assert (eql (soundness-boa-reentry-b (funcall ctor 1)) 42))
   (let* ((raw (symbol-function (miricl-compiler::compiler-primitive 10 1 "%%RAW-SLOTS")))

@@ -13546,7 +13546,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     ;; so their actual index widths enter the static size estimate.
     (setq literals (native-loop-literals blocks acyclic
                      (+ (if direct 2 3) raw-count wide-count count)
-                     (and *wasm-direct-workers* (gethash function *wasm-direct-workers*))))
+                     (and *wasm-direct-workers* (gethash function *wasm-direct-workers*)
+                          ;; A listed packet still executes its own argument check.
+                          (< (hir-function-debug-level function) 2))))
     (when next-blocks
       (loop for tail on blocks do
         (setf (svref next-blocks (the (unsigned-byte 32) (hir-block-id (car tail)))) (cadr tail))))
@@ -14066,7 +14068,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                    ;; its ordinary packet entry, without direct-entry metadata.
                    ;; Its children attach their workers in the factory itself.
                    (or (not *compiler-bootstrapping*) (hir-function-parent function))
-                   (< (hir-function-debug-level function) 2)
+                   (or (< (hir-function-debug-level function) 2)
+                       (and (= (hir-function-debug-level function) 2)
+                            (native-application-module-p)))
                    (native-fixed-arity function))
           (let ((worker (copy-seq function)))
             (setf (gethash function forward) worker (gethash worker reverse) function)
@@ -14089,7 +14093,8 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (wasm-append-range body 0 cursor)
         ;; This fixed body is also reachable through a raw exported entry.
         ;; Validate every actual before its caller can use a reference proof.
-        (when (and *wasm-reference-sites* (gethash function *wasm-reference-sites*))
+        (when (or (= (hir-function-debug-level function) 2)
+                  (and *wasm-reference-sites* (gethash function *wasm-reference-sites*)))
           (dotimes (index arity)
             (wasm-local (1+ index)) (wasm-call "native-vector-value") (wasm-byte #x1a)))
         ;; Only local operands change. Copy the intervening instructions together,
@@ -15467,7 +15472,10 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                  (native-optimize-typed-body raw
                                    (1+ (native-worker-width (native-fixed-arity source))))
                                  raw)))
-                     (when (and body (not adapter) (not private-reference))
+                     ;; A listed packet remains executable for general calls.
+                     ;; Preserve its ingress, arity site, body and relocations.
+                     (when (and body (not adapter) (not private-reference)
+                                (< (hir-function-debug-level source) 2))
                        (setf (gethash source *wasm-function-relocations*) nil
                              (gethash source full) (native-direct-wrapper source
                                (or (gethash source *wasm-boxed-result-workers*) function))))))))
@@ -17977,13 +17985,15 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
              (not (find #x1f body)) ret)))))
 
 (defun native-site-demands (ops site)
-  ;; A move needs the same checked publication on EVERY path before
-  ;; service, a trap, an owner change or an exit. Only total private ops
-  ;; commute with it. Unvisited backedges have no demand. OP-FLOW omits
-  ;; branches out of the function, so verify their depths independently.
+  ;; A move needs the same publication on every path. An overwrite
+  ;; only needs a positive marker checking at least the old index on
+  ;; each path before a call, trap, owner change or exit. A short map
+  ;; must still fail before the next effect. Unvisited backedges supply
+  ;; neither proof. OP-FLOW omits function exits, so check branch depths.
   (declare (type simple-vector ops) (type (unsigned-byte 32) site))
-  (let ((demand (make-array (length ops) :initial-element nil)) (depth -1))
-    (declare (type simple-vector demand))
+  (let ((demand (make-array (length ops) :initial-element nil))
+        (bound (make-array (length ops) :initial-element 0)) (depth -1))
+    (declare (type simple-vector demand bound))
     (loop for i downfrom (1- (length ops)) to 0 for op = (svref ops i)
           for code = (native-op-code op) for arg = (native-op-argument op)
           for edges = (native-op-successors op) do
@@ -18000,21 +18010,28 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
       (cond ((and (member code '(#x10 #x12)) (eql arg site))
              (let ((id (native-location-immediate ops i site)))
                (unless (and id (<= 0 id)) (return-from native-site-demands nil))
-               (setf (svref demand i) id)))
+               ;; NIL at a marker means delete it. Propagate the
+               ;; surviving check but never lend these bytes to a move.
+               (if (and (plusp id) edges (<= id (svref bound (car edges))))
+                   (setf (svref bound i) (svref bound (car edges)))
+                   (setf (svref bound i) id (svref demand i) id))))
             ((and edges
-                  (svref demand (car edges))
                   (or (member code '(#x02 #x04 #x05 #x0b))
                       (and (member code '(#x0c #x0d)) (< arg depth))
                       (and (= code #x0e) (loop for label in arg always (< label depth)))
-                      (native-poll-private-p code arg (not (eql arg 0))))
-                  (loop for next in (cdr edges)
-                        always (eql (svref demand next) (svref demand (car edges)))))
-             (setf (svref demand i) (svref demand (car edges))))))
+                      (native-poll-private-p code arg (not (eql arg 0)))))
+             (let ((exact (svref demand (car edges))) (low (svref bound (car edges))))
+               (dolist (next (cdr edges))
+                 (unless (eql exact (svref demand next)) (setq exact nil))
+                 (setq low (min low (svref bound next))))
+               (setf (svref demand i) exact (svref bound i) low)))))
     demand))
 
 (defun native-drop-repeated-sites (body site keeps-site)
   ;; On normal return SITE is idempotent for the same owner and number,
-  ;; including a clear. Keep the first call and all intervening checks.
+  ;; including a clear. An overwritten site supplies no incoming fact.
+  ;; Keep listed transitions at surviving checks even after a join
+  ;; where the linear listing has a different site than the live frame.
   ;; Never propagate normal-return facts to a handler. All other backedges
   ;; enter loop bodies, whose initial state is always unknown.
   (declare (type vector body) (type simple-vector keeps-site) (type (unsigned-byte 32) site))
@@ -18022,24 +18039,26 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (declare (type simple-vector ops))
     (when (native-op-flow ops) (return-from native-drop-repeated-sites body))
     (let ((incoming (make-array (length ops) :initial-element :unseen))
-          (demand (native-site-demands ops site)) (edits nil) (cursor 0))
+          (demand (native-site-demands ops site)) (edits nil) (cursor 0) (previous nil))
       (declare (type simple-vector incoming) (type list edits) (type (unsigned-byte 32) cursor))
       (unless demand (return-from native-drop-repeated-sites body))
       (setf (svref incoming 0) nil)
       (loop for op across ops for i from 0 for current = (svref incoming i)
             for code = (native-op-code op) for arg = (native-op-argument op)
-            unless (eq current :unseen) do
+            when (eq current :unseen) do (setq previous nil)
+            else do
         (cond
           ((and (= code #x10) (eql arg site))
            (let ((id (svref demand i)))
-             (when (or (eql current id) (consp current))
+             (when (or (null id) (consp current)
+                       (and (eql current id) (or (not *wasm-debug*) (eql previous id))))
                ;; A conditional deletion lends its exact bytes to the
                ;; insertion. Abort both together on any conflicting arm.
                (let ((start (native-op-start (svref ops (- i 2)))) (end (native-op-end op))
                      (plan (and (consp current) current)))
                  (when plan (setf (third plan) (cons start end)))
                  (push (list start end plan) edits)))
-             (setq current id)))
+             (when id (setq current id previous id))))
           ((or (null current) (member code '(#x02 #x04 #x05 #x0b #x0c #x0d #x0e))))
           ((= code #x10)
            (unless (and (< arg (length keeps-site)) (svref keeps-site arg))
@@ -18058,7 +18077,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         ;; A pending (offset status span) supplies the demanded site on
         ;; one deficient path. Commit only if another path already has
         ;; it. Every continuation must then consume this same insertion.
-        (when (and (svref demand i) (member code '(#x04 #x05 #x0b #x0c #x0d #x0e))
+        (when (and (not *wasm-debug*) (svref demand i) (member code '(#x04 #x05 #x0b #x0c #x0d #x0e))
                    (not (consp current)) (not (eql current (svref demand i))))
           (setq current (list (native-op-start op) nil nil))
           (push current edits))
@@ -18156,9 +18175,9 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (setf (aref live i) (aref functions i) (aref functions i) function-count)
         (incf function-count)))
     ;; Recheck executable workers after poll planning and body sharing.
-    ;; Each distinct marker keeps at least one call, so liveness and the
-    ;; import set stand. Rebuild offsets before pricing adjacent fusions.
-    (let ((site (and *wasm-location-builders* (not *wasm-debug*) (not *wasm-resume-worker*)
+    ;; The highest marker survives, so liveness and the import set stand.
+    ;; Rebuild offsets before pricing adjacent fusions.
+    (let ((site (and *wasm-location-builders* (not *wasm-resume-worker*)
                      (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)
                      (native-import-position "native-site")))
           (keeps-site (svref *native-import-layout* 5)))
@@ -18704,25 +18723,23 @@ the named-entry format for hosts that translate individual Wasm workers."
     markers))
 
 (defun native-final-location-map (function builder markers dictionary)
-  ;; Parameter rewrites move the original operations into a private worker.
-  ;; If a rewrite declines, the packet still owns the body. Coalesced bodies
-  ;; keep a separate table per closure ordinal, like their literal banks.
+  ;; A listed packet and its worker can both contain executable sites.
+  ;; Both take the same closure in local zero. Merge their final markers
+  ;; into one map per closure ordinal, even after body sharing.
   (when (and (consp builder) (car builder))
-    (dolist (candidate (list (gethash function *wasm-direct-workers*)
-                             (gethash function *wasm-scalar-entries*) function))
-      (let ((index (and candidate (gethash candidate *native-function-indices*))))
-        (when (and index (svref markers index))
-          (let ((live (make-array (length (cdr builder)) :initial-element nil)))
+    (let ((owner (gethash function *native-function-indices*)) (live nil))
+      (dolist (candidate (list function (gethash function *wasm-direct-workers*)
+                              (gethash function *wasm-scalar-entries*)))
+        (let ((index (and candidate (gethash candidate *native-function-indices*))))
+          (when (and index (svref markers index))
+            (unless live
+              (setq owner (or owner index)
+                    live (make-array (length (cdr builder)) :initial-element nil)))
             (dolist (number (svref markers index))
               (unless (<= number (length live))
                 (hir-code-error number "native site outside final location map"))
-              (setf (svref live (1- number)) t))
-            ;; A worker receives the packet's closure as its first
-            ;; operand. The installed entry owns the map, even when
-            ;; its markers execute in that worker.
-            (return (finish-location-map builder
-                      (+ (native-import-count) (or (gethash function *native-function-indices*) index))
-                      dictionary live))))))))
+              (setf (svref live (1- number)) t)))))
+      (when live (finish-location-map builder (+ (native-import-count) owner) dictionary live)))))
 
 (defun native-debug-descriptor (bytes entries bodies)
   (when (or *wasm-debug* *wasm-location-builders*)

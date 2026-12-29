@@ -42,7 +42,9 @@
                 (if (i32.eqz (ref.eq (call $car (local.get $storage)) ,(clos-library-reference '%layout)))
                   (then (local.set $part (call $car (call $cdr (local.get $storage))))
                     (if (ref.eq (local.get $part) (local.get $placeholder))
-                      (then (struct.set $cons $car (ref.cast (ref $cons) (call $cdr (local.get $storage))) (local.get $root)))
+                      (then
+                        (call $forget-structure-properties (ref.cast (ref $obj) (local.get $value)))
+                        (struct.set $cons $car (ref.cast (ref $cons) (call $cdr (local.get $storage))) (local.get $root)))
                       (else (if (call $source-aggregate-p (local.get $part))
                         (then (local.set $stack (call $cons (local.get $part) (local.get $stack)))))))))
                 (local.set $storage (call $cdr (call $cdr (local.get $storage)))) (br $slots)))

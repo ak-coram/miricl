@@ -58,8 +58,10 @@
   (wat-apply-frame
     #@(if (result (ref null eq)) (ref.test (ref $native-function) (local.get $name))
       (then
+        ;; A listed packet owns its ingress and the site of its arity check.
         (if (result (ref null eq))
-            (ref.is_null (struct.get $native-function $direct (ref.cast (ref $native-function) (local.get $name))))
+            (i32.or (ref.test (ref $native-debug-function) (local.get $name))
+              (ref.is_null (struct.get $native-function $direct (ref.cast (ref $native-function) (local.get $name)))))
           (then (call $native-checked-value
             (call_ref $native-entry (extern.convert_any (local.get $name)) (extern.convert_any (local.get $args))
               (struct.get $native-function $entry (ref.cast (ref $native-function) (local.get $name))))))
@@ -69,8 +71,8 @@
       (else (call $apply1-mode (local.get $name) (local.get $args) (local.get $ieee))))))
 
 ;; Fixed callbacks can use their local operands for direct structure calls
-;; and shared attached native entries. Symbol designators keep APPLY1's
-;; live lookup and frame.
+;; and shared attached native entries. Selection permits a framed call.
+;; Loop and leaf paths separately reject listed functions.
 (define-runtime-function $callback-entry
     (($name :nullable-object) ($count i32)) ((ref null $native-function))
   (:locals ($function (ref $native-function)))
@@ -78,7 +80,6 @@
     (br_if $miss (global.get $debug-evaluating))
     (br_if $miss (i32.eqz (ref.test (ref $native-function) (local.get $name))))
     (local.set $function (ref.cast (ref $native-function) (local.get $name)))
-    (br_if $miss (ref.test (ref $native-debug-function) (local.get $function)))
     (br_if $miss (f64.ne (struct.get $obj $f (local.get $function))
       (f64.convert_i32_u (i32.add (local.get $count) (i32.const 2)))))
     (br_if $miss (ref.is_null (struct.get $native-function $direct (local.get $function))))
@@ -433,7 +434,6 @@
   #@(block $ordinary
     (br_if $ordinary (global.get $debug-evaluating))
     (br_if $ordinary (i32.eqz (ref.test (ref $native-function) (local.get $name))))
-    (br_if $ordinary (ref.test (ref $native-debug-function) (local.get $name)))
     (local.set $function (ref.cast (ref $native-function) (local.get $name)))
     (br_if $ordinary (i32.and (ref.is_null (struct.get $native-function $direct (local.get $function)))
       (i32.eqz (ref.test (ref $native-scalar-function) (local.get $function)))))

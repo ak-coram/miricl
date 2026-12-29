@@ -699,8 +699,11 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (define-runtime-function $direct-function
     (($function :nullable-object) ($class :nullable-object) ($slot :nullable-object) ($mode i32)) (:object)
   (:locals ($key :nullable-object) ($representation :nullable-object) ($program (ref $direct-function)))
-  (wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 26)) :malformed-form)
+  (wat-fail-when #@(i32.gt_u (local.get $mode) (i32.const 27)) :malformed-form)
   (wat-fail-when #@(i32.ne (call $tag (local.get $function)) (i32.const 8)) :malformed-form)
+  #@(if (i32.eq (local.get $mode) (i32.const 27))
+    (then (call $install-structure-properties (local.get $class) (local.get $slot))
+      (return (ref.as_non_null (local.get $function)))))
   #@(if (i32.ge_u (local.get $mode) (i32.const 25))
     (then
       (if (i32.eq (local.get $mode) (i32.const 25))
@@ -1271,6 +1274,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
           (drop (call $materialize-instance-slots (local.get $instance)))))
       ;; Borrowed plist storage can change during the type check. Validate
       ;; the live spine, including the cell being replaced, before storing.
+      (call $forget-structure-properties (local.get $instance))
       (local.set $cell (call $checked-property-cell (struct.get $obj $b (local.get $instance)) (local.get $name)))
       ;; A BOA &AUX variable without an initializer leaves its slot unbound.
       ;; Its first assignment creates the cell, just as SLOT-VALUE does.
@@ -1340,6 +1344,14 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(call $write-destination (local.get $stream) (local.get $text))
   #@(call $clear-values) #@(local.get $object))
 
+;; The dense loop tests the incremented index, including the descriptor
+;; at zero. A speculative copy must stop before the first such checkpoint.
+(defun dense-copy-checkpoint-wat (index &key length)
+  (let ((mask '(i32.const 255)))
+    (if length
+        `(i32.gt_u ,index ,mask)
+        `(i32.eqz (i32.and ,index ,mask)))))
+
 (define-runtime-function $copy-structure-instance (($object :nullable-object) ($class :nullable-object)) (:nullable-object)
   (:locals ($actual :nullable-object) ($source :nullable-object) ($anchor :nullable-object)
            ($head :nullable-object) ($tail (ref null $cons)) ($cell (ref $cons))
@@ -1370,7 +1382,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (br_if $done (i32.ge_u (local.get $i) (array.len (local.get $cells))))
         (drop (call $checked-vector-value (array.get $objects (local.get $copied) (local.get $i))))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (if (i32.eqz (i32.and (local.get $i) (i32.const 255))) (then (call $thread-checkpoint)))
+        (if ,(dense-copy-checkpoint-wat '(local.get $i)) (then (call $thread-checkpoint)))
         (br $next)))
       (call $clear-values)
       (return (call $node (i32.const 23) (i32.const 0) (local.get $actual)
@@ -1525,10 +1537,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
   #@(call $car (call $checked-property-cell (local.get $root) (local.get $first-key)))
   #@(call $car (call $property-cell (local.get $root) (local.get $second-key))))
 
-;; A constructor can remember the addresses of the pairs it validated.
-;; These records stay in a private table, outside the mutable Lisp graph.
-;; Use the existing accessor cache capacity. Collisions take the complete
-;; walk and a speculative accessor never allocates a replacement record.
+;; DEFSTRUCT can publish a fresh private property spine. Constructors
+;; may also index borrowed lists, but those records never have an owner.
+;; Collisions take the complete walk and speculative access never allocates.
 (defparameter *dense-accessor-owner-count* 1024)
 
 (defun structure-property-specs (type)
@@ -1547,7 +1558,8 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (defun structure-property-index-type (type)
   #@(type ,type (struct
     ,@(loop repeat (length (structure-property-specs type))
-            append '((field (ref $cons)) (field (ref $cons)) (field (ref null eq)))))))
+            append '((field (ref $cons)) (field (ref $cons)) (field (ref null eq))))
+    (field $owner (mut (ref null $obj))))))
 
 (defun structure-property-pattern (specs &optional remember)
   (loop for (key shape variable) in specs
@@ -1583,10 +1595,27 @@ Generate only source forms here; the compiler-free guest needs no contract table
   `(ref.test (ref ,type)
      (array.get $objects (global.get $structure-indices) ,(structure-property-bucket-wat metadata))))
 
-;; With typed addresses the links can be checked independently instead
-;; of waiting for each CDR and cast to yield the next address. Verify the
-;; live root, every CAR and every CDR including the terminating NIL. A
-;; replacement at any depth sends the original root to the ordinary walk.
+;; Only definition mode (-2) requests new storage. Copy no more than the
+;; canonical record, including the optional class prefix. The checked
+;; walk below indexes the copy and publishes it only on a complete match.
+(defun structure-property-root-wat (type mode)
+  (let ((size (* 2 (length (structure-property-specs type)))))
+    `((local.set $root (struct.get $obj $b (local.get $metadata)))
+      (if (i32.eq (local.get ,mode) (i32.const -2))
+        (then
+          (local.set $length (call $checked-list-length (local.get $root) (i32.const 1)))
+          (if (i32.or (i64.lt_s (local.get $length) (i64.const 0))
+                      (i32.and (i32.wrap_i64 (local.get $length)) (i32.const 1)))
+            (then ,(wat-invalid-spine '(local.get $root))))
+          (br_if $ordinary (i64.gt_u (local.get $length)
+            (i64.const ,(if (eq type '$structure-class-index) (+ size 2) size))))
+          (local.set $root (call $copy-checked-spine (local.get $root)))
+          (local.set $owner (local.get $metadata))))
+      (local.set $scan (local.get $root)))))
+
+;; For a private row only the owner and live root are needed. The values
+;; themselves remain shared. Exposure clears the owner, leaving the typed
+;; addresses available for independent checks of every CAR and CDR.
 (defun indexed-structure-properties (type)
   (let ((specs (structure-property-specs type)))
     (flet ((field (i) `(struct.get ,type ,i (local.get $index))))
@@ -1597,7 +1626,9 @@ Generate only source forms here; the compiler-free guest needs no contract table
             (br_if $walk (i32.eqz (ref.test (ref ,type) (local.get $entry))))
             (local.set $index (ref.cast (ref ,type) (local.get $entry)))
             (br_if $walk (i32.eqz (ref.eq (local.get $scan) ,(field 0))))
-            ,@(loop for ((key shape variable) . more) on specs for i from 0 by 3
+            (block $checked
+              (br_if $checked (ref.eq (local.get $metadata) (struct.get ,type $owner (local.get $index))))
+              ,@(loop for ((key shape) . more) on specs for i from 0 by 3
                     for indicator = (field i) for cell = (field (1+ i))
                     for value = (field (+ i 2))
                     for next = (if more (field (+ i 3)) '(ref.null eq))
@@ -1610,22 +1641,27 @@ Generate only source forms here; the compiler-free guest needs no contract table
                     `((br_if $walk (i32.eqz (ref.eq (struct.get $cons $car ,indicator) ,(clos-library-reference key))))
                       (br_if $walk (i32.eqz (ref.eq (struct.get $cons $cdr ,indicator) ,cell)))
                       (br_if $walk (i32.eqz (ref.eq (struct.get $cons $car ,cell) ,expected)))
-                      (br_if $walk (i32.eqz (ref.eq (struct.get $cons $cdr ,cell) ,next)))
-                      ,@(when variable `((local.set ,variable ,value)))))
+                      (br_if $walk (i32.eqz (ref.eq (struct.get $cons $cdr ,cell) ,next))))))
+            ,@(loop for (nil nil variable) in specs for i from 2 by 3
+                    when variable collect `(local.set ,variable ,(field i)))
             (br $ready))
           ,@(structure-property-pattern specs t)
           (br_if $ordinary (i32.eqz (ref.is_null (local.get $scan))))
           (br_if $ready (local.get $skip))
-          (local.set $index (struct.new ,type))
+          (local.set $index (struct.new ,type (local.get $owner)))
+          (if (i32.eqz (ref.is_null (local.get $owner)))
+            (then (struct.set $obj $b (local.get $metadata) (local.get $root))))
           (array.set $objects (global.get $structure-indices) (local.get $bucket) (local.get $index)))))))
 
-(define-runtime-function $structure-class-data (($metadata (ref $obj)) ($skip i32))
+(define-runtime-function $structure-class-data (($metadata (ref $obj)) ($mode i32))
     (:nullable-object :nullable-object :nullable-object)
   (:locals ($scan :nullable-object) ($link (ref $cons)) ($slots :nullable-object)
            ($allowed :nullable-object) ($cpl :nullable-object)
-           ($bucket i32) ($entry :nullable-object) ($index (ref $structure-class-index)))
-  #@(local.set $scan (struct.get $obj $b (local.get $metadata)))
+           ($bucket i32) ($entry :nullable-object) ($index (ref $structure-class-index))
+           ($root :nullable-object) ($owner (ref null $obj)) ($length i64) ($skip i32))
+  #@(local.set $skip (i32.gt_s (local.get $mode) (i32.const 0)))
   #@(block $ordinary
+    ,@(structure-property-root-wat '$structure-class-index '$mode)
     (drop (block $bad (result (ref null eq))
       ;; ADD-DIRECT-SUBCLASS can prepend :DIRECT-SUBCLASSES.
       (local.set $link (br_on_cast_fail $bad (ref null eq) (ref $cons) (local.get $scan)))
@@ -1651,11 +1687,11 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (:nullable-object :nullable-object :nullable-object :nullable-object)
   (:locals ($root :nullable-object) ($scan :nullable-object) ($link (ref $cons)) ($name :nullable-object)
            ($bucket i32) ($entry :nullable-object) ($index (ref $structure-slot-index-data)) ($skip i32)
-           ($type :nullable-object) ($keys :nullable-object) ($function :nullable-object))
-  #@(local.set $skip (i32.lt_s (local.get $keywords) (i32.const 0)))
-  #@(local.set $root (struct.get $obj $b (local.get $metadata)))
-  #@(local.set $scan (local.get $root))
+           ($type :nullable-object) ($keys :nullable-object) ($function :nullable-object)
+           ($owner (ref null $obj)) ($length i64))
+  #@(local.set $skip (i32.eq (local.get $keywords) (i32.const -1)))
   #@(block $ordinary
+    ,@(structure-property-root-wat '$structure-slot-index-data '$keywords)
     (drop (block $bad (result (ref null eq))
       ,@(indexed-structure-properties '$structure-slot-index-data)
       (return (local.get $name) (local.get $type) (local.get $keys) (local.get $function)))))
@@ -1669,6 +1705,48 @@ Generate only source forms here; the compiler-free guest needs no contract table
     (then (call $car (call $property-cell (local.get $root) ,(clos-library-reference :initargs)))
       (call $car (call $property-cell (local.get $root) ,(clos-library-reference :initfunction))))
     (else (ref.null eq) (ref.null eq))))
+
+;; The Lisp caller can request a copy but supplies no facts about the
+;; record. Each index covers just one physical object's own properties,
+;; never the membership of a slot in a class or the contents of a CPL.
+(define-runtime-function $install-structure-properties (($class :nullable-object) ($slot :nullable-object)) ()
+  (:locals ($metadata (ref $obj)) ($meta :nullable-object))
+  (wat-fail-when #@(ref.is_null (call $instance-header (local.get $class))) :malformed-form)
+  #@(if (i32.eqz (ref.is_null (local.get $slot)))
+    (then ,(wat-fail-when #@(ref.is_null (call $instance-header (local.get $slot))) :malformed-form)))
+  #@(block $done
+    (br_if $done (i32.eqz (ref.test (ref $class-storage) (local.get $class))))
+    (local.set $metadata (ref.cast (ref $obj) (local.get $class)))
+    (br_if $done (struct.get $obj $n (local.get $metadata)))
+    (local.set $meta (call $named-class ,(clos-library-reference 'structure-class)))
+    (br_if $done (ref.is_null (call $instance-header (local.get $meta))))
+    (br_if $done (i32.eqz (ref.eq (local.get $meta) (struct.get $obj $a (local.get $metadata)))))
+    (if (ref.is_null (local.get $slot))
+      (then (call $structure-class-data (local.get $metadata) (i32.const -2))
+        (drop) (drop) (drop) (return)))
+    (br_if $done (i32.eqz (ref.test (ref $slot-storage) (local.get $slot))))
+    (local.set $metadata (ref.cast (ref $obj) (local.get $slot)))
+    (local.set $meta (call $named-class ,(clos-library-reference 'standard-effective-slot-definition)))
+    (br_if $done (ref.is_null (call $instance-header (local.get $meta))))
+    (br_if $done (i32.eqz (ref.eq (local.get $meta) (struct.get $obj $a (local.get $metadata)))))
+    (call $checked-structure-slot (local.get $metadata) (i32.const -2))
+    (drop) (drop) (drop) (drop)))
+
+(define-runtime-function $forget-structure-properties (($metadata (ref $obj))) ()
+  (:locals ($entry :nullable-object))
+  #@(local.set $entry (array.get $objects (global.get $structure-indices)
+    ,(structure-property-bucket-wat '$metadata)))
+  #@(block $done
+    ,@(loop for type in '($structure-class-index $structure-slot-index-data)
+            for index = `(ref.cast (ref ,type) (local.get $entry))
+            collect `(if (ref.test (ref ,type) (local.get $entry))
+              (then
+                (br_if $done (i32.eqz (ref.eq (local.get $metadata) (struct.get ,type $owner ,index))))
+                (struct.set ,type $owner ,index (ref.null $obj)))))))
+
+(define-runtime-function $clear-structure-indices () ()
+  #@(array.fill $objects (global.get $structure-indices) (i32.const 0) (ref.null eq)
+    (array.len (global.get $structure-indices))))
 
 ;; Inherited readers require only membership. Writers also need the
 ;; child's current declaration, even when the offset is unchanged. Read
@@ -2312,6 +2390,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
 (define-runtime-function $materialize-instance-slots (($object (ref $obj))) (:nullable-object)
   (:locals ($values (ref null $objects)) ($descriptor (ref $objects)) ($i i32) ($plist :nullable-object)
            ($cell (ref $cons)))
+  #@(call $forget-structure-properties (local.get $object))
   ;; A raw borrower can edit every link. Move the execution value into
   ;; the ordinary list before publication and abandon the separate slot.
   #@(block $ordinary
@@ -2526,6 +2605,16 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (then (return_call $put-funcallable-property (ref.cast (ref $generic-state) (local.get $a))
           (local.get $owner) (local.get $b) (local.get $value))))
       (local.set $cell (call $method-property-cell (ref.cast (ref $obj) (local.get $a)) (local.get $b)))
+      ;; Only a new or leading subclass pair is outside the indexed suffix.
+      ;; Check its position even if two keys in a symbol bank now alias.
+      (block $keep
+        (if (i32.and (ref.test (ref $class-storage) (local.get $a))
+                     (ref.eq (local.get $b) ,(clos-library-reference :direct-subclasses)))
+          (then
+            (br_if $keep (ref.is_null (local.get $cell)))
+            (br_if $keep (ref.eq (local.get $cell)
+              (call $cdr (struct.get $obj $b (ref.cast (ref $obj) (local.get $a))))))))
+        (call $forget-structure-properties (ref.cast (ref $obj) (local.get $a))))
       (if (ref.eq (local.get $b) ,(clos-library-reference :lambda-list))
         (then
           (if (ref.test (ref $method-initarg-profile) (struct.get $obj $c (ref.cast (ref $obj) (local.get $a))))
@@ -2555,6 +2644,13 @@ Generate only source forms here; the compiler-free guest needs no contract table
         (return (struct.new $class-storage
           (call $allocate-object-tag (i32.const 23)) (i32.const 0) (f64.const 0)
           (ref.null $digits) (local.get $a) (local.get $b) (ref.null eq) (ref.null $objects))))
+      (if (i32.and (ref.is_null (call $cdr (call $cdr (local.get $args))))
+                    (ref.eq (local.get $a) (call $named-class ,(clos-library-reference 'standard-effective-slot-definition))))
+        (then (return (struct.new $slot-storage
+          (call $allocate-object-tag (i32.const 23)) (i32.const 0) (f64.const 0)
+          (ref.null $digits) (local.get $a) (local.get $b)
+          (if (result (ref null eq)) (ref.is_null (local.get $b))
+            (then (call $symbol (i32.const 1))) (else (ref.null eq)))))))
       ;; A private descriptor uses N=1 while retaining a valid Lisp class.
       ;; Ordinary instances and class metaobjects keep their existing N=0.
       (return (call $node (i32.const 23)
@@ -2592,6 +2688,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (return (struct.get $obj $b (ref.cast (ref $obj) (local.get $a))))))
   (wat-arity 2)
   (wat-fail-when #@(i32.eqz (call $lisp-value-p (local.get $b))) :malformed-form)
+  #@(call $forget-structure-properties (ref.cast (ref $obj) (local.get $a)))
   #@(if (i32.eq (call $tag (local.get $a)) (i32.const 23))
     (then (if (i32.eq (local.get $op) (i32.const ,(clos-primitive-op '%%set-raw-class)))
       (then (drop (call $materialize-instance-slots (ref.cast (ref $obj) (local.get $a))))))))
@@ -3227,6 +3324,11 @@ Generate only source forms here; the compiler-free guest needs no contract table
                   collect (runtime-library-prefix-value (and entry (cons 0 entry))))))
   #@(global $class-bindings (ref $symbol-index) ,(empty-symbol-index-wat))
   #@(global $clos-library-symbols (mut (ref $objects)) (array.new_default $objects (i32.const 0)))
+  ;; A final subtype excludes objects with a second use for B. It confers
+  ;; no ownership and serializes as its ordinary OBJ representation.
+  #@(type $slot-storage (sub final $obj (struct
+    (field $tag i32) (field $n (mut i32)) (field $f f64) (field $digits (ref null $digits))
+    (field $a (mut (ref null eq))) (field $b (mut (ref null eq))) (field $c (mut (ref null eq))))))
   (structure-property-index-type '$structure-class-index)
   (structure-property-index-type '$structure-slot-index-data)
   #@(global $structure-indices (ref $objects)
@@ -3235,6 +3337,7 @@ Generate only source forms here; the compiler-free guest needs no contract table
   ($structure-sequence-element) ($check-structure-representation) ($typed-predicate-metadata) ($typed-structure-p)
   ($typed-structure-marker-p) ($structure-class-matches) ($structure-predicate-call)
   ($bounded-cpl-match) ($structure-class-data) ($included-structure-access-proven-p) ($fixed-structure-constructor)
+  ($install-structure-properties) ($forget-structure-properties) ($clear-structure-indices)
   ($structure-access-metadata) ($check-included-structure-write) ($structure-accessor-call) ($instance-header) ($structure-slot-index) ($structure-access-resolved) ($structure-access) ($print-structure-default) ($copy-structure-instance) ($structure-copy) ($structure-make) ($structure-keywords) ($structure-descriptor) ($checked-structure-properties) ($checked-structure-class) ($checked-structure-slot) ($structure-build)
   ($distinct-slot-ids) ($dense-layout-names-match) ($dense-descriptor) ($publish-dense-descriptor) ($dense-instance) ($new-dense-instance) ($dense-storage-values) ($dense-values) ($dense-slot-index)
   ($instance-property-value) ($materialize-instance-slots)

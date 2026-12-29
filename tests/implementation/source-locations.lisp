@@ -510,7 +510,7 @@
 ;;; marked-method
 (defgeneric choose-price (a b))
 (defmethod choose-price ((a null) b)
-  (declare (optimize (debug 1)))
+  (declare (optimize (debug 2)))
   (if (eq a b) a b))
 
 ;;; capture-price-method
@@ -522,6 +522,27 @@
 ;;; choose-price
 (handler-case (choose-price nil t)
   (error () :rejected))
+
+;;; item-prices
+(defgeneric adjusted-price (part row fee unit))
+(defmethod adjusted-price ((part symbol) row fee unit)
+  (declare (optimize (debug 2)))
+  (values (if (eq part :net)
+              (+ (car row) fee)
+              (- (cdr row) fee))
+          nil unit))
+(defgeneric item-price (part row))
+(defmethod item-price ((part symbol) row)
+  (declare (optimize (debug 2)))
+  (adjusted-price part row 1 :usd))
+
+;;; item-prices-ok
+(list (multiple-value-list (item-price :net '(11 . 22)))
+      (multiple-value-list (item-price :gross '(11 . 22))))
+;;; bad-net
+(item-price :net '(:bad . 22))
+;;; bad-gross
+(item-price :gross '(11 . :bad))
 
 ;;; visit-charges
 (defun visit-charges (limit x callback)

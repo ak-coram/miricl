@@ -1002,23 +1002,21 @@
 
 (defun native-drop-overwritten-sites (ops site)
   ;; Fixed workers replace packet checks and argument reads with locals.
-  ;; Examine the actual lowered operations before any stack rewriting.
-  ;; A new site supersedes the last one only across straight-line, total
-  ;; operations. In particular every other call, cast, trap and transfer
-  ;; ends the run. The ordinary encoder updates all surviving relocations.
+  ;; Apply the final linker's overwrite rule to straight-line runs before
+  ;; stack rewriting. Preserve clears and the strongest range check.
   (declare (type simple-vector ops))
-  (let ((previous nil) (changed nil))
-    (loop for op across ops for i from 0 for code = (native-op-code op) do
-      (cond ((and (= code #x10) (native-location-immediate ops i site))
-             (when previous
-               (dotimes (j 3) (setf (native-op-code (svref ops (- previous j))) nil))
-               (setq changed t))
-             (setq previous i))
-            ((and previous
-                  (not (or (member code '(#x1a #x20 #x21 #x22 #x41 #x42 #xd0 #xd1 #xd3))
-                           (<= #x45 code #x5a) (<= #x6a code #x6c)
-                           (and (= code #xfb) (member (native-op-argument op) '(#x1a #x1b #x1c))))))
-             (setq previous nil))))
+  (let ((bound 0) (changed nil))
+    (loop for i downfrom (1- (length ops)) to 0 for op = (svref ops i)
+          for code = (native-op-code op) for arg = (native-op-argument op) when code do
+      (cond ((and (= code #x10) (eql arg site))
+             (let ((id (native-location-immediate ops i site)))
+               (if (and id (<= 1 id bound))
+                   (progn
+                     (dotimes (j 3) (setf (native-op-code (svref ops (- i j))) nil))
+                     (setq changed t))
+                   (setq bound (or id 0)))))
+            ((and (plusp bound) (not (native-poll-private-p code arg (not (eql arg 0)))))
+             (setq bound 0))))
     (if changed (remove-if-not (lambda (op) (native-op-code op)) ops) ops)))
 
 (defun native-order-call-reads (ops types)

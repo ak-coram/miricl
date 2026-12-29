@@ -751,6 +751,15 @@ entries, storage, worker, arity and argument usage. A mask update replaces
 the affected descriptor. After service the current attachment and mask
 govern invocation. Unknown usage requires every operand.
 
+At DEBUG 2 a fixed-arity application function can have both a checked
+packet entry and a fixed worker. The packet retains its argument checks,
+body and listing for general calls and debugger evaluation. The worker
+validates its incoming references and runs in the callee's frame.
+Both bodies use the closure's source map. Keeping the two bodies costs
+module space at this level, especially for small functions. It lets
+frequent calls pass arguments directly while keeping the original entry
+independently callable after detachment or image restoration.
+
 Ordinary non-tail calls pass up to four operands directly. Where the
 result convention permits, selection and argument adapters tail-transfer
 to the worker that owns the callee frame. It checks the result before
@@ -1942,12 +1951,17 @@ general binder. All positional defaults precede type checks. Retained
 names recover current descriptors after finalization.
 
 Constructors and accessors share a private index of DEFSTRUCT class
-and slot properties. A constructor can record the conses of a checked
-list in the usual property order. This lets later operations check
-links independently. The root, every key, value and link, and the
-terminating NIL must still match. Lists with values whose representation
-depends on a mutable vector header stay on the checked walk. A miss or
-collision also uses the walk. Image restoration clears the index.
+and effective slot properties. At definition time the runtime can copy
+a validated property list in the usual order and index its private
+spine. While the owner and root match, a lookup can reuse the recorded
+properties. The class precedence list, effective slots and other nested
+values remain shared and require live checks.
+
+Exposing or editing the spine revokes ownership. For borrowed storage
+the index records cons addresses so a lookup can independently check
+every key, value, link and terminating NIL. Entries that depend on a
+mutable vector header, misses and collisions use the checked walk.
+Image restoration clears the index.
 
 Fixed keyword calls can pass up to two pairs directly. A fixed keyword
 or positional call can construct a dense instance without an application
@@ -1961,8 +1975,12 @@ and recheck its type after running a default.
 
 A private marker represents unbound storage. EQUALP compares effective
 slots of same-class structures. Ordinary copies own independent storage
-with shared values and preserve descendant class and bindings. Typed
-copiers check representation and use COPY-SEQ.
+with shared values and preserve descendant class and bindings.
+COPY-STRUCTURE and generated copiers can validate and copy a dense
+slot bank in one pass after checking the actual class. The private
+copy becomes visible only after the last value passes validation.
+Copies that can reach a polling boundary take the ordinary snapshot
+path. Typed copiers check representation and use COPY-SEQ.
 
 *** Generic function dispatch
 
@@ -2002,15 +2020,14 @@ effective history. One constrained class can use EQ. Multiple classes
 or EQL tests use EQUAL with opaque identities. Short calls can probe
 the table directly with the current classes and EQL matches. A collision
 requires comparing the complete key, including negative matches.
-For short keys the runtime remembers published rows by class and
-EQL match. A bounded owner index locates this storage and checks its
-connection to the live history. Small working sets use a linear search.
-Larger sets hash one or two identities and compare both the class and
-any second class or EQL match. A collision falls back to the full index.
-For positional primary calls the owner can also associate the complete
-key with a decoded method target. This shortcut requires the same
-dispatch epoch, a checked argument count and a live target under the
-invocation rules below.
+For short keys the runtime copies the complete key, selected effective
+function and admitted argument counts into a private entry. The entry
+can also hold a decoded positional target or a dense accessor plan.
+A bounded owner index connects these entries to the actual generic
+function and its live history. Small working sets use a linear search.
+Larger sets hash one or two identities and compare the complete key.
+A collision falls back to the full index. If only a positional target
+is stale, the selected effective function can still handle the call.
 
 For wider required lists, the runtime compares a small set of published
 keys with the current packet. It checks every discriminating position,
@@ -2023,13 +2040,13 @@ function. Publication checks the observed token and copies the key and
 method spines. History replacement or semantic edits detach derived storage.
 
 A hit proposes a public unary effective function or a private plan.
-The runtime checks ownership, live history, table roots and mutation
-version, protocol and slot epochs, discriminator, actual classes and
-selected executable. A short EQL probe checks the complete profile
-while projecting the active positions. Positive EQL keys check the
-current object.
-Negative keys must exclude every current EQL specializer at that
-position. Comparisons beyond callback-free proof use ordinary dispatch.
+The runtime checks ownership, live history, protocol and slot epochs,
+discriminator, actual classes and selected executable. A lookup using
+table storage also checks the backing roots and mutation version.
+A short EQL probe checks the complete profile while projecting the
+active positions. Positive EQL keys check the current object. Negative
+keys must exclude every current EQL specializer at that position.
+Comparisons beyond callback-free proof use ordinary dispatch.
 
 A callback or serviceable checkpoint ends the interval for these
 observations. Before commitment the runtime revalidates the live state.
@@ -2065,12 +2082,17 @@ snapshot first. More complex lambda lists use ordinary binders.
 Generic calls can pass an owned packet directly to selection. The
 runtime snapshots borrowed arguments before entry can service work.
 With no intervening service a checked selection can transfer to a live
-positional worker or a method's optional or keyword binder. The binder
-retains the original arguments for next methods. A miss before commitment
-returns to live dispatch. After commitment the selected program handles
-fallback, checking mutable arguments again after service. Short tail calls
-can pass up to four operands directly and reconstruct the list from the
-snapshot on fallback. Calls with a shared list retain its spine.
+positional worker or a method's optional or keyword binder. The keyword
+binder can use the same pairs for checking the effective method's
+accepted names and binding the selected method's parameters. For short
+keyword calls with fixed arguments, the runtime can defer packet
+creation until a continuation or fallback needs it.
+
+A miss before commitment returns to live dispatch. After commitment
+the selected program handles fallback, checking mutable arguments
+again after service. Short tail calls can pass up to four operands
+directly and reconstruct the list from the snapshot on fallback.
+Calls with a shared list retain its spine.
 
 Each committed CALL-METHOD reads that method's current function at its
 stage. DEFMETHOD can store a STANDARD-METHOD's function in a separate
@@ -2080,7 +2102,9 @@ value back onto that list. Saved images retain the function in either
 representation. Each step in a chain or sequence can reuse a decoded
 direct or scalar target while the step, argument count, method cell,
 its value and the attached worker still match. A chain also checks
-its live method and continuation links. The [[*Executable permissions][worker permissions]]
+its live method and continuation links. After earlier methods return,
+a short sequence step can pass the operands it just validated directly
+to that worker, preserving the complete result. The [[*Executable permissions][worker permissions]]
 govern frame and context omission independently of target reuse.
 
 Effective method construction orders the methods once. In standard
@@ -2110,7 +2134,11 @@ fixed cases and the live protocol handles the rest.
 
 A runtime-registered accessor can complete a bound read or proven write
 after checking the selected row, actual class, slot protocol, descriptor,
-backing and slot name. Tail accesses retain the generic frame identity.
+backing and slot name. For a dense instance slot the registry can share
+a private record of the verified location between generic calls and
+direct access. Reuse requires the current slot epoch and valid storage.
+Restoring an image rebuilds these records on demand.
+Tail accesses retain the generic frame identity.
 Unbound reads, layout changes and potentially signaling or callback-based
 checks enter the named accessor with ordinary cleanup.
 
@@ -2915,17 +2943,24 @@ frame's site. A native marker accepts a map's count only when validation
 completes without thread service and writing the frame leaves the count
 unchanged.
 
-After body sharing, the linker can omit a repeated marker when every
-incoming path has recorded the same number for its current owner.
-Intervening operations must preserve the frame, map and marker range
-on normal return. Checks can still signal or trap at their original
-sites. Loop entry, possible thread service, callbacks, returning restarts
-and uncertain writes end this proof. At a join, the linker can move the
-marker onto a path that still needs it if every continuation requires
-that marker before another call, possible trap, owner change, loop or exit.
-Only private operations that always complete may intervene. Conflicting
-paths cancel the move and all dependent omissions. This pass skips
-bodies with handlers, retained listings or custom imports.
+After body sharing, the linker checks every continuation from a positive
+marker. It can omit the marker when all paths reach another marker
+checking at least that index before any observation. Only private
+operations that always complete can intervene. An explicit clear, call,
+possible trap, owner change, loop or exit stops this search. A shortened
+map still fails before the next effect.
+
+A repeated marker can also disappear when every incoming path has
+recorded the same number for the current owner. Intervening operations
+must preserve the frame, map and marker range on normal return. Loop
+entry, possible thread service, callbacks, returning restarts and
+uncertain writes end this proof. For retained listings the linker keeps
+changes of location at surviving checks in listing order. Superseded
+markers for private operations can lose their listing comments. Without
+a listing, the linker can move a marker onto a path that still needs it
+when every continuation requires that marker before an observation.
+Conflicting paths cancel the move and dependent omissions. The linker
+skips bodies with handlers or custom imports.
 
 Each thread keeps the owner, map and marker number together in a ring.
 New worker threads start with eight slots.

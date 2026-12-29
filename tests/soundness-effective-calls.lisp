@@ -58,12 +58,16 @@
     (when (zerop (decf n)) (return-from conditional-next #'call-next-method))
     (and available (call-next-method))))
 
-;; A warmed keyword method binds the first match, but its escaped
-;; continuation must retain both pairs across image restoration.
+;; Keep both original argument lists across image restoration. Only
+;; the deferred method accepts :INHERITED on the shorter call.
 (defvar *keyword-next* nil)
+(defvar *inherited-next* nil)
 (defgeneric keyword-next (n tag &key))
-(defmethod keyword-next ((n t) tag &rest pairs) (values n tag pairs))
+(defmethod keyword-next ((n t) tag &rest pairs &key inherited)
+  (push (list :base inherited) *events*)
+  (values n tag pairs))
 (defmethod keyword-next ((n integer) tag &key (a :default) ((alias b) :absent))
+  (push (list a b) *events*)
   (values #'call-next-method b a))
 
 ;; Retain the short combination's continuation across image restoration.
@@ -145,9 +149,14 @@
   (assert (eq (conditional-next -1) :skipped))
   (setq *saved-next* (conditional-next 1))
   (dotimes (i 3)
-    (multiple-value-bind (next b a) (keyword-next 12 :tag 'alias nil 'alias :later)
-      (assert (and (eq a :default) (null b)))
-      (setq *keyword-next* next)))
+    (let ((*events* nil))
+      (setq *inherited-next* (keyword-next 12 :short :inherited :saved))
+      (multiple-value-bind (next b a) (keyword-next 12 :tag 'alias nil 'alias :later)
+        (assert (and (eq a :default) (null b)))
+        (setq *keyword-next* next))
+      (assert (handler-case (progn (keyword-next 12 :short :unknown i) nil)
+                (program-error () t)))
+      (assert (equal *events* '((:default nil) (:default :absent))))))
   (setq *resume* (gate 12 :marker :original))
   ;; Reject non-symbol operators before they can become executable forms.
   (let ((invalid '(lambda (&rest args) args)))
@@ -159,8 +168,12 @@
 (defun check-held ()
   (assert (equal (multiple-value-list (conditional-next 2)) '(2 :base)))
   (assert (equal (multiple-value-list (funcall *saved-next*)) '(1 :base)))
-  (assert (equal (multiple-value-list (funcall *keyword-next*))
-                 '(12 :tag (alias nil alias :later))))
+  (let ((*events* nil))
+    (assert (equal (multiple-value-list (funcall *keyword-next*))
+                   '(12 :tag (alias nil alias :later))))
+    (assert (equal (multiple-value-list (funcall *inherited-next*))
+                   '(12 :short (:inherited :saved))))
+    (assert (equal *events* '((:base :saved) (:base nil)))))
   (let ((*events* nil))
     ;; An escaped auxiliary call remains forbidden after image restoration.
     (assert (functionp *auxiliary-next*))

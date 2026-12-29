@@ -2215,6 +2215,8 @@
         (%%while scan
           (let* ((slot (pop scan)) (slot-name (slot-definition-name slot))
                  (accessor (%struct-accessor-name prefix slot-name package)))
+            ;; Publish the effective declaration even for a shared reader.
+            (unless representation (%%structure-function #'identity class slot 27))
             ;; A shared reader name retains the parent's definition, which
             ;; must continue to accept parent instances as well as children.
             (unless (%member accessor (and include (%get include :struct-accessors)))
@@ -2222,6 +2224,8 @@
               (%install-struct-accessor class slot accessor t (not (%member slot-name readonly))))))
         (setf (%get class :struct-accessors) accessors))
       (%install-structure-functions class representation constructors predicate copier printer-option)
+      ;; Publish the class properties after the constructors are installed.
+      (unless representation (%%structure-function #'identity class nil 27))
       name)))
 
 ;; The builder checks that each initial HIR record is a named vector with
