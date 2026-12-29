@@ -87,9 +87,11 @@ while ($i -lt $args.Count) {
 }
 $guestArgs = @()
 if ($i -lt $args.Count) { $guestArgs = $args[$i..($args.Count - 1)] }
-# LSP options can appear in any order. Keep binary frames out of the text pipeline.
-$stdio = ($i -lt $args.Count -and $args[$i] -cmatch '^--(lsp|stdio|clientProcessId(=.*)?)$') -or ($guestArgs -ccontains '--mcp')
-if ($MyInvocation.ExpectingInput -and !$stdio) {
+# PowerShell can read the first MCP request before Node starts. Forward
+# piped text line by line. Only LSP needs the original byte framing.
+$lsp = $i -lt $args.Count -and $args[$i] -cmatch '^--(lsp|stdio|clientProcessId(=.*)?)$'
+if ($MyInvocation.ExpectingInput -and !$lsp) {
+  $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
   $input | & $node @nodeArgs -e $code -- $PSCommandPath @guestArgs
 } else {
   & $node @nodeArgs -e $code -- $PSCommandPath @guestArgs

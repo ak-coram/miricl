@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {launcherTimeouts} from './launcher-fixture.mjs';
 import {complete, connect} from './mcp-client.mjs';
 import {testPorts} from './repl-bridge-fixture.mjs';
 
@@ -28,7 +29,8 @@ async function exercise(product, root) {
   const command = mode === 'npm' ? process.execPath : mode;
   const prefix = mode === 'npm' ? [path.join(launcher, 'npm-bin.mjs')] :
     mode === 'pwsh' ? ['-NoProfile', '-File', launcher] : [launcher];
-  const open = () => connect(command, [...prefix, '--mcp'], {cwd, env});
+  const options = {cwd, env, timeouts: launcherTimeouts};
+  const open = () => connect(command, [...prefix, '--mcp'], options);
   let c = await open();
   const call = (name, args) => c.call(name, args);
   async function session(tool, args, check) {
@@ -39,12 +41,17 @@ async function exercise(product, root) {
       assert.match(instance, /\S/);
       await check(ready, {name, instance});
     } finally {
-      c ??= await open();
+      // Reconnect for cleanup, then surface any timeout during an HTTP check.
+      const disconnected = c?.closed ? c : undefined;
+      if (!c || disconnected) c = await open();
       const stopped = await call('repl_stop', {name, instance});
       assert(stopped.stopped, stopped.error);
+      await disconnected?.close();
     }
   }
   try {
+    const id = 'λ\n🦎';
+    await c.exchange(JSON.stringify({jsonrpc: '2.0', method: 'ping', id}), id);
     const {tools} = await c.request('tools/list');
     for (const name of ['repl_start', 'repl_eval', 'repl_sessions', 'repl_result', 'repl_stop', 'dev_start'])
       assert(tools.some(tool => tool.name === name), name);
@@ -92,7 +99,7 @@ async function exercise(product, root) {
   // Combined mode binds the development server before the first tool call
   // and releases it on EOF. Diagnostics must never enter the stdio protocol.
   c = await connect(command, [...prefix, '--dev-server', '--mcp', '--directory', 'testdir',
-    '--http-port', String(testPorts.http), '--websocket-port', String(testPorts.websocket)], {cwd, env});
+    '--http-port', String(testPorts.http), '--websocket-port', String(testPorts.websocket)], options);
   let url;
   try {
     const data = await c.call('repl_sessions', {name: 'testdir'});

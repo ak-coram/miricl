@@ -8,6 +8,8 @@ import {gunzipSync} from 'node:zlib';
 import {readMiriclFile} from '../scripts/miricl-loader.mjs';
 import {connectTerminal, testPorts, waitFor} from './repl-bridge-fixture.mjs';
 
+export const launcherTimeouts = {ready: 60000, exit: 90000};
+
 export async function readGzipOutput(filename) {
   const packed = await fs.readFile(filename);
   const bytes = await readMiriclFile(packed);
@@ -50,7 +52,7 @@ export async function withLauncher(name, exercise) {
   const args = shell === 'npm' ? [] : shell === 'sh' ? [file] : ['-NoProfile', '-File', file];
   const env = {...process.env, NODE: process.execPath};
   async function launch(flags, check = () => {}, status = 0, {stdout = false} = {}) {
-    const child = spawn(command, [...args, ...flags], {cwd, env, timeout: 90000});
+    const child = spawn(command, [...args, ...flags], {cwd, env, timeout: launcherTimeouts.exit});
     const exit = once(child, 'close');
     let output = '', errors = '';
     child.stdout.on('data', chunk => {output += chunk;});
@@ -59,7 +61,7 @@ export async function withLauncher(name, exercise) {
       await waitFor(() => {
         assert.equal(child.exitCode, null, output + errors);
         return output.includes(text) && (!diagnostic || diagnostic.test(errors));
-      }, text, 60000);
+      }, text, launcherTimeouts.ready);
       return errors;
     }
     try {

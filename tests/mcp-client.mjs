@@ -4,16 +4,39 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 
-export function client(command = process.execPath, args = ['mcp/server.mjs'], options = {}) {
+export function client(command = process.execPath, args = ['mcp/server.mjs'], {timeouts, ...options} = {}) {
   const child = spawn(command, args, {stdio: ['pipe', 'pipe', 'inherit'], ...options});
   const closed = once(child, 'close');
-  const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
-  let serial = 0;
+  const output = createInterface({input: child.stdout});
+  const lines = output[Symbol.asyncIterator]();
+  let serial = 0, pending, failure;
+  if (timeouts) {
+    // Give the server EOF to shut down its development session. A stalled
+    // wrapper or its descendant may still hold stdout open after that.
+    function expire() {
+      const phase = pending ?? (child.stdin.writable ? 'launcher session' : 'exit after EOF');
+      failure ??= new Error(command + ' MCP timed out waiting for ' + phase);
+      child.stdin.end();
+      output.close();
+    }
+    const ready = setTimeout(expire, timeouts.ready);
+    output.once('line', () => clearTimeout(ready));
+    const exit = setTimeout(() => {
+      expire();
+      child.stdout.destroy();
+      child.kill('SIGKILL');
+    }, timeouts.exit);
+    child.once('close', () => {clearTimeout(ready); clearTimeout(exit);});
+  }
 
   async function exchange(line, id, code) {
+    if (failure) throw failure;
+    pending = line;
     child.stdin.write(line + '\n');
     const {value, done} = await lines.next();
+    if (failure) throw failure;
     assert(!done, 'MCP server closed before replying to ' + line);
+    pending = undefined;
     const reply = JSON.parse(value);
     assert.equal(reply.jsonrpc, '2.0');
     assert.equal(reply.id, id);
@@ -48,9 +71,11 @@ export function client(command = process.execPath, args = ['mcp/server.mjs'], op
   async function close() {
     child.stdin.end();
     const [code, signal] = await closed;
+    if (failure) throw failure;
     assert.equal(code, 0, signal ?? 'MCP server failed');
   }
-  return {exchange, request, notify, initialize, call, close};
+  return {exchange, request, notify, initialize, call, close,
+    get closed() {return !child.stdin.writable;}};
 }
 
 export async function connect(command, args, options) {
@@ -59,7 +84,10 @@ export async function connect(command, args, options) {
     c.info = await c.initialize();
     c.notify('notifications/initialized');
     return c;
-  } catch (error) {await c.close(); throw error;}
+  } catch (error) {
+    await c.close().catch(exit => {if (exit !== error) error.cause = exit;});
+    throw error;
+  }
 }
 
 export async function complete(call, receipt) {
