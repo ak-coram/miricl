@@ -39,6 +39,14 @@ export function patchLispMode(files, replaceChecked) {
     throw new Error(`Unbalanced Lisp-mode overlay form: ${anchor}`);
   }
   patch('lisp-mode', source => {
+    // Both the initial connection and the retry probe now name USOCKET
+    // conditions. The local provider rejects remote connections immediately.
+    for (const name of ['make-connection', 'make-connection-if-ready']) {
+      const signature = `(defun ${name} (hostname port)`;
+      source = form(source, signature, `${signature} (new-connection hostname port))`);
+    }
+    source = replaceChecked(source, '(close-connection connection)', '(close-local-connection connection)',
+      'cancelled connection cleanup');
     for (const [anchor, replacement] of [
       ['(defun self-connected-p ()', '(defun self-connected-p ()\n  (and (current-connection) (self-connection-p (current-connection))\n       (connection-live-p (current-connection))))'],
       ['(defun self-connected-port ()', '(defun self-connected-port () (unsupported-operation "TCP ports on a local connection"))'],

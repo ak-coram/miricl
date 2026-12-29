@@ -4,7 +4,7 @@
   :class "miricl-asdf:system"
   :npm-depends-on (("codemirror" "6.0.2")
                    ("@codemirror/commands" "6.11.2")
-                   ("@codemirror/view" "6.44.4")
+                   ("@codemirror/view" "6.44.5")
                    ("@codemirror/state" "6.7.6")
                    ("@codemirror/language" "6.13.1")
                    ("@codemirror/autocomplete" "6.20.4")

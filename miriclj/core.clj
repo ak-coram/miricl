@@ -828,6 +828,11 @@
   ([m k f x y z] (assoc m k (f (get m k) x y z)))
   ([m k f x y z & more] (assoc m k (apply f (get m k) x y z more))))
 
+(defn update-vals [m f]
+  (let [init (transient (if (instance? clojure.lang.IEditableCollection m) m {}))]
+    (with-meta (persistent! (reduce-kv (fn [acc k v] (assoc! acc k (f v))) init m))
+               (meta m))))
+
 (defn merge [& maps]
   (when (some identity maps)
     (reduce (fn [m next-map] (conj (or m {}) next-map)) maps)))

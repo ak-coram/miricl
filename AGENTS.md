@@ -20,6 +20,17 @@ more useful as declared and inferred type information improves.
 
 Full ANSI Common Lisp compliance is important.
 
+# Designing extensions
+
+Before proposing an extension, read the current implementation and its tests.
+Trace calls and data flow from the relevant entry points, including who owns
+and updates the state. Check differences across affected hosts and modes.
+Look for related functionality elsewhere in the project before declaring a
+gap. Identify the files and functions the proposal would change. Explain
+what can be reused and why any new mechanism is needed. If the code leaves
+a design decision uncertain, run a focused check and flag anything still
+unverified.
+
 # Development tools
 
 Prefer the local MCP tools when available. Discover the enabled tools
@@ -29,11 +40,9 @@ directory across clients so they can find the same sessions.
 
 ## Editor and live Lisp sessions
 
-- Use `lispm` for the user's Emacs state. Check `getCurrentSelection`,
-  `getOpenEditors`, `checkDocumentDirty` and `getDiagnostics` as relevant.
-  Read a modified buffer with `read_buffer` before editing. Preserve
-  unsaved changes. If LispM is offline when needed, ask the user to start
-  it in Emacs and continue independent work.
+- Work from the files in the checkout. Do not query Emacs for open
+  buffers or unsaved edits before reading or editing files. Use `lispm`
+  when the task specifically concerns Emacs, a selection or a live buffer.
 - Use `miricl-mcp` for repeatable experiments. Begin with `repl_sessions`.
   Check the project, kind, instance, heartbeat, version, imageId, changed
   inputs and loaded definitions before reusing a session. An unconfirmed
@@ -190,8 +199,8 @@ where the language and compiler permit them.
 
 Keep the engine small enough to ship with the compiler. Retain inexpensive
 general proof rules that may become more useful as type information improves.
-Apply the application evidence requirement below to new optimizations that
-consume those proofs. Use typed regression cases during development.
+Use typed regression cases during development. Optimizations that consume
+proofs follow the same evidence rules as other optimizations.
 At major milestones, measure speed and generated size with the compiled
 compiler compiling a fixed corpus of original compiler sources. Validate
 and instantiate its output without installing further compiler generations.
@@ -458,9 +467,10 @@ COMPILED-FUNCTION-P alone is insufficient. An interpreted compiler frontend can
 emit native workers; native drivers and methods do not establish that generated
 effective methods or fallback helpers are native.
 
-Confirm promising changes with the precompiled compiler and application checks
-before relying on them; interpreter compilation timings are not native compiler
-performance measurements.
+Confirm promising changes with the precompiled compiler before relying on
+them. Measure native compiler performance separately from interpreted
+compilation.
+
 For JIT measurements, warm every candidate and representative branch before
 collecting samples. A shared benchmark dispatcher can make candidates compete
 for the same inlining budget; use equivalent separate drivers when that would
@@ -478,15 +488,15 @@ ordinary fallback paths as well as favorable hits; a small hit gain does not
 justify a large common-path regression. Structural simplification is not evidence
 of a speedup without measurement.
 
-Choose small diagnostic cases from observed workload patterns before running
-expensive checkpoints. A convenient numeric example does not establish that
+Choose small diagnostic cases that exercise the operation or workload
+under study. A convenient numeric example does not establish that
 integer-specialized generic dispatch is common. Distinguish nominal type
 declarations from actual dispatch classes, and measure genuine guard hits as
 well as subclass misses. Match native helper coverage, helper sealing domains
 and policies between candidates, not just the outer drivers.
 
 Keep the feedback loop small while prototyping optimizations. Start with
-existing application statistics and the actual code and disassembly.
+the actual code and disassembly. Use existing workload statistics when useful.
 Reproduce the gap with a small representative case and iterate on one
 generic mechanism in persistent sessions. Run focused semantic checks
 throughout. Preserve the original workload and its success criterion.
@@ -494,21 +504,19 @@ throughout. Preserve the original workload and its success criterion.
 Reserve expensive checks for major milestones. Integrate promising
 prototypes provisionally so they can share one checkpoint. Keep changes
 separable so their effects can be measured and individual optimizations
-removed. Compare matched precompiled builds, complete image sizes and
-application corpus results. Rerun the original unscaled workloads.
-Use cl-bench and the Clojure benchmarks to check for large regressions. A
-diagnostic gain does not establish an improvement to the original
-workload. Use large remaining gaps to investigate structural
-calling-convention, representation or lowering costs rather than only
-accumulating narrow fast paths.
+removed. Compare matched precompiled builds and complete image sizes.
+Rerun the original unscaled workloads. A diagnostic gain does not establish
+an improvement to the original workload. Use large remaining gaps to
+investigate calling conventions, representation and lowering costs.
+Use the application corpus, cl-bench and the Clojure benchmarks for
+periodic project-wide regression checks.
 
-Optimize broadly useful common paths rather than requiring every microcase to
-improve. Disclose slower paths and judge their importance with workload and
-application evidence; do not add narrow specializations merely to erase a
-synthetic regression. Rerun the relevant existing cases on the exact final
-implementation before attributing earlier measurements to it. When broader
-validation is deferred to CI, report it as pending rather than treating cold
-image size or focused native executions as complete compiler validation.
+Optimize broadly useful common paths. Disclose slower paths and judge their
+importance using representative measurements. Avoid narrow specializations
+aimed solely at erasing a synthetic regression. Rerun the relevant cases
+on the final implementation before attributing earlier measurements to it.
+Report broader validation deferred to CI as pending. Cold image size and
+focused native executions alone cannot establish full compiler validation.
 
 Caches over mutable state must distinguish a location from its current value.
 Account for replacement of backing tables or roots, including initialization
@@ -543,19 +551,32 @@ Whole-program analysis can enable additional optimizations when it
 establishes more facts. Evaluate speed, size and compilation cost
 across the entire implementation, including shared runtime support.
 
-At major checkpoints, verify which passes ran on fresh application
-code and which build paths the instrumentation covered. Use small
-representative checks of accepted and declined decisions, reusing
-existing tests where possible. Before using a zero to justify removal,
+For general improvements to basic language operations such as slot access,
+generic dispatch and ordinary function calls, focused measurements and
+semantic tests suffice. No application examples, corpus runs, site counts
+or application rates are required. This applies even when implementing
+the general operation is complex.
+
+Require application evidence when a specialization depends on a narrow
+pattern of types, values or control flow whose usefulness is uncertain.
+For example, loops are common, but a particular unboxing strategy sped
+up benchmark loops without benefiting the applications we measured.
+Check whether ordinary programs meet the strategy's preconditions and
+benefit when it applies. Reject changes tailored to a benchmark, such
+as the Ironclad optimizations that produced gains only in that suite.
+
+For these specializations, verify at major checkpoints which passes ran
+on fresh application code and which build paths the instrumentation covered.
+Check representative accepted and declined decisions, reusing existing
+tests where possible. Before using a zero to justify removal,
 confirm that the pass could apply and the report captured its outcomes.
 A missing denominator, disabled pass, cached input or incomplete
 collection cannot establish zero uses.
 
-At the checkpoint, retain a new or extended optimization only if the
-application corpus demonstrates its usefulness. Identify the applications
-and code paths that benefit. Remove optimizations whose benefits in
-application performance, compilation time or generated size do not
-justify their cost in the default image and the added complexity.
+Retain such specializations only when the application corpus shows gains
+in execution speed, compilation time or generated size that justify the
+added complexity and cost in the default image. Identify the applications
+and code paths that benefit.
 Report regressions as well as gains. Evaluate the number of applications
 that benefit, the number of sites optimized and the application rate
 (applied decisions divided by candidates considered). Report both counts
@@ -575,6 +596,10 @@ is negligible. Follow the project's Common Lisp WAT integration style
 for direct Wasm implementations.
 
 # Testing
+
+Before declaring changes ready for CI, run `node tests/compiler-report.mjs`
+from the repository root and confirm it passes. Keep the optimization
+catalog in sync with raw counters, decisions and coverage in the compiler.
 
 Keep ANSI tests as the language conformance suite in both interpreter and
 compiler modes. Preserve application-specific tests. Keep the additional

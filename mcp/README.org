@@ -3,8 +3,12 @@
 * Start a server
 
 Give your MCP client one of these stdio commands in a trusted project.
-Each command uses Node.js 26. The launchers carry the server, the
-development bridge and their own language image.
+Each command uses Node.js 26. Both launchers carry a native Wasm
+library for the Common Lisp protocol, the Node host, the development
+bridge and their own language image. The Common Lisp launcher also
+carries a compiled inspection library. Starting with =--mcp= loads
+the protocol and connects it to the current process. The session
+loads the inspector when it starts a native Common Lisp REPL.
 
 | Command | Use |
 |---------+-----|

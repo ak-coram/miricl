@@ -354,6 +354,12 @@
             (list (wat-fail-when
                    #@(i32.gt_u (i32.sub (local.get ,(core-field-variable 3)) (i32.const 1)) (i32.const 1))
                    :malformed-form)))
+        ;; Check the physical descriptor before the generated field cast.
+        ;; Restore validates the directory and owner links on the full graph.
+        ,@(loop for spec in fields for index from 0
+                when (and native (string-equal (second spec) '$debug-code))
+                collect (wat-fail-when #@(i32.eqz (ref.test (ref null $obj)
+                  (any.convert_extern (local.get ,(core-field-variable index))))) :malformed-form))
         (extern.convert_any (struct.new ,name
           ,@(loop for field in types for hidden in transient for index from 0 collect
               (if (or hidden (core-mut-p field)) (core-field-default (core-unmut field))
@@ -361,6 +367,11 @@
       (func (export ,(format nil "core-set:~D" id)) (param $object externref)
         ,@(loop for field in types for index from 0 when (core-mut-p field)
                 collect `(param ,(core-field-variable index) ,(core-external-type (core-unmut field))))
+        ;; Validate the external map before a write to another owner field.
+        ,@(loop for spec in fields for index from 0
+                when (and native (string-equal (second spec) '$debug-map))
+                collect (wat-fail-when #@(i32.eqz (ref.test (ref null eq)
+                  (any.convert_extern (local.get ,(core-field-variable index))))) :malformed-form))
         ,@expose
         ,@(loop for field in types for spec in fields for hidden in transient for index from 0
                 when (core-mut-p field)
@@ -369,10 +380,8 @@
                           (cond ((and native (string-equal (second spec) '$direct))
                                  `(call $core-set-direct ,value ,new))
                                 ((and native (string-equal (second spec) '$debug-map))
-                                 ;; An earlier direct write in this same setter
-                                 ;; may have detached the descriptor and map.
-                                 `(if (i32.eqz (ref.is_null (struct.get ,name $debug-code ,value)))
-                                    (then (struct.set ,name ,index ,value ,new))))
+                                 `(call $core-set-map ,value
+                                    (any.convert_extern (local.get ,(core-field-variable index)))))
                                 (t `(struct.set ,name ,index ,value ,new)))))))))
 
 (defun core-hir-location-check ()
@@ -452,10 +461,21 @@
                          (ref.test (ref $native-located-function) (local.get $fn)))
               (then
                 (struct.set $native-located-function $debug-code
-                  (ref.cast (ref $native-located-function) (local.get $fn)) (ref.null eq))
+                  (ref.cast (ref $native-located-function) (local.get $fn)) (ref.null $obj))
                 (struct.set $native-located-function $debug-map
-                  (ref.cast (ref $native-located-function) (local.get $fn)) (ref.null eq))))
+                  (ref.cast (ref $native-located-function) (local.get $fn)) (ref.null $vector))))
             (struct.set $native-function $direct (local.get $fn) (local.get $new)))
+          (func $core-set-map (param $fn (ref $native-located-function)) (param $raw (ref null any))
+            ;; An earlier direct write in this setter may have detached both.
+            (if (ref.is_null (struct.get $native-located-function $debug-code (local.get $fn)))
+              (then (return)))
+            (struct.set $native-located-function $debug-map (local.get $fn)
+              (block $map (result (ref null $vector))
+                (br_on_cast $map (ref null any) (ref null $vector) (local.get $raw))
+                (drop)
+                ;; A malformed replacement must still fail at the next marker.
+                ;; Even an empty Lisp vector has a trailing identity word.
+                (array.new_default $vector (i32.const 0)))))
           (global $core-vector-type i32 (i32.const ,(position '$vector types :key #'car :test #'string-equal)))
           (export "core-vector-type" (global $core-vector-type))
           (global $core-cons-type i32 (i32.const ,(position '$cons types :key #'car :test #'string-equal)))

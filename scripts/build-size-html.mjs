@@ -127,6 +127,15 @@ const kib = value => `${(value / 1024).toFixed(2)} KiB`;
 const size = value => `<strong>${kib(value)}</strong><small>${number(value)} bytes</small>`;
 const webURL = value => /^https?:\/\//.test(value ?? '');
 
+// writeLauncher stores each asset as one gzip/base64 record. Count the
+// actual download bytes, including names and newlines, once per launcher.
+function embeddedMcpBytes(file) {
+  const launcher = fs.readFileSync(file, 'latin1');
+  let bytes = 0;
+  for (const [record] of launcher.matchAll(/^#@mcp\w* [^\r\n]*(?:\r?\n|$)/gm)) bytes += record.length;
+  return bytes;
+}
+
 export function collectImageSizes(directory, {commit = '', runURL = '', generatedAt = new Date().toISOString(), selection, publishedPayloads = false, measuredFiles,
   applicationDirectory = path.join(directory, 'game-of-life'),
   maximaDirectory = path.join(directory, 'build/maxima/site'),
@@ -158,6 +167,7 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       measuredFiles?.set(name, file);
     }
     const {sections, ...sizes} = measurements.get(name);
+    if (kind === 'launcher') sizes.mcpBytes = embeddedMcpBytes(file);
     return {...sizes, ...(kind === 'wasm' ? {sections} : {}), file: name};
   };
   let acl2Artifacts = [];
@@ -255,6 +265,9 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
     || required.some(required => !report.artifacts.some(artifact => artifact.file === required.file)))
     throw new Error('Expected measurements for the required build artifacts.');
   for (const artifact of report.artifacts) {
+    if (artifact.kind === 'launcher' && (!Number.isSafeInteger(artifact.mcpBytes) ||
+        artifact.mcpBytes < 0 || artifact.mcpBytes > artifact.rawBytes))
+      throw new Error('Invalid launcher MCP byte count.');
     for (const key of ['rawBytes', 'gzipBytes', 'brotliBytes',
       ...(artifact.downloadBytes === undefined ? [] : ['downloadBytes'])]) {
       if (!Number.isSafeInteger(artifact[key]) || artifact[key] < 0) throw new Error(`Invalid ${key}.`);
@@ -270,8 +283,10 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
   const download = (href, content) => href ? `<a href="${escape(href)}" download>${content}</a>` : content;
   const row = artifact => {
     const links = downloads.get(artifact.file);
+    const mcp = artifact.kind === 'launcher' && artifact.mcpBytes
+      ? `<small>Includes ${number(artifact.mcpBytes)} bytes for MCP. Run <code>${escape(path.basename(artifact.file))} --mcp</code> to start it.</small>` : '';
     return `<tr data-artifact="${escape(artifact.file)}">
-    <th scope="row">${download(links?.file, `<code>${escape(artifact.file)}</code>`)}<small>${escape(artifact.description)}</small></th>
+    <th scope="row">${download(links?.file, `<code>${escape(artifact.file)}</code>`)}<small>${escape(artifact.description)}</small>${mcp}</th>
     <td data-size="rawBytes">${size(artifact.rawBytes)}</td>
     <td data-size="downloadBytes">${size(artifact.downloadBytes ?? artifact.rawBytes)}</td>
     <td data-size="gzipBytes">${download(links?.gzip, size(artifact.gzipBytes))}</td>

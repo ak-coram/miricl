@@ -1625,6 +1625,16 @@
   #@(local.set $a (call $car (local.get $args)))
   #@(local.set $b (call $car (call $cdr (local.get $args))))
   #@(local.set $c (call $car (call $cdr (call $cdr (local.get $args)))))
+  ;; A cost hint only. The runtime rechecks the live name, owner and
+  ;; dispatch program before performing a nonservicing accessor call.
+  #@(if (i32.eq (local.get $mode) (i32.const 59))
+    (then
+      (local.set $a (call $funcallable-state (call $accessor-binding (local.get $a))))
+      (local.set $b (call $constructor-property (local.get $a) ,(clos-library-reference :methods)))
+      (if (ref.test (ref $cons) (local.get $b))
+        (then (return (call $bool (i32.eqz (ref.is_null (call $constructor-property
+          (struct.get $cons $car (ref.cast (ref $cons) (local.get $b))) ,(clos-library-reference :accessor-slot))))))))
+      (return (ref.null eq))))
   ;; A host that loads executable native modules also checks their source
   ;; markers. The WASI command linker checks its embedded modules offline.
   #@(if (i32.eq (local.get $mode) (i32.const 58))

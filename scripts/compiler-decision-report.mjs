@@ -393,6 +393,7 @@ const coverageLabels = {
   'private-iteration': candidateCoverage('Surviving bodies checked for a private iteration'),
   'cursor-prefix': candidateCoverage('Loops checked for a cursor prefix in surviving bodies'),
   'loop-arithmetic': candidateCoverage('Fixed binary calls checked for standalone loop arithmetic'),
+  'accessor-site': candidateCoverage('Named calls checked for a guarded accessor'),
 };
 
 function coverageList(family, row, escape) {

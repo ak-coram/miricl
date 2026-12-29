@@ -96,6 +96,13 @@ async function open({kind, directory, project, image, config}) {
     info.implementation = 'miricl';
     const version = config.asset ? config.asset('mcpVersion').toString() : await script('kernel-version.lisp');
     info.version = (await vm.evaluateAsync(version, {eof: true})).output.trim() || null;
+    // The launcher loader deletes its temporary file. Complete that work
+    // before installing the project's filesystem mutation service.
+    let inspect;
+    if (config.asset && config.setup) {
+      await vm.evaluateAsync(config.asset('mcpNative').toString(), {eof: true});
+      inspect = await config.inspector(vm, bridge, config.asset);
+    }
     filesystem = new HostFilesystem(vm, process.cwd(), Boolean(config.asset));
     if (embedded && config.startup) await vm.evaluateAsync(config.asset('startup').toString(), {eof: true});
     let guest;
@@ -103,8 +110,8 @@ async function open({kind, directory, project, image, config}) {
       guest = config.connect(vm, kind);
       Object.assign(info, guest.info);
     }
-    if (config.setup) {
-      const setup = config.asset ? config.asset('mcpNative').toString() : await script(config.setup);
+    if (!config.asset && config.setup) {
+      const setup = await script(config.setup);
       const {output} = await vm.evaluateAsync(setup, {eof: true});
       if (kind === 'wasm') {
         // Feed the source reader directly. LOAD through the development
@@ -120,7 +127,7 @@ async function open({kind, directory, project, image, config}) {
         await vm.evaluateAsync(await script('kernel-package.lisp'), {eof: true});
       }
     }
-    const inspect = await config.inspector?.(vm, bridge, config.asset);
+    if (!config.asset) inspect = await config.inspector?.(vm, bridge);
     return {
       info: {...info, inspection: Boolean(inspect)}, inspect,
       async evaluate(source, file, id) {

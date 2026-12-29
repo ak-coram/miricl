@@ -490,6 +490,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
     ("native-loop-boundary" (:i32) nil)
     ("native-js-eq-test" (:object :object) :i32)
     ("native-loop-leaf" (:object :i32 :i32 :object :object :object :object) (:object :i32))
+    ("native-try-accessor" (:object :i32 :i32 :object :object :i32) (:object :i32))
     ))
 
 ;; Only this quoted ABI is shared across emissions. Reloading the source
@@ -17984,16 +17985,15 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                         (native-value-effect (native-op-argument op)))))
              (not (find #x1f body)) ret)))))
 
-(defun native-site-demands (ops site)
+(defun native-site-demands (ops site bound)
   ;; A move needs the same publication on every path. An overwrite
   ;; only needs a positive marker checking at least the old index on
   ;; each path before a call, trap, owner change or exit. A short map
   ;; must still fail before the next effect. Unvisited backedges supply
   ;; neither proof. OP-FLOW omits function exits, so check branch depths.
-  (declare (type simple-vector ops) (type (unsigned-byte 32) site))
-  (let ((demand (make-array (length ops) :initial-element nil))
-        (bound (make-array (length ops) :initial-element 0)) (depth -1))
-    (declare (type simple-vector demand bound))
+  (declare (type simple-vector ops bound) (type (unsigned-byte 32) site))
+  (let ((demand (make-array (length ops) :initial-element nil)) (depth -1))
+    (declare (type simple-vector demand))
     (loop for i downfrom (1- (length ops)) to 0 for op = (svref ops i)
           for code = (native-op-code op) for arg = (native-op-argument op)
           for edges = (native-op-successors op) do
@@ -18027,6 +18027,24 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                (setf (svref demand i) exact (svref bound i) low)))))
     demand))
 
+(defun native-site-arm (ops bound start id)
+  ;; Only a straight private prefix can separate the site and the split.
+  ;; IF and BR_IF put the skip first. Require two forward edges, ruling
+  ;; out implicit function exits and a backedge to the site itself.
+  ;; Only fallthrough and an explicit ELSE have a unique insertion point.
+  (declare (type simple-vector ops bound) (type (unsigned-byte 32) start id))
+  (loop for i from start below (length ops) for op = (svref ops i)
+        for code = (native-op-code op) for arg = (native-op-argument op) do
+    (cond ((member code '(#x04 #x0d))
+           (let* ((edges (native-op-successors op)) (skip (car edges)) (next (second edges)))
+             (return
+               (when (and next (> skip i))
+                 (cond ((<= id (svref bound skip)) next)
+                       ((and (= code #x04) (= (native-op-code (svref ops (1- skip))) #x05)
+                             (<= id (svref bound next))) skip))))))
+          ((not (or (= code #x02) (native-poll-private-p code arg (not (eql arg 0)))))
+           (return nil)))))
+
 (defun native-drop-repeated-sites (body site keeps-site)
   ;; On normal return SITE is idempotent for the same owner and number,
   ;; including a clear. An overwritten site supplies no incoming fact.
@@ -18038,27 +18056,37 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
   (let ((ops (native-read-ops body)))
     (declare (type simple-vector ops))
     (when (native-op-flow ops) (return-from native-drop-repeated-sites body))
-    (let ((incoming (make-array (length ops) :initial-element :unseen))
-          (demand (native-site-demands ops site)) (edits nil) (cursor 0) (previous nil))
-      (declare (type simple-vector incoming) (type list edits) (type (unsigned-byte 32) cursor))
+    (let* ((incoming (make-array (length ops) :initial-element :unseen))
+           (bound (make-array (length ops) :initial-element 0))
+           (demand (native-site-demands ops site bound)) (edits nil) (cursor 0) (previous nil))
+      (declare (type simple-vector incoming bound) (type list edits) (type (unsigned-byte 32) cursor))
       (unless demand (return-from native-drop-repeated-sites body))
       (setf (svref incoming 0) nil)
       (loop for op across ops for i from 0 for current = (svref incoming i)
             for code = (native-op-code op) for arg = (native-op-argument op)
             when (eq current :unseen) do (setq previous nil)
             else do
+        ;; Reuse the single-entry arm's spent bound to queue its insertion
+        ;; in byte order. Only that edge gains the new publication.
+        (when (consp (svref bound i))
+          (setq current (car (svref bound i)))
+          (push (list (native-op-start op) t (cdr (svref bound i))) edits))
         (cond
           ((and (= code #x10) (eql arg site))
-           (let ((id (svref demand i)))
-             (when (or (null id) (consp current)
-                       (and (eql current id) (or (not *wasm-debug*) (eql previous id))))
+           (let* ((id (svref demand i))
+                  (drop (or (null id) (consp current)
+                            (and (eql current id) (or (not *wasm-debug*) (eql previous id)))))
+                  (arm (and (not drop) (not *wasm-debug*) (plusp id)
+                            (native-site-arm ops bound (1+ i) id))))
+             (when (or drop arm)
                ;; A conditional deletion lends its exact bytes to the
                ;; insertion. Abort both together on any conflicting arm.
                (let ((start (native-op-start (svref ops (- i 2)))) (end (native-op-end op))
                      (plan (and (consp current) current)))
                  (when plan (setf (third plan) (cons start end)))
+                 (when arm (setf (svref bound arm) (cons id (cons start end))))
                  (push (list start end plan) edits)))
-             (when id (setq current id previous id))))
+             (when (and id (not arm)) (setq current id previous id))))
           ((or (null current) (member code '(#x02 #x04 #x05 #x0b #x0c #x0d #x0e))))
           ((= code #x10)
            (unless (and (< arg (length keeps-site)) (svref keeps-site arg))
@@ -18107,6 +18135,78 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                      (setq cursor end))))
             (wasm-append body cursor))
           body))))
+
+(defun native-site-literal-banks (size)
+  ;; Coalesced workers can have several owners. Use a bank for cost
+  ;; estimation only when all known owners share it.
+  (when *wasm-literal-groups*
+    (let ((banks (make-array size :initial-element nil)))
+      (dolist (f *native-functions* banks)
+        (let* ((i (gethash f *native-function-indices*))
+               (source (or (gethash f *wasm-worker-origins*) (gethash f *wasm-scalar-origins*) f))
+               (root (loop for fun = source then (hir-function-parent fun)
+                           while (hir-function-parent fun) finally (return fun)))
+               (group (gethash root *wasm-literal-groups*))
+               (old (svref banks i)))
+          (setf (svref banks i)
+                (if (and group (or (not old) (eq old (first group)))) (first group) t)))))))
+
+(defun native-guard-accessor-sites (body site bank)
+  ;; Work on the surviving markers, before ordinary named-call fusion.
+  ;; A hit can bypass publication only when every continuation reaches
+  ;; a covering check through quiet private work. Adjacent hits each
+  ;; preflight their own marker, never borrowing a previous validation.
+  (let* ((ops (native-read-ops body)) (n (length ops))
+         (literal (native-import-position "native-literal"))
+         (reference (native-import-position "native-function-reference"))
+         (fused (native-import-position "native-literal-function"))
+         (one (native-import-position "native-call1")) (two (native-import-position "native-call2"))
+         (bound nil) (edits nil) (cursor 0))
+    (declare (type simple-vector ops))
+    (loop for i from 2 below (- n 5) for id = (native-location-immediate ops i site)
+          when (and id (plusp id)) do
+      (let* ((lookup (cond ((and (native-location-immediate ops (+ i 3) literal)
+                                 (= #x10 (native-op-code (svref ops (+ i 4))))
+                                 (eql reference (native-op-argument (svref ops (+ i 4))))) (+ i 4))
+                           ((native-location-immediate ops (+ i 3) fused) (+ i 3))))
+             (j (and lookup (loop for k from (1+ lookup) below (1- n)
+                                  when (= #x10 (native-op-code (svref ops k))) return k)))
+             (call (and j (svref ops j)))
+             (arity (and call (cond ((eql one (native-op-argument call)) 1)
+                                    ((eql two (native-op-argument call)) 2)))))
+        (when (and arity (native-pure-operands-p body (native-op-end (svref ops lookup))
+                                                  (native-op-start call) arity))
+          (unless bound
+            (when (or (native-op-flow ops)
+                      (not (native-site-demands ops site (setq bound (make-array n :initial-element 0)))))
+              (return-from native-guard-accessor-sites body)))
+          (let* ((slot (native-op-argument (svref ops (+ i 2))))
+                 (candidate (and (vectorp bank) (<= 0 slot) (< slot (length bank))
+                                 (compiler-primitive 59 (aref bank slot))))
+                 (covered (and candidate (plusp (svref bound (1+ j))))))
+            (when *native-decision-statistics*
+              (record-native-candidate :decision/accessor-site :decision-coverage/accessor-site
+                                       (cond (covered :applied) (candidate :continuation) (t :binding))))
+            (when covered (push (list i lookup call arity) edits))))))
+    (unless edits (return-from native-guard-accessor-sites body))
+    (compiler-statistic :optimization/accessor-site nil (length edits))
+    (with-wasm-bytes
+      (loop for (i lookup call arity) in (nreverse edits)
+            for start = (native-op-start (svref ops (- i 2))) do
+        (wasm-append-range body cursor start)
+        (wasm-byte #x02) (wasm-byte #x6f)
+        (wasm-append-range body start (native-op-start (svref ops i)))
+        (wasm-integer (native-op-argument (svref ops (+ i 2))))
+        (wasm-append-range body (native-op-end (svref ops lookup)) (native-op-start call))
+        (when (= arity 1) (wasm-null))
+        (wasm-integer arity) (wasm-call "native-try-accessor")
+        (wasm-byte #x0d) (wasm-u32 0) (wasm-byte #x1a)
+        ;; A miss owes the original site, lookup and ALL call effects.
+        ;; The cold marker remains visible to both executable scanners.
+        (setq cursor (native-op-end call))
+        (wasm-append-range body start cursor)
+        (wasm-byte #x0b))
+      (wasm-append body cursor))))
 
 (defun native-prune-module (bodies entries loop-decisions &optional (prune-functions t))
   ;; RemoveUnusedModuleElements after branch/DCE cleanup. No calls or closure
@@ -18180,14 +18280,23 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
     (let ((site (and *wasm-location-builders* (not *wasm-resume-worker*)
                      (not *wasm-fixed-call-emitter*) (not *wasm-closed-worker-functions*)
                      (native-import-position "native-site")))
-          (keeps-site (svref *native-import-layout* 5)))
+          (keeps-site (svref *native-import-layout* 5))
+          (probe (and (not *wasm-debug*) (native-application-module-p)
+                      (native-import-position "native-try-accessor")))
+          (one (native-import-position "native-call1")) (two (native-import-position "native-call2")))
       (when (and site keeps-site (aref used site))
-        (loop for tail on bodies for i from 0 for refs across decoded
-              when (and (aref live i)
-                        (> (loop for op across refs count (eql (native-op-argument op) site)) 1)) do
-          (let ((new (native-drop-repeated-sites (car tail) site keeps-site)))
-            (unless (eq new (car tail))
-              (setf (car tail) new (aref decoded i) (native-read-ops new t)))))))
+        (let ((banks (and probe (native-site-literal-banks (length bodies)))))
+          (loop for tail on bodies for i from 0 for refs across decoded
+                when (and (aref live i)
+                          (> (loop for op across refs count (eql (native-op-argument op) site)) 1)) do
+            (let ((new (native-drop-repeated-sites (car tail) site keeps-site)))
+              (when (and probe (loop for op across refs for id = (native-op-argument op)
+                                     thereis (or (eql id one) (eql id two))))
+                (let ((guarded (native-guard-accessor-sites new site (if banks (svref banks i) *wasm-literals*))))
+                  (unless (eq guarded new)
+                    (setf (aref used probe) t new guarded))))
+              (unless (eq new (car tail))
+                (setf (car tail) new (aref decoded i) (native-read-ops new t))))))))
     (setq fused-p (native-fuse-runtime-calls bodies decoded live functions used entries))
     (when (native-fuse-vector-indices bodies decoded live functions used entries) (setq fused-p t))
     (when (and packets (plusp returns))

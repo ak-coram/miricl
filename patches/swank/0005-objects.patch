@@ -307,7 +307,7 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
 @@ -104,7 +72,8 @@
             (let ((id (and *record-repl-results*
                            (save-presented-object value))))
- 	     (send-to-emacs `(:presentation-start ,id :repl-result))
+              (send-to-emacs `(:presentation-start ,id :repl-result))
 -             (let ((string (prin1-to-string value)))
 +             (let ((string (without-printing-errors (:object value)
 +                             (let ((*print-circle* t)) (prin1-to-string value)))))
@@ -324,11 +324,11 @@ Subject: [PATCH] Keep bounded inspector, REPL and presentation handles per conne
    (multiple-value-bind (ob presentp) (lookup-presented-object id)
      (cond ((not presentp) 'not-present)
 @@ -159,7 +126,7 @@
- 	(t thing)))
+         (t thing)))
  
  (defun execute-menu-choice-for-presentation-id (id count item)
 -  (let ((ob (lookup-presented-object id)))
 +  (let ((ob (lookup-presented-object-or-lose id)))
      (assert (equal id (car *presentation-active-menu*)) ()
- 	    "Bug: Execute menu call for id ~a  but menu has id ~a"
- 	    id (car *presentation-active-menu*))
+             "Bug: Execute menu call for id ~a  but menu has id ~a"
+             id (car *presentation-active-menu*))

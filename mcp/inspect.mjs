@@ -4,10 +4,15 @@ import fs from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 
 export async function connectInspector(vm, bridge, asset) {
-  const script = asset ? asset('mcpInspect').toString() : await fs.readFile(new URL('inspect.lisp', import.meta.url), 'utf8');
   let inspect;
   bridge.listen = fn => { inspect = fn; };
-  await vm.evaluateAsync(script, {source: '/mcp/inspect.lisp', eof: true});
+  if (asset) {
+    vm.mountFile('/launcher-library.wasm', asset('mcpInspect'));
+    await vm.evaluateAsync(asset('libraryLoader').toString(), {eof: true});
+  } else {
+    const source = await fs.readFile(new URL('inspect.lisp', import.meta.url), 'utf8');
+    await vm.evaluateAsync(source, {source: '/mcp/inspect.lisp', eof: true});
+  }
   return request => runInspector(vm, bridge, inspect, request);
 }
 

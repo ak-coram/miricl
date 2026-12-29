@@ -1276,7 +1276,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [sh, pwsh, lsp]
+        check: [sh, lsp]
     steps:
       - uses: actions/checkout@v7
       - name: Checkout the pinned LSP checker
@@ -1288,14 +1288,12 @@ jobs:
       - *common-lisp-tools
       - *clojure-tools
       - run: chmod +x build/launchers/miricl build/launchers/miriclj
-      - name: Test both launchers
-        if: matrix.check != 'lsp'
-        env:
-          TEST_SHELL: ${{ matrix.check }}
+      - name: Test both launchers with sh
+        if: matrix.check == 'sh'
         run: |
-          just test-launcher "$TEST_SHELL"
-          just test-miriclj-launcher "$TEST_SHELL"
-          just test-mcp-launchers build/launchers "$TEST_SHELL"
+          just test-launcher
+          just test-miriclj-launcher
+          just test-mcp-launchers
       - name: Check both language servers with upstream lspdev
         if: matrix.check == 'lsp'
         run: just test-miricl-lsp test-miriclj-lsp
@@ -1333,6 +1331,8 @@ jobs:
       - name: Test miriclj with nREPL
         if: env.LAUNCHER == 'miriclj'
         run: node miriclj/tests/launcher.mjs build/launchers pwsh
+      - name: Test MCP sessions and the development server with PowerShell
+        run: node tests/mcp-launcher.mjs build/launchers pwsh --language $env:LAUNCHER
       - name: Prepare the counter with PowerShell
         id: counter
         run: node tests/js-counter.mjs pwsh --prepare-only --language $env:LAUNCHER

@@ -15,10 +15,10 @@ const interpreter = join(dirname(compiler), 'miricl-interpreter.wasm');
 const submit = (vm, name, source = 'request.lisp', level = 2, revision = 7) =>
   vm.evaluate(programs.get(name).replace('(debug 2)', '(debug ' + level + ')'),
     {eof: true, source, revision}).output;
-function failure(vm, name) {
+function failure(vm, name, kind = 'type-error') {
   try {submit(vm, name);}
   catch (error) {
-    assert.equal(error.diagnostic?.kind, 'type-error', error.message);
+    assert.equal(error.diagnostic?.kind, kind, error.message);
     const stack = error.backtrace.split('\n');
     for (const {id, site} of error.diagnostic.frames) {
       if (!site?.source || !site.line) continue;
@@ -30,7 +30,7 @@ function failure(vm, name) {
     if (name === 'hidden-charge') assert.doesNotMatch(error.backtrace, /tests\.lisp/u);
     return error.diagnostic;
   }
-  assert.fail('Expected a type error in ' + name);
+  assert.fail('Expected ' + kind + ' in ' + name);
 }
 
 function checkPrice(vm, level, call = 'invoice-error') {
@@ -142,6 +142,71 @@ function checkMethodMarkers(vm, level) {
   assert.equal(run(), 'T\n');
 }
 
+// Keep one default-policy caller through warm hits, rebinding and method
+// extension. A short map must reject before the same next observable effect.
+function checkAccessorMarkers(vm) {
+  for (const unit of ['receipts', 'receipt-aliases', 'post-amount', 'checked-post'])
+    submit(vm, unit, unit + '.lisp');
+  const {table, at, set, replace, copy} = locationTable(vm, 'capture-post');
+  const count = at(table, 3), other = copy();
+  const done = '((17 NIL 17 42) 17)\n';
+  const untouched = '(:REJECTED :OLD)\n', written = '(:REJECTED 17)\n';
+  function warm() {
+    for (let i = 0; i < 8; i++) assert.equal(submit(vm, 'post'), done);
+    assert.equal(submit(vm, 'post-nil'), '((NIL NIL NIL 42) NIL)\n');
+  }
+  function missing(events) {
+    const report = failure(vm, 'missing-receipt', 'unbound-slot');
+    const site = report.frames.find(row => row.site?.source === 'post-amount.lisp')?.site;
+    assert.ok(site, report.text);
+    assert.equal(programs.get('post-amount').slice(site.start, site.end), '(posted-amount source)', report.text);
+    assert.equal(submit(vm, 'receipt-effects'), '(23 ' + events + ')\n');
+  }
+  function prefixes(observe = false) {
+    const answers = [];
+    let writerOnly = false;
+    for (let i = 0; i <= count; i++) {
+      try {
+        set(table, 3, i);
+        const answer = submit(vm, 'post');
+        answers.push(answer);
+        if (observe) {
+          const effects = submit(vm, 'receipt-effects');
+          if (answer === untouched) assert.equal(effects, '(:OLD NIL)\n');
+          else if (answer === written && effects === '(17 (:WRITE))\n') writerOnly = true;
+          else assert.equal(effects, '(17 (:WRITE :READ))\n');
+        }
+      } finally {set(table, 3, count);}
+    }
+    if (observe) assert.ok(writerOnly, 'Missing rejection between writer and reader');
+    return answers;
+  }
+  warm();
+  const direct = prefixes();
+  assert.equal(direct[0], untouched);
+  assert.ok(direct.includes(written));
+  assert.equal(direct[count], done);
+  try {
+    replace(other);
+    set(table, 3, 0);
+    missing('NIL');
+    assert.equal(submit(vm, 'post'), done);
+  } finally {
+    set(table, 3, count);
+    replace(table);
+  }
+  submit(vm, 'ordinary-receipts', 'ordinary-receipts.lisp');
+  assert.deepEqual(prefixes(true), direct);
+  missing('(:WRITE :READ)');
+  assert.equal(submit(vm, 'post'), done);
+  submit(vm, 'receipt-aliases');
+  warm();
+  submit(vm, 'extend-receipts', 'extend-receipts.lisp');
+  missing('(:BEFORE :AROUND)');
+  assert.equal(submit(vm, 'post'), '((17 NIL (17) 42) 17)\n');
+  assert.equal(submit(vm, 'receipt-effects'), '(17 (:BEFORE :AROUND))\n');
+}
+
 // A two-argument method tail-calls a four-argument method. At DEBUG 2
 // both sites must survive. Keep dispatch classes unchanged on failures.
 function checkMethodFrames(vm) {
@@ -218,6 +283,9 @@ function checkLoopMarkers(vm) {
   const expected = '(NIL (2 1 4 3 6 5))\n';
   assert.equal(submit(vm, 'swap-float'), expected);
   assert.equal(submit(vm, 'swap-integer'), expected);
+  const unchanged = '(NIL (1 2 3 4 5 6))\n';
+  assert.equal(submit(vm, 'swap-empty'), unchanged);
+  assert.equal(submit(vm, 'swap-empty-float'), unchanged);
   let rejected = false;
   for (let i = 0; i < count; i++) {
     try {
@@ -225,9 +293,15 @@ function checkLoopMarkers(vm) {
       const ordinary = submit(vm, 'swap-float');
       if (ordinary.includes(':REJECTED')) rejected = true;
       assert.equal(submit(vm, 'swap-integer'), ordinary, 'Different effects at source count ' + i);
+      assert.equal(submit(vm, 'swap-empty'), submit(vm, 'swap-empty-float'),
+        'Different exits at source count ' + i);
     } finally {set(table, 3, count);}
   }
   assert.ok(rejected);
+  const report = failure(vm, 'swap-bad-limit');
+  const site = report.primary;
+  assert.equal(site?.source, 'swap.lisp', report.text);
+  assert.equal(programs.get('swap-entries').slice(site.start, site.end), '(< i limit)', report.text);
   assert.equal(submit(vm, 'swap-integer'), expected);
 }
 
@@ -599,6 +673,7 @@ async function checkSession(image, native) {
       assert.equal(submit(vm, 'loop-closures').trim().split('\n').at(-1), '(2 NIL 4)');
       checkLoopMarkers(vm);
       for (const level of [1, 2]) checkMethodMarkers(vm, level);
+      checkAccessorMarkers(vm);
       checkChoiceMarkers(vm);
     }
   } finally {vm.close();}

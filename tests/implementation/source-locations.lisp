@@ -506,6 +506,13 @@
 (swapped-prefix 6)
 ;;; swap-float
 (swapped-prefix 6.0d0)
+;;; swap-empty
+(swapped-prefix 0)
+;;; swap-empty-float
+(swapped-prefix 0.0d0)
+;;; swap-bad-limit
+(locally (declare (notinline swap-entries))
+  (swap-entries (make-array 6 :element-type '(unsigned-byte 8) :initial-element 0) :bad))
 
 ;;; marked-method
 (defgeneric choose-price (a b))
@@ -522,6 +529,63 @@
 ;;; choose-price
 (handler-case (choose-price nil t)
   (error () :rejected))
+
+;;; receipts
+(defclass receipt () ((amount :accessor receipt-amount)))
+(defparameter *paid* (make-instance 'receipt))
+(defparameter *pending* (make-instance 'receipt))
+(defvar *receipt-events* nil)
+
+;;; receipt-aliases
+(setf (fdefinition 'posted-amount) #'receipt-amount
+      (fdefinition '(setf posted-amount)) #'(setf receipt-amount))
+
+;;; post-amount
+;; Compile once with both aliases bound to the generic functions.
+(defun post-amount (target source value)
+  (declare (notinline posted-amount (setf posted-amount)))
+  (let ((stored (setf (posted-amount target) value))
+        (seen (posted-amount source)))
+    (values stored nil seen 42)))
+
+;;; checked-post
+(defun checked-post (value)
+  (declare (notinline post-amount))
+  (setf (slot-value *paid* 'amount) :old *receipt-events* nil)
+  (list (handler-case (multiple-value-list (post-amount *paid* *paid* value))
+          (program-error () :rejected))
+        (slot-value *paid* 'amount)))
+
+;;; capture-post
+(progn (js:callback #'post-amount) (values))
+;;; post
+(checked-post 17)
+;;; post-nil
+(checked-post nil)
+;;; missing-receipt
+(locally (declare (notinline post-amount))
+  (setq *receipt-events* nil)
+  (post-amount *paid* *pending* 23))
+;;; receipt-effects
+(list (slot-value *paid* 'amount) (reverse *receipt-events*))
+
+;;; ordinary-receipts
+(setf (fdefinition '(setf posted-amount))
+      (lambda (value target)
+        (push :write *receipt-events*)
+        (setf (slot-value target 'amount) value))
+      (fdefinition 'posted-amount)
+      (lambda (source)
+        (push :read *receipt-events*)
+        (values (slot-value source 'amount) :ignored)))
+
+;;; extend-receipts
+(defmethod (setf receipt-amount) :before (value (target receipt))
+  (declare (ignore value target))
+  (push :before *receipt-events*))
+(defmethod receipt-amount :around ((source receipt))
+  (push :around *receipt-events*)
+  (values (list (call-next-method)) :ignored))
 
 ;;; item-prices
 (defgeneric adjusted-price (part row fee unit))

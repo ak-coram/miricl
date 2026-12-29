@@ -257,6 +257,17 @@ for (const [family, variant, reason, event] of [
   assert.deepEqual(row.apps.filter(app => app.observed).map(app => app.name).sort(), ['empty', 'fresh']);
   assert.equal(row.events.find(item => item.rule === event).count, 9);
 }
+const accessor = 'accessor-site', accessorEvent = 'optimization/' + accessor;
+const accessorView = buildDecisionViews({...report, jobs: [], records: [
+  stage('alpha', 'source', [...measured(accessor, 'applied', 1), ...measured(accessor, 'binding', 2),
+    ...measured(accessor, 'continuation', 1), raw(accessorEvent, 1)]),
+  stage('alpha', 'incomplete', [coverage(accessor, 'measured', 2), decide(accessor, 'applied', 1), raw(accessorEvent, 1)]),
+]}).views.find(view => view.mode === 'native');
+const accessorRow = accessorView.groups.flatMap(group => group.decisions).find(row => row.family === accessor);
+assert.deepEqual(outcomes(accessorRow.total), [4, 1, 3]);
+assert.equal(accessorRow.total.coverage.get('incomplete-counts'), 1);
+assert.equal(accessorRow.events.find(event => event.rule === accessorEvent).count, 2);
+
 const recurrence = 'integer-recurrences', features = 'optimization/' + recurrence;
 const shift = 'optimization/inline-shift';
 const excluded = [...measured(recurrence, 'applied/i64', 90), raw(features, 90, 'numeric-worker'), raw(shift, 90, 'left')];

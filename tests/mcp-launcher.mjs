@@ -1,13 +1,19 @@
-// node tests/mcp-launcher.mjs [build/launchers sh|pwsh | build/npm npm]
+// node tests/mcp-launcher.mjs [build/launchers sh|pwsh | build/npm npm] [--language miricl|miriclj]
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {parseArgs} from 'node:util';
+import {gunzipSync} from 'node:zlib';
 import {launcherTimeouts} from './launcher-fixture.mjs';
 import {complete, connect} from './mcp-client.mjs';
 import {testPorts} from './repl-bridge-fixture.mjs';
 
-const [directory = 'build/launchers', mode = 'sh'] = process.argv.slice(2);
+const {positionals: [directory = 'build/launchers', mode = 'sh'], values: {language}} = parseArgs({
+  allowPositionals: true, options: {language: {type: 'string'}},
+});
+const languages = ['miricl', 'miriclj'];
+if (language !== undefined) assert.ok(languages.includes(language), 'Expected --language miricl or miriclj');
 assert(['sh', 'pwsh', 'npm'].includes(mode), 'Expected sh, pwsh or npm');
 
 async function exercise(product, root) {
@@ -17,9 +23,19 @@ async function exercise(product, root) {
   await fs.cp(path.join(directory, product), launcher, {recursive: true});
   await fs.mkdir(cwd);
   const clj = product === 'miriclj', extension = clj ? '.clj' : '.lisp';
+  const records = mode === 'npm' ? null : (await fs.readFile(launcher, 'ascii')).split(/\r?\n/);
+  for (const key of clj ? ['mcpProtocol'] : ['mcpProtocol', 'mcpInspect']) {
+    const compressed = records
+      ? Buffer.from(records.find(line => line.startsWith('#@' + key + ' ')).slice(key.length + 3), 'base64')
+      : await fs.readFile(path.join(launcher, 'assets', key + '.gz'));
+    const library = new WebAssembly.Module(gunzipSync(compressed));
+    assert.ok(WebAssembly.Module.customSections(library, 'miricl.fasl').length, key);
+  }
   for (const file of ['define' + extension, 'recover' + extension])
     await fs.copyFile(new URL('fixtures/mcp/' + file, import.meta.url), path.join(cwd, file));
   const page = '<!doctype html><title>' + product + ' development</title>';
+  // Loading an embedded library must never delete a same-named project file.
+  await fs.writeFile(path.join(cwd, 'launcher-library.wasm'), 'project file');
   await fs.mkdir(path.join(cwd, 'testdir'));
   await fs.writeFile(path.join(cwd, 'testdir', 'dev.html'), page);
 
@@ -59,6 +75,7 @@ async function exercise(product, root) {
       assert.equal(ready.name, 'sample');
       assert.equal(ready.kind, clj ? 'miriclj' : 'native');
       assert.equal(ready.implementation, 'miricl');
+      assert.equal(await fs.readFile(path.join(cwd, 'launcher-library.wasm'), 'utf8'), 'project file');
       assert.match(ready.imageId, /\S/);
       assert(ready.version === null || typeof ready.version === 'string');
       const evaluate = async stem => complete(call, await call('repl_eval', {...target, file: stem + extension}));
@@ -113,7 +130,7 @@ async function exercise(product, root) {
   await assert.rejects(fetch(url));
 }
 
-for (const product of ['miricl', 'miriclj']) {
+for (const product of language ? [language] : languages) {
   const root = await fs.mkdtemp(path.join(tmpdir(), product + ' MCP launcher '));
   try {
     await exercise(product, root);

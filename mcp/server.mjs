@@ -143,12 +143,12 @@ async function measure({file, baseline}) {
 
 async function controller() {
   if (launcher) {
-    const image = launcher('image'), source = launcher('mcpProtocol').toString();
+    const image = launcher('image'), library = launcher('mcpProtocol');
     // The single-file bootstrap keeps its original assets in memory. Check
     // the file on disk too, so replacing a live launcher is observable.
-    const version = digest([digest(image), digest(source), digest(launcher('mcp')),
+    const version = digest([digest(image), digest(library), digest(launcher('mcp')),
       digest(await fs.readFile(entry))].join(''));
-    return {image, source, version};
+    return {image, library, version};
   }
   const image = await readMiriclFile(path.resolve(process.env.MIRICL_BUILD_DIR ?? '.', 'miricl-interpreter.wasm'));
   const source = await fs.readFile(new URL('protocol.lisp', import.meta.url), 'utf8');
@@ -188,7 +188,7 @@ async function tool(name, args, version) {
 }
 
 async function serve() {
-  const {image, source, version} = await controller();
+  const {image, library, source, version} = await controller();
   let dispatch;
   const platform = {
     version, kinds: Object.keys(catalog),
@@ -203,7 +203,10 @@ async function serve() {
   };
   const vm = await loadMiricl(image, {modules: {'miricl-mcp': platform}});
   try {
-    await vm.evaluateAsync(source, {source: '/mcp/protocol.lisp', eof: true});
+    if (launcher) {
+      vm.mountFile('/launcher-library.wasm', library);
+      await vm.evaluateAsync(launcher('libraryLoader').toString(), {eof: true});
+    } else await vm.evaluateAsync(source, {source: '/mcp/protocol.lisp', eof: true});
     const lines = createInterface({input: process.stdin, crlfDelay: Infinity});
     for await (const line of lines) {
       const reply = await dispatch(line);

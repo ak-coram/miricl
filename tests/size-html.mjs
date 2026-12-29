@@ -220,8 +220,10 @@ try {
   assert.doesNotThrow(() => renderImageSizes(base));
   const launchers = ['build/launchers/miricl', 'build/launchers/miriclj'];
   fs.mkdirSync(path.join(directory, 'build/launchers'));
+  const record = key => `#@${key} ${gzipSync(key).toString('base64')}\n`;
+  const mcp = file => record('mcp') + record('mcpProtocol') + (file.endsWith('j') ? '' : record('mcpInspect'));
   for (const file of launchers)
-    fs.writeFileSync(path.join(directory, file), '#!/bin/sh\n# ' + file + '\n');
+    fs.writeFileSync(path.join(directory, file), '#!/bin/sh\n# ' + file + '\n' + record('image') + mcp(file));
   const editorLibraries = ['miricl-swank.wasm', 'miricl-slynk.wasm', 'miricl-lsp.wasm',
     'miriclj-nrepl.wasm', 'miriclj-lsp.wasm'];
   for (const file of editorLibraries)
@@ -233,6 +235,12 @@ try {
   for (const file of editorLibraries)
     assert.equal(report.artifacts.find(artifact => artifact.file === file)?.kind, 'wasm', file);
   assert.deepEqual(report.artifacts.filter(row => row.kind === 'launcher').map(row => row.file), launchers);
+  for (const file of launchers) {
+    const launcher = report.artifacts.find(row => row.file === file);
+    assert.equal(launcher.mcpBytes, Buffer.byteLength(mcp(file)));
+    assert.throws(() => renderImageSizes({...report, artifacts: report.artifacts.map(row =>
+      row === launcher ? {...row, mcpBytes: row.rawBytes + 1} : row)}), /MCP byte count/);
+  }
   const applications = report => report.artifacts.filter(artifact => artifact.kind === 'application');
   assert.deepEqual(applications(report), applications(base), 'Optional editor servers must not affect application totals');
   const miriclj = report.artifacts.find(artifact => artifact.file === 'miriclj/');
@@ -397,6 +405,7 @@ try {
   for (const file of launchers) {
     const link = `href="./bin/${path.basename(file)}" download`;
     assert.ok(siteHtml.split('</tbody>')[0].includes(link), link);
+    assert.ok(siteHtml.includes(`${mcp(file).length} bytes for MCP. Run <code>${path.basename(file)} --mcp</code>`));
   }
   for (const [app, bundle] of bundles)
     for (const file of ['offline.html', bundle, bundle + '.gz', bundle + '.br'])

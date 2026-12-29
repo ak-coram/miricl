@@ -58,6 +58,7 @@ test('browser source preparation preserves real sources and rejects unsafe input
   assert(localMode.includes('(defun self-connect () (ensure-local-connection))'));
   assert(!localMode.includes('lem-process:'));
   assert(!localMode.includes('lem/common/socket:'));
+  assert(!localMode.includes('usocket:connection-'));
   assert(live.files.has('/lem/src/buffer/internal/basic.lisp'));
   assert(live.files.has('/deps/closer-mop/packages-miricl.lisp'));
   const strSource = await fs.readFile(path.join(root, 'lem/deps/str/str.lisp'), 'utf8');

@@ -83,7 +83,11 @@
   (doseq [coll [m sm ss window v]]
     (assert (= (seq-items coll) (reduce conj [] coll))))
   (doseq [coll [m sm]]
-    (assert (reduce (fn [ok entry] (and ok (map-entry? entry))) true coll)))
+    (assert (reduce (fn [ok entry] (and ok (map-entry? entry))) true coll))
+    (let [source (with-meta coll {:source true})
+          result (update-vals source vector)]
+      (assert (= {:source true} (meta result)))
+      (assert (= (zipmap (keys coll) (map vector (vals coll))) result))))
   (assert (= [3 2 1] (reduce conj [] ss)))
   (doseq [[s prefix] [[(sorted-set 2 3 1) [1 2]] [ss [3 2]]]]
     (let [seen (atom []) stop (reduced :done)]

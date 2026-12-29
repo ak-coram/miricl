@@ -243,10 +243,9 @@ the live image's Vars and protocol implementations.
 
 [[file:../../../miriclj/tests/kondo/upstream.mjs][The upstream runner]] loads the built library into the matching miriclj
 image. It runs the original =utils=, =config=, =parser=, =linters=,
-=macroexpand= and =types= test namespaces. The test session supplies
-extra upstream definitions and small adapters for =Double=, string
-operations and =update-vals=. Those extra definitions are absent from
-the LSP. Three original =main_test.clj= tests exercise duplicate map
+=macroexpand= and =types= test namespaces. Only the test session loads
+the extra upstream definitions and small adapters for =Double= and
+string operations. Three original =main_test.clj= tests exercise duplicate map
 keys, missing values and duplicate set elements. Their harness runs
 =lint!= in memory and adapts the submap assertions.
 

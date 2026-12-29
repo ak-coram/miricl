@@ -2936,19 +2936,22 @@ following instruction. It still publishes the location before the second
 interrupt check, reading the current source map on every visit. Native code calls
 the site import, and the final module decoder finds surviving markers
 after rewriting and relocation. A shared directory supplies the initial
-map for each native function. Installed functions hold their live maps
-directly. Recording a site checks the owning function, its current map
-and the marker range. A zero marker or missing map clears the matching
+map for each native function. The installed function holds typed
+references to its code descriptor and live map. Recording a site checks
+the owning function, the current map contents and the marker range.
+A zero marker or missing map clears the matching
 frame's site. A native marker accepts a map's count only when validation
 completes without thread service and writing the frame leaves the count
 unchanged.
 
-After body sharing, the linker checks every continuation from a positive
-marker. It can omit the marker when all paths reach another marker
-checking at least that index before any observation. Only private
-operations that always complete can intervene. An explicit clear, call,
-possible trap, owner change, loop or exit stops this search. A shortened
-map still fails before the next effect.
+After body sharing, the linker can omit a positive marker when all
+paths reach a marker checking at least that index before any observation.
+Only private operations that always complete can intervene. An explicit
+clear, call, possible trap, owner change, loop or exit stops this search.
+Without a retained listing, the linker can also move the marker into
+one arm of a forward branch when the other arm already checks the range.
+The move requires a unique entry to the receiving arm. A shortened map
+still fails before the next effect.
 
 A repeated marker can also disappear when every incoming path has
 recorded the same number for the current owner. Intervening operations
@@ -2961,6 +2964,15 @@ a listing, the linker can move a marker onto a path that still needs it
 when every continuation requires that marker before an observation.
 Conflicting paths cancel the move and dependent omissions. The linker
 skips bodies with handlers or custom imports.
+
+For a named CLOS reader or writer, the linker can leave the call site
+on the fallback path when the next observation has its own positive
+marker. The current binding guides this choice at compile time. On
+each execution the runtime checks the live frame, map, name binding
+and accessor dispatch before completing the access without publishing
+the call site. If any check fails or thread service is due, the original
+marker and ordinary call handle the operation, including redefinitions
+and errors. This optimization also requires a body without a listing.
 
 Each thread keeps the owner, map and marker number together in a ring.
 New worker threads start with eight slots.
