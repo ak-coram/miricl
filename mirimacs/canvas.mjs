@@ -1,4 +1,4 @@
-import {cells, faceColor, previousRow} from './display.mjs';
+import {cells, previousRow} from './display.mjs';
 
 let graphemes;
 
@@ -26,7 +26,7 @@ function glyphs(ctx, text, x, y, width) {
 }
 
 function paintRow(ctx, grid, view, row) {
-  const {cell, scale, background, active, text, face, region, selected} = grid;
+  const {cell, scale, background, text, face, region, selected} = grid;
   const line = view.screen[row], runs = view.faces?.[row], range = view.ranges[row];
   const top = Math.round(row * cell.height * scale) / scale;
   const bottom = Math.round((row + 1) * cell.height * scale) / scale;
@@ -35,7 +35,7 @@ function paintRow(ctx, grid, view, row) {
   ctx.beginPath();
   ctx.rect(0, top, ctx.canvas.width / scale, bottom - top);
   ctx.clip();
-  ctx.fillStyle = row === view.row ? active : background;
+  ctx.fillStyle = background;
   ctx.fillRect(0, top, ctx.canvas.width / scale, bottom - top);
   let x = 0, offset = 0, run = 0;
   while (offset < line.length) {
@@ -93,8 +93,7 @@ export function paintCanvas(ctx, grid, view, previous) {
     const j = previousRow(i, rows, scroll);
     const range = view.ranges[i], old = previous?.ranges[j];
     if (previous && screen[i] === previous.screen[j] && view.faces?.[i] === previous.faces?.[j] &&
-        range?.[0] === old?.[0] && range?.[1] === old?.[1] &&
-        (i === view.row) === (j === previous.row)) continue;
+        range?.[0] === old?.[0] && range?.[1] === old?.[1]) continue;
     paintRow(ctx, grid, view, i);
   }
 }
@@ -115,13 +114,12 @@ export function canvasDisplay(surface) {
     const style = getComputedStyle(lines);
     const color = key => style.getPropertyValue('--' + key).trim();
     const palette = new Map();
-    grid = {scale, cell, background: color('background'), active: color('panel'), text: color('text'),
+    grid = {scale, cell, background: color('background'), text: color('text'),
       region: color('region'), selected: color('selected'),
       face(name) {
         if (contrast.matches) return grid.text;
-        const code = faceColor(name);
-        if (!palette.has(code)) palette.set(code, color('face-' + code) || grid.text);
-        return palette.get(code);
+        if (!palette.has(name)) palette.set(name, color(name) || grid.text);
+        return palette.get(name);
       }};
     const font = style.fontSize + ' ' + style.fontFamily;
     surface.width = width;
@@ -144,6 +142,7 @@ export function canvasDisplay(surface) {
   contrast.addEventListener('change', redraw);
   return {
     resize,
+    redraw,
     draw(view) {
       paintCanvas(ctx, grid, view, previous);
       previous = view;

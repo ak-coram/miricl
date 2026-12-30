@@ -15,6 +15,10 @@
 (put 'mirimacs-alias 'face-alias 'mirimacs-child)
 
 (unless (and (facep "mirimacs-child") (facep 'mirimacs-alias) (not (facep 42))
+             (equal (internal-lisp-face-attribute-values :inverse-video) '(t nil))
+             (null (internal-lisp-face-attribute-values :box))
+             (condition-case nil (internal-lisp-face-attribute-values 42)
+               (wrong-type-argument t))
              (memq 'mirimacs-child (face-list))
              (= (face-id 'mirimacs-alias) (face-id 'mirimacs-child))
              (eq (face-attribute 'mirimacs-parent :weight t) 'unspecified)

@@ -98,19 +98,6 @@
           ((and (eq force t) (< reached column)) (editor-indent-from reached column))
           (t reached))))
 
-(defun el-word-class (code &optional (table (el-syntax-table)))
-  ;; Follow the buffer's syntax class. Approximate common script breaks
-  ;; until the generated international/charscript.el data is available.
-  (cond ((/= 2 (el-syntax-class (el-char-ref table code))) nil)
-        ((<= #x300 code #x36f) :mark)
-        ((<= #x1f300 code #x1faff) :emoji)
-        ((or (<= #x3400 code #x9fff) (<= #x20000 code #x323af)) :han)
-        ((<= #x3040 code #x309f) :hiragana)
-        ((<= #x30a0 code #x30ff) :katakana)
-        ((<= #x370 code #x3ff) :greek)
-        ((<= #x400 code #x52f) :cyrillic)
-        (t :word)))
-
 (def-el "forward-word" (&optional count)
   (unless count (setf count 1))
   (unless (integerp count) (el-wrong-type "fixnump" count))

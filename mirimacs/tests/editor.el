@@ -1,6 +1,8 @@
 ;;; Check the restored image and load and compile new code.  -*- lexical-binding: t; -*-
 
 (unless (and (equal emacs-version "31.1")
+             (date-leap-year-p 2000) (not (date-leap-year-p 1900))
+             (dired-switches-recursive-p "-alR") (not (dired-switches-recursive-p "-alr"))
              (equal (expand-file-name "~/.emacs.d/") user-emacs-directory)
              (miriel-target-case
               (:browser (and (equal (expand-file-name "~/.emacs") "/.emacs")
@@ -171,6 +173,15 @@
         (setq pre-redisplay-function #'ignore)
         (when (and (null windows) (eq (current-buffer) (window-buffer)))
           (message "Before redisplay"))))
+;; Loading the parser exercises file-local prefixes across nested requires
+;; and numbered fields emitted by the upstream macros.
+(require 'icalendar-parser)
+(with-temp-buffer
+  (when (icalendar-errors-p (current-buffer)) (error "Expected an empty iCalendar error buffer"))
+  (insert "diagnostic")
+  (unless (icalendar-errors-p (current-buffer)) (error "Missing iCalendar error")))
+(when (fboundp 'ical:errors-p) (error "File-local prefix escaped the library"))
+
 ;; In a restored image both the compiled pattern and the live string
 ;; must keep working after a caller modifies a copy of the pattern.
 (let* ((original (car (car (last mirimacs-highlight-keywords))))

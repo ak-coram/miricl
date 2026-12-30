@@ -188,9 +188,6 @@
         (if (or highlight (binding-p key)) (emit doc) (map-sources session #'emit))))
     out))
 
-(defun matching-prefix-p (prefix name)
-  (and (<= (length prefix) (length name)) (string= prefix name :end2 (length prefix))))
-
 (defun completions (session doc point path index)
   (let* ((node (first path)) (token (atom-text node))
          (start (if token (node-start node) point)) (end (if token (node-end node) point))
@@ -203,7 +200,7 @@
                    (and (binding-p key) (eq (binding-owner key) :function))
                    (and node (eq (node-kind node) :list) (not (parts node))))))
     (labels ((offer (name kind &optional binding)
-               (when (and (matching-prefix-p prefix name) (not (gethash name seen))
+               (when (and (miriel::el-completion-prefix-p prefix name) (not (gethash name seen))
                           (not (find-if #'miriel::el-terminator-p name))
                           (eq slot (eq kind :field))
                           (or (not type) (member kind '(:class :type :structure)))
@@ -226,13 +223,13 @@
       (loop for definitions being the hash-values of index do
         (checkpoint) (candidate (or (primary-definition definitions) (first definitions))))
       (unless (or slot type)
-        (do-symbols (sym :miriel-symbols)
-          (let ((name (symbol-name sym)))
-            (when (matching-prefix-p prefix name)
-              (checkpoint)
-              (let ((item (or (live-binding (cons :function name))
-                              (unless call (live-binding (cons :variable name))))))
-                (when item (candidate item))))))))
+        (miriel::el-map-completion-symbols
+         prefix (lambda (name symbol)
+                  (declare (ignore symbol))
+                  (checkpoint)
+                  (let ((item (or (live-binding (cons :function name))
+                                  (unless call (live-binding (cons :variable name))))))
+                    (when item (candidate item)))))))
     (js:object "isIncomplete" nil "items" items)))
 
 (defun signature-help (doc point path index)
@@ -243,7 +240,7 @@
         (let* ((entry (js:object "label" (signature-label item))) (params (js:array)) (count 0)
                (active (loop for node in (cdr (parts form)) count (< (node-end node) point))))
           (when (binding-doc item) (js:define-data-property entry "documentation" (binding-doc item)))
-          (loop for arg in (arguments-names args) unless (matching-prefix-p "&" arg) do
+          (loop for arg in (arguments-names args) unless (miriel::el-completion-prefix-p "&" arg) do
             (incf count)
             (js:invoke params "push" (js:object "label" arg)))
           (js:define-data-property entry "parameters" params)

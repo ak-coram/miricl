@@ -20,9 +20,9 @@
   thread)
 
 ;; Editors may supply a wrapper for the initial per-thread bindings.
-;; The standalone runtime only needs the scheduler's fresh dynamic stack.
 (defun el-thread-invoke (function)
-  (miricl-threads:with-interrupts (el-funcall function)))
+  (let ((*el-match-data* nil) (*el-match-buffer* nil))
+    (miricl-threads:with-interrupts (el-funcall function))))
 (defvar *el-thread-runner* #'el-thread-invoke)
 
 (defun el-thread-run (thread function mode)

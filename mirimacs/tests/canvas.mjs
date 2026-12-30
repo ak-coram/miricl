@@ -14,7 +14,7 @@ const next = (changes, previous) => layout({...frame, ...changes}, columns, rows
 // Capture the text, region and redraw area without requiring a browser.
 function paint(view, previous, scale = 2) {
   const dirty = new Set(), text = [], copies = [], regions = [];
-  const grid = {cell, scale, background: 'bg', active: 'active', text: 'text',
+  const grid = {cell, scale, background: 'bg', text: 'text',
     face: name => name, region: 'region', selected: 'selected'};
   const ctx = {
     canvas: {width: columns * cell.width * scale, height: rows * cell.height * scale},
@@ -43,7 +43,7 @@ assert.deepEqual(text.find(([piece]) => piece === 'e\u0301'), ['e\u0301', 6 * ce
 assert.deepEqual(text.find(([piece]) => piece === 'q'), ['q', 7 * cell.width, keyword]);
 assert.ok(!text.some(([piece]) => piece === frame.mode || piece === frame.echo));
 assert.deepEqual(paint(next({column: 2}, original), original).dirty, []);
-assert.deepEqual(paint(next({row: 2}, original), original).dirty, [1, 2]);
+assert.deepEqual(paint(next({row: 2}, original), original).dirty, []);
 assert.deepEqual(paint(next({region: null}, original), original).dirty, [1]);
 const restyled = paint(next({faces: [[], [0, 6, comment]]}, original), original);
 assert.deepEqual(restyled.dirty, [1]);

@@ -35,7 +35,25 @@
       (run-hook-with-args 'eshell-kill-hook program status)
       (unless (numberp status) (error "%s: external command failed: %s" program status))
       t)))
- (:browser nil))
+ (:browser
+  ;; Use Emacs's own color names, including X11 names which CSS either
+  ;; doesn't recognize or assigns different RGB values (e.g. Purple).
+  (defun mirimacs--rgb (color)
+    (when color
+      (let ((rgb (cdr (assoc (tty-color-canonicalize color) color-name-rgb-alist))))
+        (when rgb (format "#%06x" (tty-color-24bit rgb))))))
+
+  (defun mirimacs--display-colors ()
+    (let ((colors (js-object
+                   "region" (mirimacs--rgb (face-background 'region))
+                   "mode-line" (mirimacs--rgb (face-background 'mode-line-active nil t))
+                   "mode-line-inactive" (mirimacs--rgb (face-background 'mode-line-inactive nil t)))))
+      (dolist (face (face-list))
+        (when (or (string-prefix-p "font-lock-" (symbol-name face))
+                  (memq face '(error warning success shadow link)))
+          (let ((color (mirimacs--rgb (face-foreground face nil t))))
+            (when color (js-set colors (symbol-name face) color)))))
+      colors))))
 
 (defun mirimacs--initialize-paths ()
   ;; The build has no user home, program search path or writable mount.

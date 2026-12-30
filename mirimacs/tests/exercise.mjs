@@ -67,11 +67,11 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     await send('M-x', {text: 'cua-mode'}, 'RET');
     check(/enabled/iu.test(frame.echo), 'Enable CUA mode');
     await send({text: 'hello'}, 'C-a', 'C-SPC', 'C-e', 'C-c', 'C-v');
-    check(frame.lines[0] === 'hellohello', 'CUA copy and paste');
+    check(frame.lines[0] === 'hellohello', 'CUA copy and yank');
     await send('C-a', 'C-SPC', 'C-e', {text: 'new'});
     check(frame.lines[0] === 'new' && !frame.region, 'Paste replaces CUA selection');
     await send('C-a', 'C-SPC', 'C-e', 'C-x', 'C-v', 'C-z');
-    check(frame.lines[0] === '', 'CUA cut, paste and undo');
+    check(frame.lines[0] === '', 'CUA kill, yank and undo');
     await send('M-x', {text: 'cua-mode'}, 'RET');
     check(/disabled/iu.test(frame.echo), 'Disable CUA mode');
     const form = '(defun f (x) (if x 123 "string")) ;; hello';

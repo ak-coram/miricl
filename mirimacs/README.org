@@ -9,6 +9,30 @@ buffer and retain the compiler for new code.
 
 Open [[https://ak-coram.github.io/miricl/mirimacs/][mirimacs on GitHub Pages]] to use the browser editor.
 
+For the npm distribution, install Node.js 26 or newer. The package
+contains the terminal editor and its Lisp libraries. It runs offline.
+
+#+begin_src sh
+npm install --global mirimacs
+mirimacs +12:3 README.org
+mirimacs -Q --batch --eval '(princ (+ 40 2))'
+#+end_src
+
+Run =mirimacs --help= for supported options. As in Emacs, =+LINE:COLUMN=
+counts both from one. With several files, the last one is visible.
+Use =C-x b= to switch buffers and =C-x C-c= to quit.
+The optional =--node-arg FLAG= prefix can be repeated before Emacs
+options. =NODE= selects a different Node executable.
+
+GNU's =command-line-1= processes visits, =--insert=, =-l=, =-f=,
+=--eval= and =--execute=. Use =--chdir DIR= to set the working
+directory, =-L DIR= or =--directory DIR= to prepend a directory to
+=load-path=, and =-L :DIR= to append one. Use =--= before names
+that begin with a dash. =--script FILE= runs a script in batch mode.
+With =-x FILE= the final numeric result sets the exit status.
+
+** Build from source
+
 Use Node.js 26, the project's installed build tools, awk and a matching
 precompiled =miricl.wasm=. Follow the [[file:../README.org][miricl build instructions]] for the
 toolchain. The build reads the pinned GNU Emacs 31.1 checkout in
@@ -27,8 +51,9 @@ Set =PORT= to change the port. Any static HTTP server can serve
 =charsets/= next to the images for optional loads. The initial editor
 requests neither directory.
 
-Canvas 2D draws the browser buffer, selection and style runs at the
-display's pixel ratio. The editor controls scrolling and clips long
+Canvas 2D draws the browser buffer, region and style runs at the
+display's pixel ratio. The browser uses the light-background defaults
+from GNU Emacs's face specifications and color table. The editor controls scrolling and clips long
 logical lines. Forced colors use the system palette. The input field
 handles keyboard events, paste and text composition.
 
@@ -36,18 +61,11 @@ The browser's virtual home is =/=. It starts with an empty =/.emacs.d/=
 directory. Both =~/.emacs= and =~/.emacs.d/init.el= are ordinary files.
 Open a trusted configuration file and use =M-x eval-buffer= to apply it.
 Both targets start with user initialization disabled, like =emacs -Q=.
-Node uses the host home by default and the selected root with =--directory=.
+Node uses the host home. =--init-directory DIR= changes
+=user-emacs-directory= while leaving personal initialization disabled.
 
 To use another compiler build, set =MIRICL_BUILD_DIR= to its directory.
-To start the Node editor with the current directory as its file root, run
-
-#+begin_src sh
-just mirimacs --directory . README.org
-#+end_src
-
-Node resolves relative names from the current directory. With
-=--directory DIR= the editor treats DIR as its filesystem root.
-The option controls the editor file service. Evaluated Lisp has access
+Node resolves relative names from the current directory. Evaluated Lisp has access
 to the JavaScript host, so only evaluate trusted code. Saving writes
 UTF-8, preserves a BOM and the detected line ending convention, checks
 the last visited contents and preserves ordinary file mode bits.
@@ -94,7 +112,7 @@ relying on a chord that could close the editor.
 | Insert a tab or spaces, go to indentation | Tab, M-m |
 | Remove surrounding spaces and tabs | M-\ |
 | Scroll | C-v, M-v, Page Down, Page Up, browser wheel |
-| Set mark, cut or copy, paste | C-SPC, C-w, M-w, C-y |
+| Set mark, kill region, copy region, yank | C-SPC, C-w, M-w, C-y |
 | Kill through end of line | C-k |
 | Undo | C-/, C-_, C-x u |
 | Search incrementally | C-s or C-r, repeat to advance, RET to finish |
@@ -105,11 +123,11 @@ relying on a chord that could close the editor.
 | Cancel or quit | C-g, C-x C-c |
 
 =M-x cua-mode= enables the vendored CUA bindings. With a selection,
-=C-x= and =C-c= cut and copy immediately. In the browser, use
+=C-x= kills the region and =C-c= copies it immediately. In the browser, use
 Ctrl-Shift-X or Ctrl-Shift-C for prefixes. If the browser intercepts
 those keys, use F2 followed by Shift-X or Shift-C. In the terminal,
 deactivate the selection first because the terminal input does not
-distinguish the shifted chords. =C-v= pastes from the kill ring and
+distinguish the shifted chords. =C-v= yanks from the kill ring and
 =C-z= undoes. Browser clipboard paste remains separate.
 
 =M-x mirimacs-highlight-mode= toggles highlighting for simple Lisp
@@ -145,7 +163,7 @@ hook for local program names. Node looks up the program on the search
 path even when that path lies outside the editor's file mount.
 The synchronous
 [[file:../miriel/process.lisp][Miriel process service]] runs installed executables with the permissions
-of the Node user. =--directory= does not confine a child process.
+of the Node user.
 The editor supplies =HOME= from the active mount, and starts with
 =PATH=, =SHELL=, =USER=, =LOGNAME= and =LANG= when Node exposes them.
 Elisp can adjust =process-environment= and =exec-path=. Other settings,

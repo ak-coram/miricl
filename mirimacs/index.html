@@ -8,10 +8,6 @@
 </head>
 <body data-state="starting">
   <header>
-    <h1>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19V5l9 10 9-10v14M3 19l5-6m8 0 5 6"/></svg>
-      mirimacs
-    </h1>
     <button id="ctrl" aria-pressed="false" title="Apply Ctrl to the next key (F2)">Ctrl</button>
     <button id="meta" aria-pressed="false" title="Apply Meta to the next key (F2 F2)">Meta</button>
     <input id="file" type="file" hidden>
@@ -31,22 +27,15 @@
         <canvas id="buffer" aria-label="Editor buffer">Canvas 2D is required for the editor.</canvas>
       </div>
       <span id="measure" aria-hidden="true">0</span>
-      <div id="hint" hidden>
-        Type here or open a UTF-8 file.
-        <div><kbd>Ctrl X</kbd> <kbd>B</kbd> Switch buffers</div>
-        <div><kbd>Ctrl /</kbd> Undo</div>
-        <div><kbd>F2</kbd> <kbd>W</kbd> Cut without closing the tab</div>
-        <div><kbd>F2</kbd> <kbd>N</kbd> Move down a line</div>
-      </div>
     </div>
-    <div id="mode">mirimacs</div>
+    <div id="mode"></div>
     <div id="echo" role="status">Starting editor…</div>
     <textarea id="input" rows="1" autocomplete="off" autocorrect="off" autocapitalize="off"
       spellcheck="false" aria-label="Editor input" aria-describedby="mode echo" autofocus></textarea>
   </main>
   <dialog id="help" aria-labelledby="heading">
     <div><h2 id="heading">Keyboard shortcuts</h2><button id="dismiss" autofocus>Close</button></div>
-    <p>In a tab, <kbd>Ctrl W</kbd> may close the editor. Use <kbd>F2</kbd> <kbd>W</kbd> to cut.
+    <p>In a tab, <kbd>Ctrl W</kbd> may close the editor. Use <kbd>F2</kbd> <kbd>W</kbd> to kill the region.
       For any reserved shortcut, press <kbd>F2</kbd> once for Ctrl or twice for Meta,
       then type the key. The toolbar buttons work the same way. Escape cancels the modifier.</p>
     <details>
@@ -64,7 +53,11 @@
       <dt>Evaluate Lisp</dt><dd><kbd>Meta :</kbd> or <kbd>Ctrl X</kbd> <kbd>Ctrl E</kbd></dd>
       <dt>Search</dt><dd><kbd>Ctrl S</kbd> or <kbd>Ctrl R</kbd></dd>
       <dt>Undo</dt><dd><kbd>Ctrl /</kbd></dd>
-      <dt>Paste</dt><dd><kbd>Ctrl Shift V</kbd> or <kbd>⌘ V</kbd></dd>
+      <dt>Set mark</dt><dd><kbd>Ctrl Space</kbd></dd>
+      <dt>Kill region</dt><dd><kbd>F2</kbd> <kbd>W</kbd></dd>
+      <dt>Copy region</dt><dd><kbd>Meta W</kbd></dd>
+      <dt>Yank</dt><dd><kbd>Ctrl Y</kbd></dd>
+      <dt>Insert from system clipboard</dt><dd><kbd>Ctrl Shift V</kbd> or <kbd>⌘ V</kbd></dd>
       <dt>Switch buffers</dt><dd><kbd>Ctrl X</kbd> <kbd>B</kbd></dd>
       <dt>Find a file</dt><dd><kbd>Ctrl X</kbd> <kbd>Ctrl F</kbd></dd>
       <dt>Save in this session</dt><dd><kbd>Ctrl X</kbd> <kbd>Ctrl S</kbd></dd>

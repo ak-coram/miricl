@@ -31,4 +31,6 @@
                (loop for tail = item then (cdr tail) while (consp tail)
                      when (consp (car tail)) do (push (car tail) todo))))))))))
 
-(el-register "miriel--project-js-modules" '(source) #'project-js-modules)
+(el-register "miriel--project-js-modules" '(source)
+  (lambda (source)
+    (el-call-with-file-shorthands source (lambda () (project-js-modules source)))))

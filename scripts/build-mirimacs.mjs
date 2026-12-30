@@ -40,14 +40,17 @@ async function build(target) {
     if (vm.evaluateClojure || vm.evaluateElisp) throw Error('Build mirimacs from plain miricl.');
     for (const file of [
       ...['packages', 'reader', 'runtime', 'numbers', 'builder', 'lower', 'library-loader',
-        'threads', 'eieio', 'struct', 'terminal', 'coding', 'process', 'pipe', 'interop', 'session'].map(name => 'miriel/' + name + '.lisp'),
+        'eieio', 'struct', 'terminal', 'coding', 'char-table', 'case-table',
+        'category', 'syntax', 'regexp', 'completion', 'threads',
+        'process', 'pipe', 'interop', 'time', 'session'].map(name => 'miriel/' + name + '.lisp'),
       'compatibility/utf8.lisp',
-      ...['buffer', 'properties', 'overlay', 'characters', 'category', 'charset-map', 'keymap', 'regexp', 'threads', 'motion', 'syntax', 'parse',
+      ...['buffer', 'properties', 'overlay', 'characters', 'charset-map', 'keymap', 'regexp', 'threads', 'motion', 'syntax', 'parse',
         'comments', 'scan', 'platform', 'window', 'files', 'process', 'pipe',
-        'evaluation', 'completion', 'faces', 'commands']
+        'evaluation', 'faces', 'commands']
         .map(name => 'mirimacs/' + name + '.lisp'),
       'miriel/target.el', 'miriel/interop.el', 'mirimacs/editor.el',
       'mirimacs/cua.el', 'mirimacs/highlight.el',
+      ...(target === 'node' ? ['mirimacs/command-line.el'] : []),
     ]) vm.mountFile('/' + file, await read(file));
     await stage('build');
     await stage('compile');
@@ -107,8 +110,10 @@ for (const name of autoloadOutputs) {
 }
 catalog.push(...generated);
 console.log('Packaged', count, 'charset maps and', generated.length, 'generated Lisp libraries');
-for (const name of ['index.html', 'style.css', 'browser.mjs', 'worker.mjs', 'display.mjs', 'canvas.mjs', 'host.mjs', 'node.mjs'])
+for (const name of ['index.html', 'style.css', 'browser.mjs', 'worker.mjs', 'display.mjs', 'canvas.mjs', 'host.mjs', 'terminal.mjs'])
   await write(name, await read('mirimacs/' + name));
+await write('node.mjs', await read('scripts/npm-bin.mjs'));
+await write('npm-run.mjs', await read('mirimacs/node.mjs'));
 await write('miricl-loader.mjs', await loaderSource());
 await write('node-files.mjs', await bundle('../mirimacs/node-files.mjs', {node: true}));
 await write('LICENSE', await read('LICENSE'));

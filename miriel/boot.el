@@ -8,7 +8,6 @@
 (defalias 'int-to-string #'number-to-string)
 (defalias 'sxhash #'sxhash-equal)
 
-(defun natnump (n) (and (integerp n) (>= n 0)))
 (defun car-less-than-car (a b) (< (car a) (car b)))
 
 (defmacro declare-function (_function _file &rest _args) nil)

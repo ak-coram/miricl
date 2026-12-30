@@ -3,6 +3,21 @@
 (defun mirimacs-window-check (value name)
   (unless value (error "Window test failed: %s" name)))
 
+(mirimacs-window-check
+ (and (eq (frame-first-window) (selected-window))
+      (eq (previous-window) (selected-window))
+      (eq (next-window nil t) (minibuffer-window))
+      (eq (previous-window (minibuffer-window) t) (selected-window)))
+ 'window-order)
+
+(mirimacs-window-check
+ (and (force-window-update) (force-window-update (selected-window))
+      (not (force-window-update 'invalid))
+      (with-temp-buffer
+        (not (or (force-window-update (current-buffer))
+                 (force-window-update (buffer-name))))))
+ 'force-window-update)
+
 (dolist (device (list nil (selected-frame) (frame-terminal)))
   (mirimacs-window-check (eq (terminal-live-p device) t) 'terminal-live)
   ;; In batch mode Emacs uses a hidden initial frame.

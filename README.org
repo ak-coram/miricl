@@ -80,8 +80,9 @@ on.
 ** Develop locally with Node.js
 
 Install Node.js 26. For a published npm build, run the following in
-sh or PowerShell. Install =miriclj= the same way for Clojure or
-=miriel= for [[file:miriel/README.org][Emacs Lisp]].
+sh or PowerShell. Install =miriclj= the same way for Clojure,
+=miriel= for [[file:miriel/README.org][Emacs Lisp]] or =mirimacs= for the
+[[file:mirimacs/README.org][terminal editor]].
 
 #+begin_src sh
 npm install --global miricl

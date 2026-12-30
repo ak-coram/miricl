@@ -56,7 +56,7 @@ jobs:
             }
             // A retry of failed CI jobs may reuse an earlier successful pack.
             const files = fs.readdirSync('packages');
-            const launchers = ['miricl', 'miriclj', 'miriel'];
+            const launchers = ['miricl', 'miriclj', 'miriel', 'mirimacs'];
             const version = /^miricl-(0\.\d+\.\d+)\.tgz$/.exec(files.find(f => f.startsWith('miricl-')))?.[1];
             if (!version || !version.startsWith(`0.${run.run_number}.`) ||
                 Number(version.split('.')[2]) > run.run_attempt ||

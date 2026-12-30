@@ -5,7 +5,7 @@
 (require 'cua-base)
 (mirimacs--load-selection)
 
-;; The host delivers completed keys. Use immediate cut and copy with
+;; The host delivers completed keys. Kill or copy the region immediately with
 ;; explicit shifted prefixes until the command loop supports timed replay.
 (setq cua-prefix-override-inhibit-delay 0
       cua-delete-copy-to-register-0 nil)

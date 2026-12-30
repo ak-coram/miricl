@@ -53,4 +53,17 @@
              (eq (read "1e999x") '1e999x)
              (eq (read (prin1-to-string (intern "1e999"))) (intern "1e999")))
   (error "Decimal exponent changed a finite value or symbol"))
+;; icalendar-macs.el reuses a numbered field before resuming the
+;; unnumbered sequence. A literal percent consumes no argument.
+(unless (and (equal (format "%s %1$s %s" "a" "b") "a a b")
+             (equal (format "%2$04s %1$06d %% %s" 12 "xy") "  xy 000012 % xy")
+             (equal (format "%3$% %s" 12 23 34) "% 34")
+             (condition-case nil (progn (format "%2$s" 1) nil) (error t))
+             (condition-case nil (progn (format "%1$" 1) nil) (error t))
+             (equal (format "%1$s" "ok") "ok"))
+  (error "Numbered format field or argument index failed"))
+(unless (and (= (funcall (lambda (_ _) _) 1 2) 2)
+             (= (funcall (lambda (x x &optional x) x) 1 2 3) 3)
+             (equal (funcall (lambda (a a &rest a) a) 1 2 3 4) '(3 4)))
+  (error "Repeated parameter did not shadow earlier bindings"))
 'reader-chars-ok

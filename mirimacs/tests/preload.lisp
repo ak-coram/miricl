@@ -26,6 +26,8 @@
                  ("tooltip-delay" "tooltip.el")
                  ("iso-transl-define-keys" "international/iso-transl.el")
                  ("read-multiple-choice" "emacs-lisp/rmc.el")
+                 ("date-leap-year-p" "calendar/time-date.el")
+                 ("dired-switches-recursive-p" "dired.el")
                  ("display-warning" "emacs-lisp/warnings.el")
                  ("cl-mapcar" "emacs-lisp/cl-lib.el") ("cl-reduce" "emacs-lisp/cl-seq.el")
                  ("cl-loop" "emacs-lisp/cl-macs.el") ("cl-defgeneric" "emacs-lisp/cl-generic.el")

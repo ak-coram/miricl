@@ -3,8 +3,7 @@
 
 (defun el-editor-thread-runner (function)
   (let* ((*el-buffer* (el-thread-context *el-thread*))
-         (*el-locals* (el-buffer-locals *el-buffer*))
-         (*el-match-data* nil) (*el-match-buffer* nil))
+         (*el-locals* (el-buffer-locals *el-buffer*)))
     (el-thread-invoke function)))
 (setq *el-thread-runner* #'el-editor-thread-runner)
 

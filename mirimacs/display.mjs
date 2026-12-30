@@ -52,8 +52,8 @@ function visible(text, start, end, tabWidth = 8, offsets) {
   return line;
 }
 
-// Both Canvas and the terminal use this fixed palette. Other named faces
-// use default text, and only the corresponding SGR codes reach the terminal.
+// Named faces understood by the displays. Only these SGR codes reach
+// the terminal. Canvas gets its RGB colors from the Emacs faces.
 const colors = new Map([
   ['font-lock-comment-face', 90], ['font-lock-comment-delimiter-face', 90],
   ['font-lock-string-face', 32], ['font-lock-regexp-face', 32],

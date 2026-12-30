@@ -98,6 +98,72 @@
         (funcall *el-library-reader* path)
         (el-source-text path))))
 
+;; With buffers, use the parser in shorthands.el and files.el. Standalone
+;; miriel has neither. Read just the literal shorthand list there, never
+;; evaluating other file-local settings.
+(defvar *el-shorthands-reader* nil)
+
+(defun el-standalone-shorthands (source marker)
+  (let* ((begin (1+ (or (position #\Newline source :end marker :from-end t) -1)))
+         (prefix (subseq source begin marker))
+         (end (position #\Newline source :start marker))
+         (space '(#\Space #\Tab #\Return))
+         (suffix (string-trim space (subseq source (+ marker (length "Local Variables:")) end)))
+         (data (make-string-output-stream)))
+    ;; Strip the same comment delimiters from every line before reading
+    ;; values. A single alist can span several lines.
+    (loop while end for start = (1+ end) do
+      (setq end (position #\Newline source :start start))
+      (let* ((line (string-right-trim space (subseq source start end)))
+             (last (- (length line) (length suffix))))
+        (unless (and (<= (length prefix) last)
+                     (string= prefix line :end2 (length prefix))
+                     (string= suffix line :start2 last))
+          (el-error "Invalid Local Variables delimiters in ~S" line))
+        (let ((body (subseq line (length prefix) last)))
+          (when (string-equal "End:" (string-trim space body)) (return))
+          (write-line body data)))
+      finally (return-from el-standalone-shorthands nil))
+    (let ((text (get-output-stream-string data)) (pos 0) result)
+      (loop while (< pos (length text))
+            for newline = (position #\Newline text :start pos)
+            for colon = (position #\: text :start pos :end newline)
+            do (unless colon (el-error "Malformed local variable ~S" (subseq text pos newline)))
+               (multiple-value-bind (value next eof) (read-elisp text (1+ colon))
+                 (when eof (el-end-of-input next))
+                 (when (equal "read-symbol-shorthands" (string-trim space (subseq text pos colon)))
+                   (el-list-length value)
+                   (setq result (stable-sort value #'> :key (lambda (pair)
+                     (if (and (consp pair) (el-string-p (car pair))) (length (car pair)) 0)))))
+                 (setq pos (1+ (or (position #\Newline text :start next) (length text))))))
+      result)))
+
+(defun el-file-shorthands (source)
+  ;; The Emacs "Specifying File Variables" syntax restricts the footer
+  ;; to the last page and the final 3000 characters. Avoid creating a
+  ;; temporary buffer for files with no shorthands.
+  (let ((start (max 0 (- (length source) 3000))))
+    (when (search "read-symbol-shorthands" source :start2 start)
+      (let* ((page (position #\Page source :start start :from-end t))
+             (marker (search "Local Variables:" source :start2 (or page start) :test #'char-equal)))
+        (when marker
+          (let ((key (el-intern "read-symbol-shorthands")) (*el-source-ranges* nil))
+            (progv (list key) (list (el-binding-value key nil))
+              (if *el-shorthands-reader*
+                  (funcall *el-shorthands-reader* source)
+                  (el-standalone-shorthands source marker)))))))))
+
+(defun el-call-with-file-shorthands (source thunk)
+  ;; Always bind, including for a nested load with no shorthands.
+  (let ((key (el-intern "read-symbol-shorthands")))
+    (progv (list key) (list (el-binding-value key (el-file-shorthands source)))
+      (funcall thunk))))
+
+;; GNU Emacs 31.1 counts active files (lread.c) and requested features
+;; (fns.c) independently. A library may re-enter successfully after an
+;; intervening provide, but a fifth active occurrence signals a cycle.
+(defvar *el-requiring* nil)
+
 (defun el-load (file &optional missing-ok nomessage nosuffix must-suffix)
   (declare (ignore nomessage))
   (let* ((path (el-locate-library file nosuffix must-suffix))
@@ -107,11 +173,13 @@
                    text)))
     (unless source
       (if missing-ok (return-from el-load nil) (el-signal "file-missing" (list "Cannot open load file" file))))
-    (when (member path *el-loading* :test #'equal) (el-error "Recursive load of ~A" path))
+    (when (> (count path *el-loading* :test #'equal) 3)
+      (el-error "Recursive load of ~A" path))
     (let ((*el-loading* (cons path *el-loading*)))
       (progv (list (el-intern "load-file-name") (el-intern "load-in-progress")
                    (el-intern "current-load-list")) (list path t (list path))
-        (eval-source source :file path :lexical (source-lexical-p source) :mode *el-evaluation-mode*)
+        (el-call-with-file-shorthands source
+          (lambda () (eval-source source :file path :mode *el-evaluation-mode*)))
         (let ((history (el-intern "load-history")))
           (el-list-length (el-value history))
           (el-list-length (el-value (el-intern "current-load-list")))
@@ -145,14 +213,17 @@
 (defun el-require (feature &optional filename noerror)
   (el-check-symbol feature)
   (when *el-loading* (el-note-load (cons (el-intern "require") feature)))
-  (when (or (el-feature-p feature)
-            (el-transactional-load
-             (or filename (el-symbol-name feature))
-             (lambda ()
-               (unless (el-feature-p feature)
-                 (el-error "Loading ~A failed to provide feature ~A" filename (el-symbol-name feature))))
-             noerror (not filename)))
-    feature))
+  (when (el-feature-p feature) (return-from el-require feature))
+  (when (> (count feature *el-requiring*) 3)
+    (el-error "Recursive require for feature ~A" (el-symbol-name feature)))
+  (let ((*el-requiring* (cons feature *el-requiring*)))
+    (when (el-transactional-load
+           (or filename (el-symbol-name feature))
+           (lambda ()
+             (unless (el-feature-p feature)
+               (el-error "Loading ~A failed to provide feature ~A" filename (el-symbol-name feature))))
+           noerror (not filename))
+      feature)))
 
 (defun el-autoload-p (x)
   (and (consp x) (eq (car x) (el-intern "autoload"))))
@@ -269,7 +340,8 @@
   ;; The generalized-place macros in boot.el are available at this stage.
   (el-library-definitions
    "/miriel/upstream/lisp/subr.el"
-   '("ensure-list" "handler-bind" "alist-get" "take-while" "drop-while" "drop" "copy-tree"
+   '("subr-primitive-p" "primitive-function-p"
+     "ensure-list" "handler-bind" "alist-get" "take-while" "drop-while" "drop" "copy-tree"
      "assoc-default" "assoc-delete-all" "assq-delete-all" "rassq-delete-all" "member-ignore-case"
      "define-symbol-prop" "plistp" "process-lines" "process-lines-ignore-status"
      "start-process" "process-live-p" "process-get" "process-put"))

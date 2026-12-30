@@ -42,6 +42,7 @@ serve-mirimacs:
 
 test-mirimacs:
     {{ quote(node) }} mirimacs/tests/sources.mjs {{ quote(mirimacs_site) }}
+    {{ quote(node) }} mirimacs/tests/launcher.mjs {{ quote(mirimacs_site / 'node.mjs') }}
     {{ quote(node) }} mirimacs/tests/run.mjs {{ quote(mirimacs_site) }}
     {{ quote(node) }} mirimacs/tests/ert.mjs {{ quote(mirimacs_site / 'mirimacs-node.wasm') }}
     {{ quote(node) }} mirimacs/tests/display.mjs {{ quote(mirimacs_site) }}
@@ -55,7 +56,9 @@ test-mirimacs:
 # The offline worksheet is built by the public Common Lisp launcher.
 build-miriel: build-miriel-js build-miriel-wasi
 
-build-miriel-js: build-miriel-image build-miriel-lsp build-miriel-launcher build-miriel-html
+build-miriel-js: _build-miriel-tools build-miriel-html
+
+_build-miriel-tools: build-miriel-image build-miriel-lsp build-miriel-launcher
 
 build-miriel-wasi: _js-tools
     {{ quote(node) }} scripts/build-miriel.mjs {{ quote(precompiled) }} {{ quote(elisp_site) }} --wasi
@@ -76,7 +79,9 @@ build-miriel-html:
     {{quote(just_executable())}} _worksheet miriel-repl
     cp repl/build/miriel/{index.html,build.json} {{ quote(elisp_site) }}/
 
-test-miriel:
+test-miriel: _test-miriel-tools _test-miriel-html
+
+_test-miriel-tools:
     {{ quote(node) }} miriel/tests/run.mjs
     {{ quote(node) }} miriel/tests/process.mjs
     {{ quote(node) }} miriel/tests/wasi.mjs
@@ -86,6 +91,8 @@ test-miriel:
     {{ quote(node) }} miriel/tests/launcher.mjs
     MIRICL_BUILD_DIR={{ quote(build_dir) }} {{ quote(node) }} tests/mcp.mjs miriel miriel-hir
     {{ quote(node) }} tests/mcp-launcher.mjs --language miriel
+
+_test-miriel-html:
     {{ quote(node) }} tests/browser-miriel.mjs
 
 [positional-arguments]
@@ -186,10 +193,10 @@ build-launcher: _js-tools
 build-miriclj-launcher: _js-tools
     {{ quote(node) }} scripts/build-miriclj-launcher.mjs {{ quote(build_dir) }} {{ quote(clojure_dir / 'site') }}
 
-# Build installable npm tarballs from the three single-file launchers.
+# Build installable npm tarballs from the launchers and Node editor.
 pack-npm version launchers='build/launchers':
-    {{ quote(node) }} scripts/build-npm.mjs {{ quote(version) }} {{ quote(launchers) }}
-    npm pack --offline --ignore-scripts --pack-destination build/npm ./build/npm/miricl ./build/npm/miriclj ./build/npm/miriel
+    {{ quote(node) }} scripts/build-npm.mjs {{ quote(version) }} {{ quote(launchers) }} {{ quote(mirimacs_site) }}
+    npm pack --offline --ignore-scripts --pack-destination build/npm ./build/npm/miricl ./build/npm/miriclj ./build/npm/miriel ./build/npm/mirimacs
 
 test-launcher shell='sh':
     {{ quote(node) }} tests/launcher.mjs build/launchers {{ quote(shell) }}

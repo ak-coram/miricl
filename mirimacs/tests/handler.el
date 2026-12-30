@@ -14,4 +14,11 @@
                  (equal original (match-data))
                  (not (find-file-name-handler "other" 'file-exists-p)))
       (error "File name handler selection failed"))))
+(let ((file-name-handler-alist '(("\\`/virtual/" . mirimacs-test-attributes))))
+  (defun mirimacs-test-attributes (operation &rest args) (cons operation args))
+  (put 'mirimacs-test-attributes 'operations '(file-attributes))
+  (unless (and (equal (file-attributes "/virtual/file") '(file-attributes "/virtual/file"))
+               (equal (file-attributes "/virtual/file" 'string)
+                      '(file-attributes "/virtual/file" string)))
+    (error "Wrong file-attributes handler arguments")))
 'handler-ok

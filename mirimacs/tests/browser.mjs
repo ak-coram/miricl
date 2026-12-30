@@ -81,6 +81,10 @@ try {
   const mode = value => wait('document.querySelector("#mode").textContent.includes(' + JSON.stringify(value) + ')');
   const prompt = 'Boolean(document.querySelector("#echo .cursor"))';
   await mode('*scratch*');
+  await line(0, '');
+  assert.equal(await js('document.querySelector("#hint, header h1")'), null);
+  assert.equal(await js('getComputedStyle(document.querySelector("#mode")).backgroundColor'), 'rgb(191, 191, 191)');
+  assert.equal(await js('getComputedStyle(document.querySelector("#buffer")).getPropertyValue("--region").trim()'), '#eedc82');
   assert.equal(await js('document.activeElement.id'), 'input');
   assert.equal(await js('document.querySelector("#app-command").textContent'),
     "google-chrome --app='http://127.0.0.1:" + server.address().port + "/'");
@@ -217,8 +221,7 @@ try {
   await ctrl('x'); await key('b'); await text('faces'); await key('Enter'); await mode('faces');
   await text('(defun test () "hello")');
   await commandByName('mirimacs-highlight-mode');
-  const colored = 'paint.rows[0]?.runs.some(([text, color]) => text === "defun" && color === ' +
-    'getComputedStyle(document.querySelector("#buffer")).getPropertyValue("--face-95").trim())';
+  const colored = 'paint.rows[0]?.runs.some(([text, color]) => text === "defun" && color === "#a020f0")';
   await wait(colored);
   await command('Emulation.setEmulatedMedia', {features: [{name: 'forced-colors', value: 'active'}]});
   await wait('matchMedia("(forced-colors: active)").matches && !' + colored);

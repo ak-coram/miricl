@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {gunzipSync} from 'node:zlib';
 
-const [version, directory = 'build/launchers'] = process.argv.slice(2);
+const [version, directory = 'build/launchers', site = 'build/mirimacs'] = process.argv.slice(2);
 if (!/^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(version) ||
     !version.split('.').every(n => Number.isSafeInteger(Number(n))))
   throw Error('Expected a numeric major.minor.patch version.');
@@ -56,7 +56,27 @@ for (const [name, description, required] of [
     await write(file, bytes);
     include.push(file);
   }
-  await write('LICENSE', notice.join('\n') + '\n');
+  await metadata(name, description, include, 'npm-bin.mjs', notice.join('\n'));
+}
+
+// Keep optional libraries and charset maps addressable by the same URLs as
+// in the tested Node site. npm compresses them together in the tarball.
+const name = 'mirimacs';
+const include = ['node.mjs', 'npm-run.mjs', 'terminal.mjs', 'display.mjs', 'host.mjs',
+  'node-files.mjs', 'miricl-loader.mjs', 'mirimacs-node.wasm', 'charsets', 'lisp'];
+const destination = path.join('build', 'npm', name);
+await fs.mkdir(destination, {recursive: true});
+for (const file of include)
+  await fs.cp(path.join(site, file), path.join(destination, file), {recursive: true});
+const licenses = await Promise.all(['LICENSE', 'DEPENDENCY-LICENSES.txt'].map(file =>
+  fs.readFile(path.join(site, file), 'utf8')));
+await metadata(name, 'Terminal editor with GNU Emacs Lisp compiled to WebAssembly',
+  include, 'node.mjs', licenses.join('\n\n'));
+
+async function metadata(name, description, include, bin, notice) {
+  const cl = name === 'miricl';
+  const write = (file, data) => fs.writeFile(path.join('build', 'npm', name, file), data);
+  await write('LICENSE', notice + '\n');
   await write('README.md', [
     '# ' + name, '', description + '.', '', 'Requires Node.js 26 or newer.', '',
     '```sh', 'npm install --global ' + name, name, '```', '',
@@ -64,7 +84,7 @@ for (const [name, description, required] of [
     '', '[Getting started](' + repo + '/blob/main/' + (cl ? '' : name + '/') + 'README.org)', '',
   ].join('\n'));
   await write('package.json', JSON.stringify({
-    name, version, description, type: 'module', bin: {[name]: 'npm-bin.mjs'},
+    name, version, description, type: 'module', bin: {[name]: bin},
     engines: {node: '>=26'}, files: include, license: 'SEE LICENSE IN LICENSE',
     repository: {type: 'git', url: 'git+' + repo + '.git'},
     homepage: repo + (cl ? '#readme' : '/tree/main/' + name + '#readme'),

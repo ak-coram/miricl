@@ -103,25 +103,39 @@
 (defun install-standalone-codings ()
   ;; The editor instead registers these through Mule with its charset
   ;; descriptors. No editor tables are required for plain string conversion.
-  (dolist (label '("utf-8" "utf-8-with-signature" "no-conversion" "iso-latin-1"))
+  (dolist (label '("utf-8" "utf-8-with-signature" "no-conversion" "iso-latin-1" "iso-latin-5" "iso-latin-9"))
     (let ((name (el-intern label)))
       (el-install-coding name nil (list (el-intern ":name") name)
                          (when (equal label "no-conversion") (el-intern "unix")))))
-  (dolist (alias '("iso-8859-1" "latin-1"))
-    (el-funcall (el-intern "define-coding-system-alias") (el-intern alias) (el-intern "iso-latin-1"))))
+  (dolist (group '(("iso-latin-1" "iso-8859-1" "latin-1")
+                   ("iso-latin-5" "iso-8859-9" "latin-5")
+                   ("iso-latin-9" "iso-8859-15" "latin-9" "latin-0")))
+    (dolist (alias (cdr group))
+      (el-funcall (el-intern "define-coding-system-alias") (el-intern alias) (el-intern (car group))))))
 
-(defun el-latin-1-units (string encode)
-  ;; TextDecoder treats ISO-8859-1 as Windows-1252. GNU maps all 256
-  ;; bytes directly, including C1 controls, and preserves raw bytes.
-  (if (el-byte-string-p string)
+;; Latin-5 and Latin-9 replace six and eight positions in Latin-1.
+;; All three retain C1 controls and the distinction between raw bytes
+;; and multibyte input that has already been decoded.
+(defun el-latin-units (string encode changes)
+  (if (and (el-byte-string-p string) (or encode (null changes)))
       (copy-seq string)
-      (let ((units (make-array (length string) :element-type
+      (let ((bytes (first changes)) (chars (second changes))
+            (units (make-array (length string) :element-type
                                (if encode '(unsigned-byte 8) '(unsigned-byte 32)))))
         (dotimes (i (length string) units)
-          (let ((code (el-string-code string i)))
+          (let* ((code (el-string-code string i))
+                 (raw (>= code #x3fff80))
+                 (byte (if raw (- code #x3fff00) code)))
             (setf (aref units i)
-                  (cond ((>= code #x3fff80) (- code #x3fff00))
-                        ((and encode (> code 255)) 32)
+                  (cond ((< code 160) code)
+                        ((and encode raw) byte)
+                        (encode
+                         (let ((index (position code chars)))
+                           (cond (index (aref bytes index))
+                                 ((or (> code 255) (find code bytes)) 32)
+                                 (t code))))
+                        ((or raw (el-byte-string-p string))
+                         (let ((index (position byte bytes))) (if index (aref chars index) byte)))
                         (t code))))))))
 
 (defun el-utf8-encode (string)
@@ -173,17 +187,21 @@
   (let* ((spec (el-coding coding))
          (base (el-coding-base spec))
          (signature (eq base (el-intern "utf-8-with-signature")))
-         (latin-1 (eq base (el-intern "iso-latin-1")))
+         (changes (cond ((eq base (el-intern "iso-latin-5"))
+                         '(#(208 221 222 240 253 254) #(286 304 350 287 305 351)))
+                        ((eq base (el-intern "iso-latin-9"))
+                         '(#(164 166 168 180 184 188 189 190) #(8364 352 353 381 382 338 339 376)))))
+         (latin (or changes (eq base (el-intern "iso-latin-1"))))
          (eol (el-coding-eol spec))
          (used (or coding base))
          (result
            (cond ((not coding) (copy-seq string))
                  ((and (eq base (el-intern "no-conversion")) (not encode))
                   (if (el-byte-string-p string) (copy-seq string) (el-to-multibyte (copy-seq string))))
-                 ((or latin-1 signature (eq base (el-intern "utf-8")) (eq base (el-intern "no-conversion")))
+                 ((or latin signature (eq base (el-intern "utf-8")) (eq base (el-intern "no-conversion")))
                   ;; CR and LF are ASCII, so transform their bytes even for
                   ;; strings containing non-Unicode Emacs raw characters.
-                  (let ((bytes (cond (latin-1 (el-latin-1-units string encode))
+                  (let ((bytes (cond (latin (el-latin-units string encode changes))
                                      ((and (not encode) (el-byte-string-p string)) string)
                                      (t (el-utf8-encode string)))))
                     (when (and (not encode) signature (>= (length bytes) 3)
@@ -200,7 +218,7 @@
                                             '(vector (unsigned-byte 32)) '(vector (unsigned-byte 8)))
                                          #'char-code
                                          (el-convert-eol text eol encode)))))
-                    (cond ((and latin-1 (not encode))
+                    (cond ((and latin (not encode))
                            (if (el-wide-string-p bytes) bytes (el-to-multibyte (el-string bytes))))
                           ((not encode) (el-utf8-decode bytes))
                           (signature (concatenate '(vector (unsigned-byte 8)) #(#xef #xbb #xbf) bytes))

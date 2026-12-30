@@ -1233,18 +1233,18 @@ jobs:
           if-no-files-found: error
 
   miriel:
-    name: Emacs Lisp compiler, libraries, launcher, worksheet and mirimacs
-    needs: common-lisp-editors
+    name: Emacs Lisp compiler, libraries and launcher
+    needs: runtime
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      CHROMIUM: google-chrome
       LISP: sbcl-bin
     steps:
       - uses: actions/checkout@v7
       - name: Check out ASDF for the WASI component builder
         run: git submodule update --init --depth 1 -- vendor/asdf
-      - name: Check out pinned Emacs sources and tests
+      - &emacs-sources
+        name: Check out pinned Emacs sources and tests
         uses: ./.github/actions/checkout-pinned
         with:
           path: miriel/upstream
@@ -1255,15 +1255,13 @@ jobs:
           cli: 'true'
           c-api: 'true'
       - *runtime-images
-      - *common-lisp-tools
-      - *use-miricl
       - name: Build and test miriel
         run: |
           npm ci --ignore-scripts
-          just build-miriel-js
+          just _build-miriel-tools
           node scripts/build-miriel.mjs miricl.wasm build/miriel/site --wasi
           ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script miriel/build-wasi.lisp miricl-repl.wasm
-          just test-miriel
+          just _test-miriel-tools
           node scripts/wasm-size.mjs --write-compressed build/miriel/site/miriel{,-repl,-lsp}.wasm
       - uses: actions/upload-artifact@v7
         with:
@@ -1271,16 +1269,77 @@ jobs:
           path: |
             build/launchers/miriel
             build/miriel/site/
+          if-no-files-found: error
+
+  # Only the worksheet uses the packaged Common Lisp launcher.
+  miriel-worksheet:
+    name: Emacs Lisp worksheet
+    needs: [miriel, common-lisp-editors]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CHROMIUM: google-chrome
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
+        with:
+          just: 'true'
+      - *common-lisp-tools
+      - *use-miricl
+      - &miriel-images
+        uses: actions/download-artifact@v8
+        with:
+          name: miriel
+          path: build
+      - name: Build and test the offline Emacs Lisp worksheet
+        run: |
+          npm ci --ignore-scripts
+          just build-miriel-html _test-miriel-html
+      - uses: actions/upload-artifact@v7
+        with:
+          name: miriel-worksheet
+          path: |
+            build/miriel/site/index.html
+            build/miriel/site/build.json
             repl/build/miriel.html
           if-no-files-found: error
+
+  mirimacs:
+    name: Application / mirimacs
+    needs: runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CHROMIUM: google-chrome
+    steps:
+      - uses: actions/checkout@v7
+      - *emacs-sources
+      - uses: ./.github/actions/setup-miricl
+        with:
+          just: 'true'
+      - *runtime-images
       - name: Build and test mirimacs in Node and Chromium
         run: just build-mirimacs test-mirimacs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mirimacs-node
+          path: |
+            build/mirimacs/
+            !build/mirimacs/*.html
+            !build/mirimacs/*.css
+            !build/mirimacs/browser.mjs
+            !build/mirimacs/canvas.mjs
+            !build/mirimacs/worker.mjs
+            !build/mirimacs/mirimacs-browser.wasm
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: application-mirimacs
           path: |
             build/mirimacs/
             !build/mirimacs/node.mjs
+            !build/mirimacs/npm-run.mjs
+            !build/mirimacs/terminal.mjs
             !build/mirimacs/node-files.mjs
             !build/mirimacs/mirimacs-node.wasm
           if-no-files-found: error
@@ -1425,7 +1484,7 @@ jobs:
 
   js-modules:
     name: JavaScript modules / ${{ matrix.os }}
-    needs: [common-lisp-editors, clojure-editor, miriel]
+    needs: [common-lisp-editors, clojure-editor, miriel, mirimacs]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -1439,16 +1498,20 @@ jobs:
           just: 'true'
       - *common-lisp-tools
       - *clojure-tools
-      - uses: actions/download-artifact@v8
+      - *miriel-images
+      - name: Download the tested Node editor
+        uses: actions/download-artifact@v8
         with:
-          name: miriel
+          name: mirimacs-node
+          path: build/mirimacs
       - name: Pack and install the npm commands offline
         run: |
           just pack-npm "0.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
           npm install --global --prefix "$RUNNER_TEMP/npm-bin" --offline --ignore-scripts build/npm/*.tgz
-          for name in miricl miriclj miriel; do
+          for name in miricl miriclj miriel mirimacs; do
             "$RUNNER_TEMP/npm-bin/bin/$name" --version | grep -F "$GITHUB_SHA"
           done
+          node mirimacs/tests/launcher.mjs "$RUNNER_TEMP/npm-bin/bin/mirimacs"
       - name: Check the installed npm commands
         if: runner.os == 'Linux'
         run: |
@@ -1522,7 +1585,8 @@ jobs:
       - implementation
       - browser-modules
       - miriclj-tests
-      - miriel
+      - miriel-worksheet
+      - mirimacs
       - applications
       - browser-ports
       - acl2-page
@@ -1572,9 +1636,10 @@ jobs:
       - *common-lisp-tools
       - *clojure-tools
       - *worksheet-bundle
+      - *miriel-images
       - uses: actions/download-artifact@v8
         with:
-          name: miriel
+          name: miriel-worksheet
       - name: Assemble the static site and report published payload sizes
         run: |
           mkdir -p public/bin public/support

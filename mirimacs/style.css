@@ -1,12 +1,8 @@
 :root {
-  color-scheme: dark;
-  --background: #13191f;
-  --panel: #1b242c;
-  --border: #35424c;
-  --text: #e4ebf0;
-  --quiet: #a7b6c1;
-  --accent: #92e4c7;
-  --gutter: clamp(10px, 1.4vw, 22px);
+  color-scheme: light;
+  --background: #ffffff;
+  --text: #000000;
+  --gutter: 8px;
   --mono: ui-monospace, "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
   font: 14px/1.5 system-ui, sans-serif;
   color: var(--text);
@@ -14,32 +10,18 @@
 }
 * { box-sizing: border-box }
 body { height: 100dvh; margin: 0; display: flex; flex-direction: column; overflow: hidden }
-header, h1, button, dialog > div { display: flex; align-items: center; gap: .45rem }
+header, button, dialog > div { display: flex; align-items: center; gap: .45rem }
 header {
-  background: var(--panel);
-  border-bottom: 1px solid var(--border);
-  padding: 8px var(--gutter);
+  background: ButtonFace;
+  border-bottom: 1px solid ButtonBorder;
+  padding: 3px var(--gutter);
 }
-h1 { margin: 0 auto 0 0; font: 600 17px var(--mono); letter-spacing: -.5px }
 svg { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; width: 17px; height: 17px }
-h1 svg { width: 23px; height: 23px; stroke-width: 2.3; color: var(--accent) }
-button {
-  cursor: pointer;
-  background: transparent;
-  padding: 6px 9px;
-  border: none;
-  border-radius: 5px;
-  font: 500 13px/1.5 system-ui, sans-serif;
-  color: var(--text);
-}
-button svg { color: var(--quiet) }
-button:disabled { opacity: .5; cursor: default }
-button:enabled:hover { background: var(--border) }
-button:focus-visible { outline: 2px solid var(--accent) }
-#ctrl, #meta { border: 1px solid var(--border); padding-block: 4px; font-family: var(--mono) }
-button[aria-pressed="true"], button[aria-pressed="true"]:enabled:hover { color: #122821; background: var(--accent) }
+button { padding: 3px 8px; font: inherit }
+#open { margin-left: auto }
+button[aria-pressed="true"] { color: HighlightText; background: Highlight; border-style: inset }
 #editor {
-  --line: 1.5em;
+  --line: 1.25em;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -48,26 +30,12 @@ button[aria-pressed="true"], button[aria-pressed="true"]:enabled:hover { color: 
   font: 16px/var(--line) var(--mono);
   font-variant-ligatures: none;
 }
-#viewport { flex: 1; position: relative; margin: 10px var(--gutter); overflow: hidden; cursor: text }
+#viewport { flex: 1; position: relative; margin-inline: var(--gutter); overflow: hidden; cursor: text }
 #lines, #mode, #echo { white-space: pre; overflow: hidden }
 #lines {
   position: absolute;
   inset: 0;
-  /* Indexed by faceColor in display.mjs. */
-  --face-90: var(--quiet);
-  --face-36: #a7cac4;
-  --face-32: #b7dc92;
-  --face-92: var(--face-32);
-  --face-95: #dfaef8;
-  --face-35: #ffacca;
-  --face-94: #93caff;
-  --face-93: #f3dba0;
-  --face-96: var(--accent);
-  --face-33: #ffb078;
-  --face-91: #ff918b;
-  --face-37: #c1ccda;
-  --region: #365869;
-  --selected: #fff;
+  --selected: var(--text);
 }
 #buffer { display: block }
 #echo { position: relative }
@@ -87,43 +55,34 @@ button[aria-pressed="true"], button[aria-pressed="true"]:enabled:hover { color: 
 #input.composing {
   opacity: 1;
   width: auto;
-  background: var(--panel);
-  border-bottom: 1px solid var(--accent);
+  background: var(--background);
+  border-bottom: 1px solid var(--text);
 }
-.cursor { position: absolute; top: .1em; height: 1.3em; pointer-events: none; border: 1px solid var(--accent) }
-#echo .cursor { top: calc(3px + .1em); margin-left: var(--gutter) }
-#editor:focus-within .cursor { background: var(--accent); mix-blend-mode: difference }
-#mode, #echo { padding: 3px var(--gutter); flex: 0 0 calc(var(--line) + 6px) }
-#mode { background: var(--border) }
-#editor:focus-within #mode { color: #122821; background: var(--accent) }
-#echo { color: var(--accent) }
-body[data-state="failed"] #echo { color: #ffaba2; white-space: pre-wrap; flex: auto }
-#hint { position: absolute; top: 3em; color: var(--quiet); font: 14px/2 system-ui, sans-serif; pointer-events: none }
-kbd { font: 12px var(--mono); background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 2px 5px; color: var(--text) }
-dialog { padding: 22px; background: var(--background); color: var(--text); border: 1px solid var(--border); border-radius: 10px; max-width: min(94vw, 29rem) }
-dialog::backdrop { background: #080f18b8 }
+.cursor { position: absolute; top: 0; height: var(--line); pointer-events: none; border: 1px solid var(--text) }
+#echo .cursor { margin-left: var(--gutter) }
+#editor:focus-within .cursor { background: white; border: none; mix-blend-mode: difference }
+#mode, #echo { padding-inline: var(--gutter); flex: 0 0 var(--line) }
+#mode { background: var(--mode-line-inactive, ButtonFace); border: 1px solid ButtonBorder; flex-basis: calc(var(--line) + 2px) }
+#editor:focus-within #mode { background: var(--mode-line, ButtonFace); border-style: outset }
+body[data-state="failed"] #echo { color: var(--error, red); white-space: pre-wrap; flex: auto }
+kbd { font: 12px var(--mono); background: ButtonFace; border: 1px solid ButtonBorder; padding: 2px 5px }
+dialog { padding: 18px; border: 1px solid ButtonBorder; max-width: min(94vw, 29rem) }
 h2 { font-size: 17px; margin: 0 auto 0 0 }
 dl { display: grid; grid-template-columns: 1fr auto; gap: .75rem; margin-block: 1.5rem }
 dd { margin: 0; text-align: right }
-p { color: var(--quiet); margin: 1rem 0 0 }
+p { margin: 1rem 0 0 }
 details { margin-top: 1rem }
-summary { cursor: pointer; color: var(--accent) }
+summary { cursor: pointer }
 details p { margin-top: .5rem }
-#app-command { display: block; padding: .5rem; margin-top: .5rem; background: var(--panel); overflow-wrap: anywhere; user-select: all }
+#app-command { display: block; padding: .5rem; margin-top: .5rem; background: ButtonFace; overflow-wrap: anywhere; user-select: all }
 @media (max-width: 500px) {
-  header { gap: 0 }
+  header { gap: 3px }
   button { padding-inline: 5px }
   button svg { display: none }
-  h1 { font-size: 15px }
-}
-@media (max-width: 400px) {
-  h1 { font-size: 0 }
-  #meta { margin-left: 3px }
 }
 @media (forced-colors: active) {
   #lines {
     --background: Canvas;
-    --panel: Canvas;
     --text: CanvasText;
     --region: Highlight;
     --selected: HighlightText;

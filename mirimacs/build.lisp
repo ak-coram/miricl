@@ -17,7 +17,11 @@
 (build-editor-unit
  (mapcar (lambda (path) (concatenate 'string "/" path ".lisp"))
          '("compatibility/utf8" "miriel/packages" "miriel/reader" "miriel/runtime" "miriel/numbers"
-           "miriel/builder" "miriel/lower" "miriel/library-loader" "miriel/threads" "miriel/eieio"
-           "miriel/struct" "miriel/terminal" "miriel/coding" "miriel/process" "miriel/pipe" "miriel/interop")))
+           "miriel/builder" "miriel/lower" "miriel/library-loader" "miriel/eieio"
+           "miriel/struct" "miriel/terminal" "miriel/coding" "miriel/char-table"
+           "miriel/case-table" "miriel/category" "miriel/syntax" "miriel/regexp"
+           "miriel/completion" "miriel/threads"
+           "miriel/process" "miriel/pipe"
+           "miriel/interop" "miriel/time")))
 (build-editor-unit '("/miriel/session.lisp"))
 (values)

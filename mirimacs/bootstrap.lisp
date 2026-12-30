@@ -98,7 +98,7 @@
         (let ((key (copy-seq (car spec))))
           (multiple-value-bind (program groups) (el-regexp-parse key)
             (setf (gethash key programs) (cons program groups)))))))
-  (setq *editor-regexp-programs* programs))
+  (setq *el-regexp-programs* programs))
 (editor-set "noninteractive" nil)
 (in-package #:cl-user)
 (values)

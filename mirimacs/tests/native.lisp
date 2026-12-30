@@ -10,6 +10,7 @@
                  ("insert-tab" "indent.el") ("delete-horizontal-space" "simple.el")
                  ("back-to-indentation" "simple.el")
                  ("switch-to-buffer" "window.el") ("radix-tree-lookup" "emacs-lisp/radix-tree.el")
+                 ("icalendar-errors-p" "calendar/icalendar.el")
                  ("rx" "emacs-lisp/rx.el") ("regexp-opt" "emacs-lisp/regexp-opt.el")
                  ("cua-mode" "emulation/cua-base.el") ("cua-paste" "emulation/cua-base.el")
                  ("font-lock-fontify-keywords-region" "font-lock.el")

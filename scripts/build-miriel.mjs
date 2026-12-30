@@ -26,8 +26,9 @@ try {
     ...inputs.map(name => 'upstream/' + name)];
   vm.mountFile('/compatibility/utf8.lisp', await readFile(path.join(root, 'compatibility/utf8.lisp')));
   for (const file of ['packages.lisp', 'reader.lisp', 'runtime.lisp', 'numbers.lisp', 'builder.lisp', 'lower.lisp',
-    'library-loader.lisp', 'threads.lisp', 'eieio.lisp', 'struct.lisp', 'terminal.lisp',
-    'coding.lisp', 'process.lisp', 'pipe.lisp', ...platform])
+    'library-loader.lisp', 'eieio.lisp', 'struct.lisp', 'terminal.lisp',
+    'coding.lisp', 'char-table.lisp', 'case-table.lisp', 'category.lisp', 'syntax.lisp', 'regexp.lisp',
+    'completion.lisp', 'threads.lisp', 'process.lisp', 'pipe.lisp', 'time.lisp', ...platform])
     vm.mountFile('/miriel/' + file, await readFile(path.join(app, file)));
   const driver = await readFile(path.join(app, 'build.lisp'), 'utf8');
   await vm.evaluateAsync(driver, {source: '/miriel/build.lisp', eof: true});

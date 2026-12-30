@@ -16,6 +16,19 @@
 (defun el-read-name (name)
   (if *el-reading-obarray* (el-intern-in name *el-reading-obarray*) (el-intern name)))
 
+(defun el-longhand (name shorthands)
+  ;; File-local lists are sorted by the loader. A dynamic binding is
+  ;; already in lookup order. Apply just the first matching substitution.
+  ;; Like lread.c, ignore malformed entries and stop on a circular tail.
+  (loop repeat (el-list-length shorthands t)
+        for tail = shorthands then (cdr tail) while (consp tail)
+        for pair = (car tail)
+        when (and (consp pair) (el-string-p (car pair)) (el-string-p (cdr pair))
+                  (<= (length (car pair)) (length name))
+                  (string= (el-string (car pair)) name :end2 (length (car pair))))
+          return (concatenate 'string (el-string (cdr pair)) (subseq name (length (car pair))))
+        finally (return name)))
+
 (defun el-symbol-name (sym)
   (cond ((null sym) "nil") ((eq sym t) "t") (t (symbol-name sym))))
 
@@ -127,7 +140,7 @@
             (let ((value (read-from-string word))) (and (floatp value) value))
           (error () (el-signal "range-error" (list word))))))))
 
-(defun el-read-word (s start end &optional uninterned)
+(defun el-read-word (s start end shorthands &optional prefix)
   (let ((i start) (escaped nil))
     (loop while (and (< i end) (not (el-terminator-p (char s i))))
           do (when (char= (char s i) #\\)
@@ -142,8 +155,11 @@
                             do (when (char= (char s j) #\\) (incf j))
                                (write-char (char s j) out)))
                     (subseq s start i))))
-      (values (cond (uninterned (make-symbol name))
+      (values (cond ((eql prefix #\:) (make-symbol name))
+                    ((eql prefix #\_) (el-read-name name))
                     ((and (not escaped) (el-decimal name)))
+                    ((and shorthands (find-if-not (lambda (c) (find c "^*+-/<=>_|")) name))
+                     (el-read-name (el-longhand name shorthands)))
                     (t (el-read-name name))) i))))
 
 (defun el-read-radix (s start end base)
@@ -353,7 +369,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
     (el-signal "args-out-of-range" (list source start end)))
   ;; An explicit stack keeps reading deeply nested data independent of the
   ;; host stack. Frames contain kind, opener, reversed elements and dot state.
-  (let ((i start) frames)
+  (let ((i start) (shorthands (el-cell (el-intern "read-symbol-shorthands"))) frames)
     (loop
       (setf i (el-skip-space source i end))
       (when (= i end)
@@ -388,7 +404,8 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                ((char= prefix #\#) (setf item (el-read-name "")))
                ((char= prefix #\() (push (list #\# from nil nil nil) frames) (setf ready nil))
                ((char= prefix #\&) (multiple-value-setq (item i) (el-read-bool-vector source i end)))
-               ((char= prefix #\:) (multiple-value-setq (item i) (el-read-word source i end t)))
+               ((member prefix '(#\: #\_))
+                (multiple-value-setq (item i) (el-read-word source i end nil prefix)))
                ((char= prefix #\s)
                 (unless (and (< i end) (char= (char source i) #\())
                   (el-invalid-read from "Expected #s(...)"))
@@ -410,7 +427,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                  (unless (and (eql (first f) #\() (third f) (null (fourth f)))
                    (el-invalid-read from "Misplaced dot"))
                  (setf (fourth f) :pending ready nil))
-               (multiple-value-setq (item i) (el-read-word source from end)))))
+               (multiple-value-setq (item i) (el-read-word source from end shorthands)))))
         (when ready
           (loop
             (when (and *el-source-ranges* (consp item))

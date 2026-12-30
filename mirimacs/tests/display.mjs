@@ -9,7 +9,7 @@ import {PassThrough} from 'node:stream';
 import {setImmediate} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 import {applyPatch, browserKey, cells, characterAt, layout, linePatch} from '../display.mjs';
-import {terminal} from '../node.mjs';
+import {terminal} from '../terminal.mjs';
 
 const frame = {top: 0, lines: ['abc', 'a\t😀界\x1b', ''], row: 1, column: 3, mode: '*scratch*', echo: ''};
 const full = layout(frame, 20, 3);

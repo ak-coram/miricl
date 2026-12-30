@@ -1,7 +1,7 @@
 // Ordinary reads use the mounted CL filesystem. Editor saves need an
 // exclusive create or a checked replacement, neither provided by OPEN.
 import fs from 'node:fs/promises';
-import {accessSync, existsSync, lstatSync, opendirSync, realpathSync, statSync} from 'node:fs';
+import {accessSync, existsSync, lstatSync, opendirSync, readlinkSync, realpathSync, statSync} from 'node:fs';
 import path from 'node:path';
 import {HostFilesystem} from '../scripts/host-filesystem.mjs';
 
@@ -75,6 +75,21 @@ class EditorFilesystem extends HostFilesystem {
 
   accessibleDirectory(name) {return this.access(name, 1, 'directory');}
   regular(name) {return this.access(name, 0, 'file');}
+  // Inspect the entry itself, including dangling links. Resolve and
+  // check its parent so an intermediate link cannot escape the mount.
+  entry(name) {
+    const file = this.resolve(name);
+    if (file !== this.root) this.checked(realpathSync(path.dirname(file)));
+    return file;
+  }
+  attributes(name) {
+    try {return lstatSync(this.entry(name), {bigint: true});}
+    catch {return null;}
+  }
+  symlink(name) {
+    try {return readlinkSync(this.entry(name)).split(path.sep).join('/');}
+    catch {return null;}
+  }
 
   async stat(name) {
     // HostFilesystem.operation also calls stat before reading bytes.

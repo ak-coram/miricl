@@ -121,7 +121,10 @@ reader-conditional branches in Common Lisp source files.
 
 Keep the compiler and cross-compiler in Common Lisp, including native module
 linking and bootstrap algorithms. Keep Lisp programs in Lisp source files rather
-than JavaScript strings. JavaScript may host the interpreter, including bootstrap,
+than JavaScript strings. Prefer Lisp for runtime and application logic, including
+calls to host APIs through the existing interop bridge. Add JavaScript only when
+the bridge cannot meet a concrete requirement or when measurements show a
+substantial benefit. JavaScript may host the interpreter, including bootstrap,
 and support platform adapters, tests and distribution packaging. Reuse existing Node
 tooling when it provides substantial, concrete size, performance or maintenance
 benefits. Do not add dependencies without the user's explicit approval, including

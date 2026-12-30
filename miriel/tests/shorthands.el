@@ -1,0 +1,38 @@
+;;; File-local prefixes apply before the first form, including quoted names.
+(defun miriel-s//answer () 42)
+(unless (and (= (miriel-short--answer) 42)
+             (eq 'miriel-s/answer 'miriel-short-answer)
+             (eq 'miriel-s//answer 'miriel-short--answer)
+             (equal (symbol-name '#_miriel-s//answer) "miriel-s//answer")
+             (equal (read-from-string "miriel-s/λ!") '(miriel-short-λ! . 11))
+             (eq (intern "miriel-s/answer") 'miriel-short-answer)
+             (eq (intern-soft "miriel-s/answer") 'miriel-short-answer)
+             (not (intern-soft "miriel-s/new-name")))
+  (error "File-local shorthand lookup failed"))
+
+(let* ((oa (obarray-make))
+       (plain (intern "µ:abc" oa))
+       (read-symbol-shorthands '(bad ("µ" . 1) ("µ:" . "λ-") ("λ-" . "other-")
+                                 ("-" . "minus-") ("1" . "one-")))
+       (expanded (intern "µ:abc" oa)))
+  (unless (and (eq (read "µ:abc") 'λ-abc)
+               (equal (symbol-name (read "#:µ:abc")) "µ:abc")
+               (equal (symbol-name (read "#_123")) "123")
+               (= (read "123") 123)
+               (eq (read "-") '-) (eq (read "-x") 'minus-x)
+               (eq (intern "-") 'minus-)
+               (eq (intern-soft plain oa) plain)
+               (eq (intern-soft "µ:abc" oa) expanded)
+               (equal (symbol-name expanded) "λ-abc")
+               (let ((obarray oa))
+                 (and (eq (read "µ:abc") expanded) (eq (read "#_µ:abc") plain)))
+               (not (unintern (make-symbol "µ:abc") oa))
+               (unintern plain oa) (unintern "µ:abc" oa)
+               (not (intern-soft expanded oa)))
+    (error "Dynamic shorthand or obarray identity failure")))
+
+'shorthands-ok
+;; Local Variables:
+;; read-symbol-shorthands: (("miriel-s/" . "miriel-short-")
+;;                          ("miriel-s//" . "miriel-short--"))
+;; End:

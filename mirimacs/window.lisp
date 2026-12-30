@@ -45,6 +45,20 @@
   ;; or a with-current-buffer must leave the visible window alone.
   (el-window-contents (editor-window window)))
 
+(def-el "force-window-update" (&optional object)
+  ;; Only the text window caches rows. The minibuffer and mode line are
+  ;; sent on every redisplay. Keep horizontal scroll and point intact.
+  (let* ((root (el-frame-root *editor-frame*))
+         (mini (el-frame-minibuffer *editor-frame*))
+         (buffer (cond ((stringp object) (el-get-buffer object))
+                       ((el-buffer-p object) object))))
+    (cond ((or (null object) (eq object root) (eq buffer (editor-window-buffer root)))
+           (when *el-view*
+             (setf (el-view-first-dirty *el-view*) 0
+                   (el-view-last-dirty *el-view*) (el-last-line (el-view-text *el-view*))))
+           t)
+          ((or (eq object mini) (eq buffer (editor-window-buffer mini))) t))))
+
 (defun editor-discard-window-buffer (win buffer all)
   (setf (el-window-previous win) (delete buffer (el-window-previous win) :key #'car)
         (el-window-next win) (delete buffer (el-window-next win)))
@@ -85,6 +99,12 @@
           ((eq first mini) (list mini root))
           (t (list root mini)))))
 
+(defun editor-adjacent-window (&optional window minibuf all-frames)
+  ;; In a cycle of at most two windows the two directions coincide.
+  (declare (ignore all-frames))
+  (let ((windows (editor-windows window minibuf)))
+    (or (second windows) (first windows))))
+
 (defun editor-window-start (&optional window)
   (let* ((win (editor-window window)) (marker (el-window-start win))
          (buffer (editor-window-buffer win)) (text (el-buffer-text buffer))
@@ -119,6 +139,8 @@
  ("framep" (object) el-frame-p)
  ("frame-live-p" (object) el-frame-p)
  ("window-minibuffer-p" (&optional window) editor-mini-p)
+ ("next-window" (&optional window minibuf all-frames) editor-adjacent-window)
+ ("previous-window" (&optional window minibuf all-frames) editor-adjacent-window)
  ("window-buffer" (&optional window) editor-window-buffer)
  ("set-window-buffer" (window buffer-or-name &optional keep-margins) editor-set-window-buffer)
  ("select-window" (window &optional norecord) editor-select-window)
@@ -171,12 +193,16 @@
   (el-check-symbol parameter)
   (cond ((eq parameter (el-intern "width")) *editor-columns*)
         ((eq parameter (el-intern "height")) (+ 2 *editor-rows*))
+        ((eq parameter (el-intern "display-type")) (el-intern "color"))
+        ((eq parameter (el-intern "background-mode"))
+         (el-intern (miricl:target-case (:browser "light") (:node "dark"))))
         ((eq parameter (el-intern "buffer-list")) (copy-list *el-buffers*))
         ((or (eq parameter (el-intern "minibuffer")) (eq parameter (el-intern "modeline"))
              (eq parameter (el-intern "unsplittable")) (eq parameter (el-intern "visibility"))) t)))
 (el-primitives ("frame-parameter" (frame parameter) editor-frame-parameter))
 (def-el "frame-parameters" (&optional frame)
-  (loop for name in '("width" "height" "buffer-list" "minibuffer" "modeline" "unsplittable" "visibility")
+  (loop for name in '("width" "height" "display-type" "background-mode" "buffer-list"
+                      "minibuffer" "modeline" "unsplittable" "visibility")
         for key = (el-intern name) collect (cons key (editor-frame-parameter frame key))))
 ;; Emacs text terminals measure pixels in cells. Canvas scale belongs to
 ;; the display host and does not change window.el's coordinate system.
@@ -226,6 +252,8 @@
   (editor-frame-for frame)
   (editor-select-window window norecord))
 (def-el "frame-root-window" (&optional frame-or-window)
+  (el-frame-root (editor-frame-for (unless (el-window-p frame-or-window) frame-or-window))))
+(def-el "frame-first-window" (&optional frame-or-window)
   (el-frame-root (editor-frame-for (unless (el-window-p frame-or-window) frame-or-window))))
 (def-el "window-frame" (&optional window) (editor-window window) *editor-frame*)
 (def-el "window-parent" (&optional window) (editor-window window) nil)

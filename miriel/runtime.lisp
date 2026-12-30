@@ -298,6 +298,16 @@
 (defun el-plist-get (plist key &optional predicate)
   (cadr (el-scan-plist plist key predicate :get)))
 
+(defun el-lookup-char-property (plist prop)
+  (let ((entry (el-plist-member plist prop)))
+    (if entry (cadr entry)
+        (let ((category (el-plist-get plist (el-intern "category"))))
+          (and category (symbolp category) (el-get category prop))))))
+
+(defun el-string-properties-at (index object)
+  (loop for (start . plist) in (el-string-runs object)
+        when (<= start index) return plist))
+
 (defun el-plist-put (plist key value &optional predicate)
   (multiple-value-bind (tail previous) (el-scan-plist plist key predicate :put)
     (cond (tail (setf (cadr tail) value) plist)
@@ -389,6 +399,29 @@
 (defmacro el-primitives (&rest specifications)
   `(progn ,@(loop for (name args function doc) in specifications
                  collect `(el-register ,name ',args #',function ,doc))))
+
+(def-el "natnump" (object) (and (integerp object) (>= object 0)))
+(def-el "symbol-with-pos-p" (object) (declare (ignore object)) nil)
+
+(def-el "documentation-stringp" (object)
+  (or (el-string-p object) (typep object 'fixnum)
+      (and (consp object) (el-string-p (car object)) (typep (cdr object) 'fixnum))))
+
+(def-el "subrp" (object) (not (null (gethash object *el-primitives*))))
+(def-el "subr-name" (object)
+  (el-symbol-name (car (or (gethash object *el-primitives*) (el-wrong-type "subrp" object)))))
+(def-el "subr-arity" (object)
+  (let* ((spec (or (gethash object *el-primitives*) (el-wrong-type "subrp" object)))
+         (args (cdr spec))
+         (optional (position (el-intern "&optional") args))
+         (rest (position (el-intern "&rest") args)))
+    (cons (or optional rest (length args))
+          (if rest (el-intern "many") (- (length args) (if optional 1 0))))))
+;; Emacs uses this predicate for .eln functions. Wasm code is independent
+;; of the native-comp facility and never loads native dynamic libraries.
+(def-el "native-comp-function-p" (object) (declare (ignore object)) nil)
+(def-el "byte-code-function-p" (object) (declare (ignore object)) nil)
+(def-el "module-function-p" (object) (declare (ignore object)) nil)
 
 (el-primitives
  ("identity" (object) identity "Return OBJECT unchanged.")
@@ -527,13 +560,9 @@
   (setf (gethash (el-check-symbol symbol) *el-plists*) plist))
 (def-el "nlistp" (object) (not (listp object)))
 (def-el "booleanp" (object) (or (null object) (eq object t)))
-;; The editor supplies character tables. Keep the portable image independent
-;; of the editor and its character-set declarations.
-(defun el-character-table-p (object)
-  (and (fboundp 'el-char-table-p) (el-char-table-p object)))
-(def-el "arrayp" (object) (or (vectorp object) (el-character-table-p object)))
+(def-el "arrayp" (object) (or (vectorp object) (el-char-table-p object)))
 (def-el "sequencep" (object)
-  (or (vectorp object) (listp object) (el-character-table-p object)))
+  (or (vectorp object) (listp object) (el-char-table-p object)))
 (def-el "vectorp" (object)
   (and (vectorp object) (not (el-string-p object)) (not (bit-vector-p object))))
 (def-el "bool-vector-p" (object) (bit-vector-p object))
@@ -1017,6 +1046,7 @@
 ;;; Obarrays
 (defstruct el-obarray-map table)
 (el-defvar (el-intern "obarray") *el-standard-obarray*)
+(el-defvar (el-intern "read-symbol-shorthands") nil)
 (el-defvar (el-intern "lexical-binding") nil)
 (el-defvar (el-intern "macroexp--dynvars") nil)
 (el-defvar (el-intern "standard-output") t)
@@ -1050,30 +1080,47 @@
 
 (def-el "intern" (name &optional obarray)
   (unless (stringp name) (el-wrong-type "stringp" name))
-  (el-intern-in (copy-seq name) (el-obarray obarray)))
+  (el-intern-in (el-longhand (copy-seq name) (el-cell (el-intern "read-symbol-shorthands")))
+                (el-obarray obarray)))
+
+(defun el-lookup-symbol (name table)
+  (unless (or (symbolp name) (stringp name)) (el-wrong-type "stringp" name))
+  ;; A symbol argument denotes that exact object, even when its print
+  ;; name would expand to another symbol in the current file.
+  (let* ((key (if (symbolp name) (el-symbol-name name)
+                  (el-longhand name (el-cell (el-intern "read-symbol-shorthands")))))
+         (result (el-find-symbol key table)))
+    (and (or (stringp name) (eq name result)) result)))
 
 (def-el "intern-soft" (name &optional obarray)
-  (unless (or (symbolp name) (stringp name)) (el-wrong-type "stringp" name))
-  (let* ((key (if (symbolp name) (el-symbol-name name) name))
-         (result (el-find-symbol key (el-obarray obarray))))
-    (and (or (stringp name) (eq name result)) result)))
+  (el-lookup-symbol name (el-obarray obarray)))
+
+(def-el "unintern" (name obarray)
+  (let* ((table (el-obarray obarray))
+         (symbol (el-lookup-symbol name table)))
+    (when symbol
+      (if (eq table *el-standard-obarray*)
+          (unintern symbol table)
+          (remhash (el-symbol-name symbol) table)))))
 
 (def-el "obarrayp" (object) (el-obarray-p object))
 (def-el "obarray-make" (&optional size)
   (unless (or (null size) (and (integerp size) (>= size 0))) (el-wrong-type "wholenump" size))
   (make-el-obarray-map :table (make-hash-table :test 'equal :size (or size 0))))
-(def-el "mapatoms" (function &optional obarray)
+(defun el-map-obarray (function obarray)
   (let ((table (el-obarray obarray)))
     (if (eq table *el-standard-obarray*)
-        (progn (el-funcall function nil) (el-funcall function t)
-               (do-symbols (s table) (el-funcall function s)))
-        (maphash (lambda (k v) (declare (ignore k)) (el-funcall function v)) table)))
+        (progn (funcall function nil) (funcall function t)
+               (do-symbols (s table) (funcall function s)))
+        (maphash (lambda (k v) (declare (ignore k)) (funcall function v)) table)))
   nil)
+(def-el "mapatoms" (function &optional obarray)
+  (el-map-obarray (lambda (symbol) (el-funcall function symbol)) obarray))
 
 ;;; Sequences
 (defun el-length (seq)
   (cond ((vectorp seq) (length seq)) ((listp seq) (el-list-length seq))
-        ((el-character-table-p seq) #x400000)
+        ((el-char-table-p seq) #x400000)
         (t (el-wrong-type "sequencep" seq))))
 
 (defun el-sequence (seq)
@@ -1112,7 +1159,7 @@
 (defun el-aref (array index)
   (cond ((el-record-object-p array) (el-record-aref array index))
         ((el-closure-p array) (el-closure-ref array index))
-        ((el-character-table-p array) (values (el-char-ref array index)))
+        ((el-char-table-p array) (values (el-char-ref array index)))
         (t (el-array-check array index)
            (let ((x (aref array index)))
              (cond ((stringp array) (char-code x)) ((bit-vector-p array) (plusp x)) (t x))))))
@@ -1125,7 +1172,7 @@
 
 (defun el-aset (array index value)
   (cond ((el-record-object-p array) (el-record-aset array index value))
-        ((el-character-table-p array) (el-char-set array index value))
+        ((el-char-table-p array) (el-char-set array index value))
         (t (el-array-check array index)
            (when (and (el-wide-string-p array)
                       (or (>= (el-character-code value) 128) (>= (aref array index) 128)))
@@ -1283,7 +1330,7 @@
   (apply #'nconc lists))
 (def-el "copy-sequence" (seq)
   (cond ((el-record-object-p seq) (el-record-copy seq))
-        ((el-character-table-p seq) (el-copy-char-table seq))
+        ((el-char-table-p seq) (el-copy-char-table seq))
         (t (el-length seq) (copy-seq seq))))
 (def-el "copy-alist" (alist)
   (el-list-length alist)
@@ -1443,11 +1490,19 @@
     (otherwise (el-error "Invalid format operation %~A" op))))
 
 (defun el-format (string &rest objects)
-  (let ((i 0) (end (length string)))
+  (unless (stringp string) (el-wrong-type "stringp" string))
+  (let ((i 0) (end (length string)) (remaining objects) indexed (next 1))
     (flet ((digits ()
              (let ((start i))
                (loop while (and (< i end) (digit-char-p (char string i))) do (incf i))
-               (and (< start i) (parse-integer string :start start :end i)))))
+               (and (< start i) (parse-integer string :start start :end i))))
+           (argument ()
+             (cond (indexed
+                    (unless (< next (length indexed))
+                      (el-error "Not enough arguments for format string"))
+                    (prog1 (aref indexed next) (incf next)))
+                   (remaining (pop remaining))
+                   (t (el-error "Not enough arguments for format string")))))
       (with-output-to-string (out)
         (loop while (< i end) for ch = (char string i)
               do (incf i)
@@ -1455,19 +1510,31 @@
                    ((char/= ch #\%) (write-char ch out))
                    ((and (< i end) (char= (char string i) #\%)) (incf i) (write-char #\% out))
                    (t
-                    (let ((left nil) (pad #\Space))
+                    (let ((left nil) (pad #\Space) (start i))
+                      ;; In Emacs 31.1 a numbered field resets the cursor
+                      ;; for following unnumbered fields. Only build an
+                      ;; index when the format actually uses one.
+                      (let ((field (digits)))
+                        (if (and field (< i end) (char= (char string i) #\$))
+                            (progn
+                              (unless indexed (setq indexed (coerce (cons string objects) 'vector)))
+                              (setq next field)
+                              (incf i))
+                            (setq i start)))
                       (loop while (and (< i end) (find (char string i) "-0"))
                             do (if (char= (char string i) #\-) (setf left t) (setf pad #\0))
                                (incf i))
                       (let* ((width (or (digits) 0))
                              (precision (when (and (< i end) (char= (char string i) #\.))
                                           (incf i) (or (digits) 0))))
-                        (when (= i end) (el-error "Incomplete format operation"))
-                        (unless objects (el-error "Not enough arguments for format string"))
-                        (let* ((op (char string i)) (text (el-format-field op (pop objects) precision))
+                        (when (= i end) (el-error "Format string ends in middle of format specifier"))
+                        (let* ((op (char string i))
+                               (text (if (char= op #\%) "%" (el-format-field op (argument) precision)))
                                (len (if (and precision (find op "sS"))
                                         (min (length text) precision) (length text))))
                           (incf i)
+                          (when (find op "sSc") (setq pad #\Space))
+                          (when (>= width array-total-size-limit) (el-error "String overflow"))
                           (unless left (dotimes (j (- width len)) (write-char pad out)))
                           (write-string text out :end len)
                           (when left (dotimes (j (- width len)) (write-char #\Space out)))))))))))))

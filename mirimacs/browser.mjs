@@ -60,16 +60,15 @@ function draw() {
   // Point-only motion repositions a single cursor without repainting text.
   const line = row < height ? lines : echo;
   if (cursor.parentNode !== line) line.append(cursor);
-  cursor.style.top = row < height ? 'calc(.1em + ' + row + ' * var(--line))' : '';
+  cursor.style.top = row < height ? 'calc(' + row + ' * var(--line))' : '';
   const text = screen[row];
   const glyph = /[^ -~]/u.test(text) && [...text][characterAt(text, column)];
   const left = column * cell.width + 'px';
   cursor.style.left = left;
   cursor.style.width = (glyph ? Math.max(1, cells(glyph)) : 1) * cell.width + 'px';
   input.style.left = 'calc(var(--gutter) + ' + left + ')';
-  input.style.top = row < height ? 'calc(10px + ' + row + ' * var(--line))' : 'auto';
-  input.style.bottom = row < height ? 'auto' : '3px';
-  byId('hint').hidden = !(row === 0 && frame.mode.includes('*scratch*') && buffer.length === 1 && !buffer[0]);
+  input.style.top = row < height ? 'calc(' + row + ' * var(--line))' : 'auto';
+  input.style.bottom = row < height ? 'auto' : '0';
 }
 
 function stop(message, state) {
@@ -78,7 +77,6 @@ function stop(message, state) {
   cursor.remove();
   document.body.dataset.state = state;
   input.disabled = open.disabled = download.disabled = ctrl.disabled = meta.disabled = true;
-  byId('hint').hidden = true;
   echo.textContent = message;
   resize.disconnect();
   canvas?.close();
@@ -97,6 +95,11 @@ worker.onmessage = ({data}) => {
     return;
   }
   if (frame.quit) return stop('Editor closed. Reload to restart.', 'closed');
+  if (frame.colors) {
+    for (const [face, color] of Object.entries(frame.colors))
+      if (color) byId('editor').style.setProperty('--' + face, color);
+    canvas.redraw();
+  }
   if (frame.bell) mode.animate([{filter: 'invert(1)'}, {filter: 'none'}], 160);
   // Apply every patch in order but paint once per refresh, even during a
   // burst of repeated keys. Startup and resize establish new geometry.

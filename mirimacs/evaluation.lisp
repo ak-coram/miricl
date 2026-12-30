@@ -35,6 +35,22 @@
             (error condition)))))))
 
 (setq *el-read-stream* #'editor-read-stream)
+
+(defun editor-read-shorthands (source)
+  ;; Follow load-with-code-conversion. Parse in a temporary buffer and
+  ;; return to the caller's buffer before evaluating the first form.
+  (let ((reader (el-cell (el-intern "hack-read-symbol-shorthands-function"))))
+    (when (and reader (not (eq reader *el-void*)))
+      (let ((buffer (el-create-buffer (el-unique-buffer-name " *load*") t))
+            (*el-match-data* nil) (*el-match-buffer* nil))
+        (unwind-protect
+             (el-with-thread-buffer (buffer)
+               (el-insert source)
+               (el-funcall reader))
+          (el-kill-buffer buffer))))))
+
+(setq *el-shorthands-reader* #'editor-read-shorthands)
+
 ;; In Emacs 31.1 the evaluation history variable is deliberately non-special.
 (let ((key (el-intern "values")))
   (unless (el-toplevel-boundp key) (setf (gethash key *el-globals*) nil)))

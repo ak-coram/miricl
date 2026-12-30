@@ -8,6 +8,7 @@ async function dispatch({kind, value, columns, rows}) {
     const image = new URL('./mirimacs-browser.wasm', import.meta.url);
     editor = await openEditor({target: 'browser', image, columns, rows});
     frame = editor.frame;
+    frame.colors = editor.vm.elispFunction('mirimacs--display-colors')();
   } else if (kind === 'import') {
     const bytes = await value.arrayBuffer();
     let text;

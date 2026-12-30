@@ -7,6 +7,7 @@ import {loadMiricl} from '../../scripts/miricl-loader.mjs';
 import {runSelectedTests, selectedTests} from '../../miriel/tests/ert.mjs';
 
 const tests = await selectedTests({
+  'src/lread': ['lread-unintern'],
   'lisp/emacs-lisp/rx': ['rx-pcase'],
   'src/timefns': ['current-time-zone', 'decode-then-encode-time', 'format-time-string-with-zone'],
   'src/fns': ['fns-tests-compare-strings'],

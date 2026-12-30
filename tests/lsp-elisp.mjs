@@ -102,6 +102,8 @@ await withSession(...args, 'utf-16', false, async ({open, change, close, pull, r
   // Live definitions should not require an open editor.
   await vm.evaluateElisp(input.live, {mode: 'hir'});
   replace(input['live-caller']);
+  const live = (await ask('completion', 0, 6)).items.find(item => item.label === 'from-session');
+  assert.match(live.documentation, /Keep N/u);
   assert((await pull(uri)).some(x => x.code === 'invalid-arity'));
   assert.match((await ask('hover', 0, 4)).contents.value, /Keep N/u);
   replace(input['live-variable']);

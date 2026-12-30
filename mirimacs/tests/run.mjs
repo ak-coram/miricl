@@ -37,6 +37,8 @@ try {
       for (const [file, expected] of Object.entries({
         '../../miriel/tests/hooks.el': 'hooks-ok', 'invisible.el': 'invisible-ok',
         '../../miriel/tests/error-message.el': 'error-message-ok',
+        '../../miriel/tests/shorthands.el': 'shorthands-ok', '../../miriel/tests/time.el': 'time-ok',
+        '../../miriel/tests/char-table.el': 'char-table-ok',
         'marker-numbers.el': 'marker-numbers-ok',
         'indent-scroll.el': 'indent-scroll-ok', 'file-case.el': 'file-case-ok',
         'local-variables.el': 'local-variables-ok',
@@ -51,7 +53,7 @@ try {
         'category.el': 'category-ok', 'read-properties.el': 'read-properties-ok', 'overlay.el': 'overlay-ok',
         'skip-chars.el': 'skip-chars-ok', 'threads.el': 'editor-threads-ok',
         'evaluation.el': 'evaluation-ok', 'handler.el': 'handler-ok', 'syntax.el': 'syntax-ok',
-        'completion.el': 'completion-ok', 'platform.el': 'platform-ok',
+        '../../miriel/tests/completion.el': 'completion-ok', 'platform.el': 'platform-ok',
         'key-description.el': 'description-ok',
         'regexp-groups.el': 'regexp-groups-ok',
         'regexp-cases.el': 'regexp-cases-ok',
@@ -61,7 +63,7 @@ try {
         'replace.el': String.raw`(("😀Two:ONE!" "😀ONE-[Two]!" "😀\\2-Two!" "😀ONE TWO-Two!" "😀ONE-New NaMe!" (1 8 1 4 5 8)) (".b" "\\-\\?" error error args-out-of-range "ok") "a<01>b<23>" (nil 255 98) (error "界abc!" nil "界xabcy!" 7 2 7) ("a界😀bc" 4 6 2 4 6))`,
         'keymap.el': '((1 134217729 65 33554433 C-s-f1) (open switch open 2 nil) (local-open open open local-open switch) (forward forward global-forward 1) (local-open alternate-open nil nil nil fallback) (alternate-open open nil) (error error wrong-type-argument wrong-type-argument local-open))',
         'properties.el': '((nil t nil nil t) (bold italic "Help" nil) (nil 255 nil highlight) (nil (face italic mouse-face bold)) (wrong-number-of-arguments wrong-type-argument args-out-of-range args-out-of-range italic))',
-        'regexp.el': '(0 (0 4 3 4) 0 (0 4 0 4) 4 (4 7 4 7) 1 (1 2 1 2) 0 (0 3 0 3) nil 2 (2 5) 0 (t (0 1 nil nil 0 1)) 1 (0 1 nil nil 0 1) nil (2 3 nil nil) 1 invalid-regexp args-out-of-range 0)',
+        '../../miriel/tests/regexp.el': '(0 (0 4 3 4) 0 (0 4 0 4) 4 (4 7 4 7) 1 (1 2 1 2) 0 (0 3 0 3) nil 2 (2 5) 0 (t (0 1 nil nil 0 1)) 1 (0 1 nil nil 0 1) nil (2 3 nil nil) 1 invalid-regexp args-out-of-range 0)',
       })) {
         const {value} = await vm.evaluateElisp(await read(file), {file, mode, lexical});
         assert.equal(value, expected, file + ' ' + mode + ' lexical=' + lexical);

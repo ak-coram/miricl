@@ -266,8 +266,11 @@
     (nreverse result)))
 
 (defun el-emit-lambda (name parameters body environment)
+  ;; Emacs binds repeated names from left to right. Preserve every guest
+  ;; binding below, but give duplicate argument slots distinct HIR names.
   (el-hir-closure
-   name parameters
+   name (loop for tail on parameters for arg = (car tail)
+              collect (if (member arg (cdr tail)) (make-symbol (symbol-name arg)) arg))
    (lambda ()
      (let ((index 0) (rest nil) (local environment))
        (dolist (parameter parameters)

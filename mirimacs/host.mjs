@@ -77,31 +77,6 @@ async function charset(name) {
 // granting access to a user's directory or a writable file service.
 function noFileService() {throw Error('No file service while building.');}
 
-// Query the host time zone database at the requested instant.  Use a
-// fixed locale for the machine-readable GMT offset, including DST.
-function timeZone(ms, zone) {
-  // POSIX fixed zones use the opposite sign from Emacs's seconds east.
-  const fixed = /^([A-Za-z]{3,})([+-]?)(\d{1,2})(?::([0-5]\d)(?::([0-5]\d))?)?$/u.exec(zone);
-  if (fixed) {
-    const [, name, sign, hours, minutes = 0, seconds = 0] = fixed;
-    return {offset: (sign === '-' ? 1 : -1) * (3600 * hours + 60 * minutes + Number(seconds)) || 0,
-      name, daylight: false};
-  }
-  const part = timeZoneName => new Intl.DateTimeFormat('en-GB', {
-    timeZone: zone ?? undefined, timeZoneName,
-  }).formatToParts(ms).find(item => item.type === 'timeZoneName')?.value;
-  const offset = part('longOffset');
-  const match = /^GMT(?:([+-])(\d+):(\d\d)(?::(\d\d))?)?$/u.exec(offset);
-  if (!match) throw Error('Unsupported host time zone offset');
-  const [, sign, hours = 0, minutes = 0, seconds = 0] = match;
-  // Intl has no dedicated DST flag. Only use an explicit indication,
-  // otherwise leave it unknown as specified by decode-time.
-  const label = part('long');
-  return {offset: (sign === '-' ? -1 : 1) * (3600 * hours + 60 * minutes + Number(seconds)),
-    name: part('short'), daylight: / (?:Daylight|Summer) Time$/u.test(label) ? true :
-      / Standard Time$|^(?:Greenwich Mean Time|Coordinated Universal Time)$/u.test(label) ? false : -1};
-}
-
 export function editorImports({
   save = noFileService,
   makeDirectory = noFileService,
@@ -109,15 +84,18 @@ export function editorImports({
   caseInsensitive = () => false,
   access = name => name === '/',
   regular = () => false,
+  symlink = () => null,
+  attributes = () => null,
   accessibleDirectory = name => name === '/',
 } = {}) {
-  return {mirimacs: {source, charset, timeZone, cells: (text, width) => cells(text, Infinity, width),
-    save, makeDirectory, defaultFileModes, caseInsensitive, access, regular, accessibleDirectory}};
+  return {mirimacs: {source, charset, cells: (text, width) => cells(text, Infinity, width),
+    save, makeDirectory, defaultFileModes, caseInsensitive, access, regular, symlink, attributes, accessibleDirectory}};
 }
 
-export async function openEditor({target, image, directory, file = '', columns = 80, rows = 22}) {
+export async function openEditor({target, image, directory, file = '', columns = 80, rows = 22, onOutput}) {
   let files, cwd = '/', home = '/';
   const vm = await loadMiricl(image, {
+    onOutput,
     processDirectory: target === 'node' ? name => files.processDirectory(name) : false,
     imports: editorImports({
       save: (...args) => files.save(...args),
@@ -126,6 +104,8 @@ export async function openEditor({target, image, directory, file = '', columns =
       caseInsensitive: name => files.caseInsensitive(name),
       access: (name, mode) => files.access(name, mode),
       regular: name => files.regular(name),
+      symlink: name => files.symlink(name),
+      attributes: name => files.attributes(name),
       accessibleDirectory: name => files.accessibleDirectory(name),
     }),
   });

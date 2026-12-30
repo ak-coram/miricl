@@ -3,7 +3,7 @@
 * Implementation
 
 The reference is the pinned GNU Emacs 31.1 [[file:../miriel/upstream/doc/lispref/searching.texi][Searching and Matching]]
-chapter, [[file:../miriel/upstream/doc/lispref/syntax.texi][Syntax Tables]] and [[file:../miriel/upstream/doc/lispref/nonascii.texi][Non-ASCII Characters]]. The same [[file:regexp.lisp][Common Lisp matcher]]
+chapter, [[file:../miriel/upstream/doc/lispref/syntax.texi][Syntax Tables]] and [[file:../miriel/upstream/doc/lispref/nonascii.texi][Non-ASCII Characters]]. The same [[file:../miriel/regexp.lisp][Common Lisp matcher]]
 serves string searches, buffer searches, file-name handlers and
 completion filters. The editor runs it in Wasm on both hosts.
 

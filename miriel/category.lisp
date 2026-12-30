@@ -1,6 +1,10 @@
 ;;;; Character categories for international/characters.el and buffer-local tables.
 (in-package #:miriel)
 
+(let ((script (el-intern "char-script-table")))
+  (el-put script (el-intern "char-table-extra-slots") 1)
+  (el-defvar script (el-make-char-table script)))
+
 ;; The 95 printable ASCII codes name categories. The category set is
 ;; indexed by character code, the documentation vector by code minus 32.
 (defun el-check-category (code)
@@ -38,8 +42,8 @@
     table))
 
 (defvar *el-standard-category-table* (el-make-category-table))
-(el-defvar (el-intern "mirimacs--category-table") *el-standard-category-table*)
-(el-make-variable-buffer-local (el-intern "mirimacs--category-table"))
+(el-defvar (el-intern "miriel--category-table") *el-standard-category-table*)
+(el-make-variable-buffer-local (el-intern "miriel--category-table"))
 (el-defvar (el-intern "word-combining-categories") nil)
 (el-defvar (el-intern "word-separating-categories") nil)
 
@@ -47,7 +51,7 @@
   (and (el-char-table-p table) (eq (el-char-table-purpose table) (el-intern "category-table"))))
 
 (defun el-check-category-table (table)
-  (unless table (setq table (el-value (el-intern "mirimacs--category-table"))))
+  (unless table (setq table (el-value (el-intern "miriel--category-table"))))
   (if (el-category-table-p table) table (el-wrong-type "category-table-p" table)))
 
 (defun el-category-docs (table)
@@ -63,7 +67,7 @@
 (def-el "standard-category-table" () *el-standard-category-table*)
 (def-el "category-table" () (el-check-category-table nil))
 (def-el "set-category-table" (table)
-  (el-set (el-intern "mirimacs--category-table") (el-check-category-table table)))
+  (el-set (el-intern "miriel--category-table") (el-check-category-table table)))
 (def-el "char-category-set" (char)
   (values (el-char-ref (el-check-category-table nil) char)))
 

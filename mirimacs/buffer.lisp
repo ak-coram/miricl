@@ -155,10 +155,9 @@
 
 ;;; Buffers and buffer-local state
 (defstruct el-marker buffer position advance owner)
-(defvar *el-standard-cases* nil)
 (defstruct el-buffer
   name base (text (make-el-text)) (point 1) restriction (top 0) goal visited-text visited-date
-  (cases (and *el-standard-cases* (el-default-cases)))
+  (cases (el-default-cases))
   (locals (make-hash-table :test 'eq)) (mark (make-el-marker)) pending-undo)
 
 (defvar *el-buffers* nil)
@@ -711,6 +710,16 @@
       (el-signal "args-out-of-range" (list start end)))
     (el-set-restriction *el-buffer* a b)))
 (def-el "buffer-narrowed-p" () (not (null (el-buffer-restriction *el-buffer*))))
+(def-el "set-buffer-multibyte" (multibyte)
+  ;; load-with-code-conversion requests multibyte input in a new buffer.
+  ;; Changing representation in place is lossless for ASCII text.
+  (when (el-buffer-restriction *el-buffer*) (el-error "Buffer is narrowed"))
+  (let ((key (el-intern "enable-multibyte-characters")))
+    (unless (eq (not multibyte) (not (el-value key)))
+      (unless (every (lambda (c) (< (char-code c) 128)) (el-buffer-string))
+        (el-error "Cannot reinterpret non-ASCII buffer bytes"))
+      (el-set key (not (null multibyte)))))
+  multibyte)
 
 ;; Only a narrowed buffer needs temporary markers. The end advances
 ;; over insertions exactly at the boundary, as in GNU Emacs editfns.c.

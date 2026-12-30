@@ -16,12 +16,12 @@
     (if (and symbol (el-function-p symbol)) (el-js-callback symbol) js:+undefined+)))
 
 (defun complete-symbol (value)
-  (let* ((prefix (js:from-js value)) (n (length prefix)) (matches nil))
-    (do-symbols (symbol *el-standard-obarray*)
-      (let ((name (symbol-name symbol)))
-        (when (and (>= (length name) n) (string= prefix name :end2 n)
-                   (or (el-symbol-function symbol) (el-default-boundp symbol) (gethash symbol *el-operators*)))
-          (push name matches))))
+  (let (matches)
+    (el-map-completion-symbols
+     (js:from-js value)
+     (lambda (name symbol)
+       (when (or (el-symbol-function symbol) (el-default-boundp symbol) (gethash symbol *el-operators*))
+         (push name matches))))
     (apply #'js:array (sort matches #'string<))))
 
 (defun frame-command (operation frame source)
@@ -80,9 +80,14 @@
              (restart-case
                  (run-submission
                   terminal (and load file)
-                  (lambda () (eval-source source :mode mode :file file :lexical lexical
+                  (lambda ()
+                    (flet ((evaluate ()
+                             (eval-source source :mode mode :file file :lexical lexical
                                           :start start :line line :column column
-                                          :revision revision :debug step))
+                                          :revision revision :debug step)))
+                      (if (or load (not (member file '("<repl>" "repl.el") :test #'equal)))
+                          (el-call-with-file-shorthands source #'evaluate)
+                          (evaluate))))
                   #'publish-value)
                (abort () :report "Return to the Elisp REPL." (publish-state "aborted"))))
         (when step (miricl-debugger:remove-breakpoint 'submission)))))

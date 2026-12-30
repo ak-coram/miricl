@@ -7,6 +7,10 @@ export async function testRuntime(vm) {
   const numbers = await readFile(new URL('numbers.el', import.meta.url), 'utf8');
   const weak = await readFile(new URL('weak-equal.el', import.meta.url), 'utf8');
   const threads = await readFile(new URL('threads.el', import.meta.url), 'utf8');
+  const regexp = await readFile(new URL('regexp.el', import.meta.url), 'utf8');
+  const completion = await readFile(new URL('completion.el', import.meta.url), 'utf8');
+  const table = await readFile(new URL('char-table.el', import.meta.url), 'utf8');
+  const time = await readFile(new URL('time.el', import.meta.url), 'utf8');
   const watchers = await readFile(new URL('watchers.el', import.meta.url), 'utf8');
   const errorMessage = await readFile(new URL('error-message.el', import.meta.url), 'utf8');
   const finalizers = await readFile(new URL('finalizers.el', import.meta.url), 'utf8');
@@ -18,6 +22,10 @@ export async function testRuntime(vm) {
   const readerChars = await readFile(new URL('reader-chars.el', import.meta.url), 'utf8');
   const coding = await readFile(new URL('coding.el', import.meta.url), 'utf8');
   const autoload = await readFile(new URL('autoload.el', import.meta.url), 'utf8');
+  const shorthands = await readFile(new URL('shorthands.el', import.meta.url), 'utf8');
+  const recursive = await readFile(new URL('recursive.el', import.meta.url), 'utf8');
+  vm.mountFile('/shorthands.el', new TextEncoder().encode(shorthands));
+  vm.mountFile('/recursive-library.el', await readFile(new URL('recursive-library.el', import.meta.url)));
   vm.mountFile('/autoload-library.el', await readFile(new URL('autoload-library.el', import.meta.url)));
   vm.mountFile('/autoload-dependency.el', await readFile(new URL('autoload-dependency.el', import.meta.url)));
   // Print the same list as GNU Emacs 31.1 with lexical binding enabled.
@@ -36,6 +44,15 @@ export async function testRuntime(vm) {
       assert.equal(await run(hooks, {file: 'hooks.el', lexical}), 'hooks-ok');
     assert.equal(await run(boolVector, {file: 'bool-vector.el'}), '#&8"a"');
     for (const lexical of [false, true]) {
+      assert.equal(await run(regexp, {file: 'regexp.el', lexical}),
+        '(0 (0 4 3 4) 0 (0 4 0 4) 4 (4 7 4 7) 1 (1 2 1 2) 0 (0 3 0 3) nil 2 (2 5) 0 (t (0 1 nil nil 0 1)) 1 (0 1 nil nil 0 1) nil (2 3 nil nil) 1 invalid-regexp args-out-of-range 0)');
+      assert.equal(await run(completion, {file: 'completion.el', lexical}), 'completion-ok');
+      assert.equal(await run(table, {file: 'char-table.el', lexical}), 'char-table-ok');
+      assert.equal(await run(time, {file: 'time.el', lexical}), 'time-ok');
+      assert.equal(await run(shorthands, {file: 'shorthands.el', load: true, lexical}), 'shorthands-ok');
+      assert.equal(await run('(load "/shorthands")'), 't');
+      assert.equal(await run("(list read-symbol-shorthands (fboundp 'miriel-s//answer))"), '(nil nil)');
+      assert.equal(await run(recursive, {file: 'recursive.el', lexical}), 'recursive-ok');
       assert.equal(await run(errorMessage, {file: 'error-message.el', lexical}), 'error-message-ok');
       assert.equal(await run(finalizers, {file: 'finalizers.el', lexical}), 'finalizers-ok');
       assert.equal(await run(wideString, {file: 'wide-string.el', lexical}), 'wide-string-ok');

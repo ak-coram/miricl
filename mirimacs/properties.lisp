@@ -91,14 +91,7 @@
       (if (el-buffer-p object)
           (let ((runs (el-object-runs object)))
             (nth-value 1 (el-run-info runs (el-run-index runs index))))
-          (loop for (start . plist) in (el-string-runs object)
-                when (<= start index) return plist)))))
-
-(defun el-lookup-char-property (plist prop)
-  (let ((entry (el-plist-member plist prop)))
-    (if entry (cadr entry)
-        (let ((category (el-plist-get plist (el-intern "category"))))
-          (and category (symbolp category) (el-get category prop))))))
+          (el-string-properties-at index object)))))
 
 (defun el-get-text-property (position prop &optional object)
   (el-lookup-char-property (el-text-properties-at position object) prop))

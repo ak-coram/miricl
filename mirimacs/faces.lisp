@@ -5,18 +5,17 @@
 (el-defvar (el-intern "inhibit-x-resources") t)
 (el-defvar (el-intern "minibuffer-prompt-properties") (list (el-intern "read-only") t))
 
-(def-el "documentation-stringp" (object)
-  (or (el-string-p object) (typep object 'fixnum)
-      (and (consp object) (el-string-p (car object)) (typep (cdr object) 'fixnum))))
+(el-defvar (el-intern "face-font-rescale-alist") nil)
 
 (def-el "window-system" (&optional frame) (editor-frame-for frame) nil)
-;; The displays have a fixed palette for named faces. They do not yet
-;; negotiate arbitrary font or color attributes with the guest.
+;; Both hosts use a text grid. Canvas can display all RGB colors, so
+;; let faces.el select the full-color definitions there.
 (def-el "display-graphic-p" (&optional display) (editor-frame-for display) nil)
-;; Expose the standard ANSI colors shared by the terminal and Canvas.
 ;; frame.el takes over display-color-cells during startup.
 (el-defvar (el-intern "tty-defined-color-alist") nil)
-(defun editor-tty-colors (&optional terminal) (editor-terminal terminal) 8)
+(defun editor-tty-colors (&optional terminal)
+  (editor-terminal terminal)
+  (miricl:target-case (:node 8) (:browser 16777216)))
 (el-primitives
  ("display-color-cells" (&optional display) editor-tty-colors)
  ("tty-display-color-cells" (&optional terminal) editor-tty-colors))
@@ -124,6 +123,13 @@
 (def-el "internal-get-lisp-face-attribute" (face attr &optional frame)
   (let ((value (aref (editor-face (editor-face-name face) frame) (editor-face-index attr))))
     (if (eq value (el-intern ":ignore-defface")) (el-intern "unspecified") value)))
+
+(def-el "internal-lisp-face-attribute-values" (attr)
+  ;; faces.el adds colors on graphical frames and handles font tables
+  ;; separately. Only the boolean choices come from this primitive.
+  (when (member (el-check-symbol attr)
+                (mapcar #'el-intern '(":underline" ":overline" ":strike-through" ":inverse-video" ":extend")))
+    (list t nil)))
 
 ;; Text frames have no per-character device fonts. For a future frame,
 ;; face-font reports the requested non-normal styles instead.
