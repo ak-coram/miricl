@@ -1,6 +1,6 @@
-#+title: Common Lisp and Clojure worksheets
+#+title: Common Lisp, Clojure and Emacs Lisp worksheets
 
-Open =build/miricl.html= or =build/miriclj.html= directly in a modern
+Open =build/miricl.html=, =build/miriclj.html= or =build/miriel.html= directly in a modern
 browser. Each file contains the editor, examples, language server and
 evaluator. It works offline. The input stays above a scrolling transcript.
 
@@ -18,7 +18,7 @@ evaluator. It works offline. The input stays above a scrolling transcript.
 | Ctrl+P or Ctrl+N | Move up or down a line |
 | Ctrl+K | Delete to the end of the line |
 
-Both editors enable CodeMirror's [[https://codemirror.net/docs/ref/#commands.emacsStyleKeymap][Emacs-style keymap]] on all platforms.
+All three editors enable CodeMirror's [[https://codemirror.net/docs/ref/#commands.emacsStyleKeymap][Emacs-style keymap]] on all platforms.
 Hover over an operator for documentation. Type a space after the operator
 to see its signature. For example, try =(js:invoke= in Common Lisp.
 The language server sees live definitions as well as the current input.
@@ -26,14 +26,22 @@ The language server sees live definitions as well as the current input.
 Click the arrow beside a multiline form or comment to fold it. Click
 the arrow or ellipsis to reopen it. Folded code still evaluates.
 
-In both languages, Enter indents the new line. Press Ctrl+Alt+Backslash
+Enter indents the new line. Press Ctrl+Alt+Backslash
 (Command+Alt+Backslash on macOS) to reindent the current line or selected lines.
 Use *Reindent* or Shift+Alt+F for the whole input. Undo reverses a
 reindent in one step.
 
-Both worksheets pretty-print results by default. In Common Lisp, use
+Common Lisp and Clojure pretty-print results by default. In Common Lisp, use
 =(setq *print-pretty* nil)= to switch to compact printing. In Clojure,
 =pprint= accepts formatting options such as =:width= and =:length=.
+
+The Emacs Lisp scratch input starts with lexical binding enabled, like
+IELM. To try dynamic binding, put =;;; -*- lexical-binding: nil; -*-=
+on the first line. Evaluating a selection keeps the binding mode of the
+whole input, including when you replay the session. *Native* compiles
+to Wasm, *HIR* runs the intermediate representation and *Step in HIR*
+opens the debugger. See the [[https://www.gnu.org/software/emacs/manual/html_node/elisp/Selecting-Lisp-Dialect.html][Emacs Lisp Reference Manual]] for the
+file convention. Unmarked =.el= files use dynamic binding.
 
 Opening a worksheet starts a blank session. *Copy link* shares the
 entire editor input and the transcript. You can share unfinished code
@@ -57,6 +65,12 @@ project root. Common Lisp uses the current input and definitions in
 the running image. It can verify a loaded function, macro or setter
 in its saved file without scanning the directory.
 
+For Emacs Lisp, a literal =(require 'helpers)= can resolve definitions
+in =helpers.el= in the project root if the file contains
+=(provide 'helpers)=. The editor reads the source without evaluating
+it or expanding user macros. It distinguishes functions from variables
+and uses exact symbol case.
+
 Clojure follows literal =:require= and =:use= clauses and top-level
 =require= and =use= forms in the input and its dependencies. The
 language server checks =:paths= in =deps.edn= and prepared Git sources
@@ -74,8 +88,9 @@ through =:paths=. If an nREPL client sends a relative filename, it
 starts in the served directory, just like a relative path passed to
 =load-file=.
 
-Both languages can open JavaScript modules using the =deps/= files
-written by =--prepare-deps=.
+The editors can open JavaScript modules using the =deps/= files
+written by =--prepare-deps=. In Emacs Lisp, try F12 on the module or
+export name in =(js-get (js-module "widget/client") "render")=.
 
 F12 opens a read-only view of the source and selects the definition.
 JavaScript and TypeScript open as plain text. If an export has no
@@ -87,17 +102,19 @@ from the project files. Without =?dev=, F12 searches the worksheet input.
 * Build from this directory
 
 This directory can live outside the miricl checkout. Use Node.js 26
-and the =miricl= launcher on =PATH= for both ASDF systems. The Clojure
-worksheet runs the precompiled miriclj image. The build uses the
+and the =miricl= launcher on =PATH= for all three ASDF systems. Each
+worksheet runs its own precompiled image. The build uses the
 Common Lisp launcher for ASDF and npm dependency preparation.
 
 Place the following files from the same distribution beside =build.lisp=.
 
 | Target | Files |
 |--------+-------|
-| Both | [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]], [[https://ak-coram.github.io/miricl/editor-NOTICE.txt][editor-NOTICE.txt]] |
+| All | [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]] |
+| Common Lisp and Clojure | [[https://ak-coram.github.io/miricl/editor-NOTICE.txt][editor-NOTICE.txt]] |
 | Common Lisp | [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]], [[https://ak-coram.github.io/miricl/miricl-lsp.wasm][miricl-lsp.wasm]] |
 | Clojure | [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]], [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]], [[https://ak-coram.github.io/miricl/miriclj/DEPENDENCY-LICENSES.txt][DEPENDENCY-LICENSES.txt]] |
+| Emacs Lisp | =miriel.wasm=, =miriel-lsp.wasm= and =DEPENDENCY-LICENSES.txt= from the miriel build, renaming the last file to =miriel-DEPENDENCY-LICENSES.txt= |
 
 Use the commands for the desired language. These commands work in
 PowerShell and Unix shells.
@@ -108,16 +125,20 @@ miricl --script build.lisp miricl-repl
 
 miricl --prepare-deps miriclj-repl
 miricl --script build.lisp miriclj-repl
+
+miricl --prepare-deps miriel-repl
+miricl --script build.lisp miriel-repl
 #+end_src
 
 The first preparation fetches the packages declared in [[file:worksheet.asd][worksheet.asd]]
 and the language system. The launcher keeps the installation and npm
 lockfile under =deps/=. Repeat just the script command after editing the
 page. [[file:package.mjs][The packager]] uses that installation of Rolldown to bundle the
-editor, the worker and the chess example separately.
+editor, the worker and, when included, the chess example separately.
 
-The Clojure build also writes =build/miriclj/= for hosting with a
-separately cached runtime. To offer the terminal download there, add
+The Clojure and Emacs Lisp builds also write =build/miriclj/= and
+=build/miriel/= for hosting with a separately cached runtime.
+To offer the Clojure terminal download, add
 =miriclj-repl.wasm= from the same distribution.
 
 * Other application editors

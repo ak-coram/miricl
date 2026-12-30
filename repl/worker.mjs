@@ -27,14 +27,14 @@ function reportFields(error) {
     warnings: error.warnings, output: error.output ?? '', backtrace: error.backtrace ?? '', cause};
 }
 
-async function start({image, development, chess, library, connect, clojure}) {
+async function start({image, development, chess, library, connect, language}) {
   const worksheet = {
     listen(handler) {receive = handler;},
     send(message) {postMessage({type: 'lsp', message});},
   };
   session = await loadMiricl(image, {
     imports: {miriclLsp: {project: () => project}},
-    modules: {worksheet}, onDebugger, onInspect: clojure ? undefined : onInspect,
+    modules: {worksheet}, onDebugger, onInspect: language === 'common-lisp' ? onInspect : undefined,
     dev: development && {...development, onStatus: state => postMessage({type: 'development', state})},
     onOutput: output => postMessage({type: 'output', output}),
     onNamespace: namespace => postMessage({type: 'namespace', namespace}),
@@ -43,18 +43,20 @@ async function start({image, development, chess, library, connect, clojure}) {
   const projectUri = development && 'file:///project/';
   if (projectUri)
     project = browserProject(session, projectUri,
-      clojure ? ['.clj', '.cljc', '.cljs'] : ['.lisp', '.lsp', '.cl', '.asd']);
-  await loadChessExample(session, () => readMiriclFile(chess));
+      language === 'clojure' ? ['.clj', '.cljc', '.cljs'] : language === 'elisp' ? ['.el'] :
+        ['.lisp', '.lsp', '.cl', '.asd']);
+  if (chess) await loadChessExample(session, () => readMiriclFile(chess));
   session.mountFile('/worksheet-lsp.wasm', await readMiriclFile(library));
   await session.evaluateAsync(connect, {source: '/connect.lisp', eof: true});
   postMessage({type: 'ready', namespace: session.clojureNamespace, lsp: true, projectUri});
 }
 
-async function evaluate({source, file, mode, revision, line, column, start}) {
+async function evaluate({source, file, mode, revision, line, column, start, lexical, step}) {
   const location = {revision, line, column, start};
-  if (session.evaluateClojure) {
+  const evaluateGuest = session.evaluateElisp ?? session.evaluateClojure;
+  if (evaluateGuest) {
     const {value, output, namespace, aborted, quit, diagnostic, warnings, backtrace, requestId} =
-      await session.evaluateClojure(source, {...location, file, mode});
+      await evaluateGuest.call(session, source, {...location, file, mode, step, lexical});
     return {output, namespace, requestId, diagnostic, warnings, backtrace, quit,
       ...(!quit && (aborted ? {failed: true, errorMessage: 'Evaluation aborted.'} : {results: [{text: value}]}))};
   }

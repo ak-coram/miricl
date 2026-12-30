@@ -157,11 +157,12 @@
                           (position-p line) (plusp line) (position-p column) (plusp column)
                           (text source 1024)))
              (revision (and source revision))
-             ;; Only an explicit miriclj/debug region may supply text.
-             (excerpt (and source (or (= level 3) (and (zerop level) (not (eq language :clojure))))
+             ;; Guest frontends only retain excerpts under explicit DEBUG 3.
+             (guest (case language (:clojure 4) (:elisp 132) (otherwise 0)))
+             (excerpt (and source (or (= level 3) (and (zerop level) (zerop guest)))
                            (position-p base) (<= base start)
                            (text excerpt 240)))
-             (flags (+ level (if (eq language :clojure) 4 0)
+             (flags (+ level guest
                        (if (eq kind :definition) 8 0)
                        (* 16 (or (position role
                                    '(:expression :invocation :user :toplevel :helper :definition)) 0))))
@@ -178,9 +179,9 @@
                                excerpt (and excerpt base) name (text arity 32)
                                (when expansion (coerce expansion 'simple-vector)))))
             ;; The optional language-specific slot is an empty identity
-            ;; token for miriclj, or outer-to-inner inlined CL names.
+            ;; token for guest frontends, or outer-to-inner inlined CL names.
             (list* 'hir-location *hir-function*
-              (cond ((eq language :clojure)
+              (cond ((plusp guest)
                      (if *hir-request-key* (concatenate 'simple-vector entry (vector *hir-request-key*)) entry))
                     (*hir-inlining* (concatenate 'simple-vector entry (vector (hir-inline-operators))))
                     (t entry)))))))))

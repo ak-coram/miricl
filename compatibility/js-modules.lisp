@@ -8,6 +8,26 @@
 
 (asdf:register-preloaded-system "miricl-asdf")
 
+;; Target selection can change both ASDF dependencies and compiled code
+;; without touching the sources. Keep the canonical order from BUILD-TARGET.
+(defun target-name ()
+  (let ((target (miricl:build-target)))
+    (unless (eq target :portable)
+      (format nil "~{~A~^+~}" (mapcar #'string-downcase (if (listp target) target (list target)))))))
+
+(defun output-under (file directory)
+  (make-pathname :defaults file
+                 :directory (append (pathname-directory file) (list directory))))
+
+(defun target-output (path)
+  ;; Apply the project's translation first, including any overrides from
+  ;; systems.lisp. Leave the default portable target's paths unchanged.
+  (let ((file (asdf/output-translations:apply-output-translations path))
+        (target (target-name)))
+    (if target (output-under file (concatenate 'string "miricl-" target)) file)))
+
+(setf uiop/pathname:*output-translation-function* 'target-output)
+
 (defclass system (asdf:system)
   ((npm-depends-on :initarg :npm-depends-on :initform nil :reader npm-depends-on)
    (js-build-tools :initarg :js-build-tools :initform nil :reader js-build-tools))
@@ -49,8 +69,14 @@
                         (find ch "-_+.")) (write-char ch stream))
                    (t (format stream "~~~D~~" (char-code ch)))))))
 
+(defun prepared-key (system)
+  ;; Keep the actual ASDF identity in the manifest. A literal tilde in
+  ;; the name is escaped above, so a target suffix cannot alias a system.
+  (let ((key (js-project-key system)) (target (target-name)))
+    (if target (concatenate 'string key "~" target) key)))
+
 (defun bundle-name (system)
-  (format nil "deps/~A-modules.js.gz" (js-project-key system)))
+  (format nil "deps/~A-modules.js.gz" (prepared-key system)))
 
 (defun bundle-files (designator)
   "Collect the application's JS and selected static resources with their virtual names."
@@ -95,10 +121,7 @@
   ;; results, including when both operations run in the same process.
   (let* ((translate uiop/pathname:*output-translation-function*)
          (uiop/pathname:*output-translation-function*
-           (lambda (path)
-             (let ((file (funcall translate path)))
-               (make-pathname :defaults file
-                              :directory (append (pathname-directory file) '("portable"))))))
+           (lambda (path) (output-under (funcall translate path) "portable")))
          (operation (asdf:make-operation
                      (if (bundle-files component) 'bundle-op 'asdf:monolithic-compile-bundle-op))))
     (asdf/session:with-asdf-session (:override t :override-cache t)
@@ -220,7 +243,7 @@
     (dolist (entry (js-dependencies root))
       (js:invoke rows "push" (apply #'js:array entry)))
     (handler-case
-        (js:await (prepare-project rows definition update (js-project-key root) (asdf:component-name root)))
+        (js:await (prepare-project rows definition update (prepared-key root) (asdf:component-name root)))
       (js:javascript-error (condition)
         (let ((reason (js:javascript-error-value condition)))
           (error "Dependency preparation failed: ~A"

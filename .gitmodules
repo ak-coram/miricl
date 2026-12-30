@@ -226,3 +226,6 @@
 [submodule "vendor/clj-kondo"]
 	path = vendor/clj-kondo
 	url = https://github.com/clj-kondo/clj-kondo.git
+[submodule "miriel/upstream"]
+	path = miriel/upstream
+	url = https://git.savannah.gnu.org/git/emacs.git

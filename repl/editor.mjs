@@ -28,7 +28,7 @@ function transport(worker) {
   };
 }
 
-export function installEditor(config, syntax, clojure) {
+export function installEditor(config, syntax, languageId) {
   const language = StreamLanguage.define(syntax);
   // Transcript entries are inert, including imported sessions. Leave large
   // dumps as plain text rather than building an unbounded number of spans.
@@ -62,8 +62,7 @@ export function installEditor(config, syntax, clojure) {
       }).connect(transport(worker));
       client.initializing.then(() => {
         if (this.client !== client) return;
-        const plugin = clojure ? client.plugin('file:///repl.clj', 'clojure')
-          : client.plugin('file:///repl.lisp', 'common-lisp');
+        const plugin = client.plugin('file:///' + (config.defaultFile ?? 'repl.lisp'), languageId);
         this.view.dispatch({effects: this.server.reconfigure(plugin)});
         this.dataset.lsp = 'ready';
       }, error => {

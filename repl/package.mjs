@@ -18,7 +18,7 @@ export async function build(system, language) {
 }
 
 async function packageWorksheet(system, language) {
-  const clj = language === 'miriclj';
+  const clj = language === 'miriclj', elisp = language === 'miriel';
   const deps = path.join(root, 'deps', system + '-npm-modules');
   const modules = path.join(deps, 'node_modules');
   const require = createRequire(path.join(deps, 'package.json'));
@@ -62,7 +62,7 @@ async function packageWorksheet(system, language) {
   }
   const out = path.join(root, 'build');
   await fs.mkdir(out, {recursive: true});
-  if (!clj) {
+  if (!language || language === 'miricl') {
     // The other applications supply their own examples, worker and page.
     const editor = await bundle(path.join(root, 'plain.mjs'), 'iife');
     const licenses = (await notices()).replaceAll('*/', '* /');
@@ -71,24 +71,26 @@ async function packageWorksheet(system, language) {
   }
   const client = await bundle(local('client.mjs'));
   const worker = await bundle(path.join(root, 'worker.mjs'), 'iife');
-  const chess = await bundle('chess.js');
-  const image = clj ? 'miriclj-image.wasm.gz' : 'miricl.wasm';
+  const chess = elisp ? null : await bundle('chess.js');
+  const image = clj ? 'miriclj-image.wasm.gz' : language + '.wasm';
   const bytes = await read(image, null);
   const library = await read(language + '-lsp.wasm', null);
   const {examples} = await import(pathToFileURL(local('examples.mjs')));
   const sources = {};
   for (const {file} of examples) sources[file] = await read(language + '/' + file);
-  const licenses = [await notices(), await read('editor-NOTICE.txt')];
-  if (clj) licenses.push(await read('DEPENDENCY-LICENSES.txt'));
+  const licenses = [await notices()];
+  if (!elisp) licenses.push(await read('editor-NOTICE.txt'));
+  const noticesFile = elisp ? 'miriel-DEPENDENCY-LICENSES.txt' : 'DEPENDENCY-LICENSES.txt';
+  if (clj || elisp) licenses.push(await read(noticesFile));
   const values = {
     STYLE: await read('worksheet.css') + await read('dialogs.css'), DEBUGGER: await read('debugger.html'),
     HEADER: await read(language + '/index.html'),
-    TITLE: clj ? 'miriclj · Clojure worksheet' : 'Common Lisp / miricl',
-    LANGUAGE: clj ? 'Clojure' : 'Common Lisp',
-    INSPECTOR: clj ? '' : await read('miricl/inspector.html'),
+    TITLE: clj ? 'miriclj · Clojure worksheet' : elisp ? 'miriel · Emacs Lisp worksheet' : 'Common Lisp / miricl',
+    LANGUAGE: clj ? 'Clojure' : elisp ? 'Emacs Lisp' : 'Common Lisp',
+    INSPECTOR: language === 'miricl' ? await read('miricl/inspector.html') : '',
     WORKER: inline(worker), CLIENT: inline(client),
     EXAMPLES: JSON.stringify(sources).replaceAll('<', '\\u003c'),
-    LSP: data(library), CHESS: data(chess),
+    LSP: data(library), CHESS: chess ? data(chess) : '',
     CONNECT: await read('connect.lisp'),
     NOTICES: licenses.join('\n\n').replaceAll('--', '- -'),
   };
@@ -101,14 +103,14 @@ async function packageWorksheet(system, language) {
     });
   }
   await fs.writeFile(path.join(out, language + '.html'), render(clj ? bytes.toString('base64') : data(bytes)));
-  if (clj) {
-    // Serve the published image separately on the Clojure site to retain
-    // streaming startup and permit reuse by other browser applications.
+  if (clj || elisp) {
+    // Serve a separately cacheable runtime for the hosted worksheet.
     const dest = path.join(out, language);
     await fs.mkdir(dest, {recursive: true});
     const assetVersion = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
     const assets = ['index.html', image, 'miricl-loader.mjs', 'LICENSE', 'DEPENDENCY-LICENSES.txt'];
-    for (const name of assets.slice(1)) await fs.copyFile(path.join(root, name), path.join(dest, name));
+    for (const name of assets.slice(1))
+      await fs.copyFile(path.join(root, name === 'DEPENDENCY-LICENSES.txt' ? noticesFile : name), path.join(dest, name));
     await fs.writeFile(path.join(dest, 'index.html'), render('./' + image + '?v=' + assetVersion));
     await fs.writeFile(path.join(dest, 'build.json'), JSON.stringify({assetVersion, assets}, null, 2) + '\n');
   }

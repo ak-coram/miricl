@@ -16,6 +16,7 @@ const directory = path.join(root, 'build/miriclj');
 const libraryBundle = 'build/miriclj-libraries.wasm';
 const {values: options} = parseArgs({options: {
   'reuse-bundle': {type: 'boolean'},
+  target: {type: 'string'},
   'direct-linking': {type: 'string', default: 'core'},
   source: {type: 'string', multiple: true, default: []},
 }});
@@ -78,7 +79,7 @@ async function prepareDependencies() {
 }
 
 async function buildOverlay(dependencies) {
-  const compiler = await loadMiricl(runtime);
+  const compiler = await loadMiricl(runtime, {target: options.target});
   try {
     for (const name of ['packages.lisp', 'data.lisp', 'diagnostics.lisp', 'reader.lisp', 'builder.lisp', 'lower.lisp', 'string.lisp', 'regex.lisp', 'edn.lisp', 'refs.lisp', 'async.lisp', 'macros.lisp',
       'type-runtime.lisp', 'type-frontend.lisp', 'hierarchies.lisp', 'transients.lisp', 'arrays.lisp', 'interop.lisp',
@@ -113,7 +114,7 @@ async function buildOverlay(dependencies) {
 }
 await buildOverlay(await prepareDependencies());
 const imageName = 'miriclj-image.wasm.gz';
-const image = await initializeMiriclj(runtime, await fs.readFile(output));
+const image = await initializeMiriclj(runtime, await fs.readFile(output), options.target);
 const site = await fs.mkdtemp(path.join(directory, 'site-'));
 await Promise.all([
   fs.writeFile(path.join(directory, 'miriclj-image.wasm'), image),

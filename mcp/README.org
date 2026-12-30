@@ -3,7 +3,7 @@
 * Start a server
 
 Give your MCP client one of these stdio commands in a trusted project.
-Each command uses Node.js 26. Both launchers carry a native Wasm
+Each command uses Node.js 26. The launchers carry a native Wasm
 library for the Common Lisp protocol, the Node host, the development
 bridge and their own language image. The Common Lisp launcher also
 carries a compiled inspection library. Starting with =--mcp= loads
@@ -14,6 +14,7 @@ loads the inspector when it starts a native Common Lisp REPL.
 |---------+-----|
 | =miricl --mcp= | Work in Common Lisp with the launcher's ASDF and Quicklisp image. |
 | =miriclj --mcp= | Work in Clojure with the launcher's Clojure image. |
+| =miriel --mcp= | Work in Emacs Lisp with the launcher's miriel image. |
 | =miricl --dev-server --mcp --directory gocl= | Serve and attach to the Common Lisp development app. |
 | =miriclj --dev-server --mcp --directory goclj= | Serve and attach to the Clojure development app. |
 | =node mcp/server.mjs= | Work on the compiler from the miricl checkout, including host and guest comparisons. |
@@ -48,7 +49,7 @@ just one session. Look at =kind=, =state=, =instance=, =version=,
 =imageId=, =changed= and the current =request= or =lastId=.
 Names use lowercase ASCII letters, digits and hyphens.
 
-With either launcher, =repl_start= needs only a name. The checkout
+With a packaged launcher, =repl_start= needs only a name. The checkout
 server also needs a kind. For example, these arguments start a
 precompiled guest from a specific development image.
 
@@ -62,12 +63,15 @@ precompiled guest from a specific development image.
 | =interpreter= | miricl or checkout | Use an image as loaded. The checkout defaults to the compiler-free interpreter. |
 | =miriclj= | miriclj or checkout | Native Clojure evaluation, default with miriclj. |
 | =miriclj-hir= | miriclj or checkout | Clojure HIR evaluation. |
+| =miriel= | miriel or checkout | Native Emacs Lisp evaluation, default with miriel. |
+| =miriel-hir= | miriel or checkout | Emacs Lisp HIR evaluation. |
 | =wasm= | checkout | Load compiler sources into the cold image once. |
 | =host= | checkout | Load miricl through Quicklisp on SBCL. |
 | =sbcl=, =ecl=, =ccl=, =miser= | checkout | Plain native implementations, each with its own process. |
 
-The checkout uses =miricl.wasm=, =miricl-cold.wasm= and
-=build/miriclj/site/miriclj-image.wasm.gz= for the corresponding
+The checkout uses =miricl.wasm=, =miricl-cold.wasm=,
+=build/miriclj/site/miriclj-image.wasm.gz= and
+=build/miriel/site/miriel.wasm= for the corresponding
 guest kinds. Override guest images with a project-relative =.wasm= or
 =.wasm.gz= file. Set =SBCL=, =ECL=, =CCL= or =MISER= to an executable
 path when it is outside PATH. =MIRICL_SBCL_DYNAMIC_SPACE_SIZE= defaults

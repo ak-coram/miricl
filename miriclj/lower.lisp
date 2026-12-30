@@ -1723,11 +1723,11 @@
   (setq *current-namespace* namespace)
   nil)
 
-(defun parse-requires (specs)
+(defun parse-requires (specs &optional multi-host-specs)
   ;; Parsing is also used by syntax-only module discovery. Keep all I/O
   ;; and namespace lookups in the executable initializer. Keep USE and
   ;; REQUIRE specs in source order so their initializers run in order.
-  (let ((aliases nil) (refers nil) (modules nil) (libraries nil))
+  (let ((aliases nil) (refers nil) (modules nil) (libraries nil) (multi-host-aliases nil))
     (loop for (use-p . spec) in specs do
       (let ((parts (case (form-kind spec)
                      ((:symbol :literal) (list spec))
@@ -1760,7 +1760,17 @@
                      (when (or (zerop (length (form-value operand))) (find #\/ (form-value operand))
                                (and module (token-is operand :symbol "js")))
                        (compile-error-at operand "Expected an unqualified alias other than js for a module"))
-                     (push (cons (form-value operand) owner) aliases))
+                     (let ((alias (form-value operand)))
+                       ;; Each enabled backend enters the same namespace. A
+                       ;; repeated alias would silently redirect another arm.
+                       (when multi-host-specs
+                         (let ((multi (member spec multi-host-specs)))
+                           (when (if multi (assoc alias aliases :test #'equal)
+                                     (member alias multi-host-aliases :test #'equal))
+                             (compile-error-at operand "Duplicate alias ~A in multi-host :require. Use distinct aliases"
+                                               alias))
+                           (when multi (push alias multi-host-aliases))))
+                       (push (cons alias owner) aliases)))
                     (use-p
                      (push (quoted-value option) filters)
                      (push (quoted-value operand) filters))
@@ -1784,6 +1794,12 @@
 (defcore "require" (1 nil) (&rest specs) (request-libraries specs nil))
 (defcore "use" (1 nil) (&rest specs) (request-libraries specs t))
 
+(defun target-case-forms (form)
+  ;; Libspecs are data, so ordinary macroexpansion cannot select them.
+  ;; Keep exactly the same forms during compilation and syntax-only scans.
+  (multiple-value-bind (arms multiple) (selected-target-clauses (rest (form-value form)) t)
+    (values (mapcar #'cdr arms) multiple)))
+
 (defun parse-namespace (form args)
   (check-arity form args 1 nil)
   (let* ((namespace (pop args)) (meta (form-meta namespace)))
@@ -1795,16 +1811,25 @@
     (region-option namespace meta "miriclj/debug" nil)
     (region-option namespace meta "miriclj/native-disassembly" nil)
     (region-option namespace meta "miriclj/direct-linking" nil)
-    (let ((filters nil))
+    (let ((filters nil) (multi-host-specs nil))
       (multiple-value-bind (aliases refers modules libraries)
           (parse-requires
             (loop for clause in args for parts = (and (eq (form-kind clause) :list) (form-value clause))
                   for use-p = (token-is (first parts) :keyword "use")
                   append (cond ((or use-p (token-is (first parts) :keyword "require"))
-                                (loop for spec in (rest parts) collect (cons use-p spec)))
+                                (loop for spec in (rest parts)
+                                      if (equal (operator-name spec) "miriclj/target-case")
+                                        append (multiple-value-bind (items multiple) (target-case-forms spec)
+                                                 (when multiple (setf multi-host-specs (append items multi-host-specs)))
+                                                 (loop for item in items
+                                                       unless (and (eq (form-kind item) :literal)
+                                                                   (null (form-value item)))
+                                                         collect (cons use-p item)))
+                                      else collect (cons use-p spec)))
                                ((token-is (first parts) :keyword "refer-clojure")
                                 (setf filters (append (rest parts) filters)) nil)
-                               (t (compile-error-at clause "Expected :require, :use or :refer-clojure clause")))))
+                               (t (compile-error-at clause "Expected :require, :use or :refer-clojure clause"))))
+            multi-host-specs)
         (values (form-value namespace) aliases refers meta modules libraries
                 (when filters (refer-filters (mapcar #'quoted-value filters))))))))
 

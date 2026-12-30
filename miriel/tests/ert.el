@@ -1,0 +1,36 @@
+;;; Minimal ERT assertions for the selected portable tests.  -*- lexical-binding: t; -*-
+
+(require 'cl-lib)
+(require 'cl-seq)
+(require 'cl-generic)
+(require 'eieio)
+(require 'pcase)
+(require 'seq)
+(require 'map)
+
+(defmacro ert-deftest (name args &rest body)
+  ;; Run tests immediately in a fresh lexical scope. An upstream change
+  ;; requiring tags, expected failures or a fixture needs explicit review.
+  (when (stringp (car body)) (setq body (cdr body)))
+  (when (or args (null body) (keywordp (car body)))
+    (error "Unsupported test declaration for %s" name))
+  `(let () ,@body ',name))
+
+(defmacro should (form)
+  `(or ,form (signal 'ert-test-failed '(,form))))
+
+(defmacro should-not (form)
+  `(if ,form (signal 'ert-test-failed '((not ,form))) nil))
+
+(defmacro should-error (form &rest keys)
+  ;; In this subset all type arguments are quoted names. Use real Elisp
+  ;; handler matching, so subtypes count and unrelated errors escape.
+  (when (and keys
+             (not (and (eq (car keys) :type) (null (cddr keys))
+                       (eq (car (cadr keys)) 'quote) (symbolp (cadr (cadr keys))))))
+    (error "Unsupported should-error options %S" keys))
+  (let ((type (if keys (cadr (cadr keys)) 'error))
+        (condition (make-symbol "condition")))
+    `(or (condition-case ,condition (progn ,form nil)
+           (,type ,condition))
+         (signal 'ert-test-failed '(expected-error ,type ,form)))))

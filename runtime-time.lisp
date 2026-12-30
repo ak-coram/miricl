@@ -114,6 +114,10 @@
       (call $cons (local.get $zone) (ref.null eq)) (i32.const 1))))
 
 (define-runtime-section time-runtime-wat ()
+  ;; Instance state, outside the persistent image roots. A bare embedding
+  ;; starts unknown. The JS adapter sets its tag before Lisp initialization.
+  #@(global $host-kind (export "host-kind") (mut i32)
+     (i32.const ,(if *wasi-static-linking* 3 0)))
   #@(type $host-service-type (func (param i32 f64) (result f64)))
   #@(table $host-services (export "host-services") 1 1 funcref)
   ($host-service) ($host-service-object) ($calendar-part-cl) ($calendar-part) ($calendar-year-days-cl) ($calendar-year-days) ($calendar-month-days-cl) ($calendar-month-days) ($calendar-zone-cl) ($calendar-zone) ($calendar-native))

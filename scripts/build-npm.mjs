@@ -10,10 +10,13 @@ if (!/^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(version) ||
   throw Error('Expected a numeric major.minor.patch version.');
 
 const repo = 'https://github.com/ak-coram/miricl';
-for (const name of ['miricl', 'miriclj']) {
+for (const [name, description, required] of [
+  ['miricl', 'Common Lisp for WebAssembly with ASDF, Quicklisp, Swank, Slynk, MCP and LSP',
+    ['command', 'startup', 'mcpNative', 'mcpInspect']],
+  ['miriclj', 'Clojure for WebAssembly with nREPL, MCP and LSP', ['command', 'startup', 'compiler']],
+  ['miriel', 'Emacs Lisp for WebAssembly with an interactive REPL, MCP and LSP', ['project']],
+]) {
   const cl = name === 'miricl';
-  const description = cl ? 'Common Lisp for WebAssembly with ASDF, Quicklisp, Swank, Slynk, MCP and LSP'
-                         : 'Clojure for WebAssembly with nREPL, MCP and LSP';
   const launcher = await fs.readFile(path.join(directory, name), 'utf8');
   const lines = launcher.split(/\r?\n/);
   const notice = [];
@@ -33,9 +36,9 @@ for (const name of ['miricl', 'miriclj']) {
     if (key === 'language' && raw.toString() !== name) throw Error(`Wrong language in ${name}.`);
     files.set(key, key === 'main' ? raw : bytes);
   }
-  for (const key of ['main', 'language', 'image', 'command', 'startup', 'bridge', 'npm',
+  for (const key of ['main', 'language', 'image', 'bridge', 'npm',
                      'libraryLoader', 'editors', 'lint', 'lintClient', 'mcp', 'mcpProtocol', 'mcpVersion',
-                     'mcpClient', 'mcpLoader', 'mcpLanguage', ...cl ? ['mcpNative', 'mcpInspect'] : ['compiler']])
+                     'mcpClient', 'mcpLoader', 'mcpLanguage', ...required])
     if (!files.has(key)) throw Error(`Missing ${key} in ${name}.`);
   const editors = JSON.parse(gunzipSync(files.get('editors')));
   for (const kind of cl ? ['swank', 'slynk', 'lsp'] : ['lsp'])
@@ -58,13 +61,13 @@ for (const name of ['miricl', 'miriclj']) {
     '# ' + name, '', description + '.', '', 'Requires Node.js 26 or newer.', '',
     '```sh', 'npm install --global ' + name, name, '```', '',
     'Run `' + name + ' --help` for options. Use `' + name + ' --version` for the runtime Git revision.',
-    '', '[Getting started](' + repo + '/blob/main/' + (cl ? '' : 'miriclj/') + 'README.org)', '',
+    '', '[Getting started](' + repo + '/blob/main/' + (cl ? '' : name + '/') + 'README.org)', '',
   ].join('\n'));
   await write('package.json', JSON.stringify({
     name, version, description, type: 'module', bin: {[name]: 'npm-bin.mjs'},
     engines: {node: '>=26'}, files: include, license: 'SEE LICENSE IN LICENSE',
     repository: {type: 'git', url: 'git+' + repo + '.git'},
-    homepage: repo + (cl ? '#readme' : '/tree/main/miriclj#readme'),
+    homepage: repo + (cl ? '#readme' : '/tree/main/' + name + '#readme'),
     bugs: {url: repo + '/issues'},
   }, null, 2) + '\n');
 }

@@ -66,7 +66,8 @@ let inputHistoryIndex = 0, inputDraft = '';
 function sendEvaluation(entry, selection = false) {
   evaluated = true;
   worker.postMessage({type: 'evaluate', source: entry.source, answers: entry.answers ?? '',
-    ...inputMode(entry), ...editor?.begin(entry.source, selection, replay)});
+    ...inputMode(entry), ...editor?.begin(entry.source, selection, replay),
+    ...config.evaluationOptions?.(entry, Boolean(replay))});
 }
 const setStatus = text => {status.textContent = text;};
 function controls() {
@@ -346,6 +347,7 @@ $('#form').onsubmit = event => {
   if (inputHistory.at(-1) !== input) inputHistory.push(input);
   inputHistoryIndex = inputHistory.length; inputDraft = source.value;
   active = {source: input, answers: answers.value, replies: [], outputs: [], state: 'running', recorded: recording};
+  if (selection && config.selectionOptions) Object.assign(active, config.selectionOptions(source.value));
   Object.assign(active, inputMode({mode: mode?.value})); saveDraft();
   current.entries.push(active); activeNode = renderEntry(active, current.entries.length - 1);
   busy = true; save(); setStatus(config.busyStatus ?? 'Calculating…');

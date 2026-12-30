@@ -25,7 +25,7 @@
     (let ((reply (js:object
                   "positionEncoding" (choose-encoding caps)
                   "textDocumentSync" (js:object "openClose" t "change" 2 "save" t)
-                  "completionProvider" (js:object "triggerCharacters" (js:array ":" "~"))
+                  "completionProvider" (js:object "triggerCharacters" (completion-triggers))
                   "hoverProvider" t
                   "signatureHelpProvider" (js:object "triggerCharacters" (js:array "(" " "))
                   "documentFormattingProvider" t
@@ -47,7 +47,7 @@
             (eq t (field (field text "documentSymbol") "hierarchicalDocumentSymbolSupport"))
             (session-state session) :starting)
       (js:object "capabilities" reply "serverInfo"
-                 (js:object "name" "miricl")))))
+                 (js:object "name" *server-name*)))))
 
 ;; The deadline belongs to the revision itself. Replacing the document
 ;; cancels all its pending work, including any delayed notification.
@@ -56,18 +56,6 @@
     (let ((due (+ (get-internal-real-time) (ceiling internal-time-units-per-second 8))))
       (setf (document-due doc) due
             (session-deadline session) (min due (or (session-deadline session) due))))))
-
-(defun refresh-callers (session)
-  (unless (session-pull session)
-    (setf (session-changed session) nil)
-    (check-features session)
-    (let ((*lint-session* session) (*lint-index* (ensure-index session))
-          (*source-probes* nil) (*project-probes* nil)
-          (*facts* (make-hash-table :test 'equal)))
-      (loop for doc being the hash-values of (session-documents session)
-            when (and (document-lint doc) (not (document-due doc))
-                      (not (dependencies-current-p doc))) do
-              (schedule session doc)))))
 
 (defun publish (session uri doc &optional inbox)
   (unless (session-pull session)

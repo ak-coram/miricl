@@ -11,9 +11,11 @@ import {measureWasm} from '../scripts/wasm-size.mjs';
 import {active, result, sessions, stop, submit} from '../scripts/kernel-queue.mjs';
 import {changes, digest, kinds, start} from '../scripts/kernel-repl.mjs';
 import {miricljKinds} from '../miriclj/kernel-repl.mjs';
+import {mirielKinds} from '../miriel/kernel-repl.mjs';
 import {connectInspector} from './inspect.mjs';
 
-let catalog = {...kinds, ...miricljKinds,
+const guests = {miriclj: miricljKinds, miriel: mirielKinds};
+let catalog = {...kinds, ...miricljKinds, ...mirielKinds,
   native: {...kinds.native, inspector: connectInspector},
   wasm: {...kinds.wasm, inspector: connectInspector}};
 const entry = path.resolve(process.argv[1]);
@@ -153,6 +155,7 @@ async function controller() {
   const image = await readMiriclFile(path.resolve(process.env.MIRICL_BUILD_DIR ?? '.', 'miricl-interpreter.wasm'));
   const source = await fs.readFile(new URL('protocol.lisp', import.meta.url), 'utf8');
   const files = ['server.mjs', 'inspect.mjs', 'inspect.lisp', 'browser-loader.mjs', '../miriclj/browser-mcp.mjs',
+    '../miriel/kernel-repl.mjs', '../miriel/browser-mcp.mjs',
     'development.mjs', 'browser-control.mjs', 'browser-client.mjs',
     '../scripts/repl-bridge.mjs', '../scripts/kernel-repl.mjs', '../scripts/kernel-queue.mjs',
     '../scripts/kernel-host.mjs', '../scripts/kernel-host.lisp', '../scripts/kernel-miricl.lisp',
@@ -194,7 +197,7 @@ async function serve() {
     version, kinds: Object.keys(catalog),
     ...(defaultKind ? {defaultKind} : {}),
     kindDescription: defaultKind ? 'Defaults to ' + defaultKind + ' with the launcher image. Supply image to load a different project snapshot.' :
-      'Use host for SBCL with miricl loaded, sbcl/ecl/ccl/miser for plain Common Lisp, native for a precompiled Wasm compiler, wasm for the source compiler or interpreter for an image as loaded. Use miriclj or miriclj-hir for Clojure.',
+      'Use host for SBCL with miricl loaded, sbcl/ecl/ccl/miser for plain Common Lisp, native for a precompiled Wasm compiler, wasm for the source compiler or interpreter for an image as loaded. Use miriclj or miriclj-hir for Clojure and miriel or miriel-hir for Emacs Lisp.',
     listen(fn) {dispatch = fn;},
     async run(name, args) {
       try { return await tool(name, args, version); }
@@ -238,8 +241,8 @@ export async function runMcp(asset, options = {}) {
   if (asset) {
     const language = asset('language').toString();
     const cl = language === 'miricl';
-    defaultKind = cl ? 'native' : 'miriclj';
-    const available = cl ? ['native', 'interpreter'] : Object.keys(miricljKinds);
+    defaultKind = cl ? 'native' : language;
+    const available = cl ? ['native', 'interpreter'] : Object.keys(guests[language]);
     catalog = Object.fromEntries(available.map(kind => [kind,
       {...catalog[kind], asset, launcher: language, startup: cl, sources: undefined}]));
   }

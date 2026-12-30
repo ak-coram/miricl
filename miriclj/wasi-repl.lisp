@@ -75,6 +75,10 @@
   (remember-terminal-trace nil))
 
 (defun wasi-repl-start ()
+  ;; The JavaScript terminal calls this entry too. Keep explicit build
+  ;; targets intact when a saved application runs on a different host.
+  (when (and (miricl:wasi-p) (eq :portable (miricl:build-target)))
+    (miricl:select-build-target :wasi))
   (reset-terminal-input)
   (wasi-prompt)
   (values))

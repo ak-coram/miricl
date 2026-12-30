@@ -1,0 +1,133 @@
+;;;; Keep text and source positions even for an unfinished expression. The
+;;;; editor must never intern names or run the program to analyze a buffer.
+(in-package #:miricl-lsp)
+
+(defun operator-name (node)
+  (when (and node (eq (node-kind node) :list))
+    (atom-text (first (parts node)))))
+
+(defun symbol-spelling (text start end)
+  (if (find #\\ text :start start :end end)
+      (with-output-to-string (out)
+        (loop for i from start below end do
+          (when (and (char= (char text i) #\\) (< (1+ i) end)) (incf i))
+          (write-char (char text i) out)))
+      (subseq text start end)))
+
+(defun number-token-p (s)
+  ;; A leading digit does not suffice. 1+ and 1- are function names.
+  (let ((i 0) (n (length s)))
+    (flet ((skip (chars) (when (and (< i n) (find (char s i) chars)) (incf i)))
+           (digits () (let ((start i))
+                        (loop while (and (< i n) (digit-char-p (char s i))) do (incf i))
+                        (> i start))))
+      (skip "+-")
+      (let ((whole (digits)) (decimal (skip ".")))
+        (when (or (and decimal (digits)) whole)
+          (when (skip "eE")
+            (skip "+-")
+            (unless (digits)
+              (return-from number-token-p nil)))
+          (= i n))))))
+
+(defun scan-region (doc region stop remaining)
+  (declare (ignore remaining))
+  ;; STACK contains unfinished groups and prefixes. A prefix consumes
+  ;; one object even across comments and intervening whitespace.
+  (let* ((text (document-text doc)) (end (length text))
+         (base (region-start region)) (pos base) (stack nil) (forms nil) (count 0))
+    (labels
+        ((peek () (when (< pos end) (char text pos)))
+         (take () (prog1 (peek) (when (< pos end) (incf pos))))
+         (delimiter (c) (or (not c) (miriel::el-terminator-p c)))
+         (issue (start reason)
+           (setf (region-invalid region) t)
+           (push (list start (min (1+ start) end) reason 1) (document-problems doc)))
+         (node (start kind &optional spelling incomplete)
+           (incf count)
+           (make-node :kind kind :region region :begin (- start base)
+                      :finish (- pos base) :text spelling :incomplete incomplete))
+         (group-p (item) (member (node-kind item) '(:list :vector)))
+         (emit (item)
+           (loop while (and stack (not (group-p (first stack))))
+                 for prefix = (pop stack) do
+             (setf (node-finish prefix) (node-finish item)
+                   (node-incomplete prefix) (node-incomplete item)
+                   (node-children prefix) (list item)
+                   item prefix))
+           (if stack (push item (node-children (first stack))) (push item forms)))
+         (finish (incomplete)
+           (let ((item (pop stack)))
+             (setf (node-incomplete item) incomplete (node-finish item) (- pos base)
+                   (node-children item) (nreverse (parts item)))
+             (emit item)))
+         (string-literal (start)
+           (loop for c = (take) while c do
+             (case c
+               (#\\ (take))
+               (#\" (return-from string-literal
+                      (emit (node start :string (subseq text start pos)))))))
+           (issue start "Unterminated string")
+           (emit (node start :string (subseq text start pos) t)))
+         (character-literal (start)
+           ;; Escaped delimiters belong to the character, including
+           ;; after modifiers such as ?\C-\(.
+           (loop for c = (take) do
+             (cond ((null c) (issue start "Missing character literal") (return))
+                   ((char/= c #\\) (return))
+                   (t
+                    (let ((escape (take)))
+                      (cond ((null escape) (issue start "Missing escaped character") (return))
+                            ((and (find escape "CMSAHs") (eql (peek) #\-)) (take))
+                            ((char= escape #\^))
+                            ((and (char= escape #\N) (eql (peek) #\{))
+                             (loop for ch = (take) while (and ch (char/= ch #\}))) (return))
+                            (t (when (or (digit-char-p escape 8) (find escape "uxU"))
+                                 (loop while (and (peek) (digit-char-p (peek) 16)) do (incf pos)))
+                               (return)))))))
+           (emit (node start :opaque)))
+         (token (start opaque)
+           (let ((bad nil))
+             (loop until (delimiter (peek)) do
+               (when (and (char= (take) #\\) (not (take)))
+                 (issue start "Missing escaped character") (setf bad t)))
+             (let* ((raw (subseq text start pos)) (kind (if (or opaque (number-token-p raw)) :opaque :atom)))
+               (emit (node start kind (when (eq kind :atom) (symbol-spelling text start pos)) bad))))))
+      (loop while (and (< pos end) (or stack (< pos stop)))
+            for start = pos for c = (take) do
+        (checkpoint)
+        (cond
+          ((miriel::el-space-p c))
+          ((or (char= c #\;) (and (zerop start) (char= c #\#) (eql (peek) #\!)))
+           (loop while (and (peek) (not (member (peek) '(#\Return #\Newline)))) do (incf pos))
+           (push (node start :comment nil t) (region-comments region)))
+          ((char= c #\") (string-literal start))
+          ((char= c #\?) (character-literal start))
+          ((char= c #\() (push (node start :list) stack))
+          ((char= c #\[) (push (node start :vector) stack))
+          ((find c ")]")
+           (when (and stack (not (group-p (first stack))))
+             (issue (node-start (first stack)) "Expected an expression after prefix")
+             (finish t))
+           (cond ((not stack) (issue start "Unexpected closing delimiter"))
+                 (t
+                  (unless (eq (node-kind (first stack)) (if (char= c #\)) :list :vector))
+                    (issue start "Mismatched closing delimiter"))
+                  (finish nil))))
+          ((char= c #\') (push (node start :quoted) stack))
+          ((char= c #\`) (push (node start :backquote) stack))
+          ((char= c #\,) (when (eql (peek) #\@) (incf pos)) (push (node start :prefix) stack))
+          ((char= c #\#)
+           (cond ((eql (peek) #\') (incf pos) (push (node start :function) stack))
+                 ((eql (peek) #\#) (incf pos) (emit (node start :atom "")))
+                 ((eql (peek) #\() (push (node start :opaque) stack))
+                 (t (token start t))))
+          (t (setf pos start) (token start nil))))
+      (loop while stack for item = (first stack) do
+        (issue (node-start item)
+               (case (node-kind item) (:list "Missing closing )") (:vector "Missing closing ]")
+                     (otherwise "Expected an expression after prefix")))
+        (finish t))
+      (setf (region-forms region) (nreverse forms) (region-count region) count
+            (region-width region) (- pos base))
+      nil)))

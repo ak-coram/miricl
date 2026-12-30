@@ -312,6 +312,9 @@ costly
 ;; malformed-default
 (require '["node:path" :default "spelling"])
 
+;; host
+[(miriclj/host-kind) (miriclj/node?) (miriclj/browser?) (miriclj/wasi?)]
+
 ;; node
 (require '["node:path" :as path :refer [basename] :default paths])
 [(= "demo.clj" (path/basename "app/demo.clj") (basename "app/demo.clj")

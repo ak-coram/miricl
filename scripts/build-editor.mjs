@@ -40,6 +40,11 @@ export function editorDependencies(kind) {
 }
 
 export const lspEditing = ['editor/lsp/ranges.lisp', 'editor/lsp/indentation.lisp'];
+// The Emacs and Common Lisp servers use the same incremental source
+// regions, versioned documents and dispatcher. Their scanners and
+// source analysis run separately in the host language's own image.
+export const lispServer = ['editor/lsp/common-lisp/protocol.lisp',
+  'editor/lsp/common-lisp/transport.lisp', 'editor/lsp/sources.lisp'];
 
 export function manifest(kind) {
   const units = Object.values(editorDependencies(kind));
@@ -50,7 +55,7 @@ export function manifest(kind) {
       'class-checks', 'packages', 'analysis', 'diagnostics', 'call-completion', 'object-completion',
       'syntax-completion'];
     return [...units, ...files.map(source), ...lspEditing, source('indentation'),
-      source('references'), source('queries'), source('protocol'), source('transport'), 'editor/lsp/sources.lisp'];
+      source('references'), source('queries'), ...lispServer];
   }
   if (!Object.hasOwn(pins, kind)) throw new Error('Specify an editor library (swank, slynk or lsp).');
   return readEditorManifest(`editor/${kind}.txt`, units);

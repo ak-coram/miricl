@@ -244,6 +244,40 @@ Disconnect manually to stop following that REPL.
 =M-x miriclj-cider-cancel-reconnect= stops all miriclj retries.
 See [[file:../editor.org][editor setup]] for standalone use.
 
+* Choose a build target
+
+Use =miriclj/target-case= for expressions. The compiler expands a single
+target directly, and retains only the selected arms of a multi-host
+build. A conditional =:require= includes the corresponding namespaces
+or JavaScript modules. Give each backend its own alias so that a combined
+build can load both.
+
+#+begin_src clojure
+(ns app.url
+  (:require (miriclj/target-case
+              :browser [app.web :as web]
+              :node    [app.cli :as cli]
+              :default nil)))
+
+(defn retrieve [url]
+  (miriclj/target-case
+    :browser (web/retrieve url)
+    :node    (cli/retrieve url)
+    :default nil))
+#+end_src
+
+#+begin_src sh
+miriclj --target browser,node --prepare-deps
+miriclj --target browser,node --bundle src/app/url.clj --output url.wasm
+#+end_src
+
+The default =portable= uses =:portable= or =:default=. =all= enables
+=browser,node,wasi=. The running host is available separately through
+=(miriclj/host-kind)=, =miriclj/node?=, =miriclj/browser?= and
+=miriclj/wasi?=. A top-level choice runs during compilation and again on
+library load. Put the choice in the function body if a saved image must
+run on another host. See [[file:../README.org::*Choose a build target][miricl build targets]] for details.
+
 * Load source and package a Clojure library
 
 Set =:paths= in [[*Prepare and require modules][deps.edn]] to one or more project directories. For

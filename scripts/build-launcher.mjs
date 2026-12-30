@@ -116,18 +116,19 @@ async function mcpAssets(name, image) {
     libraries.mcpProtocol = await vm.readFile('/mcp/protocol.wasm');
     if (cl) libraries.mcpInspect = await vm.readFile('/mcp/inspect.wasm');
   } finally { vm.close(); }
-  const plugins = cl ? [{
-    name: 'miricl-only',
-    resolveId(id) { if (id === '../miriclj/kernel-repl.mjs') return '\0guest'; },
-    load(id) { if (id === '\0guest') return 'export const miricljKinds = {}'; },
-  }] : [];
+  // Only link the selected guest's session adapter into a launcher.
+  const plugins = ['miriclj', 'miriel'].filter(guest => guest !== name).map(guest => ({
+    name: 'exclude-' + guest,
+    resolveId(id) { if (id === '../' + guest + '/kernel-repl.mjs') return '\0' + guest; },
+    load(id) { if (id === '\0' + guest) return 'export const ' + guest + 'Kinds = {}'; },
+  }));
   return {
     mcp: await bundle('../mcp/server.mjs', {node: true, plugins}),
     ...libraries,
     mcpVersion: await read('kernel-version.lisp'),
     mcpClient: await read('../mcp/browser-client.mjs'),
     mcpLoader: await read('../mcp/browser-loader.mjs'),
-    mcpLanguage: cl ? 'export const guestOptions = () => ({})' : await read('../miriclj/browser-mcp.mjs'),
+    mcpLanguage: cl ? 'export const guestOptions = () => ({})' : await read('../' + name + '/browser-mcp.mjs'),
     ...(cl ? {mcpNative: await read('kernel-native.lisp')} : {}),
   };
 }

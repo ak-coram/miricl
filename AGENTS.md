@@ -54,8 +54,9 @@ directory across clients so they can find the same sessions.
   choose `host` for the SBCL cross-compiler, `wasm` for interpreted compiler
   sources in a cold VM, `native` for an existing precompiled Wasm compiler
   or `interpreter` for an image as loaded. Use `sbcl`, `ecl`, `ccl` or
-  `miser` for plain native Lisp and `miriclj` or `miriclj-hir` for Clojure.
-  The packaged `miricl --mcp` and `miriclj --mcp` default to their own
+  `miser` for plain native Lisp, `miriclj` or `miriclj-hir` for Clojure
+  and `miriel` or `miriel-hir` for Emacs Lisp.
+  The packaged `miricl --mcp`, `miriclj --mcp` and `miriel --mcp` default to their own
   images. Without MCP use the [shared file queue](scripts/kernel-repl.md).
 - For a specific build, pass a project-relative `image` to `repl_start`.
   Development versions can be null. Compare image IDs even when revision
@@ -256,6 +257,30 @@ when implementing Common Lisp functions. Check the relevant entries
 for argument and return types, multiple values, copying and sharing,
 side effects, and exceptional situations before implementing them.
 Use those requirements to guide the implementation and regression tests.
+
+# Emacs Lisp semantics
+
+Target the latest stable GNU Emacs release for miriel's core Emacs Lisp.
+Use the matching manual and tests when the online edition differs.
+Consult the [GNU Emacs Lisp Reference Manual](https://www.gnu.org/software/emacs/manual/html_node/elisp/index.html)
+before implementing or changing Emacs Lisp behavior in miriel. For `cl-lib`,
+also consult the [GNU Emacs Common Lisp Extensions manual](https://www.gnu.org/software/emacs/manual/html_node/cl/index.html).
+Check the relevant sections for syntax, binding and evaluation rules,
+argument and return values, identity and sharing, side effects and
+signaled errors. Use these requirements to guide implementation and
+regression tests. Keep differences from ANSI Common Lisp in miriel.
+
+Keep [lexical binding](https://www.gnu.org/software/emacs/manual/html_node/elisp/Selecting-Lisp-Dialect.html)
+opt-in for files. Honor the `lexical-binding` declaration, use dynamic
+binding for unmarked files and preserve the source dialect when evaluating
+a selection. Mirror IELM in the Node.js REPL by starting in lexical mode.
+Respect special variables in lexical code and the optional lexical
+environment of `eval`. Test both binding modes.
+
+When the manuals leave behavior unclear, check the corresponding GNU Emacs
+source and tests and run a focused example with `emacs -Q --batch`. Record
+the Emacs version and binding mode when reporting the result. Distinguish
+observed behavior from documented guarantees.
 
 # Input validation
 
@@ -658,11 +683,11 @@ complete image sizes and JavaScript adapter growth separately.
 
 # Documentation
 
-Spell the project names `miricl` and `miriclj` in lowercase. At the start of
-a sentence, `Miricl` and `Miriclj` are also fine. Preserve the exact case of
+Spell the project names `miricl`, `miriclj` and `miriel` in lowercase. At the start of
+a sentence, `Miricl`, `Miriclj` and `Miriel` are also fine. Preserve the exact case of
 code identifiers and quoted output.
 
-In application READMEs and examples, assume the `miricl` and `miriclj`
+In application READMEs and examples, assume the `miricl`, `miriclj` and `miriel`
 launchers are on `PATH`. Invoke them directly by name without a shell
 prefix. Support Windows PowerShell as well as Unix shells when showing
 platform-specific file operations.

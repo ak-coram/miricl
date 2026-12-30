@@ -625,6 +625,32 @@
       (reject "(ns invalid (:require :clojure.core))"))
     (check "(when true 1 2)" "2")
     (check "(when-not true (throw (ex-info \"unreachable\" {})))" "nil")
+    (let ((target (miricl:build-target)))
+      (unwind-protect
+           (progn
+             (miricl:select-build-target :portable)
+             (check "(miriclj/target-case :node (unresolved) :default nil)" "nil")
+             (reject "(miriclj/target-case :node 1)")
+             (reject "(miriclj/target-case :default 1 :node)")
+             (reject "(miriclj/target-case :default 1 :node 2 :node 3)")
+             (reject "(miriclj/target-case :default 1 :unknown 2)")
+             (miricl:select-build-target :browser)
+             (check "(miriclj/target-case :default (unresolved) :browser false)" "false")
+             (check "(macroexpand-1 '(miriclj/target-case :browser (web) :node (other)))" "(web)")
+             (let ((*current-namespace* *current-namespace*))
+               (check "(ns language.single-alias
+                         (:require (miriclj/target-case :browser [clojure.core :as lib]
+                                                        :node [clojure.string :as lib])))
+                       (lib/inc 41)" "42"))
+             (miricl:select-build-target '(:browser :node))
+             (reject "(ns language.duplicate-alias
+                       (:require (miriclj/target-case :browser [clojure.core :as lib]
+                                                      :node [clojure.string :as lib])))")
+             (check "(= '(clojure.core/case (miriclj/host-kind) :node (n) :browser (b) nil)
+                        (macroexpand-1 '(miriclj/target-case :node (n) :wasi (w) :default nil :browser (b))))"
+                    "true")
+             (check "((miriclj/target-case :node inc :browser inc :wasi (unresolved)) 41)" "42"))
+        (miricl:select-build-target target)))
     (check "[#?(:other #foreign/tag #?(:default #cpp {:x 2}))
              #?@(:other [#js []] :default [nil #?@(:miriclj [false 3])])
              #_#_4 5 #?(:default :first :miriclj #js {})]"

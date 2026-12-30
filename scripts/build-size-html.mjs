@@ -17,6 +17,8 @@ const launchers = [
     description: 'Common Lisp launcher for Node.js with ASDF, Quicklisp, Swank, Slynk and LSP'},
   {file: 'build/launchers/miriclj', kind: 'launcher',
     description: 'Clojure launcher for Node.js with nREPL and LSP'},
+  {file: 'build/launchers/miriel', kind: 'launcher',
+    description: 'Emacs Lisp launcher for Node.js with an interactive REPL, LSP and MCP'},
 ];
 const clEditorLibraries = [
   {file: 'miricl-swank.wasm', description: 'Optional Swank server for SLIME', kind: 'wasm'},
@@ -75,6 +77,12 @@ const coaltonImage = [
 ];
 const miricljImage = {file: 'build/miriclj/site/miriclj-image.wasm.gz', kind: 'wasm',
   description: 'miriclj — initialized language, runtime and compiler (included in total above)'};
+const mirielImage = {file: 'build/miriel/site/miriel.wasm', kind: 'wasm',
+  description: 'miriel — initialized Elisp libraries, runtime and compiler (included in total above)'};
+const mirielWasi = {file: 'build/miriel/site/miriel-repl.wasm', kind: 'wasm',
+  description: 'miriel — standalone Elisp REPL for Wasmtime'};
+const mirielLsp = {file: 'build/miriel/site/miriel-lsp.wasm', kind: 'wasm',
+  description: 'Emacs Lisp language server for miriel'};
 const miricljWasi = {file: 'build/miriclj/site/miriclj-repl.wasm', kind: 'wasm',
   description: 'miriclj — Clojure REPL for Node and Wasmtime'};
 function bundledApp(name, bundle, css, runtime, description) {
@@ -118,7 +126,8 @@ const clysmArtifacts = [
   {file: 'build/clysm/site/filesystem.bin.gz', description: 'Clysm — compressed compiler and runtime sources (included in total above)', kind: 'data'},
 ];
 const artifactDefinitions = [...runtime, ...clEditorLibraries, ...applications, ...acl2Preview, ...acl2Image, booksArtifact,
-  ...coaltonArtifacts, ...coaltonImage, miricljImage, miricljWasi, ...cljEditorLibraries, ...bundledApps.flat(),
+  ...coaltonArtifacts, ...coaltonImage, miricljImage, miricljWasi, mirielImage, mirielWasi, mirielLsp,
+  ...cljEditorLibraries, ...bundledApps.flat(),
   ...mcclimArtifacts, ...lemArtifacts, quilSite, quilImage, ...clysmArtifacts];
 const escape = value => String(value ?? '').replace(/[&<>"']/g,
   char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
@@ -193,28 +202,32 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       selectedCoalton = [application, {...archive, uncompressedBytes: snapshotBytes}];
     }
   }
-  let miricljArtifacts = [];
-  const miricljManifest = path.join(directory, 'build/miriclj/site/build.json');
-  if (selection !== 'lem' && fs.existsSync(miricljManifest)) {
-    const {assets} = JSON.parse(fs.readFileSync(miricljManifest, 'utf8'));
-    if (!Array.isArray(assets) || !assets.includes('index.html') || !assets.includes(path.basename(miricljImage.file)) ||
-        [miricljWasi, ...cljEditorLibraries, ...clEditorLibraries].some(({file}) => assets.includes(path.basename(file))) ||
+  // Local builds can produce these downloads independently.
+  const includeDownload = ({file}) => publishedPayloads || fs.existsSync(path.join(directory, file));
+  function worksheet(name, image, description, ...downloads) {
+    const root = 'build/' + name + '/site/';
+    const manifest = path.join(directory, root, 'build.json');
+    if (selection === 'lem' || !fs.existsSync(manifest)) return [];
+    const {assets} = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    if (!Array.isArray(assets) || !assets.includes('index.html') || !assets.includes(path.basename(image.file)) ||
+        [miricljWasi, mirielWasi, mirielLsp, ...cljEditorLibraries, ...clEditorLibraries].some(({file}) => assets.includes(path.basename(file))) ||
         !assets.every(name => typeof name === 'string' &&
           /^(?:[a-z0-9][a-z0-9._-]*|examples\/[a-z0-9][a-z0-9_-]*\.(?:clj|mjs))$/i.test(name)) ||
         new Set(assets).size !== assets.length || assets.includes('build.json'))
-      throw new Error('Invalid miriclj site asset list.');
-    miricljArtifacts = [{file: 'miriclj/', kind: 'application',
-      description: 'miriclj — Clojure REPL, compiler, persistent collections, examples and debugger',
-      files: [...assets, 'build.json'].map(name => 'build/miriclj/site/' + name)}, miricljImage, miricljWasi];
+      throw new Error('Invalid ' + name + ' site asset list.');
+    return [{file: name + '/', kind: 'application', description,
+      files: [...assets, 'build.json'].map(asset => root + asset)}, image, ...downloads.filter(includeDownload)];
   }
-  // Local builds can produce these downloads independently.
-  const includeDownload = ({file}) => publishedPayloads || fs.existsSync(path.join(directory, file));
+  const miricljArtifacts = worksheet('miriclj', miricljImage,
+    'miriclj — Clojure REPL, compiler, persistent collections, examples and debugger', miricljWasi);
+  const mirielArtifacts = worksheet('miriel', mirielImage,
+    'miriel — Emacs Lisp REPL, compiler, examples and debugger', mirielWasi, mirielLsp);
   const selected = selection === 'lem' ? [runtime.find(artifact => artifact.file === 'miricl.wasm'), ...lemArtifacts] : [
       ...runtime, ...launchers.filter(includeDownload), ...clEditorLibraries.filter(includeDownload), ...applications,
       ...bundledApps.filter(([, image]) => fs.existsSync(path.join(directory, image.file))).flat(),
       ...acl2Artifacts,
       ...(fs.existsSync(path.join(acl2BooksDirectory, 'manifest.json')) ? [booksArtifact] : []),
-      ...selectedCoalton, ...miricljArtifacts, ...cljEditorLibraries.filter(includeDownload),
+      ...selectedCoalton, ...miricljArtifacts, ...mirielArtifacts, ...cljEditorLibraries.filter(includeDownload),
       ...(includeDownload(quilImage) ? [quilSite, quilImage] : []),
       ...(fs.existsSync(path.join(clysmDirectory, 'index.html')) ? clysmArtifacts : []),
       ...(fs.existsSync(path.join(mcclimDirectory, 'miricl-mcclim.wasm.gz')) ? mcclimArtifacts : []),
@@ -307,6 +320,7 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
     [initializedAcl2 ? 'ACL2' : 'ACL2 (development preview)', artifact => artifact.file === 'acl2/' || artifact.file.startsWith('build/acl2/')],
     ['Coalton', artifact => artifact.file === 'coalton/' || artifact.file.startsWith('build/coalton/')],
     ['miriclj', isMiriclj],
+    ['miriel', artifact => artifact.file === 'miriel/' || artifact.file.startsWith('build/miriel/')],
     ['Clysm', artifact => artifact.file === 'clysm/' || artifact.file.startsWith('build/clysm/')],
     ['LEM', artifact => artifact.file === 'lem/' || artifact.file.startsWith('build/lem/')],
     ['McCLIM', artifact => artifact.file === 'mcclim/' || artifact.file.startsWith('build/mcclim/')],
@@ -336,6 +350,7 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
       ? `<a href="acl2/">${initializedAcl2 ? 'ACL2' : 'ACL2 preview'}</a>` : '',
     '@@COALTON@@': report.artifacts.some(artifact => artifact.file === 'coalton/') ? '<a href="coalton/">Lisp + Coalton REPL</a>' : '',
     '@@MIRICLJ@@': report.artifacts.some(a => a.file === 'miriclj/') ? '<a href="miriclj/">miriclj Clojure REPL</a>' : '',
+    '@@MIRIEL@@': report.artifacts.some(a => a.file === 'miriel/') ? '<a href="miriel/">miriel Emacs Lisp REPL</a>' : '',
     '@@BUNDLES@@': bundledApps.map(([site]) => report.artifacts.some(a => a.file === site.file)
       ? `<a href="${site.file}">${site.file.slice(0, -1)}</a>` : '').join(''),
     '@@LEM@@': report.artifacts.some(artifact => artifact.file === 'lem/') ? '<a href="lem/">LEM Lisp editor</a>' : '',

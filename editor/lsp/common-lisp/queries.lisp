@@ -1,6 +1,9 @@
 ;;;; Common Lisp queries over the current session's source snapshots.
 (in-package #:miricl-lsp)
 
+(defparameter *server-name* "miricl")
+(defun completion-triggers () (js:array ":" "~"))
+
 (defun location (session binding)
   (let ((doc (binding-document binding)) (node (binding-site binding)))
     (js:object "uri" (document-uri doc)

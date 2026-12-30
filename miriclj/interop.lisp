@@ -217,6 +217,7 @@
       (labels ((visit (form)
                  (let ((op (operator-name form)))
                    (cond ((equal op "do") (mapc #'visit (rest (form-value form))))
+                         ((equal op "miriclj/target-case") (mapc #'visit (target-case-forms form)))
                          ((member op '("ns" "clojure.core/ns") :test #'equal)
                           (multiple-value-bind (namespace aliases refers meta modules)
                               (parse-namespace form (rest (form-value form)))
@@ -406,6 +407,22 @@
   (and (fboundp 'js:available-p) (js:available-p)))
 
 (defcore "js-available?" (0 0) () (clj-bool (javascript-available-p)))
+
+#+miricl
+(let ((node (keyword-value "node")) (browser (keyword-value "browser"))
+      (wasi (keyword-value "wasi")) (unknown (keyword-value "unknown")))
+  ;; Capture the keyword objects, never the building VM's host.
+  (flet ((query (name doc fn)
+           (install-extension name '(()) doc
+             (lambda (&rest args)
+               (when args (raise-clj :arity "A host query takes no arguments"))
+               (funcall fn)))))
+    (query "miriclj/host-kind" "Return :node, :browser, :wasi or :unknown."
+           (lambda () (case (miricl:host-kind)
+                        (:node node) (:browser browser) (:wasi wasi) (otherwise unknown))))
+    (query "miriclj/node?" "True on a Node-compatible host." (lambda () (clj-bool (miricl:node-p))))
+    (query "miriclj/browser?" "True in a browser window or worker." (lambda () (clj-bool (miricl:browser-p))))
+    (query "miriclj/wasi?" "True on WASI." (lambda () (clj-bool (miricl:wasi-p))))))
 
 ;; A synchronous JavaScript call cannot leave a green thread parked.
 ;; Check before registering a waiter, while the operation can still fail

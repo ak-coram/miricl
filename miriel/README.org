@@ -1,0 +1,274 @@
+#+title: miriel
+
+Miriel runs core Emacs Lisp in a browser, Node.js or Wasmtime. The reader and
+compiler run inside miricl. Both execution modes use the same miricl HIR.
+Native mode compiles it to Wasm. HIR mode interprets it and supports
+stepping. The image and launcher are independent of miriclj.
+
+* Try the REPL
+
+Open the [[https://ak-coram.github.io/miricl/miriel/][worksheet]] or its [[https://ak-coram.github.io/miricl/miriel/offline.html][single-file version]]. The [[file:../repl/miriel/examples/][examples]] include
+symbol cells, private obarrays, hooks, lexical closures, pattern matching,
+classes, handling errors and JavaScript. Try =Step in HIR= on the seats
+example and evaluate an expression in a paused frame.
+
+The [[https://ak-coram.github.io/miricl/bin/miriel][miriel launcher]] uses Node.js 26. To install a published npm build
+and start the REPL, run the following in sh or PowerShell.
+
+#+begin_src sh
+npm install --global miriel
+miriel
+#+end_src
+
+With no arguments =miriel= starts a lexical, IELM-style terminal.
+Input may span lines. Submit one
+form at a time, use Tab to complete names and the arrow keys to recall
+input. Only successful evaluations advance =*=, =**= and =***=.
+
+#+begin_example
+ELISP> (cl-loop for i from 1 to 5 collect (* i i))
+(1 4 9 16 25)
+ELISP> (cl-reduce #'+ *)
+55
+ELISP> (list * **)
+(55 (1 4 9 16 25))
+ELISP> (miriel-quit)
+#+end_example
+
+Save this as =counter.el=. An unmarked file uses dynamic binding. The
+[[https://www.gnu.org/software/emacs/manual/html_node/elisp/Selecting-Lisp-Dialect.html][lexical-binding cookie]] on the first line (after an optional shebang)
+lets the returned function retain its own variable.
+
+#+begin_src emacs-lisp
+;;; -*- lexical-binding: t; -*-
+(defun counter (n)
+  (lambda () (setq n (1+ n))))
+(defvar tick (counter 40))
+#+end_src
+
+#+begin_src sh
+miriel -l counter.el -e '(funcall tick)' --save-image counter.wasm
+miriel --image counter.wasm --hir -e '(funcall tick)'
+miriel --lint counter.el
+miriel --lsp --stdio
+miriel --mcp
+#+end_src
+
+The evaluations print 41 and 42. Each of the last two commands starts
+a server for a separate client. =--lsp-port= attaches a loopback language
+server to an interactive session. See the [[file:../editor/lsp/protocol.org][LSP guide]] for navigation,
+diagnostics and formatting, and the [[file:../mcp/README.org][MCP guide]] for =miriel= and
+=miriel-hir= sessions. Use =--directory= to select the project root.
+Use trusted images and code. Programs can invoke JavaScript and access
+the host resources available to the launcher.
+
+* Choose a build target
+
+Use =miriel-target-case= wherever you would use an expression.
+
+#+begin_src emacs-lisp
+(defun request-url (url)
+  (miriel-target-case
+    (:browser (web-request url))
+    (:node    (node-request url))
+    (:wasi    (wasi-request url))
+    (t        (error "No URL backend available"))))
+#+end_src
+
+#+begin_src sh
+miriel --target browser -l url.el --save-image web.wasm
+miriel --target browser,node -l url.el --save-image shared.wasm
+#+end_src
+
+Here the request functions stand for application code. A single target
+expands to just its body. The second build emits a choice between two
+bodies using the live host. =--target all= retains all three. The default
+=portable= uses =:portable= or a final =t= clause.
+
+For a single target, the same macro can surround a top-level =require=
+or =defun=. Only the selected library needs to be present. With several
+targets, a top-level expression runs once on the machine loading the file.
+A saved image retains that result. Keep the choice inside the function
+and include all needed definitions if the image will move between hosts.
+The [[file:tests/targets.el][test fixture]] demonstrates both placements. The core language has
+no Emacs buffers, so these examples do not implement the buffer returned
+by GNU Emacs's =url-retrieve-synchronously=.
+
+See [[file:../README.org::*Choose a build target][miricl build targets]] for cache and packaging details. Use the same
+=--target= for preparing JS dependencies and for loading project sources.
+
+* Interoperate with JavaScript
+
+An ordinary Elisp function or closure passed to JavaScript becomes a
+callable. Passing the same function symbol preserves identity, and a
+later =defun= changes what the callback calls. Use =(js-callback fn t)=
+for an asynchronous callback that can use =js-await=.
+
+#+begin_src emacs-lisp
+(defun twice (x &rest _ignored) (* 2 x))
+(let ((numbers (js-array 2 3 5)))
+  (js-invoke (js-invoke numbers "map" #'twice) "join" ", "))
+;; => "4, 6, 10"
+#+end_src
+
+=js-invoke= binds the receiver. Use =js-call= for a plain function,
+=js-new= for construction, and =js-get= and =js-set= for properties.
+=js-module= reads modules registered with the VM. See [[*Prepare npm dependencies][Prepare npm dependencies]]
+to make a module available in a project.
+
+| Elisp | JavaScript |
+|-------+------------|
+| =nil= and =t= | false and true |
+| =js-null= and =js-undefined= | null and undefined |
+| string | string |
+| safe integer or float | Number |
+| integer outside the safe Number range | BigInt |
+| =js-array= and =js-object= | explicit arrays and objects |
+
+JavaScript exceptions and rejected promises signal =js-error=. Inspect
+the reason with =(condition-case err ... (js-error (cadr err)))=.
+Use =(miriel-host-kind)= or =miriel-node-p=, =miriel-browser-p= and
+=miriel-wasi-p= for [[file:../README.org::*Identify the running host][host selection]]. Check individual APIs too. The
+worksheet runs in a worker and has no DOM.
+
+** Prepare npm dependencies
+
+Put version ranges in the project's =package.json=. For example, to
+normalize a version string with =semver=, create this file.
+
+#+begin_src json
+{
+  "private": true,
+  "dependencies": {"semver": "^7.8.6"}
+}
+#+end_src
+
+Save this function in =app.el=. The literal module name selects just
+the =functions/valid= entry of the package.
+
+#+begin_src emacs-lisp
+(defun normalize-version (value)
+  (js-call (js-get (js-module "semver/functions/valid") "default") value))
+#+end_src
+
+#+begin_src sh
+miriel --prepare-deps
+miriel -l app.el -e '(normalize-version "v1.2.3")'
+#+end_src
+
+The result is ="1.2.3"=. Preparation reads =.el= files under the
+project directory without running them. It finds literal =js-module=
+calls, respects =miriel-target-case= and skips generated trees such as
+=build/=, =deps/= and =node_modules/=. Use the same =--target= for
+preparation and execution. Local module paths start with =./= and are
+relative to the project root.
+
+For computed names, macro-generated imports or a REPL-only project,
+add a top-level ="miricl": {"entries": ["semver/functions/valid"]}=
+field to =package.json= or pass =--js-entry= once per additional entry.
+The launcher combines these entries with the ones found in source.
+
+The launcher includes the installer. It keeps packages and the lockfile
+under =deps/@entries-npm-modules/= and preloads =deps/@entries-modules.js.gz=
+at startup. Explicit targets get separate files. Run =miriel --prepare-deps=
+again after changing imports or local JavaScript, or =miriel --update-deps=
+to update within the declared ranges. Restart the session to use the result.
+
+** Embed miriel in JavaScript
+
+To embed an image, put the loader next to the image and run this module.
+
+#+begin_src js
+import {loadMiricl} from './miricl-loader.mjs'
+const vm = await loadMiricl(new URL('miriel.wasm', import.meta.url))
+try {
+  const {value} = await vm.evaluateElisp('(defun twice (x) (* 2 x))')
+  console.log(value, vm.elispFunction('twice')(21))
+} finally {
+  vm.close()
+}
+#+end_src
+
+=evaluateElisp= accepts =mode= (='native'= or ='hir'=), =file= and
+=lexical=. It returns output separately from the printed final value.
+Pass the original file's dialect and =start=, =line= and =column= when
+evaluating a selection. Callbacks are local to the live VM.
+
+* Standalone WASI terminal
+
+#+begin_src sh
+wasmtime run -W stack-switching=y -S p3=y -S http=y build/miriel/miriel-repl.wasm
+#+end_src
+
+The standalone command runs the HIR evaluator with target =wasi=.
+It shares the terminal's multiline input, lexical default, and result
+history. Use Wasmtime's =--dir= option to make local files available
+to =load=. JavaScript callbacks and weak hash tables require a JS host.
+Creating a snapshot with =--target wasi= still produces a JS-loadable
+snapshot. The standalone component is built by =just build-miriel-wasi=.
+
+* Compatibility
+
+The language reference is the [[https://www.gnu.org/software/emacs/manual/html_node/elisp/index.html][GNU Emacs Lisp Reference Manual]]. The
+[[file:upstream/][Emacs 31.1 source pin]] supplies the corresponding manual, library
+sources and ERT cases. [[file:library-loader.lisp][The loader]] reads complete portable files such
+as =cl-seq.el= and =seq.el= and selects definitions from mixed files
+such as =subr.el=, =cl-lib.el=, =cl-macs.el=, =pcase.el= and =map.el=.
+See the [[https://www.gnu.org/software/emacs/manual/html_node/cl/index.html][CL extensions manual]] for their Elisp contracts.
+
+Symbols are case-sensitive. Elisp owns the function and value cells,
+property lists, macroexpansion and error names. Dynamic binding uses
+miricl special bindings. Integer division, exact rounding and the
+list returned by =cl-values= follow Elisp conventions. [[file:eieio.lisp][Generic dispatch
+and EIEIO]] use the miricl object system and MOP. Try =(require 'eieio)=,
+=defclass=, =cl-defgeneric= and =cl-defmethod=. [[file:struct.el][Structures]] support named
+records, inclusion, generated accessors and list or vector storage.
+
+Coverage is partial. In particular there is no editor, buffer model,
+Emacs bytecode loader, Eshell or full EIEIO customization system.
+Some libraries still need missing primitives, including regexp matching.
+Weak tables support key or value weakness with =eq= or =eql=.
+The portable object and method protocols cover common specializers.
+Context specializers, slot protection and arbitrary Emacs packages are
+outside the current implementation.
+
+* Build and verify
+
+From the project root, follow the [[file:../README.org][miricl build instructions]] for the
+toolchain and ASDF sources. With matching miricl images and a Common
+Lisp launcher already built, only the last three commands are needed.
+
+#+begin_src sh
+just asdf-init build-asdf
+just build-swank build-slynk build-lsp build-launcher
+git submodule update --init --depth 1 -- miriel/upstream
+just build-miriel
+just test-miriel
+#+end_src
+
+The launcher is =build/launchers/miriel=. The hosted worksheet, Wasm
+image, loader and notices are under =build/miriel/site/=. Open
+=repl/build/miriel.html= directly for the offline worksheet. The CI
+checkout caches the Git pack by upstream repository and exact revision.
+The build reads local sources and checks the expected revision. The
+GNU Emacs code is distributed under the terms in [[file:upstream/COPYING][COPYING]].
+
+[[file:tests/ert.mjs][The conformance runner]] selects named, unmodified upstream tests and
+their setup forms. They run in a fresh image per mode with a [[file:tests/ert.el][small
+assertion library]]. To compare with GNU Emacs's own ERT runner, use
+=node miriel/tests/ert.mjs --emacs= with Emacs 31.1 on PATH.
+
+#+begin_src sh
+just bench-miriel
+just bench-miriel --emacs --upstream /path/to/elisp-benchmarks-1.16
+just bench-miriel --json
+#+end_src
+
+The [[file:benchmarks/run.mjs][benchmark runner]] verifies results before timing. =--check= skips
+timing. =--emacs= adds GNU Emacs in batch mode. =--upstream= reads the
+original functions in an unpacked [[https://elpa.gnu.org/packages/elisp-benchmarks.html][GNU ELPA elisp-benchmarks]] tree. The
+inputs in [[file:benchmarks/elpa.el][elpa.el]] are small and deterministic. These are measurements of
+the selected workloads, with different inputs from the ELPA entry points.
+Each sample includes the call boundary. The empty call measures its cost
+separately. JSON output includes preparation time, call counts and the
+individual samples used for each median.

@@ -1,5 +1,5 @@
-name: Check out a pinned Codeberg repository
-description: Restore the Git objects for one gitlink or fetch its pinned commit from Codeberg
+name: Check out a cached submodule
+description: Restore the Git objects for one gitlink or fetch its pinned commit
 inputs:
   parent:
     description: Working tree containing the gitlink
@@ -21,11 +21,15 @@ runs:
         read -r mode type revision path < <(git ls-tree HEAD -- "$SUBMODULE")
         [[ "$mode" == 160000 && "$type" == commit && "$path" == "$SUBMODULE" ]]
         url=$(git config --blob HEAD:.gitmodules --get "submodule.$SUBMODULE.url")
-        [[ "$url" == https://codeberg.org/* ]]
+        case "$url" in
+          https://codeberg.org/*) host=codeberg ;;
+          https://git.savannah.gnu.org/git/*) host=savannah ;;
+          *) echo "Unexpected submodule host" >&2; exit 1 ;;
+        esac
         echo "url=$url" >> "$GITHUB_OUTPUT"
         echo "revision=$revision" >> "$GITHUB_OUTPUT"
-        echo "pack=$RUNNER_TEMP/codeberg-$revision.pack" >> "$GITHUB_OUTPUT"
-        echo "key=codeberg-pack-v1-${url#https://codeberg.org/}-$revision" >> "$GITHUB_OUTPUT"
+        echo "pack=$RUNNER_TEMP/$host-$revision.pack" >> "$GITHUB_OUTPUT"
+        echo "key=$host-pack-v1-${url#https://*/}-$revision" >> "$GITHUB_OUTPUT"
     - name: Restore pinned Git objects
       uses: actions/cache/restore@v6
       id: cache

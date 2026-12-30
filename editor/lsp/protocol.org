@@ -1,4 +1,4 @@
-#+title: LSP method assessment for miricl and miriclj
+#+title: LSP method assessment for miricl, miriclj and miriel
 #+date: 2026-12-26
 #+options: toc:2 num:nil
 
@@ -8,28 +8,28 @@ Microsoft's [[https://microsoft.github.io/language-server-protocol/specification
 
 * Current coverage
 
-The [[file:common-lisp/protocol.lisp][Common Lisp]] and [[file:clojure/protocol.lisp][Clojure]] servers negotiate capabilities at
-initialization. The [[file:common-lisp/queries.lisp][Common Lisp queries]] and [[file:clojure/queries.lisp][Clojure queries]] use open
-documents and the live image. Clojure also indexes required source
-files. The table describes client requests.
+The [[file:common-lisp/protocol.lisp][Common Lisp and Emacs Lisp]] and [[file:clojure/protocol.lisp][Clojure]] servers negotiate capabilities at
+initialization. The [[file:common-lisp/queries.lisp][Common Lisp]], [[file:clojure/queries.lisp][Clojure]] and [[file:elisp/queries.lisp][Emacs Lisp]] queries use open
+documents and the live image. Clojure and Emacs Lisp also index required
+source files. The table describes client requests.
 Some features use several requests. A server may also send notifications
 such as push diagnostics.
 
-| Workflow | Common Lisp | Clojure | Worksheet |
-|----------+-------------+---------+-----------|
-| Completion, hover, signature help | Yes | Yes | Both |
-| Go to definition | Open and loaded source | Open, required and loaded source | F12 in input and development sources |
-| References, document highlights, workspace symbols | Yes | Yes | No LSP commands |
-| Workspace folders | No | No | No |
-| Document symbols | Yes | Yes | No outline command |
-| Document diagnostics | Push and pull | Push and pull | Both |
-| Indent document, range, multiple ranges, newline | Yes | Yes | Both |
-| Selection ranges and folding | Yes | Yes | Both |
-| Rename | No | No | No LSP command |
-| Declaration, implementation, type definition, call and type hierarchies | No | No | No LSP commands |
-| Code actions, quick fixes, lenses, command execution | No | No | No LSP commands |
-| Semantic tokens, inlay hints, inline values and inline completion | No | No | Local syntax highlighting |
-| Workspace diagnostics | No | No | Input diagnostics only |
+| Workflow | Common Lisp | Clojure | Emacs Lisp | Worksheet |
+|----------+-------------+---------+------------+-----------|
+| Completion, hover, signature help | Yes | Yes | Yes | All three |
+| Go to definition | Open and loaded source | Open, required and loaded source | Open, required and loaded source | F12 in input and development sources |
+| References, document highlights, workspace symbols | Yes | Yes | Yes | No LSP commands |
+| Workspace folders | No | No | No | No |
+| Document symbols | Yes | Yes | Yes | No outline command |
+| Document diagnostics | Push and pull | Push and pull | Push and pull | All three |
+| Indent document, range, multiple ranges, newline | Yes | Yes | Yes | All three |
+| Selection ranges and folding | Yes | Yes | Yes | All three |
+| Rename | No | No | No | No LSP command |
+| Declaration, implementation, type definition, call and type hierarchies | No | No | No | No LSP commands |
+| Code actions, quick fixes, lenses, command execution | No | No | No | No LSP commands |
+| Semantic tokens, inlay hints, inline values and inline completion | No | No | No | Local syntax highlighting |
+| Workspace diagnostics | No | No | No | Input diagnostics only |
 
 Rename would need to check that the replacement preserves binding identity at every use,
 including in files outside the open buffers. A diagnostic
@@ -141,7 +141,7 @@ hierarchical results.
 | textDocument/documentHighlight | C → S | DocumentHighlightParams | (DocumentHighlight[] or null) | textDocument.documentHighlight | documentHighlightProvider |
 | workspace/symbol | C → S | WorkspaceSymbolParams | (SymbolInformation[] or WorkspaceSymbol[] or null) | workspace.symbol | workspaceSymbolProvider |
 
-Both servers honor =context.includeDeclaration= in references.
+All three servers honor =context.includeDeclaration= in references.
 Highlights are local to the current document. References and workspace
 symbols cover open documents. Clojure also searches files reached by
 following literal =require= and =use= forms and their namespace clauses
@@ -149,9 +149,24 @@ transitively.
 Looking up a live definition does not index its file.
 Workspace symbols include each declaration's name range and URI.
 
+** Emacs Lisp sources
+
+Use =miriel --lsp --directory PROJECT= for a standalone server or
+=miriel --lsp-port PORT= to inspect the definitions in a running REPL.
+The worksheet uses =elisp= for =.el= documents. The [[file:elisp/analysis.lisp][source index]] follows
+literal =require= forms from the project root and checks for a matching
+=provide=. Open documents override saved text. Queries never run user
+code, follow autoloads or expand macros.
+
+The index distinguishes function and variable cells, respects symbol
+case and records binding scopes. A generic function's declaration and
+its methods are separate locations. EIEIO and =cl-defstruct= accessors
+can lead to the slot declaration. Computed names and dependencies may
+need evaluation before the live image can supply information.
+
 ** Clojure file notifications
 
-The launcher or browser mount selects one project. Neither server uses
+The launcher or browser mount selects one project. No server uses
 =rootUri=, negotiates folder changes or registers watchers. The
 [[file:clojure/project.lisp][Clojure server]] refreshes required files on queries and accepts
 =workspace/didChangeWatchedFiles= notifications. For a required namespace,
@@ -169,6 +184,12 @@ entries to editor locations.
 Select pull when negotiated, otherwise push to the client and clear on close.
 Serve both from the same revision-specific diagnostics. Do not send both for
 the same document.
+
+=miriel --lint FILE...= uses the Emacs Lisp diagnostics. The server
+reports malformed syntax and invalid call arities as errors. Unknown
+calls are warnings. It checks free and unused variables in lexical code,
+and withholds speculative warnings inside macros whose argument syntax
+it does not know.
 
 | Method | Direction | Parameters | Result | Client capability | Server capability |
 |--------+-----------+------------+--------+-------------------+-------------------|
@@ -190,7 +211,7 @@ ranges when its text changes.
 
 ** Indentation
 
-The [[file:common-lisp/indentation.lisp][Common Lisp]] and [[file:clojure/indentation.lisp][Clojure]] formatters use [[file:indentation.lisp][shared editing logic]] to compute
+The [[file:common-lisp/indentation.lisp][Common Lisp]], [[file:clojure/indentation.lisp][Clojure]] and [[file:elisp/indentation.lisp][Emacs Lisp]] formatters use [[file:indentation.lisp][shared editing logic]] to compute
 leading whitespace edits from the synchronized source tree. They handle
 a full buffer, a range, several ranges and a newline as the on-type
 trigger. The worksheet applies those edits only while the same snapshot

@@ -19,17 +19,6 @@
 (defun atom-text (node)
   (when (and node (eq (node-kind node) :atom)) (node-text node)))
 
-(defun operator-name (node)
-  ;; For navigation on incomplete input. Diagnostics additionally verify
-  ;; the actual operator's identity in its package and lexical context.
-  (when (and node (eq (node-kind node) :list))
-    (let ((text (atom-text (first (parts node)))))
-      (when text
-        (let ((name (string-downcase text)))
-          (cond ((eql 0 (search "cl:" name)) (subseq name 3))
-                ((eql 0 (search "common-lisp:" name)) (subseq name 12))
-                (t name)))))))
-
 (defun document-forms (doc)
   (loop for r across (document-regions doc) append (region-forms r)))
 

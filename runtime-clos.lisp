@@ -108,7 +108,11 @@
 ;; Install the saved native body during bootstrap, avoiding a Lisp argument
 ;; frame while leaving ordinary public function rebinding intact.
 (defparameter *native-public-functions*
-  '((nthcdr . %%nthcdr)
+  '((host-kind . %%host-kind)
+    (node-p . %%node-p)
+    (browser-p . %%browser-p)
+    (wasi-p . %%wasi-p)
+    (nthcdr . %%nthcdr)
     (nth . %%nth)
     (list-length . %%list-length)
     (copy-list . %%copy-list)
@@ -130,7 +134,9 @@
     (force-output . force-output)))
 ;; Keep new private IDs after every existing primitive interval.
 (setf *clos-primitives* (append *clos-primitives* '(%%copy-list %%slot-value %%nth)))
-(defparameter *native-clos-symbols* nil)
+(defparameter *native-clos-symbols* '(:unknown :node :browser :wasi))
+;; The three predicate offsets are the values of $host-kind.
+(setf *clos-primitives* (append *clos-primitives* '(%%host-kind %%node-p %%browser-p %%wasi-p)))
 (setf *clos-primitives* (append *clos-primitives* '(%%allocate-method)))
 (setf *clos-primitives* (append *clos-primitives* '(%%optimize-debug-level)))
 (setf *clos-primitives* (append *clos-primitives* '(%%compiler-list-length)))
@@ -2465,6 +2471,16 @@ Generate only source forms here; the compiler-free guest needs no contract table
       (if (ref.is_null (local.get $args)) (then (return (global.get $slot-access-token))))
       (call $invalidate-slot-access (call $car (local.get $args)))
       (call $clear-values) (return (ref.null eq))))
+  #@(if (i32.le_u (i32.sub (local.get $op) (i32.const ,(clos-primitive-op '%%host-kind))) (i32.const 3))
+    (then ,(wat-arity 0)
+      (call $clear-values)
+      (if (i32.ne (local.get $op) (i32.const ,(clos-primitive-op '%%host-kind)))
+        (then (return (call $bool (i32.eq (global.get $host-kind)
+          (i32.sub (local.get $op) (i32.const ,(clos-primitive-op '%%host-kind))))))))
+      (if (i32.eq (global.get $host-kind) (i32.const 1)) (then (return ,(clos-library-reference :node))))
+      (if (i32.eq (global.get $host-kind) (i32.const 2)) (then (return ,(clos-library-reference :browser))))
+      (if (i32.eq (global.get $host-kind) (i32.const 3)) (then (return ,(clos-library-reference :wasi))))
+      (return ,(clos-library-reference :unknown))))
   #@(if (i32.le_u (i32.sub (local.get $op) (i32.const ,(clos-primitive-op '%%js-available)))
         (i32.const ,(- (clos-primitive-op (second (car (last *native-javascript-functions*))))
                       (clos-primitive-op '%%js-available))))

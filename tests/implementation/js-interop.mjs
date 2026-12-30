@@ -13,7 +13,7 @@ const source = (await Promise.all(['js-interop.lisp', 'js-inspect.lisp'].map(fil
   fs.readFile(new URL('../fixtures/' + file, import.meta.url), 'utf8')))).join('\n');
 const images = [path.join(path.dirname(image), 'miricl-interpreter.wasm'), image];
 
-async function exercise(load, binary, source, compile, ForeignPromise) {
+async function exercise(load, binary, source, compile, expectedHost, ForeignPromise) {
   'use strict';
   const fail = message => { throw Error(message); };
   const require = (value, message) => { if (!value) fail(message); };
@@ -179,6 +179,8 @@ async function exercise(load, binary, source, compile, ForeignPromise) {
     require(output === 'T\n', name + ': ' + output);
   };
   async function run() {
+    const host = await evaluate('(list (miricl:host-kind) (miricl:node-p) (miricl:browser-p) (miricl:wasi-p))');
+    require(host.trim() === expectedHost, host);
     require(vm.evaluate('(check-cannot-await)').output === 'T\n', 'synchronous context');
     await check('check-scalar-interop');
     await check('check-method-interop');
@@ -327,6 +329,13 @@ async function exercise(load, binary, source, compile, ForeignPromise) {
   }
 }
 
+async function buildLoadTimeExample(builder) {
+  builder.mountFile('/target-load.lisp', await fs.readFile(new URL('../fixtures/target-load.lisp', import.meta.url)));
+  await builder.evaluateAsync('(compile-file "/target-load.lisp" :output-file "/target-load.wasm")');
+  assert.equal((await builder.evaluateAsync("(fboundp 'url-backend)")).output, 'NIL\n');
+  return builder.readFile('/target-load.wasm');
+}
+
 async function browserCases() {
   const {inlineLoaderSource} = await import('../../scripts/build-adapter.mjs');
   const inline = await inlineLoaderSource();
@@ -338,13 +347,28 @@ async function browserCases() {
       await page.command('Network.emulateNetworkConditions',
         {offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0});
       const bytes = 'Uint8Array.fromBase64("' + (await fs.readFile(filename)).toString('base64') + '")';
-      const run = inline + '\n(' + exercise + ')(loadMiricl,' + bytes + ',' + JSON.stringify(source) + ',' + !!index + ')';
+      const run = inline + '\n(' + exercise + ')(loadMiricl,' + bytes + ',' + JSON.stringify(source) + ',' +
+        !!index + ', "(:BROWSER NIL T NIL)")';
       assert.equal(await page.evaluate(run), true);
       const inWorker = worker => page.evaluate('new Promise((resolve, reject) => {' +
         'const url = URL.createObjectURL(new Blob([' + JSON.stringify(worker) + '],{type:"text/javascript"}));' +
         'const w = new Worker(url); w.onmessage = event => {w.terminate(); URL.revokeObjectURL(url); resolve(event.data);};' +
         'w.onerror = event => reject(Error(event.message)); })');
       if (!index) {
+        // Build on Node, choose the implementation when Chromium loads the
+        // file. The destination here has no native compiler.
+        const builder = await loadMiricl(image, {target: 'browser,node'});
+        try {
+          const library = Buffer.from(await buildLoadTimeExample(builder)).toString('base64');
+          assert.equal(await page.evaluate(`(async () => {
+            const vm = await loadMiricl(${bytes});
+            try {
+              vm.mountFile('/target-load.wasm', Uint8Array.fromBase64("${library}"));
+              await vm.evaluateAsync('(load "/target-load.wasm")');
+              return (await vm.evaluateAsync('(url-backend)')).output;
+            } finally {vm.close();}
+          })()`), ':BROWSER-FETCH\n');
+        } finally {builder.close();}
         assert.equal(await inWorker('onunhandledrejection = e => { e.preventDefault(); postMessage(e.reason); };' +
           'Promise.reject("unobserved control");'), 'unobserved control');
       }
@@ -375,10 +399,37 @@ async function nodeCases() {
   assert.match(after, /"detail"\s+"only-on-demand".*JS String/su);
   assert.match(terminal.stdout, /#<JS:VALUE \(Object "detail" "only-on-demand"\)>.*\bT\b.*exited/su);
   const example = await fs.readFile(new URL('../../repl/miricl/examples/inspection.lisp', import.meta.url), 'utf8');
+  const targets = await fs.readFile(new URL('../fixtures/targets.lisp', import.meta.url));
+  for (const target of ['bad', 'all,node', 'browser,browser', 'browser,', 'node,portable'])
+    await assert.rejects(loadMiricl(image, {target}), /--target/u);
   for (const [index, filename] of images.entries()) {
     console.log('Checking JavaScript interop in ' + filename);
     const binary = await fs.readFile(filename);
-    await exercise(loadMiricl, binary, source, !!index, runInNewContext('Promise'));
+    const builder = await loadMiricl(binary, {target: 'browser'});
+    try {
+      builder.mountFile('/targets.lisp', targets);
+      assert.equal((await builder.evaluateAsync('(load "/targets.lisp")')).output, 'T\n');
+      if (index) {
+        for (const [selection, expected] of [[':browser', ':BROWSER-FETCH'], ["'(:browser :node)", ':NODE-HTTP']]) {
+          await builder.evaluateAsync(`(miricl:select-build-target ${selection})`);
+          const library = await buildLoadTimeExample(builder);
+          // The destination can install the chosen worker with no Lisp compiler.
+          const destination = await loadMiricl(images[0]);
+          try {
+            destination.mountFile('/target-load.wasm', library);
+            await destination.evaluateAsync('(load "/target-load.wasm")');
+            assert.equal((await destination.evaluateAsync('(url-backend)')).output, expected + '\n');
+          } finally {destination.close();}
+          // Changing the build selection after compilation must have no effect.
+          await builder.evaluateAsync('(miricl:select-build-target :wasi)');
+          await builder.evaluateAsync('(load "/target-load.wasm")');
+          assert.equal((await builder.evaluateAsync('(url-backend)')).output, expected + '\n');
+          assert.equal((await builder.evaluateAsync("(plusp (miricl-compiler::compiler-primitive 26 #'url-backend))")).output, 'T\n');
+          await builder.evaluateAsync("(fmakunbound 'url-backend)");
+        }
+      }
+    } finally {builder.close();}
+    await exercise(loadMiricl, binary, source, !!index, '(:NODE T NIL NIL)', runInNewContext('Promise'));
     // Closing a VM with a question outstanding must release its UI even
     // when the application never responds to the prompt.
     const question = Promise.withResolvers();
@@ -406,11 +457,13 @@ async function nodeCases() {
   if (option) {
     const result = spawnSync(process.env.WASMTIME ?? 'wasmtime',
       ['run', '-W', 'stack-switching=y', '-S', 'p3=y', '-S', 'http=y', option],
-      {input: '(js-ffi:can-await-p)\n(handler-case (js:await js:+null+) (js:javascript-unavailable () :unavailable))\n' +
+      {input: '(list (miricl:host-kind) (miricl:node-p) (miricl:browser-p) (miricl:wasi-p))\n' +
+         '(js-ffi:can-await-p)\n(handler-case (js:await js:+null+) (js:javascript-unavailable () :unavailable))\n' +
          "(inspect '(:platform :train))\n1\nmiricl:*inspected*\nu\ne\n(+ 20 22)\n(miricl:quit)\n",
        encoding: 'utf8', timeout: 30000});
     if (result.error) throw result.error;
     assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /\(:WASI NIL NIL T\)/u);
     assert.match(result.stdout, /NIL.*:UNAVAILABLE.*1\. :TRAIN.*> :TRAIN.*42/su);
   }
 }

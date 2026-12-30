@@ -15,7 +15,7 @@ interactive tool input is needed. A project host uses LOAD with printing
 enabled and catches errors at the request boundary. Plain `sbcl`, `ecl`,
 `ccl` and `miser` sessions retain package and REPL history. The
 [miricl-mcp server](../mcp/README.org) uses this queue and can also start
-miriclj sessions, inspect live native functions and page through output.
+miriclj or miriel sessions, inspect live native functions and page through output.
 Results and logs live in `build/kernel-repl/NAME/INSTANCE`. Keep the full
 request ID printed by `submit` for retries. Each boot gets a fresh inbox.
 Use a unique session name. SBCL loads MIRICL through ASDF once; `SBCL` and

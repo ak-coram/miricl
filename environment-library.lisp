@@ -1,4 +1,55 @@
 ;;;; Interactive facilities share the portable stream and filesystem APIs.
+(defun host-kind ()
+  "Return :NODE, :BROWSER, :WASI or :UNKNOWN for the current VM."
+  (%%host-kind))
+(defun node-p () "Return true on a Node-compatible host." (%%node-p))
+(defun browser-p () "Return true in a browser window or worker." (%%browser-p))
+(defun wasi-p () "Return true when running through the WASI adapter." (%%wasi-p))
+
+;; The launcher sets this before reading project sources. Do not derive it
+;; from the build machine or from features belonging to the host Lisp.
+(defvar %build-target :portable)
+
+(defun build-target ()
+  "Return the build target or a fresh list for a subset of hosts."
+  (if (consp %build-target) (copy-list %build-target) %build-target))
+
+(defun select-build-target (target)
+  "Select source for subsequent compilation. Existing code is unchanged."
+  (setq %build-target
+    (cond ((member target '(:node :browser :wasi :portable :all)) target)
+          ((consp target)
+           (%proper-list-length target "build target list")
+           (let ((hosts (remove-if-not (lambda (item) (member item target)) '(:browser :node :wasi))))
+             (unless (= (length hosts) (length target))
+               (error "Expected distinct :BROWSER, :NODE or :WASI targets, got ~S." target))
+             (cond ((null (cdr hosts)) (car hosts))
+                   ((cddr hosts) :all)
+                   (t hosts))))
+          (t (error "Invalid build target ~S." target))))
+  (values))
+
+(defmacro target-case (&rest clauses)
+  "Expand the selected body, or dispatch on the cached host in a multi-host build."
+  (%proper-list-length clauses "target clause list")
+  (let ((target (build-target)) (seen nil) (selected nil) (fallback nil))
+    (dolist (clause clauses)
+      (unless (and (consp clause) (%proper-list-length clause "target clause")
+                   (member (car clause) '(:node :browser :wasi :portable t otherwise))
+                   (not (member (car clause) seen)) (not fallback))
+        (error "Invalid target clause ~S." clause))
+      (push (car clause) seen)
+      (cond ((member (car clause) '(t otherwise)) (setq fallback clause))
+            ((or (eq (car clause) target)
+                 (and (eq target :all) (not (eq (car clause) :portable)))
+                 (and (consp target) (member (car clause) target)))
+             (push clause selected))))
+    (if (or (eq target :all) (consp target))
+        (list* 'case '(host-kind)
+               (nreverse (cons (or fallback '(otherwise (error "No clause for this host."))) selected)))
+        (cons 'progn (cdr (or (first selected) fallback
+                              (error "No clause for build target ~S." target)))))))
+
 ;; These functions are defined by the runtime before this library loads.
 (setf (documentation 'register-source-file 'function)
       "Register or replace the text of a virtual source file and return its canonical path."

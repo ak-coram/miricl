@@ -4822,7 +4822,9 @@ function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
           inline = at(description, 8);
         }
         const quality = flags & 3;
-        require(natural(flags) && flags < 96 && quality && quality <= level && (!anchor || (flags & 8)),
+        // Match COPY-LOCATION-ENTRY. Bit 7 is only valid on guest sites.
+        require(natural(flags) && (flags < 96 || (flags >= 128 && flags < 224 && (flags & 4))) &&
+          quality && quality <= level && (!anchor || (flags & 8)),
           'Invalid source location kind.');
         if (source !== null) {
           text(source, 1024);
@@ -5196,6 +5198,18 @@ export class Miricl {
     const cpuUsage = globalThis.process?.cpuUsage;
     this.cpuUsage = cpuUsage && (() => {const {user, system} = cpuUsage(); return (user + system) / 1000;});
     this.cpuOrigin = this.cpuUsage?.() ?? 0;
+    // Same realm test for a window and its workers. Node also has a
+    // navigator and fetch. Bare JS embeddings can have neither host API.
+    const hostKind = this.vm['host-kind'];
+    if (hostKind) {
+      const browser = globalThis.window === globalThis ||
+        typeof WorkerGlobalScope === 'function' && globalThis instanceof WorkerGlobalScope;
+      // Deno and Bun expose the Node APIs. A browser bundler may inject
+      // process.versions without providing Node's module loader.
+      const node = globalThis.Bun?.version || globalThis.Deno?.version?.deno ||
+        (globalThis.process?.versions?.node && (!browser || typeof builtin === 'function'));
+      hostKind.value = node ? 1 : browser ? 2 : 0;
+    }
     if (this.vm['host-services']) {
       const bridge = new WebAssembly.Instance(serviceBridge, {host: {service: (op, value) => this.hostService(op, value)}});
       this.vm['host-services'].set(0, bridge.exports.service);

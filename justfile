@@ -16,6 +16,7 @@ precompiled := build_dir / 'miricl.wasm'
 interpreter_only := build_dir / 'miricl-interpreter.wasm'
 asdf_image := build_dir / 'miricl-asdf.wasm'
 clojure_dir := 'build/miriclj'
+elisp_site := 'build/miriel/site'
 nrepl := build_dir / 'miriclj-nrepl.wasm'
 lspdev_binary := if os() == 'windows' { 'build/lspdev.exe' } else { 'build/lspdev' }
 lspdev := env('LSPDEV', lspdev_binary)
@@ -26,6 +27,46 @@ editor_node := 'MIRICL_TEST_LAUNCHER=' + quote(build_dir / 'miricl.js') + ' ' + 
 # List available commands.
 default:
     @just --list
+
+# Use matching miricl images and ASDF, plus the miriel/upstream gitlink.
+# The offline worksheet is built by the public Common Lisp launcher.
+build-miriel: build-miriel-js build-miriel-wasi
+
+build-miriel-js: build-miriel-image build-miriel-lsp build-miriel-launcher build-miriel-html
+
+build-miriel-wasi: _js-tools
+    {{ quote(node) }} scripts/build-miriel.mjs {{ quote(precompiled) }} {{ quote(elisp_site) }} --wasi
+    {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script miriel/build-wasi.lisp {{ quote(wasi_repl) }}
+
+build-miriel-image: _js-tools
+    {{ quote(node) }} scripts/build-miriel.mjs {{ quote(precompiled) }} {{ quote(elisp_site) }}
+
+build-miriel-lsp:
+    {{ quote(node) }} scripts/build-miriel-editor.mjs lsp {{ quote(elisp_site / 'miriel.wasm') }} {{ quote(elisp_site / 'miriel-lsp.wasm') }} {{ quote(asdf_image) }}
+
+build-miriel-launcher: _js-tools
+    {{ quote(node) }} scripts/build-miriel-launcher.mjs {{ quote(build_dir) }} {{ quote(elisp_site) }}
+
+build-miriel-html:
+    cp {{ quote(elisp_site) }}/{miricl-loader.mjs,miriel.wasm,miriel-lsp.wasm} repl/
+    cp {{ quote(elisp_site) }}/DEPENDENCY-LICENSES.txt repl/miriel-DEPENDENCY-LICENSES.txt
+    {{quote(just_executable())}} _worksheet miriel-repl
+    cp repl/build/miriel/{index.html,build.json} {{ quote(elisp_site) }}/
+
+test-miriel:
+    {{ quote(node) }} miriel/tests/run.mjs
+    {{ quote(node) }} miriel/tests/wasi.mjs
+    {{ quote(node) }} miriel/tests/ert.mjs
+    {{ quote(node) }} miriel/benchmarks/run.mjs --check
+    {{ quote(node) }} tests/lsp-elisp.mjs
+    {{ quote(node) }} miriel/tests/launcher.mjs
+    MIRICL_BUILD_DIR={{ quote(build_dir) }} {{ quote(node) }} tests/mcp.mjs miriel miriel-hir
+    {{ quote(node) }} tests/mcp-launcher.mjs --language miriel
+    {{ quote(node) }} tests/browser-miriel.mjs
+
+[positional-arguments]
+bench-miriel *options:
+    {{ quote(node) }} miriel/benchmarks/run.mjs "$@"
 
 # Build the Clojure images before packaging the standalone worksheet.
 [positional-arguments]
@@ -121,13 +162,14 @@ build-launcher: _js-tools
 build-miriclj-launcher: _js-tools
     {{ quote(node) }} scripts/build-miriclj-launcher.mjs {{ quote(build_dir) }} {{ quote(clojure_dir / 'site') }}
 
-# Build installable npm tarballs from both existing single-file launchers.
+# Build installable npm tarballs from the three single-file launchers.
 pack-npm version launchers='build/launchers':
     {{ quote(node) }} scripts/build-npm.mjs {{ quote(version) }} {{ quote(launchers) }}
-    npm pack --offline --ignore-scripts --pack-destination build/npm ./build/npm/miricl ./build/npm/miriclj
+    npm pack --offline --ignore-scripts --pack-destination build/npm ./build/npm/miricl ./build/npm/miriclj ./build/npm/miriel
 
 test-launcher shell='sh':
     {{ quote(node) }} tests/launcher.mjs build/launchers {{ quote(shell) }}
+    {{ quote(node) }} tests/build-target-cache.mjs build/launchers {{ quote(shell) }}
 
 test-miriclj-launcher shell='sh':
     {{ quote(node) }} miriclj/tests/launcher.mjs build/launchers {{ quote(shell) }}

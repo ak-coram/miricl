@@ -320,8 +320,9 @@ async function replaceFile(file, bytes) {
   } finally { await fs.rm(temp, {force: true}); }
 }
 
-export async function prepareJs(directory = '.', declarations = [], update = false, key, system = key, definition = false) {
+export async function prepareJs(directory = '.', declarations = [], update = false, key, system, definition = false) {
   const root = await fs.realpath(directory), file = path.join(root, prepared(key));
+  if (system === undefined && key && !key.startsWith('@entries~')) system = key;
   const sidecar = path.join(root, 'deps', (key ?? '@entries') + '-sources.json');
   const bundle = await buildBundle(root, key, declarations, !definition, update, system);
   const previous = await generatedFile(sidecar), bytes = await generatedFile(file);

@@ -273,6 +273,7 @@ try {
   await assert.rejects(restored.evaluateClojure(forms.unavailable), /node:miriclj-missing/iu);
   await assert.rejects(restored.evaluateClojure(forms['malformed-default']), /referred name/iu);
   assert.equal((await restored.evaluateClojure(forms.available)).value, '[true false]');
+  assert.equal((await restored.evaluateClojure(forms.host)).value, '[:node true false false]');
   assert.equal((await restored.evaluateClojure(forms.node)).value, '[true true]');
   assert.equal((await restored.evaluateClojure(forms.available)).value, '[true true]');
   restored.mountFile('/test.js.gz', gzipSync(JSON.stringify([{

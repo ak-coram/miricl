@@ -364,13 +364,13 @@ function bundleService() {
 
 // A worksheet can opt into the same project files as DevFilesystem. Blob
 // workers receive the page's absolute filesystem base in their startup data.
-async function projectBundle({filesystem = true}) {
+async function projectBundle({filesystem = true}, target) {
   const base = new URL(filesystem === true ? '/' : filesystem,
     globalThis.location?.href ?? 'http://127.0.0.1:8000/');
   if (!['http:', 'https:'].includes(base.protocol))
     throw new TypeError('The development filesystem URL must use http: or https:.');
   if (!base.pathname.endsWith('/')) base.pathname += '/';
-  const path = 'deps/@entries-modules.js.gz';
+  const path = 'deps/' + (entriesKey(target) ?? '@entries') + '-modules.js.gz';
   const response = await fetch(new URL('__miricl__/fs/read/' + path, base),
     {cache: 'no-store', credentials: 'same-origin', redirect: 'error'});
   if (response.status === 404) return;
@@ -378,7 +378,7 @@ async function projectBundle({filesystem = true}) {
   return imageBytes(response);
 }
 
-async function readImage(source, jsBundle, dev) {
+async function readImage(source, jsBundle, dev, target) {
   let [bytes, compiled] = await imageData(source, true);
   if (headerIs(bytes, componentHeader)) {
     bytes = extractComponentCore(bytes, 'miricl.node-compiler');
@@ -402,7 +402,7 @@ async function readImage(source, jsBundle, dev) {
   if (second) throw new Error('Duplicate ' + jsSection + ' sections.');
   let supplied;
   if (jsBundle !== undefined) supplied = await imageBytes(jsBundle);
-  else if (!embedded && dev?.jsBundle === true && dev.filesystem !== false) supplied = await projectBundle(dev);
+  else if (!embedded && dev?.jsBundle === true && dev.filesystem !== false) supplied = await projectBundle(dev, target);
   if (embedded && supplied && (embedded.length !== supplied.length || !embedded.every((b, i) => b === supplied[i])))
     throw new Error('The image already contains a different ' + jsSection + ' bundle.');
   const payload = embedded ?? supplied;
@@ -424,8 +424,25 @@ export async function getMiriclAdapter(source) {
   return {image, adapter: await importAdapter(compressed)};
 }
 
+// Select source before any application code is read. A saved VM keeps this
+// build choice independently of the environment that restores the image.
+function checkBuildTarget(target) {
+  if (target === undefined || target === 'all' || target === 'portable') return target;
+  const hosts = ['browser', 'node', 'wasi'];
+  const names = typeof target === 'string' && target.split(',');
+  if (!names || new Set(names).size !== names.length || names.some(name => !hosts.includes(name)))
+    throw new RangeError('--target expects portable, all or a comma-separated selection of browser, node and wasi.');
+  return names.length === hosts.length ? 'all' : names.sort().join(',');
+}
+
+export function entriesKey(target) {
+  const name = checkBuildTarget(target);
+  return name && name !== 'portable' ? '@entries~' + name.replaceAll(',', '+') : undefined;
+}
+
 export async function loadMiricl(source, options = {}) {
-  const {image, compressed, bundle} = await readImage(source, options.jsBundle, options.dev);
+  const target = checkBuildTarget(options.target);
+  const {image, compressed, bundle} = await readImage(source, options.jsBundle, options.dev, target);
   const host = {...options, imports: {...options.imports}};
   host.moduleRegistry = bundle || host.modules !== undefined || host.moduleMetadata !== undefined
     ? prepareRegistry(host, bundle) : undefined;
@@ -436,5 +453,11 @@ export async function loadMiricl(source, options = {}) {
   // never stand in for the executable whose metadata the adapter validates.
   const interpreter = await adapter.Miricl.instantiate(image, host);
   Object.defineProperty(interpreter, 'adapter', {value: adapter});
+  if (target !== undefined) {
+    try {
+      const value = target.includes(',') ? `'(:${target.replaceAll(',', ' :')})` : ':' + target;
+      await interpreter.evaluateAsync(`(miricl:select-build-target ${value})`, {eof: true});
+    } catch (error) {interpreter.close(); throw error;}
+  }
   return interpreter;
 }

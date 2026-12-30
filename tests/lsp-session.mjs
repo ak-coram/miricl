@@ -62,7 +62,8 @@ export async function withSession(loadMiricl, image, library, connect, encoding,
     send('initialized', {});
     await run({vm, project, capabilities, send, request, receive,
       open(uri, text, version = 1) {
-        send('textDocument/didOpen', {textDocument: {uri, version, text, languageId: 'common-lisp'}});
+        const languageId = uri.endsWith('.el') ? 'elisp' : 'common-lisp';
+        send('textDocument/didOpen', {textDocument: {uri, version, text, languageId}});
       },
       change(uri, text, version, range) {
         send('textDocument/didChange', {textDocument: {uri, version}, contentChanges: [{text, range}]});

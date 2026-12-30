@@ -163,6 +163,7 @@ try {
   assert.equal(await submit(pprint.pp), 'nil');
   assert.ok((await js("document.querySelector('#history li:last-child').textContent")).includes(previous));
   const promises = await readForms('../js-modules.clj');
+  assert.equal(await submit(promises.host), '[:browser false true false]');
   await submit(promises['async-definitions']);
   assert.equal(await submit(promises['promise-chain']), '[43 true]');
   assert.equal(await submit(promises['async-errors']), '[42 [true "clean"] true 43]');

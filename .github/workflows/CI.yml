@@ -431,12 +431,12 @@ jobs:
           esac
       - name: Check out McCLIM from Codeberg
         if: matrix.app == 'mcclim'
-        uses: ./.github/actions/checkout-codeberg
+        uses: ./.github/actions/checkout-pinned
         with:
           path: mcclim/upstream
       - name: Check out Closer MOP from Codeberg
         if: matrix.app == 'lem' || matrix.app == 'quil'
-        uses: ./.github/actions/checkout-codeberg
+        uses: ./.github/actions/checkout-pinned
         with:
           parent: vendor/asdf
           path: ext/closer-closer-mop
@@ -1232,6 +1232,48 @@ jobs:
             build/launchers/miriclj
           if-no-files-found: error
 
+  miriel:
+    name: Emacs Lisp compiler, libraries, launcher and worksheet
+    needs: common-lisp-editors
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CHROMIUM: google-chrome
+      LISP: sbcl-bin
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check out ASDF for the WASI component builder
+        run: git submodule update --init --depth 1 -- vendor/asdf
+      - name: Check out pinned Emacs sources and tests
+        uses: ./.github/actions/checkout-pinned
+        with:
+          path: miriel/upstream
+      - uses: ./.github/actions/setup-miricl
+        with:
+          just: 'true'
+          lisp: 'true'
+          cli: 'true'
+          c-api: 'true'
+      - *runtime-images
+      - *common-lisp-tools
+      - *use-miricl
+      - name: Build and test miriel
+        run: |
+          npm ci --ignore-scripts
+          just build-miriel-js
+          node scripts/build-miriel.mjs miricl.wasm build/miriel/site --wasi
+          ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script miriel/build-wasi.lisp miricl-repl.wasm
+          just test-miriel
+          node scripts/wasm-size.mjs --write-compressed build/miriel/site/miriel{,-repl,-lsp}.wasm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: miriel
+          path: |
+            build/launchers/miriel
+            build/miriel/site/
+            repl/build/miriel.html
+          if-no-files-found: error
+
   clojure-worksheet:
     name: Clojure worksheet and nREPL relays
     needs: [common-lisp-editors, clojure-editor, miriclj-distribution]
@@ -1372,7 +1414,7 @@ jobs:
 
   js-modules:
     name: JavaScript modules / ${{ matrix.os }}
-    needs: [common-lisp-editors, clojure-editor]
+    needs: [common-lisp-editors, clojure-editor, miriel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -1386,11 +1428,14 @@ jobs:
           just: 'true'
       - *common-lisp-tools
       - *clojure-tools
+      - uses: actions/download-artifact@v8
+        with:
+          name: miriel
       - name: Pack and install the npm commands offline
         run: |
           just pack-npm "0.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
           npm install --global --prefix "$RUNNER_TEMP/npm-bin" --offline --ignore-scripts build/npm/*.tgz
-          for name in miricl miriclj; do
+          for name in miricl miriclj miriel; do
             "$RUNNER_TEMP/npm-bin/bin/$name" --version | grep -F "$GITHUB_SHA"
           done
       - name: Check the installed npm commands
@@ -1398,7 +1443,9 @@ jobs:
         run: |
           node tests/launcher.mjs "$RUNNER_TEMP/npm-bin/bin" npm
           node miriclj/tests/launcher.mjs "$RUNNER_TEMP/npm-bin/bin" npm
+          node miriel/tests/launcher.mjs "$RUNNER_TEMP/npm-bin/bin/miriel" npm
           just test-mcp-launchers build/npm npm
+          node tests/mcp-launcher.mjs build/npm npm --language miriel
       - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux'
         with:
@@ -1464,6 +1511,7 @@ jobs:
       - implementation
       - browser-modules
       - miriclj-tests
+      - miriel
       - applications
       - browser-ports
       - acl2-page
@@ -1513,13 +1561,18 @@ jobs:
       - *common-lisp-tools
       - *clojure-tools
       - *worksheet-bundle
+      - uses: actions/download-artifact@v8
+        with:
+          name: miriel
       - name: Assemble the static site and report published payload sizes
         run: |
           mkdir -p public/bin public/support
           cp scripts/{version-assets.mjs,filesystem-archive.mjs} public/support/
           node scripts/stage-worksheet.mjs build/worksheet-dist/support
           tar -czf public/support/worksheet.tar.gz -C build/worksheet-dist support
-          cp build/launchers/miricl build/launchers/miriclj public/bin/
+          cp build/launchers/miricl build/launchers/miriclj build/launchers/miriel public/bin/
+          cp -R build/miriel/site public/miriel
+          cp repl/build/miriel.html public/miriel/offline.html
           cp editor-NOTICE.txt miriclj-lsp-NOTICE.txt miricl.js miricl-loader.mjs miricl*.wasm miricl*.wasm.gz miricl*.wasm.br public/
           cp miricl.html public/index.html
           cp todo.html public/todo.html

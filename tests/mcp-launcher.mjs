@@ -1,4 +1,4 @@
-// node tests/mcp-launcher.mjs [build/launchers sh|pwsh | build/npm npm] [--language miricl|miriclj]
+// node tests/mcp-launcher.mjs [build/launchers sh|pwsh | build/npm npm] [--language miricl|miriclj|miriel]
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -13,7 +13,7 @@ const {positionals: [directory = 'build/launchers', mode = 'sh'], values: {langu
   allowPositionals: true, options: {language: {type: 'string'}},
 });
 const languages = ['miricl', 'miriclj'];
-if (language !== undefined) assert.ok(languages.includes(language), 'Expected --language miricl or miriclj');
+if (language !== undefined) assert.ok([...languages, 'miriel'].includes(language), 'Unknown launcher language');
 assert(['sh', 'pwsh', 'npm'].includes(mode), 'Expected sh, pwsh or npm');
 
 async function exercise(product, root) {
@@ -22,9 +22,10 @@ async function exercise(product, root) {
   const cwd = path.join(root, 'sample application');
   await fs.cp(path.join(directory, product), launcher, {recursive: true});
   await fs.mkdir(cwd);
-  const clj = product === 'miriclj', extension = clj ? '.clj' : '.lisp';
+  const clj = product === 'miriclj', elisp = product === 'miriel';
+  const extension = clj ? '.clj' : elisp ? '.el' : '.lisp';
   const records = mode === 'npm' ? null : (await fs.readFile(launcher, 'ascii')).split(/\r?\n/);
-  for (const key of clj ? ['mcpProtocol'] : ['mcpProtocol', 'mcpInspect']) {
+  for (const key of clj || elisp ? ['mcpProtocol'] : ['mcpProtocol', 'mcpInspect']) {
     const compressed = records
       ? Buffer.from(records.find(line => line.startsWith('#@' + key + ' ')).slice(key.length + 3), 'base64')
       : await fs.readFile(path.join(launcher, 'assets', key + '.gz'));
@@ -73,7 +74,7 @@ async function exercise(product, root) {
       assert(tools.some(tool => tool.name === name), name);
     await session('repl_start', {name: 'sample'}, async (ready, target) => {
       assert.equal(ready.name, 'sample');
-      assert.equal(ready.kind, clj ? 'miriclj' : 'native');
+      assert.equal(ready.kind, clj || elisp ? product : 'native');
       assert.equal(ready.implementation, 'miricl');
       assert.equal(await fs.readFile(path.join(cwd, 'launcher-library.wasm'), 'utf8'), 'project file');
       assert.match(ready.imageId, /\S/);
@@ -82,7 +83,10 @@ async function exercise(product, root) {
       const first = await evaluate('define');
       assert.equal(first.instance, target.instance, first.error);
       assert.match(first.output, /αβγ λ/);
-      if (clj) {
+      if (elisp) {
+        assert.equal(ready.language, 'elisp');
+        assert.equal(first.value, '31');
+      } else if (clj) {
         const revision = ready.version === null ? 'nil' : JSON.stringify(ready.version);
         assert.equal(first.value, '[31 32 ' + revision + ' ' + JSON.stringify(ready.clojureVersion) + ']');
       } else assert(first.output.includes('version=[' + (ready.version ?? '') + ']'), first.output);
@@ -97,9 +101,16 @@ async function exercise(product, root) {
       assert.equal(current.version, ready.version);
       const second = await evaluate('recover');
       assert.equal(second.instance, target.instance, second.error);
-      if (clj) assert.equal(second.value, '42', second.error);
+      if (clj || elisp) assert.equal(second.value, '42', second.error);
       else assert.match(second.output, /\b42\b/, second.error);
     });
+    if (elisp) {
+      await session('repl_start', {name: 'portable', kind: 'miriel-hir'}, async (ready, target) => {
+        assert.equal(ready.mode, 'hir');
+        const answer = await complete(call, await call('repl_eval', {...target, code: '(+ 31 11)'}));
+        assert.equal(answer.value, '42', answer.error);
+      });
+    }
 
     await session('dev_start', {directory: 'testdir', httpPort: testPorts.http,
       websocketPort: testPorts.websocket}, async ready => {

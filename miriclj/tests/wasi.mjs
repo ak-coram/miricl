@@ -31,6 +31,7 @@ const input = [
   '(lazy-seq (throw (ex-info "Too late" {})))',
   '(let [x 1) x)',
   '(if (js-available?) :unexpected-js-host :standalone-wasi)',
+  modules.host,
   "(require '[clojure.core.async :as a])",
   '(let [c (a/chan)] (a/go (a/>! c :green-thread)) (a/<!! c))',
   '(try (js/Math.max 1 2) :unexpected-js-result (catch :default e :caught-unavailable-js))',
@@ -82,6 +83,7 @@ assert.equal(output.match(/Last terminal failure/gu)?.length, 2);
 assert.match(output, /print-eval-result/u);
 assert.match(output, /error \[delimiter\].*closing \)/iu);
 assert.match(output, /user=> :standalone-wasi/u);
+assert.match(output, /user=> \[:wasi false false true\]/u);
 assert.match(output, /user=> :green-thread/u);
 assert.match(output, /user=> :caught-unavailable-js/u);
 assert.match(output, /user=> :no-javascript-modules/u);

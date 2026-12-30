@@ -84,8 +84,15 @@ async function development({directory, project, page, httpPort, websocketPort, b
     const files = new Map([
       ['miricl-mcp-session.json', Buffer.from(JSON.stringify({endpoint: control.endpoint, versionSource}))],
       ['miricl-mcp-client.mjs', await read('mcpClient', 'browser-client.mjs')],
-      ['miricl-mcp-language.mjs', await read('mcpLanguage', '../miriclj/browser-mcp.mjs')],
+      ['miricl-mcp-language.mjs', asset ? asset('mcpLanguage') : Buffer.from(
+        'import {guestOptions as elisp} from "./miriel-mcp.mjs";\n' +
+        'import {guestOptions as clojure} from "./miriclj-mcp.mjs";\n' +
+        'export const guestOptions = vm => vm.evaluateElisp ? elisp(vm) : clojure(vm);')],
     ]);
+    if (!asset) {
+      for (const guest of ['miriel', 'miriclj'])
+        files.set(guest + '-mcp.mjs', await read(null, '../' + guest + '/browser-mcp.mjs'));
+    }
     const loader = await read('mcpLoader', 'browser-loader.mjs');
     const developmentFiles = relative => {
       if (path.basename(relative) === 'miricl-loader.mjs') return loader;

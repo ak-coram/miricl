@@ -142,3 +142,15 @@
                      (js:object "range" (span session doc (+ base start) (+ base end))
                                 "source" "miricl" "code" code "severity" severity "message" message))))
       (setf (document-dependencies doc) *facts* (document-lint doc) results))))
+
+(defun refresh-callers (session)
+  (unless (session-pull session)
+    (setf (session-changed session) nil)
+    (check-features session)
+    (let ((*lint-session* session) (*lint-index* (ensure-index session))
+          (*source-probes* nil) (*project-probes* nil)
+          (*facts* (make-hash-table :test 'equal)))
+      (loop for doc being the hash-values of (session-documents session)
+            when (and (document-lint doc) (not (document-due doc))
+                      (not (dependencies-current-p doc))) do
+              (schedule session doc)))))

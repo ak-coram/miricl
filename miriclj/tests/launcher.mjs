@@ -30,6 +30,36 @@ await withLauncher('miriclj', async (launch, cwd, help) => {
   await copy('launcher-script.clj', 'say.clj');
   await fs.mkdir(path.join(cwd, 'launcher'));
   await copy('launcher-main.clj', 'launcher/say_hello.clj');
+  await copy('launcher-target.cljc', 'launcher/target.cljc');
+  const backends = ['web', 'node', 'wasi'];
+  for (const backend of backends) await copy('launcher-' + backend + '.clj', 'launcher/' + backend + '.clj');
+  assert.match(help, /--target/u);
+  assert.match(await launch(['--target', 'unknown', '-e', '42'], undefined, 1), /--target/u);
+  const selected = name => {
+    const hosts = ['browser', 'node', 'wasi'];
+    const allowed = name === 'all' ? hosts : name.split(',');
+    const loaded = hosts.map(host => allowed.includes(host)).join(' ');
+    const chosen = allowed.length > 1 ? 'node' : name;
+    return `[[:${chosen} :test] :${chosen} [${loaded}] :node]`;
+  };
+  for (const name of [undefined, 'portable', 'node', 'browser', 'wasi', 'all', 'browser,node']) {
+    const flags = name ? ['--target', name] : [];
+    const result = await launch([...flags, '-e', "(require 'launcher.target)", '-e', '(launcher.target/selected)']);
+    assert.equal(result.trim(), selected(name ?? 'portable'));
+  }
+  assert.match(await launch(['--target=all', '-e', '(miriclj/target-case :wasi 1)'], undefined, 1),
+    /No matching clause.*node/u);
+  // Both library formats carry the selected namespaces. Load with no
+  // corresponding sources and under a different build target.
+  const libraries = [['browser', []], ['browser,node', ['--native', '--direct-linking=all']]];
+  for (const [name, flags] of libraries)
+    await launch(['--target=' + name, '--bundle', 'launcher/target.cljc', '--output', name + '.wasm', ...flags]);
+  for (const backend of backends) await fs.unlink(path.join(cwd, 'launcher', backend + '.clj'));
+  for (const [name] of libraries) {
+    const result = await launch(['--target=wasi', '-e', `(miriclj/load-library "${name}.wasm")`,
+      '-e', '(launcher.target/selected)']);
+    assert.equal(result.trim().split(/\r?\n/u).at(-1), selected(name));
+  }
   const init = ['-e', '(def seed 40) nil false', '--init', 'init file.clj'];
   const outputLines = text => text.trim().split(/\r?\n/u);
   assert.deepEqual(outputLines(await launch([...init, '--eval', 'launcher.init/answer *command-line-args*'])),
@@ -58,11 +88,30 @@ await withLauncher('miriclj', async (launch, cwd, help) => {
     /user=> \[42 "original" nil\]/u);
   assert.match(await launch(['session.wasm.gz', '-r', 'next'], input => input.write('(first *command-line-args*)\n')),
     /user=> "next"/u);
+  await copy('launcher-ports.cljc', 'launcher/ports.cljc');
+  const discovery = '(.join (miriclj.internal/javascript-modules (slurp "launcher/ports.cljc") "launcher/ports.cljc") ",")';
+  assert.equal((await launch(['--target=all', '-e', discovery])).trim(), '"./browser module.mjs,./node module.mjs"');
+  // Only the active target's file exists during discovery. Check each graph
+  // after preparing the others and removing all the original JS modules.
+  for (const name of ['browser', 'node']) {
+    const file = name + ' module.mjs';
+    await copy('launcher-module.mjs', file);
+    await launch(['--target', name, '--prepare-deps']);
+    await fs.unlink(path.join(cwd, file));
+  }
   const files = ['library-defs.clj', 'library-calls.clj', 'launcher-module.clj'];
-  for (const file of files) await fs.copyFile(new URL(file, import.meta.url), path.join(cwd, file));
+  for (const file of files) await copy(file, file);
   await copy('launcher-module.mjs', 'local module.mjs');
   assert.match(await launch(['-i', 'launcher-module.clj'], undefined, 1), /local module\.mjs.*--prepare-deps/iu);
   await launch(['--prepare-deps']);
+  await fs.unlink(path.join(cwd, 'local module.mjs'));
+  for (const [name, expected] of [['browser', '42'], ['node', '43']]) {
+    const result = await launch(['--target', name, '-i', 'launcher/ports.cljc', '-e', '(launcher.ports/values-now)']);
+    assert.equal(result.trim(), expected);
+  }
+  await launch(['--target=browser', '--bundle', 'launcher/ports.cljc', '--output', 'browser-ports.wasm']);
+  const ports = await launch(['-e', '(miriclj/load-library "browser-ports.wasm")', '-e', '(launcher.ports/values-now)']);
+  assert.equal(ports.trim().split(/\r?\n/u).at(-1), '42');
   const check = await fs.readFile(new URL('launcher-bundle-check.clj', import.meta.url), 'utf8');
   assert.match(await launch(['--bundle', ...files], undefined, 1), /--output/u);
   assert.match(await launch(['--bundle', ...files, '--direct-linking=bad'], undefined, 1), /--direct-linking/u);

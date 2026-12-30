@@ -220,7 +220,7 @@ visited set. ROOTS adds exceptional entries to the ordinary entry."
 
 (defun hir-moved-location (origin operators)
   ;; Preserve coordinates, macro expansions, nested inline names and
-  ;; miriclj request identity. CL chains keep their twelve innermost names.
+  ;; guest request identity. CL chains keep their twelve innermost names.
   (let ((entry (cddr origin)))
     (unless (logbitp 2 (svref entry 0))
       (if (= (length entry) 12)

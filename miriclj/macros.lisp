@@ -273,4 +273,55 @@
 (install-frontend-macro "extend-protocol" "miriclj.internal/extend-protocol")
 (install-frontend-macro "ns" "miriclj.internal/ns")
 
+(defun parse-target-clauses (clauses syntax)
+  ;; Namespace discovery passes positioned syntax, while macros receive
+  ;; language values. Never evaluate an operand to find its target.
+  (let ((arms nil))
+    (loop for tail on clauses by #'cddr
+          for key = (if syntax (quoted-value (first tail)) (first tail))
+          for name = (and (named-value-p key) (eq :keyword (named-value-kind key))
+                          (named-value-text key)) do
+      (unless (member name '("node" "browser" "wasi" "portable" "default") :test #'equal)
+        (raise-clj :argument "miriclj/target-case expected :node, :browser, :wasi, :portable or :default, got ~A"
+                   (pr-value key)))
+      (unless (rest tail)
+        (raise-clj :argument "miriclj/target-case needs an expression after :~A" name))
+      (when (assoc name arms :test #'equal)
+        (raise-clj :argument "Duplicate miriclj/target-case clause :~A" name))
+      (push (cons name (second tail)) arms))
+    (nreverse arms)))
+
+(defun selected-target-clauses (clauses &optional syntax)
+  (let* ((arms (parse-target-clauses clauses syntax))
+         (target #+miricl (miricl:build-target) #-miricl :portable)
+         (hosts (cond ((eq target :all) '("browser" "node" "wasi"))
+                      ((listp target) (mapcar #'string-downcase target))))
+         (default (assoc "default" arms :test #'equal)))
+    (if hosts
+        (values (append (loop for arm in arms when (member (car arm) hosts :test #'equal) collect arm)
+                        (when default (list default))) t)
+        ;; Test the pair, as nil and false are both valid expressions.
+        (list (or (assoc (string-downcase target) arms :test #'equal) default
+                  (raise-clj :argument "miriclj/target-case has no match for ~A and no :default"
+                             (string-downcase target)))))))
+
+(defun expand-target-case (form environment &rest clauses)
+  (declare (ignore form environment))
+  (multiple-value-bind (arms dynamic) (selected-target-clauses clauses)
+    (if dynamic
+        ;; CASE evaluates HOST-KIND once, keeps result expressions in tail
+        ;; position and reports the unmatched host if no default was given.
+        (make-data :list
+          (list* (%name :symbol "clojure.core/case")
+                 (make-data :list (list (%name :symbol "miriclj/host-kind")))
+                 (loop for (name . body) in arms
+                       append (if (equal name "default") (list body) (list (keyword-value name) body)))))
+        (cdar arms))))
+
+(define-var "miriclj/target-case"
+  (value-assoc nil (keyword-value "arglists") (parameter-vectors '((& clauses)))
+                   (keyword-value "doc")
+                   "Choose a :node, :browser, :wasi, :portable or :default expression at compile time. Multi-host builds dispatch on (miriclj/host-kind) at runtime.")
+  #'expand-target-case t)
+
 (install-var "miriclj.internal" "template" #'template-collection)

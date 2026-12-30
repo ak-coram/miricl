@@ -33,4 +33,26 @@
       (check (concatenate 'string
                (apply #'concatenate 'string (make-list repeats :initial-element markers)) code)))
     (check code)
-    t))
+    (values)))
+
+;; Guest source attribution survives packing and export. The session's
+;; request identity must not survive export and must never become CL ancestry.
+(let ((*hir-request-key* (vector)) (*hir-location-budget* 65536) (*hir-function* nil))
+  (dolist (language '(:common-lisp :clojure :elisp))
+    (let* ((site (cddr (make-hir-location 3 language :user :definition
+                         "test" 7 11 15 2 4 "demo" nil "demo" 11 nil)))
+           (map (pack-location-map 0 (vector site) 1 nil nil))
+           (saved (export-location-map map 0))
+           (current (frame-location-plist (location-entry map 1 t)))
+           (restored (frame-location-plist (location-entry saved 1 t))))
+      (assert (eq language (getf restored :language)))
+      (assert (eq :user (getf restored :role)))
+      (assert (eq :definition (getf restored :kind)))
+      (assert (= 11 (getf restored :start)))
+      (assert (eq (not (eq language :common-lisp)) (getf current :current-source)))
+      (assert (not (getf restored :current-source)))
+      (when (eq language :elisp)
+        (setf (svref site 0) (logandc2 (svref site 0) 4))
+        (assert (handler-case (progn (copy-location-entry site) nil)
+                  (hir-code-input-error () t))))))
+  t)

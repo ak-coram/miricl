@@ -3,6 +3,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {gzipImage} from './image-gzip.mjs';
+import {gunzipSync} from 'node:zlib';
+import {wasmSections} from './wasm-size.mjs';
 import {rolldown} from 'rolldown';
 
 export async function bundle(input, {plugins, define, inline = false, node = false} = {}) {
@@ -40,13 +42,27 @@ export function compressedAdapter(source) {
 
 // Extend exactly the adapter carried by the input image. Its local names
 // are private, so the extension uses ESM imports even for a minified image.
-export function clojureAdapterSource(source) {
+export async function extendImageAdapter(image, entry) {
+  const bytes = Buffer.from(image.buffer, image.byteOffset, image.byteLength);
+  const name = Buffer.from('miricl.adapter.gz');
+  const sections = [...wasmSections(bytes, entry)].filter(s => s.name === 'custom:' + name);
+  if (sections.length !== 1) throw new Error('Expected one embedded MIRICL adapter.');
+  const {start, end, payload} = sections[0];
+  const source = gunzipSync(payload).toString('utf8');
   const id = 'miricl:adapter';
-  return bundle('../miriclj/session.mjs', {plugins: [{
+  const adapter = compressedAdapter(await bundle(entry, {plugins: [{
     name: 'image-adapter',
     resolveId(name) { if (name === id) return id; },
     load(name) { if (name === id) return source; },
-  }]});
+  }]}));
+  const header = [0];
+  let length = 1 + name.length + adapter.length;
+  while (length >= 128) {
+    header.push((length & 127) | 128);
+    length >>>= 7;
+  }
+  header.push(length, name.length);
+  return Buffer.concat([bytes.subarray(0, start), Buffer.from(header), name, adapter, bytes.subarray(end)]);
 }
 
 export function adapterSource({terminal = true, stringModule} = {}) {

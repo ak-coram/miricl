@@ -59,6 +59,7 @@ function sharedTranscript(session, modes) {
       if (!entry || typeof entry.source !== 'string'
           || !['complete', 'error', 'cancelled', 'running'].includes(entry.state)
           || (entry.answers !== undefined && typeof entry.answers !== 'string')
+          || (entry.lexical !== undefined && typeof entry.lexical !== 'boolean')
           || (entry.mode !== undefined && !modes.includes(entry.mode))
           || !Array.isArray(entry.outputs)) invalid();
       return {source: entry.source, answers: entry.answers ?? '', replies: strings(entry.replies ?? []),
@@ -69,6 +70,7 @@ function sharedTranscript(session, modes) {
         }),
         state: entry.state === 'running' ? 'cancelled' : entry.state,
         ...(entry.mode !== undefined ? {mode: entry.mode} : {}),
+        ...(entry.lexical !== undefined ? {lexical: entry.lexical} : {}),
         ...(Number.isFinite(entry.milliseconds) ? {milliseconds: entry.milliseconds} : {}),
       };
     }),

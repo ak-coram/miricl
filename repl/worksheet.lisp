@@ -6,6 +6,7 @@
 (defun build (name)
   (let* ((language (cond ((equal name "miricl-repl") "miricl")
                          ((equal name "miriclj-repl") "miriclj")
+                         ((equal name "miriel-repl") "miriel")
                          ((equal name "worksheet") "")
                          (t (error "Unknown worksheet system ~S." name))))
          (packager (js:require-module "./package.mjs")))

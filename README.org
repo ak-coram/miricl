@@ -34,6 +34,7 @@ of these applications.
 - [[https://ak-coram.github.io/miricl/maxima/][Maxima]]
 - [[https://ak-coram.github.io/miricl/mcclim/][McCLIM demonstrations]]
 - [[https://ak-coram.github.io/miricl/miriclj/][miriclj Clojure REPL]] ([[file:miriclj/README.org][README]])
+- [[https://ak-coram.github.io/miricl/miriel/][miriel Emacs Lisp REPL]] ([[file:miriel/README.org][README]])
 - [[https://ak-coram.github.io/miricl/quil/][Quil quantum simulator]] ([[file:quil/README.org][QVM and quilc in the browser]])
 - [[https://ak-coram.github.io/miricl/raftclj/][raftclj]] — paint pixels across five Raft servers running on Clojure =core.async= ([[file:raftclj/README.org][experiments and setup]])
 
@@ -43,7 +44,7 @@ JavaScript interop, ASDF and Quicklisp. You can use an LSP client,
 SLIME or SLY with a local or browser REPL, bundle libraries and save
 self-contained application images.
 
-The [[file:repl/README.org][Common Lisp and Clojure worksheets]] use CodeMirror with Emacs-style
+The [[file:repl/README.org][Common Lisp, Clojure and Emacs Lisp worksheets]] use CodeMirror with Emacs-style
 key bindings and a local language server. Each builds as a single offline
 HTML file from a launcher and precompiled images.
 
@@ -78,7 +79,8 @@ on.
 ** Develop locally with Node.js
 
 Install Node.js 26. For a published npm build, run the following in
-sh or PowerShell. Install =miriclj= the same way for Clojure.
+sh or PowerShell. Install =miriclj= the same way for Clojure or
+=miriel= for [[file:miriel/README.org][Emacs Lisp]].
 
 #+begin_src sh
 npm install --global miricl
@@ -121,6 +123,99 @@ the same optional status.
 
 Run =miricl --help= for all options. Set =NODE= to choose a Node.js
 executable. See [[file:editor.org::*Start miricl from Emacs][editor setup]] to start miricl from SLIME or SLY.
+
+*** Choose a build target
+
+Use =--target= when compiling or loading sources with =miricl=,
+[[file:miriclj/README.org::*Choose a build target][miriclj]] or [[file:miriel/README.org::*Choose a build target][miriel]]. A Node process can build a browser application.
+The host that runs the compiler never selects the target.
+
+#+begin_src sh
+miricl --target browser --bundle local-example --output web.wasm
+miricl --target browser,node --bundle local-example --output web-and-cli.wasm
+#+end_src
+
+#+begin_src lisp
+(defun response (url)
+  (miricl:target-case
+    (:browser (browser-request url))
+    (:node    (node-request url))
+    (:wasi    (wasi-request url))
+    (otherwise (error "No URL backend available."))))
+#+end_src
+
+With one target, the macro expands to the selected body before lowering,
+even inside a function. With a comma-separated selection or =all=, the
+macro retains the requested branches and dispatches on the cached host
+when the expression runs. =all= means =browser,node,wasi=. The default
+=portable= selects an explicit =:portable= clause or the fallback.
+A missing match signals an error. =--target= selects source code.
+Packaging a WASI command remains a separate build step.
+
+**** Choose once when loading a library
+
+Put =target-case= around the definitions. In this [[file:tests/fixtures/target-load.lisp][runnable example]],
+[[https://www.lispworks.com/documentation/HyperSpec/Body/s_eval_w.htm][eval-when]] makes the timing explicit. The definition takes effect when
+you load the compiled library or evaluate the source directly.
+
+#+begin_src lisp
+(eval-when (:load-toplevel :execute)
+  (miricl:target-case
+    (:browser (defun url-backend () :browser-fetch))
+    (:node    (defun url-backend () :node-http))
+    (:wasi    (defun url-backend () :wasi-http))
+    (otherwise (defun url-backend () :unavailable))))
+#+end_src
+
+Save this as =target-load.lisp= and start =miricl --target browser,node=.
+With the standard Node launcher, =compile-file= compiles the initializer
+and both function bodies ahead of time to native Wasm.
+
+#+begin_src lisp
+(compile-file "target-load.lisp" :output-file "target-load.wasm")
+#+end_src
+
+Load that file on the destination. A matching compiler-free JS image
+can load it too.
+
+#+begin_src lisp
+(load "target-load.wasm")
+(url-backend)  ; => :NODE-HTTP on Node, :BROWSER-FETCH in a browser
+#+end_src
+
+The initializer tests the host once and installs the selected function.
+Calls to =url-backend= return a constant. With =--target browser= even the
+load-time test disappears, and the result is =:BROWSER-FETCH= on Node too.
+A saved image retains the installed definition. Restoring it does not
+repeat =load=. To choose on each restore, put the selection in the
+=:toplevel= function of =miricl-core:save-image=.
+
+**** Select dependencies
+
+The reader still reads each clause. Packages mentioned with a colon must
+exist at read time. For separate libraries select dependencies in the
+system definition using =(miricl:build-target)=. It returns a keyword or
+a canonical list for a pair of targets. Use the same =--target= for
+=--prepare-deps= and compilation. ASDF caches and prepared JS dependencies
+are separate for each selection. Pass ={target: "browser,node"}= as a
+loader option to make the same selection when embedding the compiler.
+
+*** Identify the running host
+
+#+begin_src lisp
+(case (miricl:host-kind)
+  (:node    :command-line)
+  (:browser :web)
+  (:wasi    :standalone)
+  (otherwise :unknown))
+#+end_src
+
+The VM sets the host tag once at startup, including when restoring an
+image. =miricl:node-p=, =miricl:browser-p= and =miricl:wasi-p= read
+that tag without crossing the JavaScript boundary. Node-compatible hosts
+including Deno and Bun use =:node=. Browser windows and workers use
+=:browser=. Check the specific API you need separately. For example, a
+worker may have =fetch= without a DOM.
 
 *** Connect a language server
 

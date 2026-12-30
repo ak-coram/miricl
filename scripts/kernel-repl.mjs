@@ -25,7 +25,7 @@ async function sources(project, extra) {
   for (const dir of new Set(['.', extra])) {
     const base = path.join(project, dir);
     for (const file of (await fs.readdir(base)).sort()) {
-      if (!/\.(?:lisp|asd|clj|cljc)$/.test(file)) continue;
+      if (!/\.(?:lisp|asd|clj|cljc|el)$/.test(file)) continue;
       hash.update(file).update(digest(await fs.readFile(path.join(base, file))));
     }
   }

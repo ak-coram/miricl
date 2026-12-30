@@ -9,9 +9,9 @@ const blob = name => new Blob([Uint8Array.fromBase64(payload(name))]);
 export function setup(config, examples, syntax, {inspector, debuggerOptions} = {}) {
   const sources = JSON.parse(payload('examples'));
   for (const example of examples) example.code = sources[example.file];
-  const clojure = syntax.name === 'clojure';
+  const language = config.language ?? (syntax.name === 'clojure' ? 'clojure' : 'common-lisp');
   const namespace = document.getElementById('namespace');
-  const source = installEditor(config, syntax, clojure);
+  const source = installEditor(config, syntax, language);
   config.freshStart = true;
   config.shareInput = true;
   config.createDebugger = options => createReplDebugger({...options, ...debuggerOptions});
@@ -31,7 +31,7 @@ export function setup(config, examples, syntax, {inspector, debuggerOptions} = {
       release();
       terminate();
     };
-    if (clojure) namespace.textContent = '…';
+    if (language === 'clojure') namespace.textContent = '…';
     worker.addEventListener('message', ({data}) => {
       if (data.namespace !== undefined) namespace.textContent = data.namespace;
       if (data.type === 'ready') {
@@ -42,8 +42,8 @@ export function setup(config, examples, syntax, {inspector, debuggerOptions} = {
     });
     const wasm = payload('wasm');
     const image = wasm.startsWith('./') ? new URL(wasm, location.href).href : blob('wasm');
-    worker.start = () => worker.postMessage({type: 'start', image, clojure, development,
-      library: blob('lsp'), chess: blob('chess'), connect: payload('connect')});
+    worker.start = () => worker.postMessage({type: 'start', image, language, development,
+      library: blob('lsp'), chess: payload('chess') && blob('chess'), connect: payload('connect')});
     return worker;
   };
 }

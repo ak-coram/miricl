@@ -134,8 +134,8 @@ async function inspect(call, target) {
 }
 
 async function session(kind, image) {
-  const clj = kind.startsWith('miriclj');
-  const fixture = stem => fixtures + stem + (clj ? '.clj' : '.lisp');
+  const clj = kind.startsWith('miriclj'), elisp = kind.startsWith('miriel');
+  const fixture = stem => fixtures + stem + (clj ? '.clj' : elisp ? '.el' : '.lisp');
   let c = await connect();
   const target = {name};
   try {
@@ -171,7 +171,11 @@ async function session(kind, image) {
     assert.equal(retried.output, first.output);
     assert.match((await call('repl_eval', {...request, file: fixture('recover')})).error, /key/i);
     if (kind === 'interpreter') await paging(call, request, first);
-    if (clj) {
+    if (elisp) {
+      assert.equal(ready.language, 'elisp');
+      assert.equal(ready.mode, kind === 'miriel-hir' ? 'hir' : 'native');
+      assert.equal(first.value, '31');
+    } else if (clj) {
       assert.equal(first.namespace, 'mcp.tests');
       const revision = ready.version === null ? 'nil' : JSON.stringify(ready.version);
       assert.equal(first.value, '[31 32 ' + revision + ' ' + JSON.stringify(ready.clojureVersion) + ']');
@@ -196,8 +200,8 @@ async function session(kind, image) {
     if (image) assert(recovery.changed.includes('image'));
     const recovered = await complete(call, recovery);
     assert(!recovered.error, recovered.error);
-    if (clj) {
-      assert.equal(recovered.namespace, first.namespace);
+    if (clj || elisp) {
+      if (clj) assert.equal(recovered.namespace, first.namespace);
       assert.equal(recovered.value, '42');
     } else assert.match(recovered.output, /\b42\b/);
     if (kind === 'native') await inspect(call, target);

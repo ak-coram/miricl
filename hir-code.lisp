@@ -155,7 +155,8 @@
 ;; A site is data, never a form to print or evaluate. A flat, bounded vector
 ;; can be saved on a trace without keeping the owner, code or lexical scope.
 ;; The low bits are the retained DEBUG quality (zero is transient), followed by
-;; language, definition and role. Ancestry is a short outer-to-inner sequence
+;; guest flag, definition and role. Bit 7 distinguishes guest languages.
+;; Ancestry is a short outer-to-inner sequence
 ;; of names. No parent pointers, symbol lookups or printer calls are needed.
 (defun copy-location-entry (entry &optional transient dictionary)
   (declare (optimize (safety 3)))
@@ -180,7 +181,8 @@
                (map 'vector (lambda (name)
                               (or (text name 128) (hir-code-error name "missing source operator")))
                     names)))
-      (unless (and (typep flags '(integer 0 95))
+      (unless (and (or (typep flags '(integer 0 95))
+                       (and (typep flags '(integer 128 223)) (logbitp 2 flags)))
                    (if transient (zerop (logand flags 3)) (plusp (logand flags 3)))
                    (or (= (length copy) 12) (not (logbitp 2 flags))
                        (and (simple-vector-p (svref copy 12))
@@ -271,7 +273,7 @@
                (transient (and site (zerop (logand 3 (svref site 0)))))
                (entry (and site (copy-location-entry site transient dictionary)))
                (request (and entry (= (length entry) 13) (logbitp 2 (svref entry 0)) (svref entry 12))))
-          ;; Neither the source of a one-shot expression nor Clojure's
+          ;; Neither the source of a one-shot expression nor a guest's
           ;; current-request identity is reachable from the code or image.
           (when (or transient request)
             (unless temporary (setq temporary (make-array count :initial-element nil)))
@@ -350,7 +352,7 @@
               (invalid)))
           (when (and (or destination temporary) (or (not single) (= i (1- destination))))
             (let ((extra (and temporary (svref temporary i))))
-              ;; Only a retained Clojure site can carry a request token.
+              ;; Only a retained guest site can carry a request token.
               ;; A complete temporary location needs an empty stream slot.
               (when (and extra
                          (not (and (simple-vector-p extra)
@@ -452,9 +454,9 @@
                                                 (integerp (svref entry 0)) (zerop (logand (svref entry 0) 3)))))
            (flags (svref site 0)))
       (append
-        (list :language (if (logbitp 2 flags) :clojure :common-lisp)
+        (list :language (cond ((logbitp 7 flags) :elisp) ((logbitp 2 flags) :clojure) (t :common-lisp))
               :kind (if (logbitp 3 flags) :definition :operation)
-              :role (nth (ash flags -4) '(:expression :invocation :user :toplevel :helper :definition)))
+              :role (nth (ldb (byte 3 4) flags) '(:expression :invocation :user :toplevel :helper :definition)))
         (when (svref site 1)
           (list :source (svref site 1) :start (svref site 3) :end (svref site 4)
                 :line (svref site 5) :column (svref site 6)))
