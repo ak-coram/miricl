@@ -5,7 +5,7 @@
 ;; The serialized dispatcher transfers ownership of unchanged syntax
 ;; regions to the new snapshot after committing all edits. Their nodes
 ;; share a displacement cell so moving a region takes constant time.
-(defstruct region start end count forms comments displacement ignores invalid lint)
+(defstruct region start end count forms source-forms comments inactive displacement ignores invalid lint)
 
 (defstruct node begin finish kind text children metadata incomplete displacement lint-ignore)
 
@@ -20,6 +20,13 @@
 
 (defun parts (node)
   (when node (node-children node)))
+
+(defun syntax-view (doc)
+  (or (document-syntax-view doc) doc))
+
+(defun map-range-roots (visitor doc)
+  (dolist (node (document-forms doc)) (funcall visitor node))
+  (dolist (node (reverse (document-comments doc))) (funcall visitor node)))
 
 (defun ignored-linters (discard)
   (cond ((equal (atom-text discard) ":clj-kondo/ignore") t)
@@ -51,19 +58,37 @@
   (let* ((text (document-text doc)) (size (length text)) (pos 0)
          (openers "([{") (closers ")]}")
          (classes *scan-classes*)
-         (forms nil) (remaining (1+ size)) (issues 64)
+         (forms nil) (source-forms nil) (comments nil) (inactive nil)
+         (remaining (1+ size)) (issues 64) (problems nil) (form-start 0) (barrier nil)
+         ;; A cancelled scan may already have moved a reused region.
+         ;; Detach the old tree now so a retry scans from the current text.
          (base (shiftf (document-reuse doc) nil)) (reuse (fourth base))
          (origin (list 0)) (ignores nil) (invalid nil)
          (saved 0) (budget remaining) (regions nil))
     (labels
-        ((finish-region ()
+        (;; ONE returns the semantic node and, only where syntax differs,
+         ;; a second node for editing. Copy just the affected ancestor paths.
+         (source-push (children source-children node source)
+           (when (or source source-children)
+             (if (or source node)
+                 (cons (or source node) (or source-children (copy-list children)))
+                 source-children)))
+         (with-source-children (node children)
+           (values node (when children
+                          (let ((view (copy-node node)))
+                            (setf (node-children view) children)
+                            view))))
+         (finish-region ()
            (when (> pos saved)
+             (checkpoint)
              (push (make-region :start saved :end pos :count (- budget remaining)
                                 :forms (nreverse forms) :displacement origin
                                 :ignores ignores :invalid invalid
-                                :comments (shiftf (document-comments doc) nil))
+                                :source-forms (nreverse source-forms)
+                                :comments comments :inactive inactive)
                    regions)
-             (setf saved pos budget remaining forms nil origin (list 0) ignores nil invalid nil)))
+             (setf saved pos budget remaining forms nil source-forms nil comments nil inactive nil
+                   origin (list 0) ignores nil invalid nil)))
          (reuse-region ()
            ;; Start only at a real scanner boundary in both versions.
            ;; A token at an edit boundary may absorb the inserted text,
@@ -73,6 +98,7 @@
                                    ((>= (region-start region) (- (third base) (second base)))
                                     (- size (third base))))
                  for start = (when delta (+ delta (region-start region))) do
+             (checkpoint)
              (when (and start (> start pos)) (return))
              (pop reuse)
              (when (and (eql start pos) (<= (region-count region) remaining))
@@ -90,7 +116,7 @@
            (setf invalid t)
            (when (plusp issues)
              (decf issues)
-             (push (list start (min size (1+ start)) message) (document-problems doc))))
+             (push (list start (min size (1+ start)) message) problems)))
          (classify (c)
            (let ((code (char-code c)))
              (and (< code 128) (aref classes code))))
@@ -99,6 +125,7 @@
            (when (minusp (decf remaining))
              (issue start "Too many forms to analyze")
              (throw 'limit nil))
+           (when (zerop (logand remaining 1023)) (checkpoint))
            ;; Keep long literals in the document once. Their boundaries
            ;; still participate in navigation and delimiter recovery.
            (when (or (and (eq kind :atom) (> (- pos start) 1024))
@@ -109,7 +136,7 @@
                       :text (when (member kind '(:atom :string)) (subseq text start pos))
                       :incomplete incomplete))
          (skip (start &optional incomplete)
-           (push (make start :comment :incomplete incomplete) (document-comments doc))
+           (push (make start :comment :incomplete incomplete) comments)
            nil)
          (trivia ()
            (loop for c = (peek) while c do
@@ -150,47 +177,59 @@
                     (loop while (and (< pos size) (not (delimiter-p (peek)))) do (incf pos)))))
            (make start :opaque))
          (collection (start kind close depth)
-           (let ((children nil) (closed nil))
+           (let ((children nil) (source-children nil) (closed nil))
              (loop do
                (trivia)
                (cond ((not (peek)) (issue start (format nil "Missing closing ~C" close)) (return))
                      ((find (peek) closers)
                       (unless (char= (peek) close) (issue pos (format nil "Expected closing ~C" close)))
                       (setf closed (char= (take) close)) (return))
-                     (t (let ((node (one depth)))
+                     (t (multiple-value-bind (node source) (one depth)
+                          (setf source-children (source-push children source-children node source))
                           (when node
                             (if (eq (node-kind node) :splice)
                                 (dolist (item (parts node)) (push item children))
                                 (push node children)))))))
              (when (and closed (eq kind :map) (oddp (length children)))
                (issue (node-start (first children)) "Map key has no value"))
-             (make start kind :children (nreverse children) :incomplete (not closed))))
+             (with-source-children (make start kind :children (nreverse children) :incomplete (not closed))
+                                   (nreverse source-children))))
          (required (start depth)
-           (loop do
+           ;; A conditional without a matching branch contributes syntax
+           ;; but does not supply the required form after a prefix.
+           (loop with nodes = nil do
              (trivia)
              (when (or (not (peek)) (find (peek) closers))
                (issue start "Expected a form")
-               (return nil))
-             (let ((form (one depth))) (when form (return form)))))
+               (return (values nil (nreverse nodes))))
+             (multiple-value-bind (form source) (one depth)
+               (when (or form source) (push (or source form) nodes))
+               (when form (return (values form (nreverse nodes)))))))
          (prefix (start depth kind)
-           (let ((body (required start depth)))
-             (make start kind :children (when body (list body)) :incomplete (not body))))
+           (multiple-value-bind (body nodes) (required start depth)
+             (let ((same (eq body (first nodes))))
+               (with-source-children
+                   (make start kind :children (if same nodes (when body (list body))) :incomplete (not body))
+                 (unless same nodes)))))
          (metadata (start depth)
-           (let ((meta (required start depth)) (target (required start depth)))
-             (when (and target meta) (push meta (node-metadata target)))
-             target))
+           (multiple-value-bind (meta annotation) (required start depth)
+             (multiple-value-bind (target body) (required start depth)
+               (when (and target meta) (push meta (node-metadata target)))
+               (values target (make start :metadata :children (nconc annotation body)
+                                    :incomplete (not target))))))
          (conditional (start depth)
-           (let* ((splice (and (eql (peek) #\@) (take)))
-                  (branches (required start depth)) (selected nil))
-             (unless (and branches (eq (node-kind branches) :list) (evenp (length (parts branches))))
-               (issue start "Expected feature and form pairs"))
-             (loop for (key form) on (parts branches) by #'cddr while form do
-               (if (and (not selected) (member (atom-text key) '(":miriclj" ":default") :test #'equal))
-                   (setf selected form)
-                   (push (make-node :kind :comment :begin (node-start form) :finish (node-end form)
-                                    :displacement origin)
-                         (document-comments doc))))
-             (if splice (make start :splice :children (parts selected)) selected)))
+           (let ((splice (and (eql (peek) #\@) (take))) (selected nil))
+             (multiple-value-bind (branches nodes) (required start depth)
+               (unless (and branches (eq (node-kind branches) :list) (evenp (length (parts branches))))
+                 (issue start "Expected feature and form pairs"))
+               (loop for (key form) on (parts branches) by #'cddr while form do
+                 (if (and (not selected) (member (atom-text key) '(":miriclj" ":default") :test #'equal))
+                     (setf selected form)
+                     (push (make-node :kind :comment :begin (node-start form) :finish (node-end form)
+                                      :displacement origin)
+                           inactive)))
+               (values (if splice (make start :splice :children (parts selected)) selected)
+                       (make start :conditional :children nodes :incomplete (not branches))))))
          (dispatch (start depth)
            (case (take)
              ((nil) (issue start "Missing dispatch character") nil)
@@ -198,17 +237,23 @@
              (#\( (collection start :list #\) depth))
              (#\{ (collection start :set #\} depth))
              (#\_
-              (let* ((discard (required start depth))
+              (let* ((before comments) (hidden inactive) (discard (required start depth))
                      (rules (ignored-linters discard)))
-                (skip start)
+                ;; The discard already spans each nested comment.
+                (setf comments before inactive hidden)
+                (skip start (and discard (node-incomplete discard)))
                 (when rules
                   (trivia)
                   (when (and (peek) (not (find (peek) closers)))
-                    (let ((target (required start depth)))
+                    (multiple-value-bind (target nodes) (required start depth)
                       (when target
                         (push (cons target rules) ignores)
                         (when (eq rules t) (setf (node-lint-ignore target) t)))
-                      target)))))
+                      (values target
+                              (cond ((rest nodes)
+                                     (make-node :kind :prefix :begin (node-start (first nodes))
+                                                :finish pos :children nodes :displacement origin))
+                                    ((not (eq target (first nodes))) (first nodes)))))))))
              (#\? (conditional start depth))
              (#\^ (metadata start depth))
              (#\" (literal start :opaque))
@@ -236,23 +281,37 @@
                     (when (eql (peek) #\@) (take))
                     (prefix start depth :prefix))
                    (t (decf pos) (token start))))))
-      (catch 'limit
-        (loop do
-          (when (>= (- pos saved) 1024) (finish-region))
-          (when reuse (reuse-region))
-          (trivia)
-          (unless (peek) (return))
-          (if (find (peek) closers)
-              (progn (issue pos "Unexpected closing delimiter") (incf pos))
-              (let ((form (one 0))) (when form (push form forms))))))
+      (unless (catch 'limit
+                (loop do
+                  (when (>= (- pos saved) 1024) (finish-region))
+                  (when reuse (reuse-region))
+                  (trivia)
+                  (unless (peek) (return t))
+                  (setf form-start pos)
+                  (if (find (peek) closers)
+                      (progn (issue pos "Unexpected closing delimiter") (incf pos))
+                      (multiple-value-bind (form source) (one 0)
+                        (setf source-forms (source-push forms source-forms form source))
+                        (when form (push form forms))))))
+        (setf barrier form-start))
       (finish-region))
     (setf regions (nreverse regions)
+          (document-barrier doc) barrier
           (document-forms doc) (loop for r in regions append (region-forms r))
-          (document-comments doc) (loop for r in (reverse regions) append (region-comments r)))
+          (document-comments doc) (loop for r in (reverse regions)
+                                        append (region-inactive r) append (region-comments r)))
+    ;; Preserve source wrappers for structural operations in open buffers.
+    ;; Name resolution and linting use the selected reader branches above.
+    (when (and (document-version doc) (some #'region-source-forms regions))
+      (setf (document-syntax-view doc)
+            (make-document :uri (document-uri doc) :version (document-version doc)
+                           :text text :lines (document-lines doc) :barrier (document-barrier doc)
+                           :forms (loop for r in regions append (or (region-source-forms r) (region-forms r)))
+                           :comments (loop for r in (reverse regions) append (region-comments r)))))
     ;; A malformed form need not evict other complete regions while
     ;; the user is in the middle of typing.
     (setf (document-regions doc) (delete-if #'region-invalid regions))
-    (setf (document-problems doc) (nreverse (document-problems doc)))))
+    (setf (document-problems doc) (nreverse problems))))
 
 (defun at-point-p (node point)
   (and (<= (node-start node) point)

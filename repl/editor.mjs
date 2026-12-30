@@ -1,4 +1,6 @@
 import {WorksheetInput} from './input.mjs';
+import {indentation} from './indentation.mjs';
+import {structure} from './structure.mjs';
 import {projectDefinitions} from './project-definitions.mjs';
 import {Compartment} from '@codemirror/state';
 import {keymap} from '@codemirror/view';
@@ -26,7 +28,7 @@ function transport(worker) {
   };
 }
 
-export function installEditor(config, syntax, clojure, lspExtensions = []) {
+export function installEditor(config, syntax, clojure) {
   const language = StreamLanguage.define(syntax);
   // Transcript entries are inert, including imported sessions. Leave large
   // dumps as plain text rather than building an unbounded number of spans.
@@ -56,7 +58,7 @@ export function installEditor(config, syntax, clojure, lspExtensions = []) {
       const client = this.client = new LSPClient({
         extensions: [serverCompletion({override: true}), hoverTooltips(), signatureHelp(),
           projectUri ? projectDefinitions(worker, projectUri, language) : keymap.of(jumpToDefinitionKeymap),
-          serverDiagnostics(), ...lspExtensions],
+          serverDiagnostics(), indentation, structure],
       }).connect(transport(worker));
       client.initializing.then(() => {
         if (this.client !== client) return;

@@ -28,8 +28,13 @@
                   "completionProvider" (js:object "triggerCharacters" (js:array "/" ":" "\""))
                   "hoverProvider" t
                   "signatureHelpProvider" (js:object "triggerCharacters" (js:array "(" " "))
+                  "foldingRangeProvider" t "selectionRangeProvider" t
+                  "documentFormattingProvider" t
+                  "documentRangeFormattingProvider" (js:object "rangesSupport" t)
+                  "documentOnTypeFormattingProvider" (js:object "firstTriggerCharacter" (string #\Newline))
                   "referencesProvider" t "documentHighlightProvider" t "workspaceSymbolProvider" t
                   "definitionProvider" t "documentSymbolProvider" t)))
+      (initialize-folding session text)
       (when (initialize-provider session) (setf (session-project session) (make-project)))
       (when pull
         (js:define-data-property reply "diagnosticProvider"

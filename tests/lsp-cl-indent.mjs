@@ -1,24 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-
-// Each edit addresses the original text. Applying from the end also lets
-// us check for overlaps independently of the order the server chooses.
-function applyIndentation(text, edits, spaces = true) {
-  const lines = text.split('\n');
-  let next;
-  for (const {range: {start, end}, newText} of (edits ?? []).toSorted((a, b) =>
-    b.range.start.line - a.range.start.line || b.range.start.character - a.range.start.character)) {
-    const line = lines[start.line];
-    assert.equal(start.line, end.line);
-    assert(start.character >= 0 && start.character <= end.character);
-    assert(end.character <= /^[ \t]*/u.exec(line)[0].length, line);
-    if (next?.line === start.line) assert(end.character <= next.character, line);
-    assert.match(newText, spaces ? /^ *$/u : /^[\t ]*$/u);
-    lines[start.line] = line.slice(0, start.character) + newText + line.slice(end.character);
-    next = start;
-  }
-  return lines.join('\n');
-}
+import {applyIndentation} from './lsp-session.mjs';
 
 export default async function indent({open, change, close, request, capabilities, vm}) {
   assert(capabilities.documentFormattingProvider);
@@ -73,7 +55,9 @@ export default async function indent({open, change, close, request, capabilities
   assert.equal(applyIndentation(call, await format('formatting')), aligned.replaceAll('\n', '\r\n'));
   await vm.evaluateAsync(installed, {eof: true});
   assert.equal(applyIndentation(call, await format('formatting')), invocation.replaceAll('\n', '\r\n'));
-  const tabs = await format('formatting', {options: {...options, insertSpaces: false}});
-  assert.equal(applyIndentation(call, tabs, false), invocation.replace(/^  /gmu, '\t').replaceAll('\n', '\r\n'));
+  const tabbed = invocation.replace(/^  /gmu, '\t').replaceAll('\n', '\r\n');
+  change(uri, tabbed, ++version);
+  const edits = await format('formatting', {options: {...options, insertSpaces: false}});
+  assert.equal(applyIndentation(tabbed, edits), invocation.replaceAll('\n', '\r\n'));
   close(uri);
 }

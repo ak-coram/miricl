@@ -6,12 +6,12 @@ import {installEditor} from './editor.mjs';
 const payload = name => document.getElementById('miricl-' + name).textContent;
 const blob = name => new Blob([Uint8Array.fromBase64(payload(name))]);
 
-export function setup(config, examples, syntax, {inspector, debuggerOptions, lspExtensions} = {}) {
+export function setup(config, examples, syntax, {inspector, debuggerOptions} = {}) {
   const sources = JSON.parse(payload('examples'));
   for (const example of examples) example.code = sources[example.file];
   const clojure = syntax.name === 'clojure';
   const namespace = document.getElementById('namespace');
-  const source = installEditor(config, syntax, clojure, lspExtensions);
+  const source = installEditor(config, syntax, clojure);
   config.freshStart = true;
   config.shareInput = true;
   config.createDebugger = options => createReplDebugger({...options, ...debuggerOptions});

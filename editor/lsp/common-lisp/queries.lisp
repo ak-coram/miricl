@@ -259,6 +259,7 @@
   (when (equal method "workspace/symbol") (return-from query (workspace-symbols session params)))
   (unless (or (formatting-method-p method)
               (member method '("textDocument/documentSymbol" "textDocument/diagnostic"
+                           "textDocument/foldingRange" "textDocument/selectionRange"
                            "textDocument/completion" "textDocument/hover"
                            "textDocument/references" "textDocument/documentHighlight"
                            "textDocument/definition" "textDocument/signatureHelp") :test #'equal))
@@ -270,6 +271,8 @@
     (check-features session)
     (ensure-analyzed doc)
     (cond ((formatting-method-p method) (indent-document session doc method params))
+          ((equal method "textDocument/foldingRange") (folding-ranges session doc))
+          ((equal method "textDocument/selectionRange") (selection-ranges session doc params))
           ((equal method "textDocument/documentSymbol") (symbols session doc))
           ((equal method "textDocument/diagnostic")
            (js:object "kind" "full" "items" (diagnostics session doc)))

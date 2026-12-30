@@ -7,5 +7,4 @@
   :components ((:module "miricl"
                 :components ((:static-file "index.html")
                              (:static-file "client.mjs")
-                             (:static-file "indentation.mjs")
                              (:static-file "examples.mjs")))))

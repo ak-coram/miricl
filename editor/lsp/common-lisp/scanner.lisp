@@ -149,13 +149,21 @@
          (conditional (start depth positive)
            ;; Even inside a skipped object, nested conditionals can consume
            ;; input and return zero objects. Always parse their feature tests.
-           (let ((outer (shiftf suppressed nil)))
-             (multiple-value-bind (selected known) (feature-selected-p (required start depth))
+           (let* ((outer (shiftf suppressed nil)) (feature (required start depth)))
+             (multiple-value-bind (selected known) (feature-selected-p feature)
                (unless known (barrier))
                (let ((include (and known (eq selected positive))))
                  (setf suppressed (or outer (not include)))
                  (let ((body (required start depth)))
                    (setf suppressed outer)
+                   ;; Keep the dispatch and its feature expression for
+                   ;; structural selection. The body already belongs to
+                   ;; the ordinary syntax tree when selected.
+                   (when (and include (not outer))
+                     (push (make-node :kind :prefix :region region
+                                      :begin (- start base) :finish (- pos base)
+                                      :children (when feature (list feature)))
+                           (region-conditionals region)))
                    (if include body (comment start)))))))
          (dispatch (start depth)
            ;; A numeric prefix need never be converted to an integer.

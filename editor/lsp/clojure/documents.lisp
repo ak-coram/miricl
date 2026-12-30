@@ -6,13 +6,13 @@
 (in-package #:miricl-lsp)
 
 (defstruct session provider project socket stdio send (state :new) (encoding "utf-16") pull publish-version hierarchy
-  pending-diagnostics open-namespaces (revision 0)
+  folding-lines folding-limit pending-diagnostics open-namespaces (revision 0)
   (published-namespaces (make-hash-table :test 'equal))
   (sources (make-hash-table :test 'equal)) (source-size 0)
   (documents (make-hash-table :test 'equal)))
 
 (defstruct document uri version text lines columns forms comments definitions problems contexts exports
-  regions reuse lint-layout provides requires declarations incomplete-index dependencies lint occurrences)
+  regions reuse syntax-view barrier lint-layout provides requires declarations incomplete-index dependencies lint occurrences)
 (defstruct context namespace aliases refers requires excluded modules refer-all)
 (defstruct binding name owner kind params doc site form document local private hidden arities)
 (defstruct job message method id size cancelled)

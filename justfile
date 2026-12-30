@@ -160,6 +160,7 @@ test-miricl-lsp: _lspdev
 
 test-miricl-lints:
     {{ quote(node) }} tests/lsp-common-lisp.mjs {{ quote(build_dir) }}
+    {{ quote(node) }} tests/lsp-cl-ranges.mjs {{ quote(build_dir / 'miricl.wasm') }} {{ quote(build_dir / 'miricl-lsp.wasm') }}
     {{ quote(node) }} tests/lsp-project.mjs miricl {{ quote(build_dir / 'miricl.wasm') }} {{ quote(build_dir / 'miricl-lsp.wasm') }}
     {{ quote(node) }} tests/lsp-javascript.mjs miricl {{ quote(build_dir / 'miricl.wasm') }} {{ quote(build_dir / 'miricl-lsp.wasm') }}
 
@@ -170,6 +171,8 @@ test-miriclj-lsp: _lspdev
 test-miriclj-kondo:
     {{ quote(node) }} miriclj/tests/kondo/upstream.mjs {{ quote(build_dir / 'miriclj-lsp.wasm') }}
     {{ quote(node) }} miriclj/tests/kondo/lsp.mjs node {{ quote(build_dir / 'miriclj-lsp.wasm') }}
+    {{ quote(node) }} tests/lsp-clj-ranges.mjs build/miriclj/site/miriclj-image.wasm.gz {{ quote(build_dir / 'miriclj-lsp.wasm') }}
+    {{ quote(node) }} miriclj/tests/lsp-indent.mjs build/miriclj/site/miriclj-image.wasm.gz {{ quote(build_dir / 'miriclj-lsp.wasm') }}
     {{ quote(node) }} tests/lsp-project.mjs miriclj build/miriclj/site/miriclj-image.wasm.gz {{ quote(build_dir / 'miriclj-lsp.wasm') }}
     {{ quote(node) }} tests/lsp-javascript.mjs miriclj build/miriclj/site/miriclj-image.wasm.gz {{ quote(build_dir / 'miriclj-lsp.wasm') }}
     {{ quote(node) }} miriclj/tests/lsp-deps.mjs build/miriclj/site/miriclj-image.wasm.gz {{ quote(build_dir / 'miriclj-lsp.wasm') }}

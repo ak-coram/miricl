@@ -4,7 +4,7 @@
 ;;;; without walking its trees.
 (in-package #:miricl-lsp)
 
-(defstruct region start width count forms comments invalid lint opaque)
+(defstruct region start width count forms comments conditionals invalid lint opaque)
 (defstruct node begin finish region kind text children incomplete)
 
 (defun node-start (node)
@@ -32,6 +32,12 @@
 
 (defun document-forms (doc)
   (loop for r across (document-regions doc) append (region-forms r)))
+
+(defun map-range-roots (visitor doc)
+  (loop for region across (document-regions doc) do
+    (mapc visitor (region-forms region))
+    (mapc visitor (region-conditionals region))
+    (mapc visitor (reverse (region-comments region)))))
 
 (defun scan-problem (doc region start message &optional (severity 1))
   (setf (region-invalid region) t)

@@ -23,15 +23,15 @@ such as push diagnostics.
 | Workspace folders | No | No | No |
 | Document symbols | Yes | Yes | No outline command |
 | Document diagnostics | Push and pull | Push and pull | Both |
-| Indent document, range, multiple ranges, newline | Yes | No | Common Lisp uses LSP. Clojure uses its local mode. |
-| Selection ranges, folding, rename | No | No | No LSP commands |
+| Indent document, range, multiple ranges, newline | Yes | Yes | Both |
+| Selection ranges and folding | Yes | Yes | Both |
+| Rename | No | No | No LSP command |
 | Declaration, implementation, type definition, call and type hierarchies | No | No | No LSP commands |
 | Code actions, quick fixes, lenses, command execution | No | No | No LSP commands |
 | Semantic tokens, inlay hints, inline values and inline completion | No | No | Local syntax highlighting |
 | Workspace diagnostics | No | No | Input diagnostics only |
 
-Selection and folding can use existing source ranges. Rename would need
-to check that the replacement preserves binding identity at every use,
+Rename would need to check that the replacement preserves binding identity at every use,
 including in files outside the open buffers. A diagnostic
 can support a quick fix once the server can prove which source edit
 preserves the intended binding. The sections below also cover optional
@@ -175,13 +175,26 @@ the same document.
 | textDocument/diagnostic | C → S | DocumentDiagnosticParams | DocumentDiagnosticReport | textDocument.diagnostic | diagnosticProvider |
 | textDocument/publishDiagnostics | S → C | PublishDiagnosticsParams | – | textDocument.publishDiagnostics | – |
 
-** Common Lisp indentation
+** Structural selection and folding
 
-The [[file:common-lisp/indentation.lisp][Common Lisp formatter]] computes leading whitespace edits from the
-synchronized source tree. It handles a full buffer, a range, several
-ranges and a newline as the on-type trigger. The worksheet applies
-those edits only while the same snapshot and selection are current.
-Clojure uses the local editor mode for indentation.
+The [[file:ranges.lisp][range queries]] use syntax from the current buffer, including comments
+and incomplete forms. Each requested position gets a chain of strictly
+enclosing ranges. Folding preserves the first line and honors the client's
+=lineFoldingOnly= and =rangeLimit= options. The client requests fresh
+ranges when its text changes.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| textDocument/selectionRange | C → S | SelectionRangeParams | (SelectionRange[] or null) | textDocument.selectionRange | selectionRangeProvider |
+| textDocument/foldingRange | C → S | FoldingRangeParams | (FoldingRange[] or null) | textDocument.foldingRange | foldingRangeProvider |
+
+** Indentation
+
+The [[file:common-lisp/indentation.lisp][Common Lisp]] and [[file:clojure/indentation.lisp][Clojure]] formatters use [[file:indentation.lisp][shared editing logic]] to compute
+leading whitespace edits from the synchronized source tree. They handle
+a full buffer, a range, several ranges and a newline as the on-type
+trigger. The worksheet applies those edits only while the same snapshot
+and selection are current.
 
 | Method | Direction | Parameters | Result | Client capability | Server capability |
 |--------+-----------+------------+--------+-------------------+-------------------|
@@ -194,14 +207,12 @@ Clojure uses the local editor mode for indentation.
 
 ** Structure and presentation
 
-Selection and folding need nested, accurate source ranges. A lazy completion
-lookup needs an identity that expires on edits or redefinition. Folding
-refresh only helps if ranges can change independently of text.
+A lazy completion lookup needs an identity that expires on edits or
+redefinition. Folding refresh only helps if ranges can change independently
+of text.
 
 | Method | Direction | Parameters | Result | Client capability | Server capability |
 |--------+-----------+------------+--------+-------------------+-------------------|
-| textDocument/selectionRange | C → S | SelectionRangeParams | (SelectionRange[] or null) | textDocument.selectionRange | selectionRangeProvider |
-| textDocument/foldingRange | C → S | FoldingRangeParams | (FoldingRange[] or null) | textDocument.foldingRange | foldingRangeProvider |
 | workspace/foldingRange/refresh | S → C | – | null | workspace.foldingRange.refreshSupport | – |
 | completionItem/resolve | C → S | CompletionItem | CompletionItem | textDocument.completion.completionItem.resolveSupport | completionProvider.resolveProvider |
 

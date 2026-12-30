@@ -148,7 +148,7 @@
            (setf (node-children form) (subseq (parts form) 0 3))))
         (:class (setf (node-children form) (list (first (parts form))))))))
   (loop for r across (document-regions doc) do
-    (setf (region-forms r) nil (region-comments r) nil))
+    (setf (region-forms r) nil (region-comments r) nil (region-conditionals r) nil))
   (setf (document-regions doc) nil))
 
 (defun ensure-analyzed (doc)

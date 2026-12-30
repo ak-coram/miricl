@@ -11,6 +11,8 @@ evaluator. It works offline. The input stays above a scrolling transcript.
 | Ctrl+Enter or Command+Enter | Evaluate the selection or the full input |
 | Ctrl+Space | Show completions and the selected item's documentation |
 | F12 | Jump to a definition in the input or open its project source |
+| Ctrl+I or Command+I | Expand the selection to the token or enclosing form |
+| Ctrl+U or Command+U | Step back through the selections |
 | Alt+Up or Alt+Down | Recall a previous input or return to the draft |
 | Ctrl+A or Ctrl+E | Move to the beginning or end of the line |
 | Ctrl+P or Ctrl+N | Move up or down a line |
@@ -21,7 +23,10 @@ Hover over an operator for documentation. Type a space after the operator
 to see its signature. For example, try =(js:invoke= in Common Lisp.
 The language server sees live definitions as well as the current input.
 
-In Common Lisp, Enter indents the new line. Press Ctrl+Alt+Backslash
+Click the arrow beside a multiline form or comment to fold it. Click
+the arrow or ellipsis to reopen it. Folded code still evaluates.
+
+In both languages, Enter indents the new line. Press Ctrl+Alt+Backslash
 (Command+Alt+Backslash on macOS) to reindent the current line or selected lines.
 Use *Reindent* or Shift+Alt+F for the whole input. Undo reverses a
 reindent in one step.

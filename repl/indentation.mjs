@@ -1,22 +1,8 @@
-import {commonLisp as mode} from '@codemirror/legacy-modes/mode/commonlisp';
 import {insertNewlineAndIndent, isolateHistory} from '@codemirror/commands';
 import {getIndentUnit} from '@codemirror/language';
 import {LSPPlugin} from '@codemirror/lsp-client';
 import {EditorSelection, Prec, Transaction} from '@codemirror/state';
 import {keymap, ViewPlugin} from '@codemirror/view';
-
-// Keep Enter synchronous, including during startup and while evaluating.
-// The stream mode normally aligns LET bodies under the binding list.
-export const commonLisp = {
-  ...mode,
-  token(stream, state) {
-    const head = state.lastType === 'open';
-    const style = mode.token(stream, state);
-    if (head && state.lastType === 'symbol' && /^(?:(?:cl|common-lisp)::?)?let\*?$/iu.test(stream.current()))
-      state.ctx.indentTo = state.ctx.start + stream.indentUnit;
-    return style;
-  },
-};
 
 function indentationChanges(state, edits) {
   // Only accept replacements within the existing leading whitespace.

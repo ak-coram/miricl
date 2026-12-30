@@ -64,6 +64,10 @@ header>nav button {background:transparent}
 #source .cm-scroller {font:15px/1.55 "Lucida Console","Courier New",monospace; overflow:auto}
 #source .cm-content {padding:10px 0; caret-color:#000}
 #source .cm-line {padding:0 16px}
+#source .cm-gutters {background:var(--paper); color:var(--muted); border:0}
+#source .cm-foldGutter .cm-gutterElement {padding:0 4px; cursor:pointer}
+#source .cm-gutters + .cm-content .cm-line {padding-left:2px}
+#source .cm-foldPlaceholder {background:var(--tag); color:var(--ink); border:1px solid var(--border)}
 #source .cm-tooltip {border:1px solid #222; background:var(--tag); box-shadow:2px 2px #555588; max-width:min(620px,90vw); color:var(--ink)}
 #source .cm-tooltip-autocomplete ul li[aria-selected] {color:black; background:#eeee9e}
 #source .cm-editor .cm-selectionBackground,::selection {background:#eeee9e}

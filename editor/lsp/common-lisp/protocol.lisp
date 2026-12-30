@@ -29,11 +29,13 @@
                   "hoverProvider" t
                   "signatureHelpProvider" (js:object "triggerCharacters" (js:array "(" " "))
                   "documentFormattingProvider" t
+                  "foldingRangeProvider" t "selectionRangeProvider" t
                   "documentRangeFormattingProvider" (js:object "rangesSupport" t)
                   "documentOnTypeFormattingProvider" (js:object "firstTriggerCharacter" (string #\Newline))
                   "referencesProvider" t "documentHighlightProvider" t "workspaceSymbolProvider" t
                   "definitionProvider" t "documentSymbolProvider" t)))
       (initialize-provider session)
+      (initialize-folding session text)
       (when pull
         (js:define-data-property reply "diagnosticProvider"
           (js:object "interFileDependencies" t "workspaceDiagnostics" nil)))

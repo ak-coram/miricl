@@ -506,16 +506,21 @@
 
 (defun query (session method params)
   (when (equal method "workspace/symbol") (return-from query (workspace-symbols session params)))
-  (unless (member method '("textDocument/documentSymbol" "textDocument/diagnostic"
-                           "textDocument/completion" "textDocument/hover"
-                           "textDocument/references" "textDocument/documentHighlight"
-                           "textDocument/definition" "textDocument/signatureHelp") :test #'equal)
+  (unless (or (formatting-method-p method)
+              (member method '("textDocument/documentSymbol" "textDocument/diagnostic"
+                               "textDocument/foldingRange" "textDocument/selectionRange"
+                               "textDocument/completion" "textDocument/hover"
+                               "textDocument/references" "textDocument/documentHighlight"
+                               "textDocument/definition" "textDocument/signatureHelp") :test #'equal))
     (fail -32601 "Method not found"))
   (let ((doc (gethash (document-uri-of params) (session-documents session))))
     (unless (and doc (document-version doc) (document-text doc))
       (fail -32801 "Expected a synchronized document"))
     (ensure-analyzed doc)
-    (cond ((equal method "textDocument/documentSymbol") (symbols session doc))
+    (cond ((formatting-method-p method) (indent-document session (syntax-view doc) method params))
+          ((equal method "textDocument/foldingRange") (folding-ranges session (syntax-view doc)))
+          ((equal method "textDocument/selectionRange") (selection-ranges session (syntax-view doc) params))
+          ((equal method "textDocument/documentSymbol") (symbols session doc))
           ((equal method "textDocument/diagnostic")
            (js:object "kind" "full" "items" (diagnostics session doc)))
           (t

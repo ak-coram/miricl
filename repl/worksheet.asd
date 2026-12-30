@@ -12,4 +12,6 @@
                    ("@lezer/highlight" "1.2.5")
                    ("chess.js" "1.4.0"))
   :js-build-tools (("rolldown" "1.6.0"))
-  :components ((:file "worksheet")))
+  :components ((:static-file "indentation.mjs")
+               (:static-file "structure.mjs")
+               (:file "worksheet")))

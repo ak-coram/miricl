@@ -2,7 +2,7 @@
 // node scripts/build-miriclj-editor.mjs split [runtime-directory]
 import fs from 'node:fs';
 import path from 'node:path';
-import {compileEditor, editorSources, readEditorManifest, runEditorBuild,
+import {compileEditor, editorSources, lspEditing, readEditorManifest, runEditorBuild,
   streamDependencies, utf8} from './build-editor.mjs';
 import {editorAssets, editorLayout, splitEditors} from './editor-images.mjs';
 import {kondoSources} from '../editor/lsp/kondo/sources.mjs';
@@ -24,7 +24,8 @@ function manifest(kind) {
   const rule = name => 'editor/lsp/kondo/' + name + '.lisp';
   return [...units, source('documents'), source('syntax'), source('symbols'), rule('cursor'),
     kondoManifest, rule('diagnostics'), rule('analysis'), rule('namespaces'),
-    source('project'), source('references'), source('queries'), source('protocol'), source('transport'), 'editor/lsp/sources.lisp'];
+    source('project'), ...lspEditing, source('references'), source('indentation'),
+    source('queries'), source('protocol'), source('transport'), 'editor/lsp/sources.lisp'];
 }
 
 function prepare(file, sources, work) {

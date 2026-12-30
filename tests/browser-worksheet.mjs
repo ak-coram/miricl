@@ -175,7 +175,6 @@ try {
     } finally {await linked.close();}
 
     if (clj) {
-      assert.equal(await js('document.getElementById("reindent") === null'), true);
       const fixture = name => readFileSync(new URL('../miriclj/tests/kondo/fixtures/' + name + '.clj',
         import.meta.url), 'utf8');
       await set(fixture('duplicate'));
@@ -187,14 +186,41 @@ try {
       await wait('document.querySelector("#source .cm-lintRange-warning")?.textContent === "~A"');
       await set('(loop :for x :in xs :do (format t "~A" x))');
       await wait('!document.querySelector("#source .cm-lintRange")');
+    }
 
+    {
       const select = (start, end = start) => js(source + '.setSelectionRange(' + start + ',' + end + ')');
       const expectInput = text => wait(source + '.value === ' + JSON.stringify(text));
       const reindent = () => key('\\', 'Backslash', 220, 3);
       const undo = () => key('z', 'KeyZ', 90);
-      // The local mode can handle LET immediately. In a FLET definition
-      // the language server moves the body out from under the lambda list.
-      for (const [prefix, closing, width] of [['(let ((x 1))', ')', 2], ['(flet ((foo (x)', ')))', 9]]) {
+      if (clj) {
+        const aligned = readFileSync(new URL('lsp/destructure.clj', import.meta.url), 'utf8')
+          .trimEnd().replaceAll('\r\n', '\n');
+        const input = aligned.replace(/^ +d e f/mu, '       d e f');
+        await set(input);
+        await select(input.indexOf('d e f'));
+        await reindent();
+        await expectInput(aligned);
+        assert.equal(await js(source + '.selectionStart'), aligned.indexOf('d e f'));
+        await undo();
+        await expectInput(input);
+        await js('document.getElementById("reindent").click()');
+        await expectInput(aligned);
+        const joined = aligned.replace(/\n +d e f/u, 'd e f');
+        await set(joined);
+        await select(joined.indexOf('d e f'));
+        await key('Enter', 'Enter', 13, 0);
+        await expectInput(aligned);
+        assert.equal(await js(source + '.selectionStart'), aligned.indexOf('d e f'));
+        await undo();
+        await expectInput(joined);
+      }
+
+      // Enter keeps the cursor ahead of the closing delimiters. The
+      // server may need to correct the local stream mode's indentation.
+      const examples = clj ? [['(let [x 1]', ')', 2], ['(defn scale [x]', ')', 2]]
+        : [['(let ((x 1))', ')', 2], ['(flet ((foo (x)', ')))', 9]];
+      for (const [prefix, closing, width] of examples) {
         await set(prefix + closing);
         await select(prefix.length);
         await key('Enter', 'Enter', 13, 0);
@@ -205,10 +231,47 @@ try {
         await expectInput(prefix + closing);
       }
 
-      const first = '(let ((x 1))\n(+ x 2))', second = '(cl:LET* ((y 3))\n(+ y 4))';
+      const first = clj ? '(let [x 1]\n(+ x 2))' : '(let ((x 1))\n(+ x 2))';
+      const second = clj ? '(clojure.core/let [y 3]\n(+ y 4))' : '(cl:LET* ((y 3))\n(+ y 4))';
+      await set(first.replace('\n', '\n\t'));
+      await js('document.getElementById("reindent").click()');
+      await expectInput(first.replace('\n', '\n  '));
       const original = first + '\n' + second, formatted = original.replaceAll('\n(+', '\n  (+');
       const start = first.indexOf('(+'), end = first.length - 1;
       await set(original);
+      await select(start + 3);
+      const selected = `((input) => input.value.slice(input.selectionStart, input.selectionEnd))(${source})`;
+      for (const text of ['x', '(+ x 2)', first, original]) {
+        await key('i', 'KeyI', 73);
+        await wait(selected + ' === ' + JSON.stringify(text));
+      }
+      await key('u', 'KeyU', 85);
+      await wait(selected + ' === ' + JSON.stringify(first));
+      // Dispatch two commands before the worker can answer either.
+      await select(start + 3);
+      await js(`for (let i = 0; i < 2; i++)
+        ${source}.view.contentDOM.dispatchEvent(new KeyboardEvent('keydown',
+          {key:'i', code:'KeyI', ctrlKey:true, bubbles:true, cancelable:true}))`);
+      await wait(selected + ' === "(+ x 2)"');
+
+      // Fold the first form, then reopen it. The input and the second
+      // form remain intact even when the first body is hidden.
+      await select(0);
+      const marker = 'document.querySelector("#source .cm-foldGutter [title=\\"Fold line\\"]")';
+      await wait('!!' + marker);
+      await js(marker + '.click()');
+      await wait('!!document.querySelector("#source .cm-foldPlaceholder")');
+      assert.equal(await value(), original);
+      await js('document.querySelector("#source .cm-foldPlaceholder").click()');
+      await wait('!document.querySelector("#source .cm-foldPlaceholder")');
+      assert.equal(await value(), original);
+      await js(marker + '.click()');
+      await wait('!!document.querySelector("#source .cm-foldPlaceholder")');
+      await js(source + '.view.dispatch({changes: {from: 0, to: 1}})');
+      await wait('!document.querySelector("#source .cm-foldPlaceholder")');
+      assert.equal(await value(), original.slice(1));
+      await set(original);
+
       await select(start);
       await reindent();
       await expectInput(original.replace('\n(+', '\n  (+'));
@@ -230,9 +293,9 @@ try {
 
       // Replace the input before the worker can answer. Wait for the
       // replacement's own diagnostics before inspecting its indentation.
-      const newer = original.replace('(+ x 2)', '(car x x)');
+      const newer = original.replace('(+ x 2)', clj ? '{:duplicate x :duplicate x}' : '(car x x)');
       await js('document.getElementById("reindent").click(); ' + source + '.value = ' + JSON.stringify(newer));
-      await wait('document.querySelector("#source .cm-lintRange-warning")?.textContent === "car"');
+      await wait(markers + '.includes(' + JSON.stringify(clj ? ':duplicate' : 'car') + ')');
       assert.equal(await value(), newer, 'A stale formatting reply must leave a newer input alone');
     }
 
@@ -305,7 +368,7 @@ try {
     await wait(ready);
     assert.equal(await js('document.querySelectorAll(".session-open").length'), 0, 'Deletion persists');
     await page.close();
-    console.log(file, 'offline Emacs keys, completion docs, hover, signatures, diagnostics, definition, highlighting, scrolling and fresh sessions passed.');
+    console.log(file, 'offline editing, indentation, selection, folding, completion, hover, signatures, diagnostics, definition, highlighting, scrolling and fresh sessions passed.');
     await projectNavigation(browser, file, clj);
   }
   assert.deepEqual(browser.errors, []);

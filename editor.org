@@ -131,16 +131,29 @@ binding with that spelling has its own references. In Common Lisp,
 function, setter, variable and class names have separate references.
 Quoted data and unknown macro bodies can hide uses from the scanner.
 
-*** Common Lisp indentation
+*** Folding and structural selection
 
-The [[file:editor/lsp/common-lisp/indentation.lisp][indenter]] uses the same source tree as diagnostics and completion.
-Request document or range formatting to reindent existing code. A
-zero-width range selects the current line. The server also accepts
+Both servers use [[file:editor/lsp/ranges.lisp][source ranges]] to fold multiline forms and comments.
+The first line stays visible. If several forms start on the same line,
+the outermost one supplies the fold. A structural selection starts with
+the smallest token or form at the cursor and grows through the enclosing
+forms to the document. These requests work on unfinished input too.
+
+In either worksheet, click the arrow beside a line to fold it. Click
+the arrow or the ellipsis to reopen it. Press =Ctrl+I= repeatedly to
+expand the selection and =Ctrl+U= to step back. On macOS use =Cmd+I=
+and =Cmd+U=. Folding leaves the source for evaluation unchanged.
+
+*** Indentation
+
+Both servers [[file:editor/lsp/indentation.lisp][reindent]] code in a document or range. A zero-width
+range selects the current line. The servers also accept
 multiple ranges and on-type formatting after a newline, even in an
-unfinished form. Edits replace only leading spaces and tabs. They
-preserve line breaks and the contents of multiline tokens.
+unfinished form. Both languages indent with spaces, even if the client
+requests tabs. The tab size controls alignment when reading existing
+tabs. Edits preserve line breaks and the contents of multiline tokens.
 
-The rules distinguish arguments, bindings and bodies. For example,
+The [[file:editor/lsp/common-lisp/indentation.lisp][Common Lisp rules]] distinguish arguments, bindings and bodies. For example,
 the bindings of =let= align with each other and its body starts two
 columns past the opening parenthesis. A visible =defmacro=, =macrolet=
 or installed macro with an =&body= parameter can supply its own body
@@ -148,7 +161,24 @@ position. The indenter never runs the expander. Nested indentation
 rules follow the idea in [[https://github.com/yitzchak/cl-indentify][cl-indentify]]. The [[file:tests/lsp/cl-indent.lisp][examples]] use Emacs Common
 Lisp indentation for ordinary calls and familiar binding forms.
 
-In the Common Lisp worksheet, press =Ctrl+Alt+\= (macOS =Cmd+Option+\=)
+The [[file:editor/lsp/clojure/indentation.lisp][Clojure rules]] follow the [[https://guide.clojure.style/][Clojure Style Guide]]. Body forms start two
+columns past the opening parenthesis. When a function's first argument
+is on the same line as the operator, later arguments align under that
+argument, even if the call follows a multiline destructuring pattern.
+
+#+begin_src clojure
+(let [{:keys [a b]
+       c :count} (read-options defaults
+                               overrides)]
+  (+ a b c))
+#+end_src
+
+For a =defmacro= in the same buffer, the indenter can use a literal
+[[https://docs.cider.mx/cider/indent_spec.html][=:style/indent= hint]] such as ~1~ or ~[[:block 1] [:inner 2 0]]~. It also
+recognizes =:indent= and can infer where a body starts from a single
+argument vector ending in =& body=. It never evaluates the macro.
+
+In either worksheet, press =Ctrl+Alt+\= (macOS =Cmd+Option+\=)
 to reindent the current line or selection. Use =Shift+Alt+F= or
 *Reindent* for the entire input. The client discards replies if the
 input, selection or session has changed. See the [[file:editor/lsp/protocol.org][capability tables]]

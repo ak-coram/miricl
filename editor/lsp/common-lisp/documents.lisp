@@ -6,6 +6,7 @@
 (in-package #:miricl-lsp)
 
 (defstruct session provider socket stdio send (state :new) (encoding "utf-16") pull publish-version hierarchy
+  folding-lines folding-limit
   deadline features indexed changed (index (make-hash-table :test 'equal))
   (sources (make-hash-table :test 'equal))
   (source-size 0)
