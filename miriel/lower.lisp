@@ -5,10 +5,19 @@
 (defvar *el-evaluation-mode* :hir)
 (defvar *el-lexical* nil)
 (defvar *el-local-specials* nil)
+(def-el "internal-make-var-non-special" (symbol)
+  ;; startup.el uses this for argument-processing variables like argv.
+  (remhash (el-check-symbol symbol) *el-specials*)
+  (setq *el-local-specials* (remove symbol *el-local-specials*))
+  nil)
 (defvar *el-eval-bindings* nil)
+(defvar *el-open-bindings* nil)
+(defvar *el-outer-accessors* nil)
 (defvar *el-lowering-path* nil)
 (defvar *el-definitions* (make-hash-table :test 'equal))
 (defvar *el-catch-targets* nil)
+(defvar *el-deferred-functions* nil)
+(defvar *el-frames* nil)
 
 (defun el-arity (form minimum &optional maximum)
   (let ((n (el-list-length (cdr form))))
@@ -24,7 +33,7 @@
 (defun el-backquote (value depth &optional path)
   ;; Preserve nested commas. A splice contributes a whole segment of a list,
   ;; while a dotted comma supplies the last argument to append.
-  (let ((vectorp (and (vectorp value) (not (stringp value)))))
+  (let ((vectorp (and (vectorp value) (not (el-string-p value)) (not (bit-vector-p value)))))
     (when (or (consp value) vectorp)
       (when (member value path :test #'eq) (el-signal "circular-list" (list value)))
       (push value path))
@@ -58,15 +67,25 @@
                  ((null (cdr parts)) (car parts))
                  (t (cons (el-intern "append") (nreverse parts))))))))))
 
-(defun el-expand-once (form environment)
+(defun el-expand-once (form environment &optional lowering)
   (when (and (consp form) (symbolp (car form)))
     (let* ((entry (assoc (car form) environment))
            (function (if entry (cdr entry) (el-macro (car form)))))
       (cond
         (function
          (el-list-length form)
+         ;; GNU eval-and-compile passes macroexp--dynvars to eval. Give
+         ;; lowering's macros the in-scope declarations, without exposing
+         ;; compiler lists to mutation. Explicit Lisp macroexpand calls
+         ;; already have the caller's own binding (e.g. macroexp.el).
          (return-from el-expand-once
-           (values (apply #'el-funcall function (cdr form)) t)))
+           (values
+            (if lowering
+                (let ((vars (el-intern "macroexp--dynvars")))
+                  (progv (list vars) (list (el-binding-value vars (copy-list *el-local-specials*)))
+                    (apply #'el-funcall function (cdr form))))
+                (apply #'el-funcall function (cdr form)))
+            t)))
         ((and (not entry) (el-guest-form-p form "`"))
          (el-arity form 1 1)
          (return-from el-expand-once (values (el-backquote (second form) 1) t))))))
@@ -82,11 +101,11 @@
   (el-check-macro-environment environment)
   (values (el-expand-once form environment)))
 
-(defun el-macroexpand (form &optional environment)
+(defun el-macroexpand (form &optional environment lowering)
   (el-check-macro-environment environment)
-  (let ((seen nil))
+  (let ((seen nil) (environment (copy-list environment)))
     (loop
-      (multiple-value-bind (next expanded) (el-expand-once form environment)
+      (multiple-value-bind (next expanded) (el-expand-once form environment lowering)
         (unless expanded (return form))
         (push form seen)
         (when (member next seen :test #'el-equal) (el-error "Recursive expansion of ~A" (car form)))
@@ -135,10 +154,16 @@
           (values success (funcall body))))
     (if handler (funcall handler value) value)))
 
-(defun el-hir-bind (name value environment)
+(defun el-hir-bind (name value environment &optional open)
   (let* ((special (or (not *el-lexical*) (member name *el-local-specials*) (el-special-p name)))
+         (target (if special (el-variable-target name) name))
          (local (miricl-compiler::hir-bind-value
-                 (el-writable-symbol name) value environment (when special (list name)))))
+                 (el-writable-symbol target)
+                 (cond (special (el-hir-call 'el-binding-value (el-hir-constant target) value))
+                       (open (el-hir-call 'cons (el-hir-constant name) value))
+                       (t value))
+                 environment (when special (list target)))))
+    (when (and open (not special)) (push (car local) *el-open-bindings*))
     ;; A local (defvar x) affects subsequent bindings but does not hide an
     ;; existing lexical variable.  symbol-value still sees the dynamic one.
     (if (and special
@@ -147,17 +172,20 @@
                    (and outer (not (miricl-compiler::hir-binding-special-p (cdr outer)))))))
         environment local)))
 
+(defun el-read-eval-cell (cell)
+  (if (functionp cell) (funcall cell) (cdr cell)))
+
 (defun el-write-eval-cell (cell value)
-  (rplacd cell value)
+  (if (functionp cell) (funcall cell value) (rplacd cell value))
   value)
 
 (defun el-hir-variable (name environment &optional value)
   (let* ((binding (assoc name environment))
          (external (and (not binding) (cdr (assoc name *el-eval-bindings*)))))
     (cond
-      (external
-       (let ((cell (miricl-compiler::hir-read-variable external environment)))
-         (if value (el-hir-call 'el-write-eval-cell cell value) (el-hir-call 'cdr cell))))
+      ((or external (member binding *el-open-bindings*))
+       (let ((cell (miricl-compiler::hir-read-variable (or external name) environment)))
+         (if value (el-hir-call 'el-write-eval-cell cell value) (el-hir-call 'el-read-eval-cell cell))))
       ((and binding (not (miricl-compiler::hir-binding-special-p (cdr binding))))
        (if value (miricl-compiler::hir-write-variable name value environment)
            (miricl-compiler::hir-read-variable name environment)))
@@ -178,8 +206,13 @@
     (el-list-length bindings)
     (el-hir-with-bindings
      (lambda ()
-       (let ((local environment) (pending nil))
-         (dolist (binding bindings)
+       ;; The upstream oclosure--lambda macro marks the slot LET with
+       ;; oclosure--fix-type. Only these bindings need Lisp-visible pairs.
+       (let* ((open (and *el-lexical* (not sequential)
+                         (el-guest-form-p (third form) "oclosure--fix-type")))
+              (*el-open-bindings* *el-open-bindings*)
+              (local environment) (pending nil))
+         (dolist (binding (copy-list bindings))
            (when (consp binding) (el-arity binding 0 1))
            (let* ((name (el-writable-symbol (if (consp binding) (car binding) binding)))
                   (value (el-lower (and (consp binding) (second binding)) local)))
@@ -187,7 +220,7 @@
                  (setq local (el-hir-bind name value local))
                  (push (cons name value) pending))))
          (dolist (pair (nreverse pending))
-           (setq local (el-hir-bind (car pair) (cdr pair) local)))
+           (setq local (el-hir-bind (car pair) (cdr pair) local open)))
          (el-body (cddr form) local))))))
 
 (defun el-lower-cond (clauses environment)
@@ -195,6 +228,7 @@
       (el-hir-constant nil)
       (let ((clause (car clauses)))
         (el-list-length clause)
+        (setq clause (copy-list clause))
         (let ((test (el-lower (car clause) environment)))
           (el-hir-branch test
                          (lambda () (if (cdr clause) (el-body (cdr clause) environment) test))
@@ -231,21 +265,215 @@
     (when (eq state :rest) (el-error "Missing &rest parameter"))
     (nreverse result)))
 
+(defun el-emit-lambda (name parameters body environment)
+  (el-hir-closure
+   name parameters
+   (lambda ()
+     (let ((index 0) (rest nil) (local environment))
+       (dolist (parameter parameters)
+         (cond ((eq parameter '&rest) (setq rest t))
+               ((not (eq parameter '&optional))
+                (setq local (el-hir-bind parameter (el-hir-argument index rest) local))
+                (incf index))))
+       (el-body (copy-list body) local))) t))
+
+(defun el-load-code (wire)
+  (let ((miricl-compiler::*hir-transient-locations* t))
+    (ecase *el-evaluation-mode*
+      (:hir (miricl-compiler:load-hir-code wire))
+      (:native (miricl-compiler::compile-native-hir wire :name 'submission)))))
+
+(defun el-lambda-info (function)
+  (when (el-guest-form-p function "macro") (setq function (cdr function)))
+  (when *el-lambda-metadata* (gethash function *el-lambda-metadata*)))
+
+(defun el-install-lambda (info)
+  (unless *el-lambda-metadata*
+    (setq *el-lambda-metadata* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
+  ;; A named Lisp frame is visible even after compilation, including through
+  ;; an existing reference after the definition has been replaced. The
+  ;; native body remains a direct call, with no compiler on the hot path.
+  (let ((function
+           (lambda (&rest args)
+             (let ((*el-frames* (cons (list* t (getf info :name) args) *el-frames*)))
+               (apply (or (getf info :entry) (el-force-definition info)) args)))))
+    (setf (gethash function *el-lambda-metadata*) info)
+    function))
+
+(defun el-note-lambda (function info)
+  (el-install-lambda (list* :entry function (copy-list info))))
+
+(defun el-note-open-lambda (function doc env body info)
+  (let ((metadata (copy-list info)))
+    (setf (getf metadata :doc) doc)
+    (el-install-lambda (list* :entry function :env env :source-body body metadata))))
+
+(defun el-open-environment (names &rest cells)
+  ;; OClosure copies replace the slot pairs and share the remaining
+  ;; environment. Retain the accessors for those outer native bindings,
+  ;; so a copy still sees SETQ by a sibling or the enclosing function.
+  (let ((env (list t)))
+    (loop for name in names for cell in cells do
+      (when (functionp cell)
+        (unless *el-outer-accessors*
+          (setq *el-outer-accessors* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
+        (let ((pair (cons name (funcall cell))))
+          (setf (gethash pair *el-outer-accessors*) cell)
+          (setq cell pair)))
+      (push cell env))
+    env))
+
+(defun el-reflect-environment (env)
+  (when (and *el-outer-accessors* (consp env))
+    (el-list-length env)
+    (dolist (entry env)
+      (let ((access (and (consp entry) (gethash entry *el-outer-accessors*))))
+        (when access (rplacd entry (funcall access))))))
+  env)
+
+(defun el-hir-open-environment (environment)
+  (if *el-lexical*
+      (multiple-value-bind (names cells) (el-hir-lexical-cells environment)
+        (apply #'el-hir-call 'el-open-environment (el-hir-constant names) cells))
+      (el-hir-constant nil)))
+
+(defun el-compiled-body (function)
+  ;; Return the installed implementation without triggering compilation.
+  (when (el-guest-form-p function "macro") (setq function (cdr function)))
+  (getf (el-lambda-info function) :entry function))
+
+(defun el-prepare-definition (info &optional loader)
+  ;; A completed expansion survives a later macro failure. A macro can call
+  ;; a prepared function before its file is emitted, using the same wire.
+  (or (getf info :entry)
+      (let ((*el-evaluation-mode* (getf info :mode))
+            (*el-lexical* (getf info :lexical))
+            (*el-local-specials* (getf info :specials))
+            (*el-source-file* (getf info :file))
+            (*el-current-range* nil) (*el-source-ranges* nil) (*el-current-function* nil)
+            (*el-lowering-path* nil) (*el-eval-bindings* nil)
+            (wire (getf info :expanding)))
+        (when (eq wire t)
+          (el-error "Recursive expansion of ~A in ~A" (getf info :name) *el-source-file*))
+        (setf (getf info :expanding) t)
+        (unwind-protect
+             (progv (list (el-intern "lexical-binding"))
+                 (list (el-binding-value (el-intern "lexical-binding") *el-lexical*))
+               (unless wire
+                 (let ((body (getf info :body)))
+                   (el-list-length body)
+                   (setq wire
+                         (el-hir-payload
+                          nil
+                          (lambda ()
+                            (el-emit-lambda (getf info :name)
+                                            (el-lambda-parameters (getf info :args))
+                                            body nil))
+                          nil))))
+               (if loader
+                   (let ((entry (funcall (funcall loader wire))))
+                     (setf (getf info :entry) entry (getf info :body) nil)
+                     entry)
+                   wire))
+          (setf (getf info :expanding) (unless (getf info :entry) wire))))))
+
+(defun el-force-definition (info)
+  (el-prepare-definition info #'el-load-code))
+
+(defun el-defer-definition (description)
+  ;; A reference obtained through symbol-function must keep its identity
+  ;; across compilation, redefinition and image restore.
+  (let ((info (list* :entry nil :expanding nil (copy-list description))))
+    (push info (car *el-deferred-functions*))
+    (el-install-lambda info)))
+
+(defun el-load-definition-group (prepared)
+  ;; One root per submission gives each factory and its children their own
+  ;; literal bank. No symbol binding is changed when publishing a body.
+  (let ((pending (remove-if (lambda (pair) (getf (car pair) :entry)) prepared))
+        (miricl-compiler::*hir-transient-locations* t))
+    (cond
+      ((null pending) nil)
+      ((null (cdr pending)) (el-force-definition (caar pending)))
+      (t
+       (let* ((groups (loop for pair in pending
+                            collect (miricl-compiler:hir-unit-functions
+                                     (miricl-compiler::hir-code-to-unit (cdr pair)))))
+              (unit (miricl-compiler::make-hir-unit-record
+                     (loop for group in groups append group))))
+         (multiple-value-bind (bytes pools debug)
+             (miricl-compiler:emit-native-module unit :entries (mapcar #'car groups))
+           (unwind-protect
+                (progn
+                  (when debug (miricl-compiler::compiler-primitive 34 nil debug 0))
+                  (loop for pair in pending for pool in pools for index from 0 do
+                    (el-prepare-definition
+                     (car pair)
+                     (lambda (wire)
+                       (declare (ignore wire))
+                       (multiple-value-bind (factory native)
+                           (miricl-compiler::compiler-primitive 17 (cons bytes index) pool 'submission)
+                         (unless native (error "This host cannot instantiate compiled Wasm modules."))
+                         (setq factory (miricl-compiler::compiler-primitive 30 factory 0))
+                         (if debug
+                             (miricl-compiler::compiler-primitive 34 factory debug
+                                                                  (svref (svref debug 2) index))
+                             factory))))))
+             (when debug (miricl-compiler::compiler-primitive 34 nil nil 0)))))))))
+
+(defun el-finish-definitions ()
+  ;; Keep the live queue intact until installation succeeds. If expansion
+  ;; adds definitions, emit this prefix and resume at the new head.
+  (loop for pending = (car *el-deferred-functions*) while pending do
+    (let ((tail pending) (file (getf (car pending) :file)) (prepared nil))
+      (if (eq (getf (car pending) :mode) :native)
+          (loop while (and tail (eq pending (car *el-deferred-functions*))
+                           (eq (getf (car tail) :mode) :native)
+                           (equal (getf (car tail) :file) file)) do
+            (let ((info (pop tail)))
+              (unless (getf info :entry)
+                (push (cons info (el-prepare-definition info)) prepared))))
+          (el-force-definition (pop tail)))
+      (when prepared (el-load-definition-group (nreverse prepared)))
+      (when (eq pending (car *el-deferred-functions*))
+        (setf (car *el-deferred-functions*) tail))))
+  (values))
+
 (defun el-lower-lambda (name arguments body environment)
-  (let ((parameters (el-lambda-parameters arguments)))
-    (when (and (stringp (car body)) (cdr body)) (pop body))
+  (let* ((parameters (el-lambda-parameters arguments))
+         (computed (when (el-guest-form-p (car body) ":documentation")
+                     (el-arity (car body) 1 1)
+                     ;; Protect the following declarations across expansion.
+                     (setq body (copy-list body))
+                     (el-lower (second (pop body)) environment)))
+         (doc (when (and (not computed) (el-string-p (car body)) (cdr body)) (pop body)))
+         interactive declarations)
     (loop while (or (el-guest-form-p (car body) "declare")
-                    (el-guest-form-p (car body) "interactive")) do (pop body))
-    (el-hir-closure
-     name parameters
-     (lambda ()
-       (let ((index 0) (rest nil) (local environment))
-         (dolist (parameter parameters)
-           (cond ((eq parameter '&rest) (setq rest t))
-                 ((not (eq parameter '&optional))
-                  (setq local (el-hir-bind parameter (el-hir-argument index rest) local))
-                  (incf index))))
-         (el-body body local))) t)))
+                    (el-guest-form-p (car body) "interactive"))
+          do (if (el-guest-form-p (car body) "interactive")
+                 (setq interactive (pop body))
+                 (push (pop body) declarations)))
+    ;; During source bootstrap, leave closed definitions unexpanded until
+    ;; their macros are available. Lexical closures stay in the enclosing
+    ;; HIR unit and share its ordinary capture cells.
+    (let* ((closed (and (not environment) (not *el-eval-bindings*)
+                        (not (miricl-compiler::hir-function-parent miricl-compiler::*hir-function*))))
+           (defer (and *el-deferred-functions* closed))
+           (info (when (or computed defer (and *el-lambda-metadata* (or closed interactive)))
+                   (list :name name :args arguments :doc doc :interactive interactive
+                         :declarations (nreverse declarations) :mode *el-evaluation-mode*
+                         :lexical *el-lexical* :file *el-source-file*))))
+      (cond (computed
+             (el-hir-call 'el-note-open-lambda (el-emit-lambda name parameters body environment)
+                          computed (el-hir-open-environment environment)
+                          (el-hir-constant (or body '(nil))) (el-hir-constant info)))
+            (defer
+             (el-hir-call 'el-defer-definition
+                          (el-hir-constant (list* :body body :specials *el-local-specials* info))))
+            ;; Commands defined after startup need an interactive spec too.
+            (info (el-hir-call 'el-note-lambda (el-emit-lambda name parameters body environment)
+                               (el-hir-constant info)))
+            (t (el-emit-lambda name parameters body environment))))))
 
 (defun el-lower-condition-case (form environment)
   (el-arity form 2)
@@ -259,14 +487,15 @@
              (handler
                (el-hir-closure nil (list (or var (gensym)))
                  (lambda ()
-                   (el-body (cdr clause) (if var (el-hir-bind var (el-hir-argument 0) environment)
-                                            environment))))))
+                   (el-body (copy-list (cdr clause))
+                            (if var (el-hir-bind var (el-hir-argument 0) environment)
+                                environment))))))
         (if (eq condition (el-intern ":success"))
             (setq success handler)
             (let ((names (if (symbolp condition) (list condition) condition)))
               (el-list-length names)
               (unless (every #'symbolp names) (el-error "Expected condition names"))
-              (push (el-hir-constant names) handlers)
+              (push (el-hir-constant (copy-list names)) handlers)
               (push handler handlers)))))
     (apply #'el-hir-call 'el-handle body (or success (el-hir-constant nil)) (nreverse handlers))))
 
@@ -285,7 +514,7 @@
   (el-arity form 2)
   (let* ((symbol (el-writable-symbol (second form)))
          (args (third form)) (body (cdddr form))
-         (doc (when (and (stringp (car body)) (cdr body)) (car body)))
+         (doc (when (and (el-string-p (car body)) (cdr body)) (car body)))
          (name (el-hir-constant symbol))
          (fn (el-lower-lambda symbol args body environment)))
     (el-hir-call (if (eq kind :defmacro) 'el-defmacro 'el-fset)
@@ -317,9 +546,64 @@
       (setf (gethash (el-intern (string-downcase (symbol-name op))) table) op))
     table))
 
+(defun el-late-call (site &rest cells)
+  ;; Only a previously unbound operator takes this path. Its arguments
+  ;; may be unevaluated macro syntax, including binding forms. Compile
+  ;; once the operator exists, with live lexical cells as parameters.
+  (destructuring-bind (entry form names mode lexical specials) site
+    (unless entry
+      (el-list-length form)
+      (unless (el-indirect (car form)) (el-signal "void-function" (list (car form))))
+      (let ((*el-evaluation-mode* mode) (*el-lexical* lexical)
+            (*el-local-specials* specials) (*el-current-range* nil)
+            (*el-source-ranges* nil) (*el-lowering-path* nil) (*el-current-function* nil)
+            (*el-eval-bindings* (loop for name in names collect (cons name (gensym)))))
+        (progv (list (el-intern "lexical-binding"))
+            (list (el-binding-value (el-intern "lexical-binding") lexical))
+          (setq entry (el-load-code (el-compile-form (el-macroexpand form nil t) nil)))
+          (setf (car site) entry))))
+    (values (apply entry cells))))
+
+(defun el-hir-accessor (name environment)
+  ;; Passing a copy would lose SETQ and split escaping closures. The
+  ;; accessor captures the very same binding as a normal nested lambda.
+  (el-hir-closure nil (list '&optional (gensym))
+    (lambda ()
+      (el-hir-branch
+       (miricl-compiler::hir-emit :argument-present nil :single '(0) :read)
+       (lambda () (el-hir-variable name environment (el-hir-argument 0)))
+       (lambda () (el-hir-variable name environment))))))
+
+(defun el-hir-lexical-cells (environment)
+  (let ((names nil) (cells nil))
+    (dolist (entry environment)
+      (let ((name (car entry)))
+        (when (and (eq (assoc name environment) entry)
+                   (not (miricl-compiler::hir-binding-special-p (cdr entry)))
+                   (not (rassoc name *el-eval-bindings*)))
+          (push name names)
+          (push (if (member entry *el-open-bindings*)
+                    (miricl-compiler::hir-read-variable name environment)
+                    (el-hir-accessor name environment)) cells))))
+    (dolist (entry *el-eval-bindings*)
+      (unless (assoc (car entry) environment)
+        (push (car entry) names)
+        (push (miricl-compiler::hir-read-variable (cdr entry) environment) cells)))
+    (values names cells)))
+
+(defun el-lower-late-call (form environment)
+  (multiple-value-bind (names cells) (el-hir-lexical-cells environment)
+    (apply #'el-hir-call 'el-late-call
+           (el-hir-constant (list nil form names *el-evaluation-mode* *el-lexical* *el-local-specials*))
+           cells)))
+
 (defun el-lower-call (form environment)
   ;; Resolve the operator before evaluating arguments. An argument can
   ;; redefine it, but only a later call will observe that change.
+  (when (and (symbolp (car form)) (not (eq (car form) *el-current-function*))
+             (not (el-indirect (car form)))
+             (miricl-compiler::hir-function-parent miricl-compiler::*hir-function*))
+    (return-from el-lower-call (el-lower-late-call form environment)))
   (let* ((operator (car form))
          (function
            (cond ((symbolp operator) (el-hir-call 'el-function (el-hir-constant operator)))
@@ -327,20 +611,35 @@
                  (t (el-signal "invalid-function" (list operator))))))
     (el-hir-invoke function (loop for arg in (cdr form) collect (el-lower arg environment)))))
 
+(defun el-self-evaluating-p (form)
+  (if (symbolp form)
+      (or (null form) (eq form t) (el-keyword-p form))
+      (atom form)))
+
 (defun el-lower-expanded (form environment)
   (cond
-    ((or (null form) (eq form t) (el-keyword-p form)) (el-hir-constant form))
+    ((el-self-evaluating-p form) (el-hir-constant form))
     ((symbolp form) (el-hir-variable (el-check-symbol form) environment))
-    ((atom form) (el-hir-constant form))
     (t
      (el-list-length form)
-     (let ((op (gethash (car form) *el-operators*)) (args (cdr form)))
+     ;; A child macro can destructively change the parent after validation.
+     ;; Snapshot just the list we traverse. Keep original operands for
+     ;; source locations, cycle checks, quoted data and deferred definitions.
+     (let* ((op (gethash (car form) *el-operators*))
+            (form (case op
+                    ((:quote :function :lambda :defun :defsubst :defmacro) form)
+                    (otherwise (copy-list form))))
+            (args (cdr form)))
        (case op
          (:quote (el-arity form 1 1) (el-hir-constant (first args)))
          (:function
           (el-arity form 1 1)
           (if (el-guest-form-p (first args) "lambda")
-              (el-lower (first args) environment)
+              ;; The upstream lambda macro expands to (function (lambda ...)).
+              ;; Its operand is a lambda expression, not a second macro call.
+              (progn
+                (el-arity (first args) 1)
+                (el-lower-lambda nil (second (first args)) (cddr (first args)) environment))
               (el-hir-constant (first args))))
          (:lambda
           (el-arity form 1)
@@ -398,7 +697,7 @@
 (defun el-lower (form environment)
   (if (atom form)
       (el-lower-expanded form environment)
-      (let* ((expanded (el-macroexpand form))
+      (let* ((expanded (el-macroexpand form nil t))
              (*el-current-range* (el-form-range form)))
         (when (member form *el-lowering-path* :test #'eq)
           (el-signal "circular-list" (list form)))
@@ -420,21 +719,24 @@
 
 (defun el-run-form (form cells debug)
   (let* ((*el-current-range* (el-form-range form))
-         (expanded (el-macroexpand form)))
-    (if (and (consp expanded) (member (gethash (car expanded) *el-operators*)
-                                      '(:progn :eval-and-compile :eval-when-compile)))
-        ;; Top-level definitions take effect before expanding their siblings.
-        (progn
-          (el-list-length expanded)
-          (when (member expanded *el-lowering-path*) (el-signal "circular-list" (list expanded)))
-          (let ((*el-lowering-path* (cons expanded *el-lowering-path*)) (value nil))
-            (dolist (child (cdr expanded) value) (setq value (el-run-form child cells debug)))))
-        (let* ((wire (el-compile-form expanded debug))
-               (miricl-compiler::*hir-transient-locations* t)
-               (entry (ecase *el-evaluation-mode*
-                        (:hir (miricl-compiler:load-hir-code wire))
-                        (:native (miricl-compiler::compile-native-hir wire :name 'submission)))))
-          (values (apply entry cells))))))
+         (expanded (el-macroexpand form nil t))
+         (op (and (consp expanded) (gethash (car expanded) *el-operators*))))
+    (cond
+      ;; Avoid compiling a one-use wrapper around a literal. Leave malformed
+      ;; quotes to normal validation and retain source steps under the debugger.
+      ((and (not debug) (el-self-evaluating-p expanded)) expanded)
+      ((and (not debug) (eq op :quote) (consp (cdr expanded)) (null (cddr expanded)))
+       (second expanded))
+      ((member op '(:progn :eval-and-compile :eval-when-compile))
+       ;; Top-level definitions take effect before expanding their siblings.
+       (el-list-length expanded)
+       (when (member expanded *el-lowering-path*) (el-signal "circular-list" (list expanded)))
+       (let ((*el-lowering-path* (cons expanded *el-lowering-path*)) (value nil))
+         (dolist (child (copy-list (cdr expanded)) value)
+           (setq value (el-run-form child cells debug)))))
+      (t
+       (let ((entry (el-load-code (el-compile-form expanded debug))))
+         (values (apply entry cells)))))))
 
 (defun eval-form (form &optional lexical)
   "Evaluate a guest datum. LEXICAL is nil, t or an alist of variable bindings."
@@ -450,9 +752,24 @@
             (progn
               (unless (consp entry) (el-wrong-type "consp" entry))
               (push (cons (el-writable-symbol (car entry)) (gensym)) *el-eval-bindings*)
-              (push entry cells)))))
+              (push (or (and *el-outer-accessors* (gethash entry *el-outer-accessors*)) entry)
+                    cells)))))
     (setq *el-eval-bindings* (nreverse *el-eval-bindings*))
     (el-run-form form (nreverse cells) nil)))
+
+(def-el "make-interpreted-closure" (args body env &optional doc iform)
+  (unless (consp body) (el-wrong-type "consp" body))
+  (el-list-length body)
+  (el-list-length iform)
+  ;; PROGN keeps a leading string or list in BODY executable. The caller
+  ;; already separated documentation and the interactive declaration.
+  (let* ((*el-deferred-functions* nil)
+         (form (list (el-intern "lambda") args (cons (el-intern "progn") body)))
+         (fn (eval-form (list (el-intern "function") form) env)))
+    (el-note-open-lambda (el-compiled-body fn) doc env body
+                         (list :name nil :args args :doc nil :interactive iform
+                               :mode *el-evaluation-mode* :lexical (not (null env))
+                               :file *el-source-file*))))
 
 (defun eval-source (source &key (mode :hir) (file "<repl>")
                              (lexical (and (stringp source) (source-lexical-p source (equal file "<repl>"))))
@@ -472,7 +789,8 @@ INCLUDE optionally selects raw top-level forms from a mixed library."
         (*el-current-range* nil) (*el-lowering-path* nil)
         (*el-local-specials* nil) (*el-eval-bindings* nil)
         (position 0) (value nil))
-    (progv (list (el-intern "lexical-binding")) (list lexical)
+    (progv (list (el-intern "lexical-binding"))
+        (list (el-binding-value (el-intern "lexical-binding") lexical))
       (loop
         (multiple-value-bind (form end eof) (read-elisp source position)
           (when eof (return value))

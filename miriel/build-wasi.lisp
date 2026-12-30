@@ -6,7 +6,7 @@
   ;; The same inputs consumed by el-bootstrap-runtime in the JS image,
   ;; plus the library loaded lazily by (require 'eieio).
   (loop for path in
-    (append '("boot.el" "cl-generic.el" "struct.el" "collections.el" "eieio.el"
+    (append '("target.el" "boot.el" "cl-generic.el" "struct.el" "collections.el" "eieio.el"
               "upstream/lisp/subr.el")
             (loop for library in '("cl-lib" "macroexp" "cl-extra" "cl-macs" "cl-seq"
                                    "cl-preloaded" "pcase" "seq" "map")

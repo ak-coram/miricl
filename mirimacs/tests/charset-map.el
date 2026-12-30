@@ -1,0 +1,25 @@
+;;; Lazy charset maps in the two applications.  -*- lexical-binding: t; -*-
+;; Compare the actual pinned Emacs mappings, including cases where
+;; the host's built-in Japanese and Chinese decoders differ.
+(dolist (entry '((chinese-gb2312 #x2124 #x30fb)
+                 (chinese-gb2312 #x3021 ?啊)
+                 (big5 #xa440 ?一)
+                 (japanese-jisx0208 #x213d #x2014)
+                 (japanese-jisx0208 #x2422 ?あ)
+                 (katakana-jisx0201 33 #xff61)
+                 (chinese-cns11643-2 #x2121 #x4e42)
+                 (korean-ksc5601 #x3021 ?가)
+                 (cp858 #xd5 #x20ac)
+                 (ethiopic #x2121 #x1200)))
+  (let ((cs (car entry)) (code (nth 1 entry)) (ch (nth 2 entry)))
+    (unless (and (eq (decode-char cs code) ch) (eq (encode-char ch cs) code))
+      (error "Failed charset conversion for %s" cs))))
+(let (ranges)
+  (map-charset-chars (lambda (k v) (push (list (car k) (cdr k) v) ranges))
+                     'chinese-gb2312 'arg #x2121 #x2123)
+  (unless (and (equal ranges '((#x110000 #x110002 arg) (#x3000 #x3002 arg)))
+               (= (encode-char #x110000 'chinese-gb2312) #x2121)
+               (= (encode-char (decode-char 'cp932-2-byte #x8790) 'cp932-2-byte) #x81e0)
+               (= (encode-char #x2170 'cp932-2-byte) #xfa40))
+    (error "Incorrect unified charset range or duplicate preference")))
+'charset-map-ok

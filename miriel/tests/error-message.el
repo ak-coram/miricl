@@ -1,0 +1,33 @@
+;;; Error descriptors and recovery after a failed print.  -*- lexical-binding: t; -*-
+(define-error 'miriel-test-message "Test failure")
+(dolist (lexical '(nil t))
+  (unless (equal (eval '(condition-case err
+                            (signal 'miriel-test-message '("item" 7))
+                          (error (error-message-string err)))
+                       lexical)
+                 "Test failure: \"item\", 7")
+    (error "Failed to format a caught condition")))
+
+(let ((text (copy-sequence "Plain %s")) (text-quoting-style 'curve))
+  (unless (and (eq (error-message-string (list 'error text)) text)
+               (equal (error-message-string '(error "Failed" "item")) "Failed: \"item\"")
+               (equal (error-message-string '(user-error "Try again")) "Try again")
+               (equal (error-message-string '(file-missing "Opening" "Missing" "a.el"))
+                      "Opening: Missing, a.el")
+               (equal (error-message-string '(end-of-file "a.el"))
+                      "End of file during parsing: a.el")
+               (equal (error-message-string '(void-function oops))
+                      "Symbol’s function definition is void: oops")
+               (equal (error-message-string '(wrong-type-argument listp 17))
+                      "Wrong type argument: listp, 17"))
+    (error "Failed to format a standard condition")))
+
+(let ((looping (list 'error)))
+  (setcdr looping looping)
+  (unless (and (condition-case nil (progn (error-message-string looping) nil)
+                 (circular-list t))
+               (condition-case nil (progn (error-message-string '(17)) nil)
+                 (wrong-type-argument t))
+               (equal (error-message-string '(arith-error)) "Arithmetic error"))
+    (error "Malformed error descriptor or recovery failed")))
+'error-message-ok

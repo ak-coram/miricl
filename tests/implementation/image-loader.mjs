@@ -6,6 +6,7 @@ import path from 'node:path';
 import {gzipSync} from 'node:zlib';
 import {loadMiricl, readMiriclFile, getMiriclAdapter, extractComponentCore} from '../../scripts/miricl-loader.mjs';
 import {Miricl as SuppliedMiricl} from '../../scripts/miricl.mjs';
+import {pollModule} from '../soundness-poll-imports.mjs';
 
 const image = process.argv[2] ?? 'miricl.wasm';
 const scripting = path.join(path.dirname(image), 'miricl-interpreter.wasm');
@@ -413,6 +414,36 @@ async function checkBytePackets(vm, original) {
   const native = (mode, frame, size = bytes.length, codeSize = size, type = nativeBytesType) =>
     graphImage(vm, original, 2, [...nativeHeader, 0, ...word(type)],
       [[], [0], word(codeSize * 4), word(size), [mode], frame]);
+  // The graph requests entry zero, which is the imported poll token.
+  // Neither aliases nor promotion may turn an invalid original into a
+  // usable module. The second fixture writes to an immutable global.
+  const poll = pollModule(), invalidWrite = pollModule({mutable: true});
+  assert.ok(WebAssembly.validate(poll));
+  assert.equal(WebAssembly.validate(invalidWrite), false);
+  await assert.rejects(loadMiricl(native(1, [0, ...poll], poll.length)), /re-export of poll state or token/u);
+  await assert.rejects(loadMiricl(native(1, [0, ...invalidWrite], invalidWrite.length)), WebAssembly.CompileError);
+
+  // Function 1 returns the private entry at index 0. An export added
+  // during restoration could accidentally declare its invalid REF.FUNC.
+  const privateEntry = (exports, declaration = []) => Uint8Array.from([
+    ...header, 1, 11, 2, 0x60, 2, 0x6f, 0x6f, 1, 0x6f, 0x60, 0, 1, 0x70,
+    3, 3, 2, 0, 1, 7, exports.length, ...exports, ...declaration,
+    10, 11, 2, 4, 0, 0xd0, 0x6f, 11, 4, 0, 0xd2, 0, 11,
+  ]);
+  const undeclared = privateEntry([0]);
+  assert.equal(WebAssembly.validate(undeclared), false);
+  assert.ok(WebAssembly.validate(privateEntry([1, 2, 95, 48, 0, 0])));
+  await assert.rejects(loadMiricl(native(1, [0, ...undeclared], undeclared.length)), WebAssembly.CompileError);
+
+  // Declare the entry in an element segment and give the getter the
+  // competing name "_0". Only the private function is saved.
+  const declared = privateEntry([1, 2, 95, 48, 0, 1], [9, 5, 1, 3, 0, 1, 0]);
+  const entry = new WebAssembly.Instance(new WebAssembly.Module(declared)).exports._0();
+  const stored = vm.vm[`core-new:${nativeBytesType}`](declared.length);
+  declared.forEach((value, i) => vm.vm[`core-set:${nativeBytesType}`](stored, i, value));
+  const box = fixtureValue(vm, '*embedded-image-bytes*');
+  vm.vm[`core-set:${vm.vm['core-object-type'](box)}`](box, 0,
+    vm.vm['core-native-function'](entry, null, null, declared.length, stored));
   const far = word(middle.length + 32);
   const compressed = source => packet(bytes.length, [...prefix, ...source, 0],
     [255, 7, 0, 0, 0], [...word(prefix.length - 7), ...word(max - 16 - 31), ...word(middle.length - 7), 1],
@@ -667,6 +698,16 @@ function fixtureValue(vm, variable) {
   } finally {vm.javascript.callback = callback;}
   assert.ok(lookup, 'The callback supplied the fixture lookup.');
   return vm.javascript.link(3, lookup);
+}
+
+function checkNativeEntries(vm) {
+  const hidden = fixtureValue(vm, '(svref *embedded-image-bytes* 0)');
+  assert.equal(vm.vm['native-call0'](hidden), null, 'A competing export cannot replace the saved entry.');
+  const {entry, worker, bytes} = vm.javascript.nativeCode(fixtureValue(vm, '*image-native-adder*'));
+  assert.ok(Number.isInteger(entry) && bytes?.length);
+  assert.equal(vm.evaluate('(funcall *image-native-adder* 40)').output, '42\n',
+    'The native closure runs its saved entry with its original captured value.');
+  return {entry, worker, bytes};
 }
 
 function checkOpaqueString(vm, assign = false) {
@@ -1083,6 +1124,7 @@ for (const filename of [image, scripting]) {
     await vm.evaluateAsync(wideValues, {eof: true});
     checkScalarWords(vm, true);
     if (filename === scripting) checkOpaqueString(vm, true);
+    const native = filename === image && checkNativeEntries(vm);
     assert.equal(vm.evaluate('(check-image-construction)').output, 'T\n');
     const saved = vm.saveImage();
     const savedModule = await WebAssembly.compile(saved);
@@ -1113,6 +1155,7 @@ for (const filename of [image, scripting]) {
     await assert.rejects(Adapter.instantiate(section(savedBase, 'miricl.core', [])), /Truncated Miricl image/u);
     await assert.rejects(Adapter.instantiate(section(savedBase, 'miricl.core', [coreImageVersion + 1])),
       /Unsupported Miricl image format/u);
+    if (native) assert.deepEqual(checkNativeEntries(vm), native);
     assert.equal(vm.evaluate('(install-image-slot-observer :discriminator)').output, 'T\n');
     const again = await Adapter.instantiate(vm.saveImage());
     try {
@@ -1122,11 +1165,9 @@ for (const filename of [image, scripting]) {
       assert.equal(again.evaluate('(and (check-image-short-strings) (check-image-wide-values))').output, 'T\n',
         'A second save preserves named strings, mixed short and long literals and mutable aliases.');
       if (filename === scripting) checkOpaqueString(again);
+      if (native) assert.deepEqual(checkNativeEntries(again), native);
       assert.deepEqual(again.imageBase, savedBase, 'A second save preserves the reduced executable.');
     } finally {again.close();}
-    if (filename === image)
-      assert.equal(vm.evaluate('(funcall *image-native-adder* 40)').output, '42\n',
-        'The restored native closure runs its saved entry with its original captured value.');
     checkScalarWords(vm);
     if (filename === scripting)
       assert.equal(vm.evaluate('(check-image-large-integer)').output, 'T\n',

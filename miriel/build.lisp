@@ -3,9 +3,11 @@
 (in-package #:cl-user)
 (setq miricl-compiler:*compile-evaluations* nil)
 (let* ((terminal (if (eq (miricl:build-target) :wasi) '("wasi-repl") '("interop" "session")))
-       (files (mapcar (lambda (unit) (concatenate 'string "/miriel/" unit ".lisp"))
+       (files (cons "/compatibility/utf8.lisp"
+                    (mapcar (lambda (unit) (concatenate 'string "/miriel/" unit ".lisp"))
                       (append '("packages" "reader" "runtime" "numbers" "builder" "lower"
-                                "library-loader" "eieio" "struct" "terminal") terminal))))
+                                "library-loader" "threads" "eieio" "struct" "terminal"
+                                "coding" "process" "pipe") terminal)))))
   (multiple-value-bind (hir warnings failed)
       (compile-file files :block-compile t :output-file "/miriel/frontend-hir.wasm")
     (declare (ignore warnings))

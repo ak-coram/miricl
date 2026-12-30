@@ -1,12 +1,4 @@
-;;; Minimal ERT assertions for the selected portable tests.  -*- lexical-binding: t; -*-
-
-(require 'cl-lib)
-(require 'cl-seq)
-(require 'cl-generic)
-(require 'eieio)
-(require 'pcase)
-(require 'seq)
-(require 'map)
+;;; Minimal ERT assertions for selected upstream tests.  -*- lexical-binding: t; -*-
 
 (defmacro ert-deftest (name args &rest body)
   ;; Run tests immediately in a fresh lexical scope. An upstream change
@@ -18,6 +10,10 @@
 
 (defmacro should (form)
   `(or ,form (signal 'ert-test-failed '(,form))))
+
+;; The selected suites require their declared capabilities. A missing
+;; prerequisite must fail this run instead of being counted as a pass.
+(defmacro skip-unless (form) `(should ,form))
 
 (defmacro should-not (form)
   `(if ,form (signal 'ert-test-failed '((not ,form))) nil))

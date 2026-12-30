@@ -2612,7 +2612,12 @@ confers no [[*Executable permissions][execution permission]].
    checks synchronously if the worker is unavailable. The restoring VM
    binds imports and verifies arity, masks, source locations and selected
    entries before publishing roots. Restored functions retain their
-   captures and literal identities.
+   captures and literal identities. The loader validates the original
+   module before adding private export aliases for saved closure entries
+   and adapting interrupt globals. When these transformations are safe,
+   one compiled module serves all entries. The original bytes remain
+   available for proof checks, inspection and the next save. Name
+   collisions and unsupported layouts retain the ordinary restore path.
 5. The adapter reestablishes eligible projection, grouped call and scalar
    packet proofs against installed functions. Certificates used only
    at first installation stay absent. Decoders, scheduler and dispatch

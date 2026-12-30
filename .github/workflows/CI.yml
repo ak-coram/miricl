@@ -1233,7 +1233,7 @@ jobs:
           if-no-files-found: error
 
   miriel:
-    name: Emacs Lisp compiler, libraries, launcher and worksheet
+    name: Emacs Lisp compiler, libraries, launcher, worksheet and mirimacs
     needs: common-lisp-editors
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -1272,6 +1272,17 @@ jobs:
             build/launchers/miriel
             build/miriel/site/
             repl/build/miriel.html
+          if-no-files-found: error
+      - name: Build and test mirimacs in Node and Chromium
+        run: just build-mirimacs test-mirimacs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: application-mirimacs
+          path: |
+            build/mirimacs/
+            !build/mirimacs/node.mjs
+            !build/mirimacs/node-files.mjs
+            !build/mirimacs/mirimacs-node.wasm
           if-no-files-found: error
 
   clojure-worksheet:
@@ -1578,7 +1589,7 @@ jobs:
           cp todo.html public/todo.html
           mv build/applications/application-game-of-life game-of-life/build
           cp -R game-of-life/build public/game-of-life
-          for app in maxima fricas acl2 coalton clysm miriclj mcclim lem ironclad quil; do
+          for app in maxima fricas acl2 coalton clysm miriclj mirimacs mcclim lem ironclad quil; do
             mkdir -p "build/$app"
             mv "build/applications/application-$app" "build/$app/site"
             cp -R "build/$app/site" "public/$app"

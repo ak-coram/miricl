@@ -1,0 +1,42 @@
+;;; Prompt protection and editable text in a read-only buffer.
+(with-temp-buffer
+  (insert "out\n" (propertize "> " 'read-only 'prompt
+                             'front-sticky '(read-only) 'rear-nonsticky '(read-only)))
+  (self-insert-command 1 ?x)
+  (unless (and (equal (buffer-string) "out\n> x") (not (get-text-property 7 'read-only)))
+    (error "Prompt protection leaked into the input"))
+  (goto-char 5)
+  (let* ((tick (buffer-modified-tick)) seen
+         (before-change-functions (list (lambda (a b) (setq seen t)))))
+    (unless (and (condition-case nil (insert "!") (text-read-only t))
+                 (condition-case nil (delete-region 3 8) (text-read-only t))
+                 (condition-case nil (put-text-property 4 7 'face 'bold) (text-read-only t))
+                 (condition-case nil (progn (remove-text-properties 5 7 '(read-only nil)) nil)
+                   (text-read-only t))
+                 (not seen) (= tick (buffer-modified-tick))
+                 (eq (get-text-property 5 'read-only) 'prompt)
+                 (equal (buffer-string) "out\n> x"))
+      (error "An edit crossed the protected prompt or ran change hooks")))
+  (goto-char 6)
+  (let ((inhibit-read-only '(other)))
+    (unless (condition-case nil (self-insert-command 1 ?!) (text-read-only t))
+      (error "An unrelated exemption allowed editing inside a prompt")))
+  (let ((inhibit-read-only '(prompt)))
+    (remove-text-properties 5 7 '(read-only nil)))
+  (delete-region 5 7)
+  (unless (equal (buffer-string) "out\nx") (error "Removing prompt protection failed")))
+
+(with-temp-buffer
+  (insert (propertize "first" 'read-only "Protected"))
+  (unless (condition-case err (insert "!") (text-read-only (equal (cadr err) "Protected")))
+    (error "A rear-sticky read-only property must supply its error message"))
+  (let ((inhibit-read-only t)) (delete-region 1 (point-max)))
+  (insert (propertize "edit" 'inhibit-read-only t) "fixed")
+  (let ((buffer-read-only t))
+    (unless (and (null (barf-if-buffer-read-only 1))
+                 (condition-case nil (barf-if-buffer-read-only) (buffer-read-only t))
+                 (condition-case nil (delete-region 1 6) (buffer-read-only t))
+                 (equal (delete-and-extract-region 1 5) "edit")
+                 (equal (buffer-string) "fixed"))
+      (error "A writable span in a read-only buffer lost its bounds"))))
+'read-only-ok

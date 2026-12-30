@@ -1,0 +1,62 @@
+;;; Editor destinations and upstream process-file dispatch.
+(with-temp-buffer
+  (unless (equal default-directory "/work/") (error "Expected the visited directory"))
+  (insert "[]")
+  (goto-char 2)
+  (unless (and (eq (call-process "node" nil t nil "child.mjs" "4" "😀") 4)
+               (equal (buffer-string) "[out\nerr\n😀]")
+               (= (point) (1- (point-max))))
+    (error "Current buffer insertion failed"))
+  (let ((origin (current-buffer))
+        (name " *mirimacs-process-test*"))
+    (unwind-protect
+        (progn
+          (unless (eq (process-file "node" nil (list name nil) nil "child.mjs" "0" "α") 0)
+            (error "Named destination process failed"))
+          (let ((buffer (get-buffer name)))
+            (with-current-buffer buffer
+              (setq default-directory "/missing/")
+              (goto-char 1))
+            (unless (and (eq (call-process "node" nil buffer nil "child.mjs" "0" "β") 0)
+                         (eq origin (current-buffer))
+                         (with-current-buffer buffer (equal (buffer-string) "out\nerr\nβout\nα")))
+              (error "Output buffer or working directory mismatch"))))
+      (when (get-buffer name) (kill-buffer name))))
+  (let ((file-name-handler-alist (list (cons "/work/" (lambda (&rest args) args)))))
+    (unless (equal (process-file "unused" nil t nil "literal")
+                   '(process-file "unused" nil t nil "literal"))
+      (error "process-file did not call the selected handler"))))
+(with-temp-buffer
+  (insert "[λ😀\000]")
+  (goto-char 5)
+  (let ((marker (copy-marker 2)))
+    (unless (and (condition-case nil (progn (call-process-region 0 marker "node" t) nil)
+                   (args-out-of-range t))
+                 (condition-case nil (progn (call-process-region marker 'bad "node" t) nil)
+                   (wrong-type-argument t))
+                 (condition-case nil (progn (call-process-region (make-marker) 2 "node" t) nil)
+                   (error t))
+                 (equal (buffer-string) "[λ😀\000]")
+                 (eq (call-process-region (point) marker "node" t '(t nil) nil
+                                          "child.mjs" "stdin") 0)
+                 (equal (buffer-string) "[out\nλ😀\000]"))
+      (error "Region validation, deletion or replacement failed"))
+    (let ((scratch (generate-new-buffer " *region output*")))
+      (unwind-protect
+          (unless (and (eq (call-process-region marker (point) "node" t scratch nil
+                                                "child.mjs" "stdin") 0)
+                       (equal (buffer-string) "[]")
+                       (with-current-buffer scratch (equal (buffer-string) "out\nerr\nout\nλ😀\000"))
+                       (eq (call-process-region marker (point) "node" t nil nil
+                                                "child.mjs" "stdin" "") 0))
+            (error "Marker input or scratch buffer output failed"))
+        (kill-buffer scratch))))
+  (narrow-to-region 1 2)
+  (unless (and (eq (call-process-region nil :ignored "node" nil nil nil "child.mjs" "stdin" "[]") 0)
+               (buffer-narrowed-p)
+               (condition-case nil (progn (call-process-region nil nil "miriel-nonexistent-program" t) nil)
+                 (file-missing t))
+               (not (buffer-narrowed-p))
+               (zerop (buffer-size)))
+    (error "Whole-buffer input or deletion before program lookup failed")))
+'editor-process-ok

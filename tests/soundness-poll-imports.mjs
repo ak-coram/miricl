@@ -11,7 +11,7 @@ const epoch = imported('p', 'epoch', 3, 0x7e, 0);
 const active = imported('p', 'active', 3, 0x7f, 0);
 const debug = imported('p', 'debug', 3, 0x7f, 0);
 
-function pollModule({imports = [token, epoch, active], exports = [], start = false,
+export function pollModule({imports = [token, epoch, active], exports = [], start = false,
     mutable = false, tokenType = 0, readDebug = false} = {}) {
   const functions = imports.filter(entry => entry === token).length;
   const epochIndex = imports.indexOf(active) < imports.indexOf(epoch) ? 1 : 0;

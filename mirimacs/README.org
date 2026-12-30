@@ -1,0 +1,175 @@
+#+title: mirimacs
+
+Mirimacs runs a single-window editor in a Node.js terminal and a browser
+Worker. The guest compiler in miricl compiles the Common Lisp editor and
+GNU Emacs Lisp to Wasm. Both images start with an editable =*scratch*=
+buffer and retain the compiler for new code.
+
+* Run
+
+Open [[https://ak-coram.github.io/miricl/mirimacs/][mirimacs on GitHub Pages]] to use the browser editor.
+
+Use Node.js 26, the project's installed build tools, awk and a matching
+precompiled =miricl.wasm=. Follow the [[file:../README.org][miricl build instructions]] for the
+toolchain. The build reads the pinned GNU Emacs 31.1 checkout in
+=miriel/upstream= and verifies its revision, Lisp files and charset inputs.
+Only the build uses awk. The pinned charset and Unicode generators
+write their output under the build directory. Set =AWK= to select an executable.
+
+#+begin_src sh
+just build-mirimacs
+just mirimacs README.org
+#+end_src
+
+Run =just serve-mirimacs= and visit [[http://127.0.0.1:8080/][the local editor]] for the browser.
+Set =PORT= to change the port. Any static HTTP server can serve
+=build/mirimacs/= with JavaScript and Wasm MIME types. Keep =lisp/= and
+=charsets/= next to the images for optional loads. The initial editor
+requests neither directory.
+
+Canvas 2D draws the browser buffer, selection and style runs at the
+display's pixel ratio. The editor controls scrolling and clips long
+logical lines. Forced colors use the system palette. The input field
+handles keyboard events, paste and text composition.
+
+The browser's virtual home is =/=. It starts with an empty =/.emacs.d/=
+directory. Both =~/.emacs= and =~/.emacs.d/init.el= are ordinary files.
+Open a trusted configuration file and use =M-x eval-buffer= to apply it.
+Both targets start with user initialization disabled, like =emacs -Q=.
+Node uses the host home by default and the selected root with =--directory=.
+
+To use another compiler build, set =MIRICL_BUILD_DIR= to its directory.
+To start the Node editor with the current directory as its file root, run
+
+#+begin_src sh
+just mirimacs --directory . README.org
+#+end_src
+
+Node resolves relative names from the current directory. With
+=--directory DIR= the editor treats DIR as its filesystem root.
+The option controls the editor file service. Evaluated Lisp has access
+to the JavaScript host, so only evaluate trusted code. Saving writes
+UTF-8, preserves a BOM and the detected line ending convention, checks
+the last visited contents and preserves ordinary file mode bits.
+A conflicting disk edit leaves the buffer modified. Use =C-x C-w= with
+an unused name. A simultaneous change between the check and rename is
+still possible. Replacing a file can break hard links or lose extended
+metadata. There are no backup or auto-save files yet.
+
+In the browser, *Open* imports UTF-8 into a private session. =C-x C-s=
+saves to that session, including new files created with =C-x C-f=.
+*Download* exports the current buffer. Reloading or closing the page
+discards the session, including files saved there.
+
+* Keys
+
+=C-= means Ctrl. =M-= means Meta, usually Alt. Keys work with editor
+focus. In a browser, press F2 once for Ctrl or twice for Meta, then
+type the key. For example, =F2 x F2 f= invokes =C-x C-f= even when the
+browser reserves a chord. The toolbar modifiers do the same thing.
+Escape cancels a pending modifier. Shift-Tab moves to the toolbar.
+Use Ctrl-Shift-V or Command-V to paste from the system clipboard.
+
+Browsers can close a tab before an application sees =C-w=. Use =F2 w=
+for that chord and =F2 n= for =C-n=. To use the usual Emacs chords
+without fullscreen, choose the setup for your browser.
+
+- *Chrome or Chromium* — Start the server and open an app window.
+  Run =google-chrome --app=http://127.0.0.1:8080/= or
+  =chromium --app=http://127.0.0.1:8080/=. The *Keys* dialog shows a
+  command for your current address. [[https://github.com/chromium/chromium/blob/main/chrome/browser/ui/browser_command_controller.cc#L356-L363][Chromium's shortcut handling]]
+  lets app windows receive shortcuts reserved in tabs.
+- *Desktop Firefox 147 or later* — Enter =about:keyboard= in the
+  address bar. Search for Close Tab, New Window and New Tab. Use
+  *Change* or *Clear* for any conflicts. These settings apply across
+  sites in that Firefox profile. See [[https://support.mozilla.org/en-US/kb/customize-keyboard-shortcuts-firefox][Mozilla's shortcut guide]].
+
+The OS may still intercept shortcuts. Test =C-n= in scratch before
+relying on a chord that could close the editor.
+
+| Action | Keys |
+|--------+------|
+| Move | Arrows, C-b, C-f, C-p, C-n, M-b, M-f |
+| Move to line or buffer limits | C-a, C-e, M-<, M-> |
+| Insert a tab or spaces, go to indentation | Tab, M-m |
+| Remove surrounding spaces and tabs | M-\ |
+| Scroll | C-v, M-v, Page Down, Page Up, browser wheel |
+| Set mark, cut or copy, paste | C-SPC, C-w, M-w, C-y |
+| Kill through end of line | C-k |
+| Undo | C-/, C-_, C-x u |
+| Search incrementally | C-s or C-r, repeat to advance, RET to finish |
+| Visit a file, save, write a new file | C-x C-f, C-x C-s, C-x C-w |
+| Switch or kill buffer | C-x b, C-x k |
+| Invoke a command by name | M-x, Tab to complete a prefix |
+| Evaluate Lisp | M-:, C-x C-e, M-x eval-buffer, M-x eval-region |
+| Cancel or quit | C-g, C-x C-c |
+
+=M-x cua-mode= enables the vendored CUA bindings. With a selection,
+=C-x= and =C-c= cut and copy immediately. In the browser, use
+Ctrl-Shift-X or Ctrl-Shift-C for prefixes. If the browser intercepts
+those keys, use F2 followed by Shift-X or Shift-C. In the terminal,
+deactivate the selection first because the terminal input does not
+distinguish the shifted chords. =C-v= pastes from the kill ring and
+=C-z= undoes. Browser clipboard paste remains separate.
+
+=M-x mirimacs-highlight-mode= toggles highlighting for simple Lisp
+forms in the current buffer. It runs the vendored Font Lock keyword
+compiler and matcher on changed visible lines. Rules cover definitions,
+keywords, strings, numbers and comments. Multiline syntax and general
+major-mode setup are still pending. Both modes are built into the
+image and start disabled.
+
+Tab calls =insert-tab=. For spaces, evaluate =(setq indent-tabs-mode nil
+tab-width 4)= with =M-:= in the current buffer. Mode-specific indentation
+is still in progress.
+
+Try =M-x emacs-version=. Then enter the following in scratch and press
+=C-x C-e= after the closing parenthesis. This reads the preceding complete
+top-level expression. The first call loads the vendored library and
+compiles it with the running guest compiler.
+
+#+begin_src emacs-lisp
+(progn
+  (require 'radix-tree)
+  (radix-tree-lookup (radix-tree-insert nil "test" 42) "test"))
+#+end_src
+
+Use =M-x ielm= for an interactive Lisp prompt. Try =(+ 2 3)= followed
+by =(+ * 4)= to reuse the previous result. In =M-x eshell=, try
+=echo mirimacs= or =echo (+ 40 2)=. Run =M-x dunnet= and type =look=
+to exercise its command loop. These commands start from the saved image.
+
+On Node, try =git --version= directly in Eshell, or evaluate
+=(process-lines "git" "--version")= in IELM. Eshell uses its interpreter
+hook for local program names. Node looks up the program on the search
+path even when that path lies outside the editor's file mount.
+The synchronous
+[[file:../miriel/process.lisp][Miriel process service]] runs installed executables with the permissions
+of the Node user. =--directory= does not confine a child process.
+The editor supplies =HOME= from the active mount, and starts with
+=PATH=, =SHELL=, =USER=, =LOGNAME= and =LANG= when Node exposes them.
+Elisp can adjust =process-environment= and =exec-path=. Other settings,
+such as an SSH agent socket, require an explicit environment entry.
+The browser signals a Lisp error for external processes. Both hosts
+support commandless pipes and process markers for Lisp-driven buffers.
+External pipelines, interactive subprocesses, asynchronous external
+commands, TRAMP and Magit are still pending.
+
+* Verify
+
+#+begin_src sh
+just test-mirimacs
+node mirimacs/tests/ert.mjs --emacs
+node mirimacs/tests/benchmark.mjs > build/mirimacs-benchmark.json
+node mirimacs/tests/browser-benchmark.mjs > build/mirimacs-browser-benchmark.json
+node mirimacs/tests/browser-benchmark.mjs build/mirimacs --highlight
+#+end_src
+
+The browser tests use the repository's Chromium harness. Set =CHROMIUM=
+if necessary. The optional =--emacs= comparison uses GNU Emacs 31.1
+as a test oracle. Building and running the editor use no Emacs executable,
+C port, native addons or external Lisp process. The build preserves
+the vendored files and ships their license and source with the application.
+
+See [[file:PLAN.org][implementation plan and verification notes]] for the bootstrap boundary,
+feature gaps, display design and next steps.

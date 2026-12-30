@@ -1,6 +1,6 @@
 // Verify the exact files assembled for Pages, using their published loader.
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
+import {readFile, stat} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {gunzipSync} from 'node:zlib';
@@ -11,6 +11,25 @@ const file = name => path.join(root, name);
 const {extractComponentCore, loadMiricl} = await import(pathToFileURL(file('miricl-loader.mjs')));
 const notice = await readFile(file('editor-NOTICE.txt'), 'utf8');
 assert.equal(notice, await readFile(new URL('../editor/NOTICE', import.meta.url), 'utf8'));
+
+// Exercise the actual Pages tree, including the relative URLs used by
+// the worker to load Lisp libraries after the initial image restore.
+const editor = name => pathToFileURL(file('mirimacs/' + name));
+for (const name of ['index.html', 'style.css', 'browser.mjs', 'worker.mjs', 'canvas.mjs',
+  'lisp/ielm.el', 'lisp/play/dunnet.el', 'lisp/eshell/esh-module-loaddefs.el',
+  'LICENSE', 'DEPENDENCY-LICENSES.txt']) assert.ok((await stat(editor(name))).size, name);
+const {openEditor} = await import(editor('host.mjs'));
+const app = await openEditor({target: 'browser', image: editor('mirimacs-browser.wasm')});
+try {
+  assert.ok(app.frame.mode.includes('*scratch*'));
+  const test = name => readFile(new URL('../mirimacs/tests/' + name, import.meta.url), 'utf8');
+  await app.vm.evaluateAsync(await test('native-entry.lisp') + await test('applications.lisp'),
+    {source: '/tests/applications.lisp', eof: true});
+  for (const [file, expected] of [['editor.el', ':browser'], ['charset-map.el', 'charset-map-ok']]) {
+    const {value} = await app.vm.evaluateElisp(await test(file), {file: '/tests/' + file, mode: 'native'});
+    assert.equal(value, expected, file);
+  }
+} finally {app.close();}
 
 for (const name of ['miricl-swank', 'miricl-slynk', 'miriclj-nrepl']) {
   const {sections, ...sizes} = measureWasm(file(name + '.wasm'), {compression: 'published'});

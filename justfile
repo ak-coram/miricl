@@ -17,6 +17,7 @@ interpreter_only := build_dir / 'miricl-interpreter.wasm'
 asdf_image := build_dir / 'miricl-asdf.wasm'
 clojure_dir := 'build/miriclj'
 elisp_site := 'build/miriel/site'
+mirimacs_site := 'build/mirimacs'
 nrepl := build_dir / 'miriclj-nrepl.wasm'
 lspdev_binary := if os() == 'windows' { 'build/lspdev.exe' } else { 'build/lspdev' }
 lspdev := env('LSPDEV', lspdev_binary)
@@ -27,6 +28,28 @@ editor_node := 'MIRICL_TEST_LAUNCHER=' + quote(build_dir / 'miricl.js') + ' ' + 
 # List available commands.
 default:
     @just --list
+
+# Build the two editors with the guest compiler in a matching miricl.wasm.
+build-mirimacs: _js-tools
+    {{ quote(node) }} scripts/build-mirimacs.mjs {{ quote(precompiled) }} {{ quote(mirimacs_site) }}
+
+[positional-arguments]
+mirimacs *args:
+    {{ quote(node) }} {{ quote(mirimacs_site / 'node.mjs') }} "$@"
+
+serve-mirimacs:
+    {{ quote(node) }} mirimacs/serve.mjs {{ quote(mirimacs_site) }}
+
+test-mirimacs:
+    {{ quote(node) }} mirimacs/tests/sources.mjs {{ quote(mirimacs_site) }}
+    {{ quote(node) }} mirimacs/tests/run.mjs {{ quote(mirimacs_site) }}
+    {{ quote(node) }} mirimacs/tests/ert.mjs {{ quote(mirimacs_site / 'mirimacs-node.wasm') }}
+    {{ quote(node) }} mirimacs/tests/display.mjs {{ quote(mirimacs_site) }}
+    {{ quote(node) }} mirimacs/tests/canvas.mjs
+    {{ quote(node) }} mirimacs/tests/files.mjs {{ quote(mirimacs_site) }}
+    {{ quote(node) }} mirimacs/tests/process.mjs {{ quote(mirimacs_site) }}
+    {{ quote(node) }} mirimacs/tests/browser.mjs {{ quote(mirimacs_site) }}
+    {{ quote(node) }} mirimacs/tests/applications.mjs {{ quote(mirimacs_site) }}
 
 # Use matching miricl images and ASDF, plus the miriel/upstream gitlink.
 # The offline worksheet is built by the public Common Lisp launcher.
@@ -55,6 +78,7 @@ build-miriel-html:
 
 test-miriel:
     {{ quote(node) }} miriel/tests/run.mjs
+    {{ quote(node) }} miriel/tests/process.mjs
     {{ quote(node) }} miriel/tests/wasi.mjs
     {{ quote(node) }} miriel/tests/ert.mjs
     {{ quote(node) }} miriel/benchmarks/run.mjs --check

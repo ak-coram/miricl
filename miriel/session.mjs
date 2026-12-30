@@ -1,16 +1,19 @@
 // Bundle against the adapter from the exact base image. Each VM owns its
 // callbacks, terminal input and in-flight request.
 import {Miricl} from 'miricl:adapter';
+import {runProcess, processEnvironment} from './process.mjs';
 export {Miricl, MiriclError} from 'miricl:adapter';
 
 const instantiate = Miricl.instantiate.bind(Miricl);
 const quoted = text => '"' + text.replace(/["\\]/gu, '\\$&') + '"';
 const flag = value => value ? 't' : 'nil';
 const position = (n, min) => Number.isInteger(n) && n >= min && n < 2 ** 30;
-Miricl.instantiate = async (image, {dev, imports, ...options} = {}) => {
+Miricl.instantiate = async (image, {dev, imports, processDirectory, ...options} = {}) => {
   if (options.moduleRegistry?.has('miriel')) throw Error('Conflicting JavaScript module miriel');
   let active, lookup, complete, pending = '', sequence = 0;
   const miriel = {
+    processEnvironment: () => processEnvironment(processDirectory ?? options.moduleDirectory ?? '.'),
+    runProcess: (...args) => runProcess(processDirectory ?? options.moduleDirectory ?? '.', ...args),
     source: () => active.source, file: () => active.file,
     lookup(fn) {lookup = fn;},
     complete(fn) {complete = fn;},

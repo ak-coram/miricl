@@ -1,0 +1,16 @@
+;;;; Reinspect the installed bodies and invoke the saved aliases and closures.
+(in-package #:miriel)
+(dolist (name '("deferred-test-frozen" "deferred-test-live" "deferred-test-caller" "deferred-test-pair" "deferred-test-dynamic"))
+  (let ((body (el-compiled-body (el-function (el-intern name)))))
+    (assert (and body (miricl-compiler::compiler-primitive 26 body)
+                 (not (miricl-compiler::compiler-primitive 44 body))))))
+(assert (equal '((1 9 nil nil) (2 "two" 7 (8 9)) (3 t nil nil) (3 (8) nil nil)
+                 (4 nil) 12 19 6 t)
+               (eval-source
+                "(list (deferred-test-frozen 9) (funcall deferred-test-saved \"two\" 7 8 9) (deferred-test-live t)
+                       (deferred-test-caller '(8)) (funcall deferred-test-anon nil) (funcall (nth 2 deferred-test-cells))
+                       (deferred-test-dynamic 8) (deferred-test-hir 5)
+                       (condition-case err (deferred-test-frozen)
+                         (wrong-number-of-arguments t)))")))
+(in-package #:cl-user)
+(values)

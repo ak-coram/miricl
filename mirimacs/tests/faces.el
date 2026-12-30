@@ -1,0 +1,56 @@
+;;; Face declarations and per-frame attributes.  -*- lexical-binding: t; -*-
+
+(when (eq system-type 'mirimacs)
+  (unless (and (tty-display-color-p (frame-terminal))
+               (display-color-p)
+               (= (tty-display-color-cells (selected-frame)) (display-color-cells))
+               (assoc "black" (tty-color-alist))
+               (assoc "red" (tty-color-alist)))
+    (error "Missing standard terminal palette")))
+
+(defface mirimacs-parent '((t :height 120 :weight bold :extend t))
+  "Face with a fixed size.")
+(defface mirimacs-child '((t :height 1.25 :inherit (italic mirimacs-parent)))
+  "Face with a relative size.")
+(put 'mirimacs-alias 'face-alias 'mirimacs-child)
+
+(unless (and (facep "mirimacs-child") (facep 'mirimacs-alias) (not (facep 42))
+             (memq 'mirimacs-child (face-list))
+             (= (face-id 'mirimacs-alias) (face-id 'mirimacs-child))
+             (eq (face-attribute 'mirimacs-parent :weight t) 'unspecified)
+             (eq (face-attribute 'mirimacs-child :extend) 'unspecified)
+             (eq (face-attribute 'mirimacs-child :extend nil t) t)
+             (eq (face-attribute 'mirimacs-alias :weight nil t) 'bold)
+             (= (face-attribute 'mirimacs-child :height nil t) 150))
+  (error "Face declaration or inheritance failed"))
+
+(copy-face 'mirimacs-child 'mirimacs-copy)
+(unless (face-equal 'mirimacs-copy 'mirimacs-child) (error "Face copy failed"))
+(set-face-attribute 'mirimacs-copy nil :extend nil :inherit 'mirimacs-parent)
+(set-face-attribute 'mirimacs-copy t :extend t)
+(unless (and (null (face-attribute 'mirimacs-copy :extend nil t))
+             (eq (face-attribute 'mirimacs-copy :extend t) t)
+             (eq (face-attribute 'mirimacs-child :extend) 'unspecified)
+             (condition-case nil
+                 (progn (set-face-attribute 'mirimacs-copy (selected-frame)
+                                            :weight 'missing-weight) nil)
+               (error t))
+             (eq (face-attribute 'mirimacs-copy :weight nil t) 'bold)
+             (condition-case nil
+                 (progn (set-face-attribute 'mirimacs-parent (selected-frame)
+                                            :inherit 'mirimacs-copy) nil)
+               (error t))
+             (eq (face-attribute 'mirimacs-parent :inherit) 'unspecified))
+  (error "Frame defaults, copying or cycle rejection failed"))
+
+(set-face-attribute 'mirimacs-copy t :slant 'italic :weight 'bold)
+(unless (and (equal (face-font 'mirimacs-copy t) '(italic bold))
+             (null (face-font 'default (selected-frame) ?x))
+             (null (internal-char-font nil ?x))
+             (condition-case nil (progn (internal-char-font (point-max)) nil)
+               (args-out-of-range t))
+             (condition-case nil (progn (internal-char-font nil 'bad) nil)
+               (wrong-type-argument t)))
+  (error "Text frame font queries failed"))
+
+'faces-ok

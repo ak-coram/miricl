@@ -1,0 +1,127 @@
+;;;; Deferred definitions compiled by the image builder.
+(in-package #:miriel)
+
+;; The build queue is LIFO. Expanding one body calls an earlier prepared
+;; wrapper, pushes a new definition via eval, then reaches a malformed macro
+;; after another successful expansion. Retry must not replay that expansion.
+(eval-source
+ "(setq deferred-test-count 0 deferred-test-blocked t)
+  (defmacro deferred-test-number () (setq deferred-test-count (1+ deferred-test-count)) deferred-test-count)
+  (defmacro deferred-test-kick ()
+    (eval '(defun deferred-test-pushed () 37) t)
+    (deferred-test-staged))
+  (defmacro deferred-test-break () (if deferred-test-blocked '(if) 33))
+  (defmacro deferred-test-loop () (if deferred-test-blocked (deferred-test-recursive) 42))"
+ :mode :native :lexical t)
+(let ((*el-evaluation-mode* :hir) (*el-deferred-functions* (list nil)))
+  (eval-source
+   "(defun deferred-test-retry () (deferred-test-break))
+    (defun deferred-test-prepared () (deferred-test-number))
+    (defun deferred-test-trigger () (deferred-test-kick))
+    (defun deferred-test-staged () (deferred-test-number))"
+   :mode :native :file "batch.el" :lexical t)
+  (assert (null (el-compiled-body (el-function (el-intern "deferred-test-staged")))))
+  (assert (handler-case (progn (el-finish-definitions) nil)
+            (elisp-error (c) (eq (el-error-symbol c) (el-intern "wrong-number-of-arguments")))))
+  (assert (= 2 (el-value (el-intern "deferred-test-count"))))
+  (el-set (el-intern "deferred-test-blocked") nil)
+  (el-finish-definitions)
+  (dolist (name '("deferred-test-pushed" "deferred-test-staged" "deferred-test-trigger" "deferred-test-prepared" "deferred-test-retry"))
+    (let ((body (el-compiled-body (el-function (el-intern name)))))
+      (assert (and body (miricl-compiler::compiler-primitive 26 body)
+                   (not (miricl-compiler::compiler-primitive 44 body))))))
+  (assert (equal '(1 1 2 33 37 2)
+                 (eval-source "(list (deferred-test-staged) (deferred-test-trigger) (deferred-test-prepared)
+                                    (deferred-test-retry) (deferred-test-pushed) deferred-test-count)")))
+  (el-set (el-intern "deferred-test-blocked") t)
+  (eval-source "(defun deferred-test-recursive () (deferred-test-loop))" :mode :native :file "cycle.el")
+  (assert (handler-case (progn (el-finish-definitions) nil)
+            (elisp-error (c) (eq (el-error-symbol c) (el-intern "error")))))
+  (el-set (el-intern "deferred-test-blocked") nil)
+  (el-finish-definitions)
+  (assert (= 42 (el-funcall (el-intern "deferred-test-recursive")))))
+
+;; Distinct factories with similar code must retain separate literal pools.
+;; Saved function objects and symbolic aliases diverge on a redefinition.
+(let ((*el-deferred-functions* (list nil)))
+  (eval-source
+   "(defun deferred-test-dynamic (deferred-test-x)
+      (let ((fn (lambda () deferred-test-x))) (let ((deferred-test-x 19)) (funcall fn))))
+    (defun deferred-test-read () deferred-test-special)"
+   :mode :native :file "dynamic.el")
+  (eval-source "(defun deferred-test-hir (n) (1+ n))" :mode :hir :file "other.el")
+  (eval-source
+   ";;; -*- lexical-binding: t; -*-
+    (defvar deferred-test-special 7)
+    (defun deferred-test-first (x &optional y &rest z) (list 1 x y z))
+    (fset 'deferred-test-frozen (symbol-function 'deferred-test-first))
+    (fset 'deferred-test-live 'deferred-test-first)
+    (defun deferred-test-first (x &optional y &rest z) (list 2 x y z))
+    (setq deferred-test-saved (symbol-function 'deferred-test-first))
+    (defun deferred-test-third (x &optional y &rest z) (list 3 x y z))
+    (defun deferred-test-caller (x) (deferred-test-first x))
+    (defun deferred-test-pair (deferred-test-x)
+      (let ((deferred-test-special 18))
+        (list (deferred-test-read) (lambda (n) (setq deferred-test-x (+ deferred-test-x n))) (lambda () deferred-test-x))))
+    (setq deferred-test-anon #'(lambda (x) (list 4 x)))
+    (defun deferred-test-early (x) (1+ x))
+    (deferred-test-early 4)"
+   :mode :native :file "lexical.el")
+  (assert (el-compiled-body (el-function (el-intern "deferred-test-early"))))
+  (assert (null (el-compiled-body (el-function (el-intern "deferred-test-frozen")))))
+  (el-finish-definitions)
+  (let ((body (el-compiled-body (el-function (el-intern "deferred-test-hir")))))
+    (assert (and body (miricl-compiler::compiler-primitive 44 body))))
+  (assert (eq (el-value (el-intern "deferred-test-saved")) (el-function (el-intern "deferred-test-first"))))
+  (assert (equal '(2 5 nil nil) (el-funcall (el-intern "deferred-test-caller") 5))))
+(assert (equal '(18 12 12 19 7 6)
+               (eval-source
+                "(setq deferred-test-cells (deferred-test-pair 10))
+                 (fset 'deferred-test-first (symbol-function 'deferred-test-third))
+                 (list (car deferred-test-cells) (funcall (nth 1 deferred-test-cells) 2)
+                       (funcall (nth 2 deferred-test-cells)) (deferred-test-dynamic 10) deferred-test-special (deferred-test-hir 5))")))
+
+;; Reject a retained form made circular after it was read, then retry.
+(let* ((*el-evaluation-mode* :native)
+       (*el-deferred-functions* (list nil))
+       ;; Use an ordinary eval datum and retain its original body spine.
+       (body (list 42))
+       (expr (list (el-intern "function") (list* (el-intern "lambda") nil body)))
+       (fn (eval-form expr t)))
+  (assert (null (el-compiled-body fn)))
+  (assert (eq body (getf (el-lambda-info fn) :body)))
+  (unwind-protect
+       (progn
+         (setf (cdr body) body)
+         (assert (handler-case (progn (el-finish-definitions) nil)
+                   (elisp-error (c) (eq (el-error-symbol c) (el-intern "circular-list"))))))
+    (setf (cdr body) nil))
+  (el-finish-definitions)
+  (assert (= 42 (el-funcall fn))))
+
+;; The macro loads a real nested .el through the existing library adapter.
+;; Its fresh definitions must stay on the queue ahead of the older tail.
+(let* ((*el-evaluation-mode* :native)
+       (*el-deferred-functions* (list nil))
+       (*el-library-root* "/deferred/")
+       (*el-library-files* (make-hash-table :test 'equal))
+       (*el-library-reader*
+         (lambda (path)
+           (assert (equal path "/deferred/lib.el"))
+           ";;; -*- lexical-binding: t; -*-
+            (defun deferred-test-nested () (deferred-test-observe 2))
+            (provide 'deferred-test-lib)")))
+  (setf (gethash "/deferred/lib.el" *el-library-files*) :external)
+  (eval-source
+   "(setq deferred-test-order nil)
+    (defmacro deferred-test-observe (n) (setq deferred-test-order (cons n deferred-test-order)) n)
+    (defmacro deferred-test-load () (require 'deferred-test-lib \"/deferred/lib.el\") 0)
+    (defun deferred-test-last () (deferred-test-observe 3))
+    (defun deferred-test-middle () (deferred-test-load))
+    (defun deferred-test-before () (deferred-test-observe 1))"
+   :mode :native :file "nested.el" :lexical t)
+  (el-finish-definitions)
+  (assert (equal '(3 2 1) (el-value (el-intern "deferred-test-order"))))
+  (assert (= 2 (el-funcall (el-intern "deferred-test-nested")))))
+(in-package #:cl-user)
+(values)

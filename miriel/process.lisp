@@ -1,0 +1,264 @@
+;;;; Synchronous programs. The editor installs a buffer destination and
+;;;; loads process-file and process-lines-handling-status from GNU Emacs.
+(in-package #:miriel)
+
+(el-defvar (el-intern "default-directory") "/")
+(defvar *el-process-receiver* nil)
+(defvar *el-process-region* nil)
+(defvar *el-process-available* nil)
+
+;; The build VM and hosts without a process service have a virtual home.
+;; Keep these lists distinct: env.el changes cons cells in place.
+(el-defvar (el-intern "process-environment") (list "HOME=/"))
+(el-defvar (el-intern "initial-environment") (list "HOME=/"))
+(el-defvar (el-intern "exec-directory") nil)
+(el-defvar (el-intern "exec-path") nil)
+(el-defvar (el-intern "exec-suffixes") (list ""))
+(el-defvar (el-intern "path-separator") ":")
+(el-defvar (el-intern "shell-file-name") "/bin/sh")
+;; Lisp libraries consult these names when defining their defaults, even
+;; on hosts without a subprocess service. Resolve executables at call time.
+;; mirimacs supplies hexl-program-name with its in-memory pipe service.
+(dolist (name '("ctags" "etags" "emacsclient" "movemail" "ebrowse" "rcs2log"))
+  (el-defvar (el-intern (concatenate 'string name "-program-name")) name))
+(el-defvar (el-intern "user-login-name") "unknown")
+(el-defvar (el-intern "user-real-login-name") "unknown")
+(el-defvar (el-intern "user-full-name") "unknown")
+(defvar *el-user-uid* -1)
+(defvar *el-real-uid* -1)
+(defvar *el-group-gid* -1)
+(defvar *el-real-gid* -1)
+
+(def-el "user-uid" () *el-user-uid*)
+(def-el "user-real-uid" () *el-real-uid*)
+(def-el "group-gid" () *el-group-gid*)
+(def-el "group-real-gid" () *el-real-gid*)
+(def-el "user-real-login-name" () (el-value (el-intern "user-real-login-name")))
+(def-el "user-login-name" (&optional uid)
+  (cond ((null uid) (el-value (el-intern "user-login-name")))
+        ((not (numberp uid)) (el-wrong-type "numberp" uid))
+        ((and (>= *el-user-uid* 0) (= uid *el-user-uid*))
+         (el-value (el-intern "user-real-login-name")))))
+(def-el "user-full-name" (&optional uid)
+  (when (or (null uid)
+            (cond ((el-string-p uid) (el-string-equal uid (el-value (el-intern "user-login-name"))))
+                  ((numberp uid) (and (>= *el-user-uid* 0) (= uid *el-user-uid*)))
+                  (t (el-wrong-type "numberp" uid))))
+    (el-value (el-intern "user-full-name"))))
+
+(defun el-process-entry (text)
+  ;; Compare byte sequences as in callproc.c, including env.el's encoded
+  ;; names. Plain ASCII already has the guest's unibyte representation.
+  (if (or (el-byte-string-p text)
+          (and (stringp text) (every (lambda (c) (< (char-code c) 128)) text)))
+      text (el-utf8-encode text)))
+
+(defun el-environment-key-p (name entry)
+  (let ((size (length name)))
+    (and (el-string-p entry) (>= (length entry) size)
+         (or (= (length entry) size) (= (el-string-code entry size) (char-code #\=)))
+         (loop for i below size always (= (el-string-code name i) (el-string-code entry i))))))
+
+(defun el-environment-entry (variable env)
+  ;; Return T for a bare name, so it also masks a fallback value.
+  ;; A frame's environment alist cell starts with a non-string key.
+  (el-list-length env)
+  (let ((name (el-process-entry variable)))
+    (dolist (raw env)
+      (let ((entry (and (el-string-p raw) (el-process-entry raw))))
+        (when (el-environment-key-p name entry)
+          (when (= (length entry) (length name)) (return t))
+          ;; As with Emacs make_string, keep malformed octets unibyte.
+          (let* ((value (subseq entry (1+ (length name))))
+                 (decoded (and (el-byte-string-p value) (el-utf8-decode value))))
+            (return (if (stringp decoded) decoded value))))))))
+
+(def-el "getenv-internal" (variable &optional env)
+  "Look up VARIABLE in ENV or process-environment.
+In an explicit nonempty ENV, return t for a name with no value."
+  (unless (el-string-p variable) (el-wrong-type "stringp" variable))
+  (if (consp env)
+      (el-environment-entry variable env)
+      (let ((value (el-environment-entry variable (el-value (el-intern "process-environment")))))
+        ;; The editor's single frame has no display parameter.
+        (when (and (not value) (el-string-equal variable "DISPLAY"))
+          (setq value (el-environment-entry variable (el-value (el-intern "initial-environment")))))
+        (unless (eq value t) value))))
+
+(defun el-set-process-home (home)
+  ;; Called on editor connection, after the mount has mapped HOME.
+  (let ((*el-locals* nil)
+        (entry (el-process-entry (concatenate 'string "HOME=" home))))
+    (dolist (name '("process-environment" "initial-environment"))
+      (let* ((symbol (el-intern name)) (entries (el-value symbol)))
+        (el-list-length entries)
+        (el-set symbol (cons entry (remove-if (lambda (s) (el-environment-key-p "HOME" s))
+                                             entries)))))))
+
+(defun el-process-string (value)
+  (unless (el-string-p value) (el-wrong-type "stringp" value))
+  (let ((text (el-string (if (el-byte-string-p value) (el-utf8-decode value) value))))
+    (when (find (code-char 0) text) (el-error "Process argument contains NUL"))
+    text))
+
+(miricl:target-case
+  (:browser)
+  (:wasi)
+  (t
+   (js:define-import el-host-environment ("miriel" "processEnvironment") () :value)
+   (js:define-import el-host-process ("miriel" "runProcess")
+     (:string :string :value :boolean :boolean :value :value :value :string) :value)
+
+   (defun el-process-array (name)
+     ;; Standalone miriel still inherits the Node process defaults.
+     (unless *el-process-receiver* (return-from el-process-array js:+null+))
+     (let ((entries (el-value (el-intern name)))
+           (path (equal name "exec-path"))
+           (array (js:array)) (index 0))
+       (el-list-length entries)
+       (dolist (entry entries array)
+         (let ((value (if (and path (not entry)) "" (el-process-string entry))))
+           ;; The private library tree contains no host executables.
+           (unless (and path (el-private-library-p value))
+             (setf (js:property array index) value)
+             (incf index))))))))
+
+(defun el-initialize-process-environment ()
+  ;; Host input is available only on session restore. Do not retain any
+  ;; JS objects or put paths from the machine building the image in it.
+  (let ((*el-locals* nil) (entries (list "HOME=/")) (separator ":")
+        (login "unknown") (full-name "unknown"))
+    (setq *el-user-uid* -1 *el-real-uid* -1 *el-group-gid* -1 *el-real-gid* -1)
+    (setq *el-process-available* nil)
+    (miricl:target-case
+      (:browser)
+      (:wasi)
+      (t
+       (when (miricl:node-p)
+         (let* ((host (el-host-environment)) (value (js:from-js host)))
+           (setq *el-process-available* (not (eq value js:+undefined+)))
+           (when (and *el-process-available* (not (eq value js:+null+)))
+             (setq separator (js:from-js (js:property host "separator"))
+                   login (js:from-js (js:property host "login"))
+                   full-name (js:from-js (js:property host "fullName"))
+                   *el-user-uid* (el-from-js (js:property host "uid"))
+                   *el-real-uid* (el-from-js (js:property host "realUid"))
+                   *el-group-gid* (el-from-js (js:property host "gid"))
+                   *el-real-gid* (el-from-js (js:property host "realGid")))
+             (let ((vars (js:property host "entries")))
+               (dotimes (i (el-from-js (js:property vars "length")))
+                 (push (el-process-entry (js:from-js (js:property vars i))) entries))))))))
+    (el-set (el-intern "initial-environment") (copy-list entries))
+    (el-set (el-intern "process-environment") entries)
+    (el-set (el-intern "user-login-name")
+            (el-process-string (or (el-environment-entry "LOGNAME" entries)
+                                   (el-environment-entry "USER" entries) login)))
+    (el-set (el-intern "user-real-login-name") login)
+    (el-set (el-intern "user-full-name") full-name)
+    (el-set (el-intern "path-separator") separator)
+    (let ((path (el-environment-entry "PATH" entries))
+          (shell (el-environment-entry "SHELL" entries))
+          (directory (el-value (el-intern "exec-directory")))
+          (windows (equal separator ";")))
+      (el-set (el-intern "shell-file-name")
+              (if shell (el-process-string shell) (if windows "cmd.exe" "/bin/sh")))
+      (el-set (el-intern "exec-suffixes") (if windows (list ".exe" ".com" "") (list "")))
+      (el-set (el-intern "exec-path")
+              (when path
+                (let ((text (el-process-string path)))
+                  (append (loop for start = 0 then (1+ end)
+                                for end = (position (char separator 0) text :start start)
+                                collect (unless (= start (or end (length text))) (subseq text start end))
+                                while end)
+                          (when directory (list directory))))))))
+  (values))
+
+(defun el-require-process-host ()
+  (miricl:target-case
+    (:browser (el-error "Subprocesses are unavailable in the browser"))
+    (:wasi (el-error "Subprocesses are unavailable on WASI"))
+    (t (unless *el-process-available* (el-error "Subprocesses are unavailable in this session")))))
+
+(defun el-run-process (program args capture merge &optional (input ""))
+  (declare (ignorable program args capture merge input))
+  (el-require-process-host)
+  (miricl:target-case
+    (:browser)
+    (:wasi)
+    (t
+     (let ((directory (el-process-string (el-value (el-intern "default-directory"))))
+           (command (el-process-string program))
+           (argv (mapcar #'el-process-string args)))
+       (handler-case
+           (let* ((result (el-host-process directory command (apply #'js:array argv) capture merge
+                                           (el-process-array "process-environment")
+                                           (el-process-array "exec-path")
+                                           (el-process-array "exec-suffixes") input))
+                  (dir-error (js:from-js (js:property result "directoryError")))
+                  (program-error (js:from-js (js:property result "programError"))))
+             (when (or (stringp dir-error) (stringp program-error))
+               (el-signal (if (equal (js:from-js (js:property result "code")) "ENOENT")
+                              "file-missing" "file-error")
+                          (if (stringp dir-error)
+                              (list "Setting current directory" dir-error directory)
+                              (list "Searching for program" program-error program))))
+             (values (el-from-js (js:property result "status"))
+                     (js:from-js (js:property result "output"))))
+         (js:javascript-error (c)
+           (el-signal "file-error"
+                      (list (js:from-js (js:property (js:javascript-error-value c) "message"))
+                            program))))))))
+
+(defun el-call-process (program input destination args)
+  (let ((merge t))
+    (when (consp destination)
+      (when (eq (car destination) (el-intern ":file"))
+        (el-error "Process output files are unavailable"))
+      (unless (= 2 (el-list-length destination)) (el-error "Expected (stdout stderr)"))
+      (setq merge (second destination) destination (first destination))
+      (unless (or (null merge) (eq merge t))
+        (unless (el-string-p merge) (el-wrong-type "stringp" merge))
+        (el-error "Process error files are unavailable")))
+    (when (eql destination 0) (el-error "Asynchronous subprocesses are unavailable"))
+    (let ((receive (when destination
+                     (unless *el-process-receiver* (el-error "Use process-lines without editor buffers"))
+                     (funcall *el-process-receiver* destination))))
+      (multiple-value-bind (status text) (el-run-process program args (not (null receive)) merge input)
+        (when (and receive (plusp (length text))) (funcall receive text))
+        status))))
+
+(def-el "call-process" (program &optional infile destination display &rest args)
+  "Run PROGRAM with ARGS and wait for its exit status. Use nil for INFILE.
+Discard output with nil, or insert UTF-8 output in an editor buffer."
+  (declare (ignore display))
+  (when infile
+    (unless (el-string-p infile) (el-wrong-type "stringp" infile))
+    (el-error "Process input files are unavailable"))
+  (el-call-process program "" destination args))
+
+(def-el "call-process-region" (start end program &optional delete destination display &rest args)
+  "Send the region, the entire buffer for nil START, or string START to PROGRAM.
+If DELETE is non-nil, delete the region before running PROGRAM."
+  (declare (ignore display))
+  (el-require-process-host)
+  (unless (el-string-p program) (el-wrong-type "stringp" program))
+  (let ((input (cond ((el-string-p start)
+                      (when delete (el-wrong-type "integer-or-marker-p" start))
+                      (el-string (if (el-byte-string-p start) (el-utf8-decode start) start)))
+                     (*el-process-region* (funcall *el-process-region* start end delete))
+                     (t (el-error "Buffer process input requires an editor")))))
+    (el-call-process program input destination args)))
+
+(defun install-standalone-processes ()
+  ;; No file name handlers or temporary buffers in the language image.
+  ;; Use the same entry points as simple.el and subr.el. The public
+  ;; process-lines and process-lines-ignore-status wrappers are upstream.
+  (el-defvar (el-intern "process-file-side-effects") t)
+  (def-el "process-file" (program &optional infile buffer display &rest args)
+    (apply #'el-funcall (el-intern "call-process") program infile buffer display args))
+  (def-el "process-lines-handling-status" (program status-handler &rest args)
+    (multiple-value-bind (status text) (el-run-process program args t t)
+      (cond (status-handler (el-funcall status-handler status))
+            ((not (eql status 0)) (el-error "~A exited with status ~A" program status)))
+      (with-input-from-string (stream text)
+        (loop for line = (read-line stream nil) while line collect line)))))

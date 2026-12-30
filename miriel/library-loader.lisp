@@ -5,8 +5,12 @@
 (el-defvar (el-intern "load-file-name") nil)
 (el-defvar (el-intern "load-in-progress") nil)
 (el-defvar (el-intern "current-load-list") nil)
+(el-defvar (el-intern "load-history") nil)
 (el-defvar (el-intern "debug-on-error") nil)
 (el-defvar (el-intern "load-path") (list "." "/miriel" "/miriel/upstream/lisp/emacs-lisp"))
+;; The source loader does not interpret .elc bytecode.
+(el-defvar (el-intern "load-suffixes") (list ".el"))
+(el-defvar (el-intern "load-file-rep-suffixes") (list ""))
 
 (def-el "miriel-build-target" ()
   "Return the build selection, independent of the host running this image."
@@ -24,9 +28,18 @@
 (defun el-provide (feature &optional subfeatures)
   (el-check-symbol feature)
   (el-list-length subfeatures)
+  (when *el-undo-load*
+    (push (cons :features (el-value (el-intern "features"))) (car *el-undo-load*)))
+  (when *el-loading* (el-note-load (cons (el-intern "provide") feature)))
   (unless (el-feature-p feature)
     (let ((sym (el-intern "features"))) (el-set sym (cons feature (el-value sym)))))
   (when subfeatures (el-put feature (el-intern "subfeatures") subfeatures))
+  (let ((hooks (el-cell (el-intern "after-load-alist"))))
+    (unless (eq hooks *el-void*)
+      (el-list-length hooks)
+      (let ((calls (cdr (assoc feature hooks))))
+        (el-list-length calls)
+        (dolist (fn (copy-list calls)) (el-funcall fn)))))
   feature)
 
 (defun el-feature-p (feature &optional subfeature)
@@ -37,51 +50,101 @@
              (let ((subs (el-get feature (el-intern "subfeatures"))))
                (el-list-length subs) (not (null (member subfeature subs))))))))
 
+;; In a saved application an absent private library must never resolve to
+;; the user's filesystem, even if a directory with that name exists there.
+(defvar *el-library-root* nil)
+(defvar *el-library-files* nil)
+(defvar *el-library-reader* nil)
+
+(defun el-private-library-p (path)
+  (and *el-library-root*
+       (<= (length *el-library-root*) (length path))
+       (string= *el-library-root* path :end2 (length *el-library-root*))))
+
+(defun el-file-suffixes (nosuffix must-suffix)
+  (let ((types (unless nosuffix (el-value (el-intern "load-suffixes"))))
+        (reps (el-value (el-intern "load-file-rep-suffixes"))))
+    (dolist (items (list types reps))
+      (el-list-length items)
+      (dolist (suffix items)
+        (unless (stringp suffix) (el-wrong-type "stringp" suffix))))
+    (append (loop for type in types append
+              (loop for rep in reps collect (concatenate 'string type rep)))
+            (when (or nosuffix (not must-suffix)) (copy-list reps)))))
+
+(def-el "get-load-suffixes" () (el-file-suffixes nil t))
+
 (defun el-locate-library (file nosuffix must-suffix)
   (unless (stringp file) (el-wrong-type "stringp" file))
-  (let ((dirs (if (and (plusp (length file)) (char= (char file 0) #\/))
+  (let ((suffixes (el-file-suffixes nosuffix must-suffix))
+        (dirs (if (and (plusp (length file)) (char= (char file 0) #\/))
                   '(nil) (el-value (el-intern "load-path")))))
     (el-list-length dirs)
     (dolist (dir dirs)
       (let ((path (if (or (not dir) (equal dir ".")) file
                       (concatenate 'string (string-right-trim "/" dir) "/" file))))
-        (dolist (suffix (cond (nosuffix '("")) (must-suffix '(".el")) (t '(".el" ""))))
+        (dolist (suffix suffixes)
           (let ((candidate (concatenate 'string path suffix)))
-            (when (probe-file candidate) (return-from el-locate-library candidate))))))))
+            (when (if (el-private-library-p candidate)
+                      (gethash candidate *el-library-files*)
+                      (probe-file candidate))
+              (return-from el-locate-library candidate))))))))
+
+(defun el-read-library (path)
+  ;; The optional second value preserves Emacs codes outside Unicode.
+  (when path
+    (if (and *el-library-reader* (el-private-library-p path)
+             (eq (gethash path *el-library-files*) :external))
+        (funcall *el-library-reader* path)
+        (el-source-text path))))
 
 (defun el-load (file &optional missing-ok nomessage nosuffix must-suffix)
   (declare (ignore nomessage))
   (let* ((path (el-locate-library file nosuffix must-suffix))
-         (source (when path (el-source-text path))))
+         (*el-source-codes* nil)
+         (source (multiple-value-bind (text codes) (el-read-library path)
+                   (when codes (setq *el-source-codes* (cons text codes)))
+                   text)))
     (unless source
       (if missing-ok (return-from el-load nil) (el-signal "file-missing" (list "Cannot open load file" file))))
     (when (member path *el-loading* :test #'equal) (el-error "Recursive load of ~A" path))
     (let ((*el-loading* (cons path *el-loading*)))
       (progv (list (el-intern "load-file-name") (el-intern "load-in-progress")
                    (el-intern "current-load-list")) (list path t (list path))
-        (eval-source source :file path :lexical (source-lexical-p source) :mode *el-evaluation-mode*)))
+        (eval-source source :file path :lexical (source-lexical-p source) :mode *el-evaluation-mode*)
+        (let ((history (el-intern "load-history")))
+          (el-list-length (el-value history))
+          (el-list-length (el-value (el-intern "current-load-list")))
+          (el-set history
+                  (cons (reverse (el-value (el-intern "current-load-list")))
+                        (remove path (el-value history) :key #'car :test #'equal))))))
+    (when (el-symbol-function (el-intern "do-after-load-evaluation"))
+      (el-funcall (el-intern "do-after-load-evaluation") path))
     t))
 
 (defun el-transactional-load (file verify &optional missing-ok must-suffix)
-  ;; Restore function definitions and provides after a failed autoload.
-  (let* ((features (el-intern "features")) (before (el-value features))
-         (outer *el-undo-load*) (*el-undo-load* (list nil))
-         (success nil))
+  ;; A completed nested require keeps its own definitions, including
+  ;; hooks used by subsequent libraries. Undo only this load's entries
+  ;; in reverse order, restoring features as of each provide.
+  (let ((*el-undo-load* (list nil)) (success nil))
     (unwind-protect
          (when (el-load file missing-ok t nil must-suffix)
            (funcall verify)
            (setf success t))
-      (if success
-          (when outer (setf (car outer) (nconc (car *el-undo-load*) (car outer))))
-          (progn
-            (el-set features before)
-            (dolist (entry (car *el-undo-load*))
+      (unless success
+        (dolist (entry (car *el-undo-load*))
+          (if (eq (car entry) :features)
+              (el-set (el-intern "features") (cdr entry))
               (destructuring-bind (sym fn doc args) entry
-                (setf (gethash sym *el-functions*) fn (gethash sym *el-documents*) doc)
-                (if (second args) (setf (gethash sym *el-parameters*) (first args))
-                    (remhash sym *el-parameters*)))))))))
+                ;; A plain fset in the library can change the alias chain.
+                ;; Check it again before restoring the previous binding.
+                (if (second args)
+                    (el-store-function sym fn nil doc (first args))
+                    (el-store-function sym fn nil doc)))))))))
 
 (defun el-require (feature &optional filename noerror)
+  (el-check-symbol feature)
+  (when *el-loading* (el-note-load (cons (el-intern "require") feature)))
   (when (or (el-feature-p feature)
             (el-transactional-load
              (or filename (el-symbol-name feature))
@@ -102,19 +165,53 @@
      (when (el-autoload-p (el-indirect name))
        (el-error "Autoloading ~A failed to define ~A" (second definition) (el-symbol-name name))))))
 
+(def-el "autoload-do-load" (autoload &optional name macro-only)
+  (cond ((not (el-autoload-p autoload)) autoload)
+        ((and (eq macro-only (el-intern "macro")) (not (el-macro-autoload-p autoload))) autoload)
+        (t
+         (el-list-length autoload)
+         (let ((optional (and macro-only (not (el-macro-autoload-p autoload)))))
+           (if (or optional (null name))
+               (progn (el-transactional-load (second autoload) #'values optional) nil)
+               (progn (el-load-autoload (el-check-symbol name) autoload)
+                      (el-indirect name)))))))
+
 (def-el "autoload" (function filename &optional docstring interactive type)
   (let ((fn (el-symbol-function function)))
     (when (or (null fn) (el-autoload-p fn))
       (el-fset function (list (el-intern "autoload") filename docstring interactive type)
                (when (stringp docstring) docstring)))))
 
-(def-el "run-hooks" (&rest hooks)
-  (dolist (hook hooks)
-    (when (el-default-boundp hook)
-      (let ((fns (el-value hook)))
-        (if (el-function-p fns) (el-funcall fns)
-            (progn (el-list-length fns) (dolist (fn fns) (unless (eq fn t) (el-funcall fn))))))))
-  nil)
+(defun el-run-hook (hook args &optional stop (wrap-function nil wrapped-p))
+  (labels ((invoke (fn)
+             (let ((result (if wrapped-p
+                               (apply #'el-funcall wrap-function fn args)
+                               (apply #'el-funcall fn args))))
+               (when (or (and (eq stop :failure) (null result))
+                         (and (eq stop :success) result))
+                 (return-from el-run-hook result))))
+           (run (fns local)
+             (cond ((or (null fns) (eq fns *el-void*)) nil)
+                   ;; A wrapper may inspect a symbol without calling it.
+                   ((or (atom fns) (el-function-p fns)) (invoke fns))
+                   (t
+                    (el-list-length fns)
+                    ;; Copy the spine before invoking arbitrary functions. A
+                    ;; callback may change the list or select another buffer.
+                    (dolist (fn (copy-list fns))
+                      (if (eq fn t)
+                          (when local (run (let ((*el-locals* nil)) (el-cell hook)) nil))
+                          (invoke fn)))))))
+    (run (el-cell hook) (el-local-p (el-variable-target hook))))
+  (eq stop :failure))
+
+(def-el "run-hooks" (&rest hooks) (dolist (hook hooks) (el-run-hook hook nil)))
+(def-el "run-hook-with-args" (hook &rest args) (el-run-hook hook args))
+(def-el "run-hook-with-args-until-failure" (hook &rest args) (el-run-hook hook args :failure))
+(def-el "run-hook-with-args-until-success" (hook &rest args) (el-run-hook hook args :success))
+(def-el "run-hook-wrapped" (hook wrap-function &rest args)
+  "Call WRAP-FUNCTION with each HOOK function and ARGS until it returns non-nil."
+  (el-run-hook hook args :success wrap-function))
 
 (el-primitives
  ("load" (file &optional missing-ok nomessage nosuffix must-suffix) el-load)
@@ -123,14 +220,18 @@
  ("featurep" (feature &optional subfeature) el-feature-p)
  ("autoloadp" (object) el-autoload-p))
 
-(defun el-library-definitions (file names)
+(defun el-library-definitions (file names &optional extra-kinds)
   ;; Select complete forms from mixed editor/language files by definition
   ;; name. Preserve source positions, docstrings, order and the file dialect.
-  (let* ((text (or (el-source-text file) (el-error "Missing library ~A" file)))
+  (let* ((*el-source-codes* nil)
+         (text (multiple-value-bind (text codes) (el-read-library file)
+                 (when codes (setq *el-source-codes* (cons text codes)))
+                 (or text (el-error "Missing library ~A" file))))
          (remaining (mapcar #'el-intern names))
-         (kinds (mapcar #'el-intern '("defun" "defvar" "defconst" "defsubst" "defmacro"
-                                      "defalias" "cl--defalias" "define-error"))))
-    (eval-source text :file file :lexical (source-lexical-p text)
+         (kinds (mapcar #'el-intern (append extra-kinds
+                                             '("defun" "defvar" "defconst" "defsubst" "defmacro"
+                                               "defalias" "cl--defalias" "define-error")))))
+    (eval-source text :file file :lexical (source-lexical-p text) :mode *el-evaluation-mode*
                  :include
                  (lambda (form)
                    (unless remaining (return-from el-library-definitions nil))
@@ -144,7 +245,7 @@
   (el-library-definitions
    "/miriel/upstream/lisp/subr.el"
    '("when" "unless" "static-if" "static-when" "static-unless" "xor" "dolist" "dotimes"
-     "ignore-errors" "ignore-error" "ignore" "always" "apply-partially" "gensym"
+     "ignore-errors" "ignore-error" "ignore" "always" "apply-partially" "gensym" "with-mutex"
      "error" "user-error" "define-error" "error-type-p" "error--p" "error-type"
      "error-has-type-p" "error-slot-value" "delete-dups"
      "zerop" "plusp" "minusp" "oddp" "evenp" "fixnump" "bignump" "lsh"
@@ -170,7 +271,8 @@
    "/miriel/upstream/lisp/subr.el"
    '("ensure-list" "handler-bind" "alist-get" "take-while" "drop-while" "drop" "copy-tree"
      "assoc-default" "assoc-delete-all" "assq-delete-all" "rassq-delete-all" "member-ignore-case"
-     "define-symbol-prop" "plistp"))
+     "define-symbol-prop" "plistp" "process-lines" "process-lines-ignore-status"
+     "start-process" "process-live-p" "process-get" "process-put"))
   (el-library-definitions
    "/miriel/upstream/lisp/emacs-lisp/cl-lib.el" '("cl-copy-list" "cl-ldiff"))
   (el-library-definitions
@@ -244,7 +346,10 @@
 
 (defun el-bootstrap-runtime (&optional interop)
   (install-host-queries)
+  (install-standalone-codings)
+  (install-standalone-processes)
   (el-bootstrap-libraries)
+  (el-load "/miriel/target.el")
   (el-load "/miriel/boot.el")
   (when interop (el-load "/miriel/interop.el"))
   (el-bootstrap-extensions)

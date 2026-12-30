@@ -18,6 +18,7 @@
     (incomplete-input (c) (if eof (error c) :incomplete))))
 
 (defun run-submission (terminal load-file evaluate publish)
+  (el-run-finalizers)
   (progv (cond (terminal (mapcar #'el-intern '("*" "**" "***")))
                (load-file (mapcar #'el-intern '("load-file-name" "load-in-progress"))))
          (if load-file (list load-file t) *results*)

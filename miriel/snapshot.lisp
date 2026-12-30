@@ -3,7 +3,7 @@
 (in-package #:miriel)
 (install-interop)
 (el-bootstrap-runtime t)
-(dolist (file '("boot.el" "interop.el" "cl-generic.el" "struct.el" "collections.el" "upstream/lisp/subr.el"))
+(dolist (file '("target.el" "boot.el" "interop.el" "cl-generic.el" "struct.el" "collections.el" "upstream/lisp/subr.el"))
   (delete-file (concatenate 'string "/miriel/" file)))
 (dolist (file '("cl-lib" "macroexp" "cl-extra" "cl-macs" "cl-seq" "cl-preloaded"
                 "pcase" "seq" "map"))

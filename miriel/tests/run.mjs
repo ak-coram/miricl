@@ -46,6 +46,7 @@ try {
   assert.equal(vm.evaluateClojure, undefined);
   assert.equal((await vm.evaluateAsync('(find-package "MIRICLJ")')).output, 'NIL\n');
   await testLowering(vm);
+  await vm.evaluateAsync(await fixture('deferred.lisp'), {source: '/tests/deferred.lisp', eof: true});
   await testRuntime(vm);
   await testEieio(vm);
   await testStruct(vm);
@@ -94,6 +95,7 @@ try {
   await assert.rejects(() => line('(setq rejected-effect 1) 2'), /More than one/);
   assert.equal((await line('; no form')).value, undefined);
   assert.equal((await line("(list * ** (boundp 'rejected-effect))")).value, '(43 42 nil)');
+  await vm.evaluateElisp('(miriel-prepare-finalizers)');
   saved = vm.saveImage();
 } finally {vm.close();}
 assert.throws(() => add(1), /closed|revoked|disposed/iu);
@@ -101,6 +103,13 @@ const next = await loadMiricl(saved);
 try {
   assert.equal(next.elispFunction('js-test-offset')(43), 42);
   assert.equal((await next.terminal.readLine('(list * ** ***)')).value, '(nil nil nil)');
+  await next.evaluateAsync(await fixture('deferred-restored.lisp'),
+    {source: '/tests/deferred-restored.lisp', eof: true});
+  // A signaling finalizer must neither escape nor run again on the next entry.
+  for (const mode of ['hir', 'native'])
+    assert.equal((await next.evaluateElisp('(miriel-finalizers-state)', {mode})).value, '(finalizer 2 1)');
   assert.equal((await next.evaluateElisp("(cl-reduce #'+ '(20 22))")).value, '42');
+  assert.equal((await next.evaluateElisp('(miriel-weak-state)')).value, '(equal key 1 kept equal value 1 t)');
+  assert.equal((await next.evaluateElisp('(miriel-both-state)')).value, '(key-and-value 1 1 t gone)');
 } finally {next.close();}
 console.log('miriel HIR, native execution, JS callbacks, terminal and saved image passed.');

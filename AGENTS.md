@@ -22,6 +22,18 @@ Full ANSI Common Lisp compliance is important.
 
 # Designing extensions
 
+Keep changes within the user's requested scope. Do not introduce unrequested
+features, flags, modes, alternate builds or workflows for implementation
+convenience. Keep experiments and intermediate artifacts in temporary or
+ignored build directories. Preserve the existing user-facing workflow unless
+the user requests a change or the task requires it.
+
+Before reporting changes as complete, reread the applicable AGENTS.md rules
+and check the actual changes against them. Review staged and unstaged diffs
+and new files, including documentation, tests, build scripts and user-facing
+options. Correct violations in your own work, preserve unrelated user changes,
+and report any unresolved conflicts or checks you could not perform.
+
 Before proposing an extension, read the current implementation and its tests.
 Trace calls and data flow from the relevant entry points, including who owns
 and updates the state. Check differences across affected hosts and modes.

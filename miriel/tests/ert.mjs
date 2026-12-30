@@ -9,6 +9,8 @@ import {loadMiricl} from '../../scripts/miricl-loader.mjs';
 const path = file => fileURLToPath(new URL(file, import.meta.url));
 const eieio = 'lisp/emacs-lisp/eieio-tests/eieio';
 const fixtures = {
+  'src/thread': ['(defvar threads-test-global ', '(defun threads-test-thread1 ',
+    '(defvar threads-test-binding ', '(defun threads-test-thread2 '],
   'src/fns': ['(defun cyc1 ', '(defun cyc2 ', '(defun dot1 ', '(defun dot2 '],
   'lisp/emacs-lisp/seq': ['(defmacro with-test-sequences ', '(defun same-contents-p '],
   'lisp/emacs-lisp/map': ['(defmacro with-maps-do ', '(defmacro with-empty-maps-do '],
@@ -23,6 +25,12 @@ const fixtures = {
     '(defclass inittest '],
 };
 const suites = {
+  'src/thread': ['threads-is-one', 'threads-threadp', 'threads-type', 'threads-all-threads',
+    'threads-main-thread', 'threads-name', 'threads-basic', 'threads-join', 'threads-join-self',
+    'threads-let-binding', 'threads-mutexp', 'threads-mutexp-2', 'threads-mutex-type',
+    'threads-mutex-lock-unlock', 'threads-mutex-recursive', 'threads-condvarp',
+    'threads-condvarp-2', 'threads-condvar-type', 'threads-condvar-mutex',
+    'threads-condvar-name', 'threads-condvar-name-2', 'thread-set-buffer-disposition'],
   'src/floatfns': [...['cos', 'sin', 'tan', 'isnan', 'exp', 'expt', 'log', 'sqrt',
     'abs', 'logb', 'ceiling', 'floor', 'round', 'truncate', 'fceiling', 'ffloor',
     'fround', 'ftruncate'].map(name => 'floatfns-tests-' + name),
@@ -100,9 +108,9 @@ const suites = {
     'eieio-test-24-object-predicates'],
 };
 
-export async function selectedTests() {
+export async function selectedTests(selection = suites, helpers = fixtures) {
   const cases = [], setup = [], files = [], seen = new Set();
-  for (const [suite, names] of Object.entries(suites)) {
+  for (const [suite, names] of Object.entries(selection)) {
     const file = 'miriel/upstream/test/' + suite + '-tests.el';
     const local = path('../../' + file);
     files.push(local);
@@ -120,7 +128,7 @@ export async function selectedTests() {
       return {source: text.slice(start, end), file, line: prefix.split('\n').length,
         start: [...prefix].length};
     }
-    for (const form of fixtures[suite] ?? []) setup.push(declaration(form));
+    for (const form of helpers[suite] ?? []) setup.push(declaration(form));
     for (const name of names) {
       assert(!seen.has(name), 'Duplicate ERT selection ' + name);
       seen.add(name);
@@ -135,10 +143,11 @@ function reference({files, cases}) {
     '-l', path('ert-reference.el'), ...cases.map(test => test.name)], {stdio: 'inherit'});
 }
 
-async function run(image, {cases, setup}, mode) {
-  const vm = await loadMiricl(image);
+async function run(image, {cases, setup}, mode, app, preload, imports) {
+  const vm = await loadMiricl(image, {imports});
   try {
-    await vm.evaluateElisp(await readFile(path('ert.el'), 'utf8'), {file: 'ert.el', mode});
+    for (const file of [...preload, 'ert.el'])
+      await vm.evaluateElisp(await readFile(path(file), 'utf8'), {file, mode});
     for (const {name, source, file, line, start} of [...setup, ...cases]) {
       try {
         const {value} = await vm.evaluateElisp(source, {mode, file, line, start, lexical: true});
@@ -148,14 +157,19 @@ async function run(image, {cases, setup}, mode) {
           (error.diagnostic?.text ?? error.message));
       }
     }
-    console.log('miriel ' + mode + ' passed ' + cases.length + ' selected upstream ERT tests');
+    console.log(app + ' ' + mode + ' passed ' + cases.length + ' selected upstream ERT tests');
   } finally {vm.close();}
+}
+
+export async function runSelectedTests(image, tests, {app, emacs, preload = [], imports}) {
+  if (emacs) reference(tests);
+  for (const mode of ['hir', 'native']) await run(image, tests, mode, app, preload, imports);
 }
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
   const image = args.find(arg => !arg.startsWith('-')) ?? path('../../build/miriel/site/miriel.wasm');
-  const tests = await selectedTests();
-  if (args.includes('--emacs')) reference(tests);
-  for (const mode of ['hir', 'native']) await run(image, tests, mode);
+  await runSelectedTests(image, await selectedTests(), {
+    app: 'miriel', emacs: args.includes('--emacs'), preload: ['ert-libraries.el'],
+  });
 }

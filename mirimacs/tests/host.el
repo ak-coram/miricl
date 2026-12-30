@@ -1,0 +1,21 @@
+;;; Target selection and runtime host after application restore.  -*- lexical-binding: t; -*-
+(let ((selected (miriel-target-case (:node :node) (:browser :browser))))
+  (unless (and (eq (miriel-build-target) selected)
+               (eq (miriel-host-kind) selected)
+               (not (libxml-available-p))
+               (not (treesit-available-p))
+               (natnump gc-cons-threshold)
+               (floatp gc-cons-percentage)
+               (stringp user-mail-address)
+               (equal (getenv "HOME") (expand-file-name "~"))
+               (equal etags-program-name "etags")
+               (equal (expand-file-name "~/.emacs.d/") user-emacs-directory)
+               (miriel-target-case
+                (:node (and (getenv "PATH") exec-path))
+                (:browser (and (null (getenv "PATH")) (null exec-path)
+                               (file-directory-p user-emacs-directory)
+                               (condition-case err
+                                   (progn (call-process "git" nil nil nil "--version") nil)
+                                 (error (string-match-p "Subprocesses" (cadr err))))))))
+    (error "Target selection or restored environment failed"))
+  selected)

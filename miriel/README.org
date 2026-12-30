@@ -5,6 +5,10 @@ compiler run inside miricl. Both execution modes use the same miricl HIR.
 Native mode compiles it to Wasm. HIR mode interprets it and supports
 stepping. The image and launcher are independent of miriclj.
 
+[[file:../mirimacs/README.org][Mirimacs]] builds separate editor images with the same reader and
+compiler, the original GNU Emacs Lisp startup libraries, and a
+single-window browser or terminal display.
+
 * Try the REPL
 
 Open the [[https://ak-coram.github.io/miricl/miriel/][worksheet]] or its [[https://ak-coram.github.io/miricl/miriel/offline.html][single-file version]]. The [[file:../repl/miriel/examples/][examples]] include
@@ -224,10 +228,46 @@ and EIEIO]] use the miricl object system and MOP. Try =(require 'eieio)=,
 =defclass=, =cl-defgeneric= and =cl-defmethod=. [[file:struct.el][Structures]] support named
 records, inclusion, generated accessors and list or vector storage.
 
-Coverage is partial. In particular there is no editor, buffer model,
-Emacs bytecode loader, Eshell or full EIEIO customization system.
+[[file:threads.lisp][The Elisp thread API]] uses miricl green threads. Threads share the Lisp
+heap, start with fresh dynamic bindings, and can yield, signal and join.
+Recursive mutexes and condition variables use the same scheduler.
+There is a single logical =main-thread= across host callbacks. For example,
+evaluate =(thread-join (make-thread (lambda () (+ 20 22))))=.
+[[file:../mirimacs/threads.lisp][Mirimacs]] adds per-thread current buffers, local variables, match data
+and handling for a thread whose buffer is killed.
+
+[[file:process.lisp][Synchronous processes]] use the [[file:process.mjs][Node adapter]] to run an installed
+executable with separate arguments. For example, evaluate
+=(process-lines "git" "--version")=. =call-process= and =process-file=
+can discard output or send it to an editor buffer in Mirimacs.
+=call-process-region= can supply a UTF-8 string as standard input.
+In Mirimacs it can also send the whole buffer or a region and optionally
+delete the input before launching the program.
+Standalone miriel provides the line-oriented wrappers without requiring
+buffers. The browser and WASI signal an Elisp error. The current service
+uses UTF-8 and waits for exit. Input files, output file redirection,
+interactive external commands and asynchronous child processes are unsupported.
+[[file:pipe.lisp][Commandless processes]] use Lisp objects on both hosts. Editor hooks
+connect those objects to buffers, process markers and output streams.
+Executables have the permissions of the Node user, including access
+beyond the mounted directory. Only run trusted Lisp.
+
+[[file:coding.lisp][Character conversion]] uses the shared UTF-8 codec. Standalone miriel
+supports UTF-8 with optional signatures, ISO-8859-1, Unix, DOS and Mac
+line endings and raw bytes. The editor adds the Mule definitions and accepts a buffer as
+an output destination. Registration of a coding system does not imply
+that the converter supports its encoding.
+
+The portable image omits the editor and buffer model. See
+[[file:../mirimacs/README.org][mirimacs]] for the terminal and browser editor. There is no Emacs
+bytecode loader, Eshell or full EIEIO customization system.
 Some libraries still need missing primitives, including regexp matching.
-Weak tables support key or value weakness with =eq= or =eql=.
+Variable watchers handle explicit assignments, aliases and unbinding.
+Dynamic binding entry and unwind do not yet notify them.
+Weak tables support key, value and =key-and-value= weakness with
+=eq=, =eql= or =equal=.
+Weak =equal= tables check key identity first, then scan live keys for
+structural equality. This works best for small caches.
 The portable object and method protocols cover common specializers.
 Context specializers, slot protection and arbitrary Emacs packages are
 outside the current implementation.

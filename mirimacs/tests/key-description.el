@@ -1,0 +1,17 @@
+;;; Keyboard notation compared with GNU Emacs 31.1.  -*- lexical-binding: t; -*-
+(unless (and (equal (key-description [delete] "\M-3") "M-3 <delete>")
+             (equal (key-description [27 ?x 27 27 27 left 27]) "M-x ESC ESC ESC <left> ESC")
+             (equal (key-description [1] [27]) "C-M-a")
+             (equal (key-description (list ?a ?b ?\M-\C-b)) "a b C-M-b")
+             (equal (key-description [C-mouse-1 double-down-mouse-1 C-s-left M-x])
+                    "C-<mouse-1> <double-down-mouse-1> C-s-<left> <M-x>")
+             (equal (key-description (vector (event-convert-list '(control meta shift a)) ?\C-\  ?\M-3))
+                    "C-M-S-a C-SPC M-3")
+             (equal (key-description "\C-x \M-y \n \t \r \f123") "C-x SPC M-y SPC C-j SPC TAB SPC RET SPC C-l 1 2 3")
+             (equal (single-key-description 'C-mouse-1 t) "C-mouse-1")
+             (equal (single-key-description '(mouse-1 (nil 1 (0 . 0) 0))) "<mouse-1>")
+             (equal (single-key-description '(control left)) "C-<left>")
+             (equal (single-key-description '(97 . 122)) "a..z")
+             (equal (single-key-description help-char) "C-h"))
+  (error "Keyboard description mismatch"))
+'description-ok

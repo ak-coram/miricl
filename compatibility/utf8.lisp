@@ -43,33 +43,47 @@
       (unless (= size out) (error "Text changed during UTF-8 encoding."))
       bytes))
 
-  (defun decode (octets &key (start 0) end)
-    "Decode UTF-8 from START up to END in OCTETS. Signal an error for malformed input."
+  (defun decode (octets &key (start 0) end invalid-byte-offset)
+    "Decode UTF-8 bytes from START to END. By default signal an error for
+malformed input. If INVALID-BYTE-OFFSET is supplied, preserve malformed bytes
+as that offset plus the byte, returning a vector of character codes when needed."
     (check-type octets vector)
+    (when invalid-byte-offset
+      (check-type invalid-byte-offset (integer 0 #xffffff00)))
     (let* ((end (checked-end octets start end))
            (size (- end start))
            (text (make-string size))
-           (index start) (out 0))
+           (index start) (out 0) (codes nil))
       (loop while (< index end) do
         (let* ((byte (aref octets index))
                (extra (cond ((not (typep byte '(unsigned-byte 8)))
                              (error "Invalid octet at UTF-8 byte ~D." index))
                             ((< byte #x80) 0) ((<= #xc2 byte #xdf) 1)
-                            ((<= #xe0 byte #xef) 2) ((<= #xf0 byte #xf4) 3)
-                            (t (error "Invalid UTF-8 at byte ~D." index))))
-               (code (logand byte (aref #(#x7f #x1f #x0f #x07) extra))))
-          (when (>= (+ index extra) end)
-            (error "Truncated UTF-8 at byte ~D." index))
-          (dotimes (i extra)
-            (let ((next (aref octets (incf index))))
-              (unless (typep next '(integer #x80 #xbf))
-                (error "Invalid UTF-8 continuation at byte ~D." index))
-              (setf code (+ (ash code 6) (logand next #x3f)))))
-          (unless (and (<= (aref #(0 #x80 #x800 #x10000) extra) code #x10ffff)
-                       (not (<= #xd800 code #xdfff)))
-            (error "Invalid Unicode scalar ending at UTF-8 byte ~D." index))
-          (setf (char text out) (or (code-char code) (error "Unsupported character ~D." code)))
-          (incf index)
+                            ((<= #xe0 byte #xef) 2) ((<= #xf0 byte #xf4) 3)))
+               (valid (and extra (< (+ index extra) end)))
+               (code (when valid (logand byte (aref #(#x7f #x1f #x0f #x07) extra)))))
+          (when valid
+            (dotimes (i extra)
+              (let ((next (aref octets (+ index 1 i))))
+                (unless (typep next '(integer #x80 #xbf))
+                  (setf valid nil)
+                  (return))
+                (setf code (+ (ash code 6) (logand next #x3f)))))
+            (unless (and (<= (aref #(0 #x80 #x800 #x10000) extra) code #x10ffff)
+                         (not (<= #xd800 code #xdfff)))
+              (setf valid nil)))
+          (unless valid
+            (unless invalid-byte-offset (error "Invalid UTF-8 at byte ~D." index))
+            ;; Consume only the lead byte. A non-continuation byte can
+            ;; begin the next valid sequence.
+            (unless codes
+              (setf codes (make-array size :element-type '(unsigned-byte 32)))
+              (dotimes (i out) (setf (aref codes i) (char-code (char text i)))))
+            (setf extra 0 code (+ invalid-byte-offset byte)))
+          (if codes (setf (aref codes out) code)
+              (setf (char text out) (or (code-char code) (error "Unsupported character ~D." code))))
+          (incf index (1+ extra))
           (incf out)))
-      (if (= out size) text (subseq text 0 out))))
+      (let ((result (or codes text)))
+        (if (= out size) result (subseq result 0 out)))))
   (setf *installed* t))

@@ -19,13 +19,17 @@ try {
   const vm = await loadMiricl('build/miriel/site/miriel.wasm', {target: 'browser,node'});
   try {
     await vm.evaluateElisp(await readFile(new URL('../miriel/tests/targets.el', import.meta.url), 'utf8'));
+    const processCheck = await readFile(new URL('../miriel/tests/process.unavailable.el', import.meta.url), 'utf8');
     const bytes = Buffer.from(vm.saveImage()).toString('base64');
-    assert.equal(await js((await inlineLoaderSource()) + `
+    const [platform, unavailable] = await js((await inlineLoaderSource()) + `
       (async () => {
         const vm = await loadMiricl(Uint8Array.fromBase64("${bytes}"));
-        try {return (await vm.evaluateElisp('(list (on-load) (dispatch-request "/"))')).value;}
+        try {return [(await vm.evaluateElisp('(list (on-load) (dispatch-request "/"))')).value,
+          (await vm.evaluateElisp(${JSON.stringify(processCheck)})).value];}
         finally {vm.close();}
-      })()`), '(server (web "/"))');
+      })()`);
+    assert.equal(platform, '(server (web "/"))');
+    assert.match(unavailable, /Subprocesses/u);
   } finally {vm.close();}
   await command('Network.enable');
   await command('Network.emulateNetworkConditions',

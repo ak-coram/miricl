@@ -1,0 +1,253 @@
+// CHROMIUM=chromium node mirimacs/tests/browser.mjs [build/mirimacs]
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {serve} from '../serve.mjs';
+import {exercise} from './exercise.mjs';
+import {reportHistory} from './history.mjs';
+import {runWorker} from './worker.mjs';
+import path from 'node:path';
+import {openBrowser} from '../../tests/editor-browser.mjs';
+
+// Observe real draws, including row copies, without shipping a second
+// representation of the buffer or adding a test interface to the editor.
+function observeCanvas() {
+  const proto = CanvasRenderingContext2D.prototype;
+  const {fillRect, fillText, drawImage} = proto;
+  const height = () => document.querySelector('#measure').getBoundingClientRect().height;
+  const paint = window.paint = {rows: [], copies: 0};
+  proto.fillRect = function(x, y, w, h) {
+    if (this.canvas.id === 'buffer') {
+      const row = Math.round(y / height());
+      if (h > height() + 1) paint.rows = [];
+      else if (this.fillStyle === getComputedStyle(this.canvas).getPropertyValue('--region').trim())
+        paint.rows[row].selected = true;
+      else paint.rows[row] = {text: '', runs: []};
+    }
+    return fillRect.apply(this, arguments);
+  };
+  proto.fillText = function(text, x, y) {
+    if (this.canvas.id === 'buffer') {
+      const row = paint.rows[Math.floor(y / height())];
+      row.text += text;
+      row.runs.push([text, this.fillStyle]);
+    }
+    return fillText.apply(this, arguments);
+  };
+  proto.drawImage = function(source, sx, sy, w, h, dx, dy) {
+    if (this.canvas.id === 'buffer' && source === this.canvas) {
+      const start = Math.round(sy / devicePixelRatio / height());
+      const rows = Math.round(h / devicePixelRatio / height());
+      paint.rows.copyWithin(Math.round(dy / height()), start, start + rows);
+      paint.copies++;
+    }
+    return drawImage.apply(this, arguments);
+  };
+}
+
+const site = path.resolve(process.argv[2] ?? 'build/mirimacs');
+const server = await serve(site);
+let browser, page;
+try {
+  browser = await openBrowser();
+  page = await browser.open('about:blank');
+  await page.command('Page.addScriptToEvaluateOnNewDocument', {source: '(' + observeCanvas.toString() + ')()'});
+  await page.command('Page.navigate', {url: 'http://127.0.0.1:' + server.address().port + '/'});
+  const {evaluate: js, command, wait} = page;
+  const ready = async () => {
+    await wait('document.body?.dataset.state === "ready" || document.body?.dataset.state === "failed"');
+    assert.equal(await js('document.body.dataset.state'), 'ready', await js('document.getElementById("echo").textContent'));
+  };
+  await ready();
+  const firstFrame = await js('performance.now()');
+  assert.equal(await js('document.querySelectorAll("#lines > canvas").length'), 1);
+  assert.ok(await js('document.querySelector("#buffer").textContent.trim()'));
+  await js(`globalThis.editorEvents = [];
+    window.addEventListener('keydown', e => editorEvents.push([e.key, e.defaultPrevented]))`);
+  const key = async (name, ctrl = false) => {
+    const params = {key: name, modifiers: ctrl ? 2 : 0};
+    if (/^[a-z]$/u.test(name)) params.windowsVirtualKeyCode = name.toUpperCase().charCodeAt(0);
+    if (name.length === 1 && !ctrl) params.text = name;
+    await command('Input.dispatchKeyEvent', {...params, type: 'keyDown'});
+    await command('Input.dispatchKeyEvent', {...params, type: 'keyUp'});
+  };
+  const ctrl = name => key(name, true);
+  const prefix = async name => {await key('F2'); await key(name);};
+  const text = value => command('Input.insertText', {text: value});
+  const commandByName = async name => {
+    await key('F2'); await key('F2'); await key('x');
+    await text(name); await key('Enter');
+  };
+  const line = (i, value) => wait('paint.rows[' + i + ']?.text === ' + JSON.stringify(value));
+  const mode = value => wait('document.querySelector("#mode").textContent.includes(' + JSON.stringify(value) + ')');
+  const prompt = 'Boolean(document.querySelector("#echo .cursor"))';
+  await mode('*scratch*');
+  assert.equal(await js('document.activeElement.id'), 'input');
+  assert.equal(await js('document.querySelector("#app-command").textContent'),
+    "google-chrome --app='http://127.0.0.1:" + server.address().port + "/'");
+  assert.ok(await js(`(() => {
+    const button = document.querySelector('#keys');
+    button.focus();
+    const delivered = button.dispatchEvent(new KeyboardEvent('keydown', {key:'s', ctrlKey:true, cancelable:true, bubbles:true}));
+    document.querySelector('#input').focus();
+    return delivered;
+  })()`), 'Toolbar intercepted a browser shortcut.');
+
+  await ctrl('x'); await ctrl('f');
+  await wait(prompt);
+  assert.deepEqual(await js('editorEvents.slice(-2)'), [['x', true], ['f', true]]);
+  await ctrl('g');
+  await wait('!' + prompt);
+  await key('F2'); await key('F2');
+  assert.equal(await js('document.querySelector("#meta").ariaPressed'), 'true');
+  await key('Escape');
+  assert.equal(await js('document.querySelector("#meta").ariaPressed'), 'false');
+  await prefix('x'); await prefix('f');
+  await wait(prompt);
+  await text('note.txt'); await key('Enter');
+  await mode('note.txt');
+  await key('x'); await line(0, 'x');
+  await ctrl('/'); await line(0, '');
+  await key('A'); await key('ö'); await key('Enter');
+  await js(`(() => {
+    const input = document.getElementById('input'), clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', '😀z');
+    input.dispatchEvent(new ClipboardEvent('paste', {clipboardData, cancelable:true}));
+    input.dispatchEvent(new CompositionEvent('compositionstart'));
+    input.value = '界';
+    input.dispatchEvent(new InputEvent('input', {isComposing:true, inputType:'insertCompositionText', data:'界'}));
+    input.dispatchEvent(new CompositionEvent('compositionend', {data:'界'}));
+  })()`);
+  await line(0, 'Aö'); await line(1, '😀z界');
+  await key('ArrowLeft'); await key('Backspace');
+  await line(1, '😀界');
+  await ctrl(' '); await ctrl('a');
+  await wait(`paint.rows[1]?.selected && paint.rows[1].runs.some(([text]) => text === '😀')`);
+  await ctrl('g');
+  await wait(`!paint.rows.some(row => row.selected)`);
+  const point = await js(`(() => {
+    const box = document.querySelector('#lines').getBoundingClientRect();
+    return {x: box.x + document.querySelector('#measure').getBoundingClientRect().width, y: box.y + 2};
+  })()`);
+  for (const type of ['mousePressed', 'mouseReleased'])
+    await command('Input.dispatchMouseEvent', {...point, type, button: 'left', clickCount: 1});
+  await key('q'); await line(0, 'Aqö');
+  await key('Backspace'); await line(0, 'Aö');
+  await js('document.querySelector("#ctrl").click()');
+  await key('x'); await ctrl('s');
+  assert.deepEqual(await js('editorEvents.at(-1)'), ['s', true]);
+  await ctrl('x'); await key('b'); await text('*scratch*'); await key('Enter');
+  await mode('*scratch*'); await line(0, '');
+  await ctrl('x'); await key('k'); await text('note.txt'); await key('Enter');
+  await wait('!' + prompt);
+  await ctrl('x'); await ctrl('f'); await text('note.txt'); await key('Enter');
+  await line(0, 'Aö'); await line(1, '😀界');
+  const oldRows = await js('paint.rows.length');
+  await command('Emulation.setDeviceMetricsOverride', {width: 390, height: 360, deviceScaleFactor: 1, mobile: false});
+  await wait('paint.rows.length !== ' + oldRows);
+  await line(1, '😀界');
+
+  // Observe the object passed to the actual anchor without downloading
+  // anything to the user's configured download directory.
+  await js(`HTMLAnchorElement.prototype.click = function() {
+    globalThis.exportName = this.download;
+    fetch(this.href).then(response => response.text()).then(text => globalThis.exportText = text);
+  }; document.getElementById('download').click()`);
+  await wait('globalThis.exportText !== undefined');
+  assert.equal(await js('exportName'), 'note.txt');
+  assert.equal(await js('exportText'), 'Aö\n😀界');
+  await js(`(() => {
+    const input = document.getElementById('file'), data = new DataTransfer();
+    data.items.add(new File([Uint8Array.of(0xff)], 'bad.txt'));
+    input.files = data.files;
+    input.dispatchEvent(new Event('change'));
+  })()`);
+  await wait('/UTF-8/i.test(document.querySelector("#echo").textContent)');
+  await line(0, 'Aö');
+  await js(`(() => {
+    const input = document.getElementById('file'), data = new DataTransfer();
+    data.items.add(new File(['<b>λ</b>'], 'import.txt'));
+    input.files = data.files;
+    input.dispatchEvent(new Event('change'));
+  })()`);
+  await mode('import.txt'); await line(0, '<b>λ</b>');
+  assert.equal(await js('document.querySelector("#lines b")'), null);
+  await ctrl('x'); await ctrl('s');
+  await ctrl('x'); await ctrl('c');
+  await wait('document.body.dataset.state === "closed"');
+  // Test another instance without the UI. The harness is passed from this
+  // process, and the Worker loads the exact public image and adapter.
+  const read = name => readFile(new URL(name, import.meta.url), 'utf8');
+  const params = {target: 'browser', editorSource: await read('editor.el'),
+    nativeSource: await read('native-entry.lisp') + await read('native.lisp') + await read('preload.lisp'),
+    directorySource: await read('directories.el'),
+    processUnavailable: await read('../../miriel/tests/process.unavailable.el'),
+    charsetSource: await read('charset-map.el'), historySource: await read('history.lisp'),
+    threadSources: [['miriel/threads.el', await read('../../miriel/tests/threads.el'), 'threads-ok'],
+      ['mirimacs/threads.el', await read('threads.el'), 'editor-threads-ok']],
+    facesSource: await read('faces.el'),
+    languagesSource: await read('languages.el'), oclosureSource: await read('oclosure.el')};
+  const result = await runWorker(page, exercise, params);
+  assert.ifError(result.error);
+  assert.equal(result.target, 'browser');
+  reportHistory('Browser', result.history);
+  console.log('Browser Worker restored native commands and compiled an upstream library on demand.');
+  await page.reload(); await ready(); await mode('*scratch*');
+  await prefix('x'); await prefix('f'); await text('note.txt'); await key('Enter');
+  await mode('note.txt'); await line(0, '');
+  const height = await js('paint.rows.length');
+  const contents = Array.from({length: 3 * height}, (_, i) => 'row ' + i);
+  await text(contents.join('\n'));
+  await line(height - 1, contents.at(-1));
+  await ctrl(' '); await ctrl('a');
+  const highlighted = row => wait(`paint.rows.some(row => row.selected && row.text === ${JSON.stringify(row)})`);
+  const wheel = dy => js(`document.querySelector('#viewport').dispatchEvent(
+    new WheelEvent('wheel', {deltaY: ${dy}, deltaMode: 1, cancelable: true}))`);
+  await highlighted(contents.at(-1));
+  await wheel(-1);
+  await line(0, contents.at(-height - 1));
+  await line(height - 1, contents.at(-2));
+  await highlighted(contents.at(-2));
+  assert.ok(await js('paint.copies > 0'));
+  await wheel(1);
+  await line(0, contents.at(-height));
+  await line(height - 1, contents.at(-1));
+  await highlighted(contents.at(-1));
+  await ctrl('g');
+  await wait(`!paint.rows.some(row => row.selected)`);
+  await ctrl('x'); await key('b'); await text('faces'); await key('Enter'); await mode('faces');
+  await text('(defun test () "hello")');
+  await commandByName('mirimacs-highlight-mode');
+  const colored = 'paint.rows[0]?.runs.some(([text, color]) => text === "defun" && color === ' +
+    'getComputedStyle(document.querySelector("#buffer")).getPropertyValue("--face-95").trim())';
+  await wait(colored);
+  await command('Emulation.setEmulatedMedia', {features: [{name: 'forced-colors', value: 'active'}]});
+  await wait('matchMedia("(forced-colors: active)").matches && !' + colored);
+  await line(0, '(defun test () "hello")');
+  assert.equal(await js('new Set(paint.rows[0].runs.map(r => r[1])).size'), 1);
+  await command('Emulation.setEmulatedMedia', {features: []});
+  await wait(colored);
+  await commandByName('mirimacs-highlight-mode');
+  await wait('!' + colored);
+  await ctrl('a');
+  await wait('document.querySelector("#lines > .cursor")?.style.left === "0px"');
+  await key('λ');
+  await line(0, 'λ(defun test () "hello")');
+  await command('Emulation.setDeviceMetricsOverride', {width: 620, height: 410, deviceScaleFactor: 2, mobile: false});
+  await wait('document.querySelector("#buffer").width > 800');
+  await line(0, 'λ(defun test () "hello")');
+  assert.ok(await js(`(() => {
+    const canvas = document.querySelector('#lines > canvas'), bounds = canvas.getBoundingClientRect();
+    return canvas.width === Math.round(bounds.width * devicePixelRatio) &&
+      canvas.height === Math.round(bounds.height * devicePixelRatio);
+  })()`));
+  assert.deepEqual(browser.errors, []);
+  console.log('mirimacs Worker, browser shortcuts, Unicode editing and file round trip passed.',
+    'Ready observed at', Math.round(firstFrame), 'ms from navigation (50 ms polling).');
+} catch (error) {
+  if (page) console.error(await page.evaluate(`({state: document.body?.dataset.state, focus: document.activeElement?.id,
+    screen: document.querySelector('#editor')?.innerText, events: globalThis.editorEvents?.slice(-5)})`));
+  throw error;
+} finally {
+  server.close();
+  await browser?.close();
+}

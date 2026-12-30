@@ -1,0 +1,84 @@
+#+title: GNU Emacs regexp compatibility in mirimacs
+
+* Implementation
+
+The reference is the pinned GNU Emacs 31.1 [[file:../miriel/upstream/doc/lispref/searching.texi][Searching and Matching]]
+chapter, [[file:../miriel/upstream/doc/lispref/syntax.texi][Syntax Tables]] and [[file:../miriel/upstream/doc/lispref/nonascii.texi][Non-ASCII Characters]]. The same [[file:regexp.lisp][Common Lisp matcher]]
+serves string searches, buffer searches, file-name handlers and
+completion filters. The editor runs it in Wasm on both hosts.
+
+| Layer | Work and cost |
+|-------+---------------|
+| Vendored Elisp | =rx= and =regexp-opt= generate expressions. =subr.el= provides =looking-back=, =match-string=, =match-substitute-replacement= and =replace-regexp-in-string=. These functions call the regexp primitives. The vendored Lisp has no implementation of the underlying matcher. |
+| Host calls | JavaScript RegExp can return capture indices. It matches an unset backreference as empty and clears captures skipped in later iterations. For example, GNU rejects =b= as a match for ~\(a\)?b\1~ and reports the previous ~b~ capture in ~\(a\(b\)?\)*~ on =aba=. The host would also need access to live syntax and category data and a mapping between UTF-16 indices and editor positions. |
+| Vendored CL-PPCRE | A guest scanner built from a parse tree can use property predicates and named captures. Its duplicate-name backreference tries each group in turn. GNU uses the last matching group, even if an earlier value would make the match succeed. Full POSIX backtracking and Emacs raw character codes also need more work. |
+| Editor Common Lisp | One parser resolves Emacs groups, quantifiers, sets and assertions. An iterative matcher keeps alternatives and register changes on an explicit stack and saves a whole run of greedy single-character retries as one interval. No additional library or host regexp state is needed. |
+
+Ordinary searches stop on the first successful path. The POSIX
+primitives try the remaining paths for a longer result at that same
+start position. A backward search tries positions from right to left,
+matching forward at each position. The search limit restricts the text
+the match can consume. Anchors and boundaries can still see the text
+outside that limit. The point assertion uses the original buffer point
+throughout a counted search.
+
+A syntax escape such as ~\sw~ can use a =syntax-table= text property
+when =parse-sexp-lookup-properties= is enabled. A named class such as
+~[[:word:]]~ uses the buffer's syntax table directly. Script transitions
+between word constituents consult the category exceptions. Unibyte
+high bytes in patterns and strings map to the Emacs eight-bit charset
+for comparison, preserving the distinction from Latin-1 characters.
+
+Each buffer keeps the four maps selected by =set-case-table=. Missing
+maps are derived when the table is installed. This lets =case-table.el=
+clear derived slots in a table under construction without altering the
+canonical mapping in a buffer that already selected it. Changing the
+standard table affects subsequently created buffers.
+
+* Checking behavior
+
+With the matching editor image built, run from the project root.
+
+#+begin_src sh
+node mirimacs/tests/run.mjs
+node mirimacs/tests/ert.mjs --emacs
+#+end_src
+
+The focused fixtures cover [[file:tests/regexp-groups.el][group numbering]], [[file:tests/regexp-grammar.el][repetition, captures, classes and errors]],
+[[file:tests/regexp-context.el][buffer syntax and category changes]], [[file:tests/regexp-cases.el][case table selection]] and
+[[file:tests/regexp-search.el][limits, point, POSIX and space substitution]].
+They also run directly with GNU Emacs, for example
+=emacs -Q --batch -l mirimacs/tests/regexp-context.el=.
+
+[[file:tests/regexp-corpus.el][The corpus exporter]] runs the unmodified [[file:../miriel/upstream/test/src/regex-emacs-tests.el][GNU resource tests]] for BOOST,
+PCRE, PTESTS and TESTS with GNU Emacs. It records the parsed inputs,
+case-fold setting and full reference match data, including nil registers,
+a failed search or an invalid expression. The generated editor check
+uses the upstream underscore syntax and returns the total, failure
+count and any failing rows. To inspect the generated check independently
+run the following command after building.
+
+#+begin_src sh
+emacs -Q --batch -l mirimacs/tests/regexp-corpus.el > build/regexp-cases.el
+#+end_src
+
+The exported rows exercise the regexp engine. They do not establish
+that the editor can run the ERT resource readers, file I/O and
+narrowing code used to collect them.
+
+* Remaining work
+
+- Check Unicode classes, case folding and script changes against the
+  full GNU character data. The bootstrap tables are incomplete.
+  =el-word-class= approximates common scripts when =char-script-table=
+  lacks both entries. Extend custom case-table handling from regexp
+  matching to ordinary literal search and case-conversion primitives.
+- Exercise narrowed buffers and edits to property runs during search.
+  Verify unibyte buffers and non-Unicode character codes end to end,
+  including case-changing replacements and text properties.
+- Measure long and failing searches, especially nested repetitions,
+  many alternatives and POSIX searches. Backtracking can revisit the
+  same input many times. The editor still materializes buffer text.
+- Compare resource errors and diagnostic details for oversized programs.
+  The register and repetition number formats follow GNU Emacs. Stack
+  and storage requirements differ from its bytecode matcher.

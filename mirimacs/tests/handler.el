@@ -1,0 +1,17 @@
+;;; File name handlers, compared with Emacs 31.1.  -*- lexical-binding: t; -*-
+(let ((file-name-handler-alist '(("b" . first-handler) ("a" . second-handler)
+                                 ("b" . third-handler) ("C" . fourth-handler)))
+      (case-fold-search t))
+  (put 'first-handler 'operations '(file-exists-p))
+  (string-match "b" "ab")
+  (let ((original (match-data)))
+    (unless (and (eq (find-file-name-handler "abc" 'file-exists-p) 'first-handler)
+                 (eq (find-file-name-handler "abc" 'directory-files) 'third-handler)
+                 (let ((inhibit-file-name-handlers '(first-handler third-handler))
+                       (inhibit-file-name-operation 'file-exists-p))
+                   (and (eq (find-file-name-handler "abc" 'file-exists-p) 'second-handler)
+                        (eq (find-file-name-handler "abc" 'directory-files) 'third-handler)))
+                 (equal original (match-data))
+                 (not (find-file-name-handler "other" 'file-exists-p)))
+      (error "File name handler selection failed"))))
+'handler-ok

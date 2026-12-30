@@ -1,0 +1,21 @@
+;;; Search positions and boundaries on GNU Emacs 31.1.  -*- lexical-binding: t; -*-
+(with-temp-buffer
+  (insert "one\n😀AbAb\nααα")
+  (goto-char 1)
+  (let ((case-fold-search t))
+    (list
+     (re-search-forward "^😀\\(ab\\)" nil t)
+     (list (match-beginning 1) (match-end 1))
+     (looking-at "ab" t)
+     (list (match-beginning 0) (match-end 0))
+     (re-search-forward "a.*" 9)
+     (re-search-forward "a$" 9 t)
+     (re-search-backward "aba" nil t)
+     (re-search-forward "ab" nil t 2)
+     (progn (goto-char (point-max)) (re-search-backward "α+"))
+     (re-search-forward "α" nil t -2)
+     (re-search-backward "missing" 5 'move)
+     (point)
+     (condition-case err (re-search-forward "\\(" nil t)
+       (error (car err)))
+     (looking-at "😀"))))

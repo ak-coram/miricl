@@ -12,12 +12,12 @@
 (defun lookup-function (value)
   ;; A failed host lookup must not intern a new symbol.
   (let* ((name (js:from-js value))
-         (symbol (and (stringp name) (find-symbol name :miriel-symbols))))
+         (symbol (and (stringp name) (find-symbol name *el-standard-obarray*))))
     (if (and symbol (el-function-p symbol)) (el-js-callback symbol) js:+undefined+)))
 
 (defun complete-symbol (value)
   (let* ((prefix (js:from-js value)) (n (length prefix)) (matches nil))
-    (do-symbols (symbol :miriel-symbols)
+    (do-symbols (symbol *el-standard-obarray*)
       (let ((name (symbol-name symbol)))
         (when (and (>= (length name) n) (string= prefix name :end2 n)
                    (or (el-symbol-function symbol) (el-default-boundp symbol) (gethash symbol *el-operators*)))
@@ -27,7 +27,7 @@
 (defun frame-command (operation frame source)
   (let ((site (miricl-debugger:frame-form frame))
         (locals (remove-if-not
-                 (lambda (pair) (eq (symbol-package (car pair)) (find-package :miriel-symbols)))
+                 (lambda (pair) (eq (symbol-package (car pair)) *el-standard-obarray*))
                  (miricl-debugger:frame-locals frame))))
     (ecase operation
       (:describe
@@ -53,6 +53,7 @@
 
 (defun initialize-session ()
   (reset-terminal-history)
+  (el-initialize-process-environment)
   (setq *js-adapters* nil)
   (setf miricl-debugger::*frame-frontend* #'frame-frontend)
   (register-lookup (js:callback #'lookup-function))
