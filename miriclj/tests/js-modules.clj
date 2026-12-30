@@ -439,10 +439,3 @@ costly
 ;; use-module
 (require '["tool" :as tool])
 [(tool/compute 2) (do (tool/change 4) (tool/compute 2))]
-
-;; start
-(miriclj/load-library "/nrepl.wasm")
-(def editor (nrepl.server/start-server :port @PORT@))
-
-;; stop
-(nrepl.server/stop-server editor)

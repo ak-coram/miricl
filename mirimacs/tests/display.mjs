@@ -8,8 +8,22 @@ import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import {setImmediate} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
-import {applyPatch, browserKey, cells, characterAt, faceColor, layout, linePatch} from '../display.mjs';
+import {applyPatch, browserKey, cells, characterAt, faceColor, layout, linePatch, mouseTarget, startDrag} from '../display.mjs';
 import {terminal} from '../terminal.mjs';
+
+{
+  const clips = [[1, 3], [1, 3], [0, 0]];
+  const shifted = layout({lines: ['\tb', '界bc', 'plain'], clips, top: 0, row: 0, column: 1,
+    mode: '', echo: '', region: {fromRow: 0, from: 0, toRow: 0, to: 1},
+    faces: [[1, 2, 'error']]}, 10, 3);
+  assert.deepEqual(shifted.screen.slice(0, 3), ['     b', 'bc', 'plain']);
+  assert.equal(shifted.column, 5);
+  assert.deepEqual(shifted.ranges[0], [0, 5]);
+  assert.deepEqual(shifted.faces[0], [5, 6, 'error']);
+  const hits = [];
+  startDrag(mouseTarget(shifted, 5, 0), (...args) => hits.push(args))(5, 0, true);
+  assert.deepEqual(hits, [['down-mouse-1', '0,1,0'], ['point', '0,1,0']]);
+}
 
 const frame = {top: 0, lines: ['abc', 'a\t😀界\x1b', ''], row: 1, column: 3, mode: '*scratch*', echo: ''};
 const full = layout(frame, 20, 3);
@@ -22,6 +36,21 @@ assert.equal(narrow.screen[1], '😀界');
 assert.equal(narrow.column, 4);
 const region = {fromRow: 0, from: 1, toRow: 1, to: 3};
 const selection = layout({...frame, region}, 20, 3);
+{
+  const padded = layout({...frame, region, leftMargin: 2, rightMargin: 3,
+    faces: [[0, 3, 'font-lock-keyword-face']]}, 20, 3, selection);
+  assert.equal(padded.screen[0], '  abc');
+  assert.equal(padded.column, full.column + 2);
+  assert.equal(padded.screen[1].slice(...padded.ranges[1]), 'a       😀');
+  assert.deepEqual(padded.faces[0], [2, 5, 'font-lock-keyword-face']);
+  const events = [];
+  const send = (...args) => events.push(args);
+  assert.equal(mouseTarget(padded, 1, 0), undefined);
+  assert.equal(mouseTarget(padded, 17, 0), undefined);
+  startDrag(mouseTarget(padded, 2, 0), send)(5, 0, true);
+  assert.deepEqual(events, [['down-mouse-1', '0,0,0'], ['drag-mouse-1', '0,0,0;0,3,0']]);
+  assert.equal(layout(frame, 20, 3, padded).screen[0], 'abc');
+}
 const tabs = layout({...frame, region, tabWidth: 4}, 20, 3, selection);
 assert.equal(tabs.column, 6);
 assert.equal(tabs.screen[1].slice(...tabs.ranges[1]), 'a   😀');
@@ -150,11 +179,18 @@ const keyword = 'font-lock-keyword-face', string = 'font-lock-string-face', comm
 for (const [event, value] of [
   [{key: 'x', ctrlKey: true}, 'C-x'], [{key: '/', ctrlKey: true}, 'C-/'],
   [{key: 'v', altKey: true}, 'M-v'], [{key: 'ö'}, 'ö'], [{key: '😀'}, '😀'],
+  [{key: 'F3'}, '<f3>'], [{key: 'F4'}, '<f4>'], [{key: 'F12', shiftKey: true}, 'S-<f12>'],
+  [{key: 'F4', ctrlKey: true, altKey: true, shiftKey: true}, 'C-M-S-<f4>'],
+  [{key: 'F4', metaKey: true}], [{key: 'F3', isComposing: true}],
+  [{key: 'ArrowLeft', shiftKey: true}, 'S-<left>'], [{key: 'ArrowRight', ctrlKey: true, shiftKey: true}, 'C-S-<right>'],
+  [{key: 'ArrowUp', ctrlKey: true}, 'C-<up>'], [{key: 'PageDown', shiftKey: true}, 'S-<next>'],
+  [{key: 'End', shiftKey: true}, 'S-<end>'], [{key: 'F', ctrlKey: true, shiftKey: true}, 'C-S-f'],
   [{key: 'ArrowLeft'}, 'left'], [{key: 'Enter'}, 'RET'], [{key: 'Backspace'}, 'DEL'],
   [{key: 'C', ctrlKey: true, shiftKey: true}, 'C-S-c'], [{key: 'X', ctrlKey: true, shiftKey: true}, 'C-S-x'],
   [{key: 'v', ctrlKey: true, shiftKey: true}], [{key: 'a', isComposing: true}],
   [{key: 'Tab', shiftKey: true}], [{key: '@', getModifierState: name => name === 'AltGraph'}],
 ]) assert.equal(browserKey(event), value);
+assert.equal(browserKey({key: 'F3'}, 'Ctrl'), 'C-<f3>');
 assert.equal(browserKey({key: 'w'}, 'Ctrl'), 'C-w');
 assert.equal(browserKey({key: 'v'}, 'Meta'), 'M-v');
 assert.equal(browserKey({key: 'Tab'}, 'Meta'), 'M-TAB');
@@ -164,6 +200,68 @@ function tty() {
   const input = Object.assign(new PassThrough(), {isRaw: false, setRawMode(raw) {this.isRaw = raw;}});
   const output = Object.assign(new EventEmitter(), {columns: 80, rows: 24, write(text) {writes.push(text);}});
   return {input, output, signals, writes};
+}
+
+// Readline reports SS3 and CSI function and motion keys with normalized modifiers.
+{
+  const {input, output, signals} = tty(), events = [];
+  const active = terminal({frame, async dispatch(kind, value) {
+    events.push([kind, value]);
+    return frame;
+  }}, input, output, signals);
+  input.write('\x1bOQ\x1bO');
+  input.write('R\x1bOS\x1b[24~\x1b[1;5R\x1b[1;2S\x1b[1;8S');
+  input.end('\x1b[1;2D\x1b[1;6C\x1b[1;4B\x1b[1;6H\x1b[5;2~\x1b[1;3C');
+  await active;
+  assert.deepEqual(events, ['<f2>', '<f3>', '<f4>', '<f12>', 'C-<f3>', 'S-<f4>', 'C-M-S-<f4>',
+    'S-<left>', 'C-S-<right>', 'M-S-<down>', 'C-S-<home>', 'S-<prior>', 'M-<right>']
+    .map(key => ['key', key]));
+}
+
+// The display reports the prefix after the requested pause. The editor
+// decides if it still applies and what text to show.
+{
+  const {input, output, signals} = tty();
+  const events = [];
+  const active = terminal({frame, async dispatch(kind, key) {
+    events.push([kind, key]);
+    if (key === 'C-c') return {...frame, keyEcho: 'C-c ', echoDelay: 1n << 54n};
+    return kind === 'key' ? {...frame, keyEcho: 'C-x ', echoDelay: 1} : {...frame, quit: true};
+  }}, input, output, signals);
+  input.write('\x03\x18');
+  await active;
+  assert.deepEqual(events, [['key', 'C-c'], ['key', 'C-x'], ['echo-keys', 'C-x ']]);
+}
+
+// A timer wakeup goes through the same queue as keys. An idle redraw
+// must preserve the foreground and background of a matching delimiter.
+{
+  const {input, output, signals, writes} = tty(), events = [];
+  const initial = {...frame, timerDelay: 0, lines: ['()'], faces: [[0, 1, [1, 6], 1, 2, [false, 0]]]};
+  await terminal({frame: initial, async dispatch(kind) {
+    events.push(kind);
+    return {...frame, quit: true};
+  }}, input, output, signals);
+  assert.deepEqual(events, ['timer']);
+  assert.match(writes.join(''), /\x1b\[31;46m\(\x1b\[0m\x1b\[40m\)/u);
+}
+
+// Changing cursor visibility alone must reach the terminal. Keep it
+// hidden across later repaints until the selected window requests it.
+{
+  const {input, output, signals, writes} = tty();
+  const active = terminal({frame, async dispatch(kind, key) {
+    return {...frame, cursorHidden: key !== 's', echo: key === 'h' ? '' : 'Updated'};
+  }}, input, output, signals);
+  const paint = async key => {input.write(key); await setImmediate(); await setImmediate();};
+  await paint('h');
+  assert.ok(writes.at(-1).includes('\x1b[?25l') && !writes.at(-1).includes('\x1b[?25h'));
+  await paint('u');
+  assert.ok(writes.at(-1).includes('Updated') && !writes.at(-1).includes('\x1b[?25h'));
+  await paint('s');
+  assert.ok(writes.at(-1).endsWith('\x1b[?25h'));
+  input.end();
+  await active;
 }
 
 // A region can interrupt one face. Never pass a face name or raw
@@ -253,11 +351,13 @@ function tty() {
   for (const byte of Buffer.from('\x1b[<0;16;4M\x1b[<32;14;4M')) input.write(Buffer.of(byte));
   await setImmediate();
   assert.deepEqual(events, [
-    ['key', 'a'], ['point', '0,2,9'], ['key', 'left'], ['mouse-movement', '3,4,9;3,3,9'],
+    ['key', 'a'], ['down-mouse-1', '0,2,9'], ['point', '0,2,9'], ['key', 'left'],
+    ['down-mouse-1', '3,4,9'], ['mouse-movement', '3,4,9;3,3,9'],
   ]);
   events.length = 0;
   input.write('\x1b[<32;14;4M\x1b[<32;3;3M\x1b[<0;3;3m');
   input.write('\x1b[<64;5;1M\x1b[<65;5;1M');
+  input.write('\x1b[<2;12;1M\x1b[<2;12;1m');
   input.write('\x1b[<0;12;8M\x1b[<0;12;8m\x1b[<0;12;8M\x1b[<0;13;8m');
   // Ignore the divider, mode line, modified button and malformed reports.
   input.write('\x1b[<0;9;1M\x1b[<0;9;1m\x1b[<0;12;3M\x1b[<0;12;3m\x1b[<4;2;1M\x1b[<4;2;1m');
@@ -266,7 +366,7 @@ function tty() {
   await active;
   assert.deepEqual(events, [
     ['mouse-movement', '3,4,9;3,0,9'], ['drag-mouse-1', '3,4,9;3,0,9'],
-    ['wheel', '-1'], ['wheel', '1'], ['echo-area', ''], ['key', 'right'],
+    ['wheel', '-1'], ['wheel', '1'], ['mouse-3', '0,2,9'], ['echo-area', ''], ['key', 'right'],
     ['text', '\x1b[<0;2;1M\x1b[<0;2;1m'], ['key', 'b'],
   ]);
 }
@@ -282,11 +382,13 @@ function tty() {
   }}, input, output, signals);
   const basic = (button, x, y) => '\x1b[M' + String.fromCharCode(button + 32, x + 32, y + 32);
   input.write('\x1b' + basic(0, 1, 1) + basic(32, 3, 1) + basic(3, 3, 1));
+  input.write(basic(2, 1, 1) + basic(3, 1, 1));
   input.end('\x1b[<0;11;24M\x1b[<0;11;24m\x1b[<0;245;1M\x1b[<0;245;1m');
   await active;
   assert.deepEqual(events, [
-    ['key', 'escape'], ['mouse-movement', '0,0,0;0,2,0'], ['drag-mouse-1', '0,0,0;0,2,0'],
-    ['point', '0,3,0'],
+    ['key', 'escape'], ['down-mouse-1', '0,0,0'], ['mouse-movement', '0,0,0;0,2,0'],
+    ['drag-mouse-1', '0,0,0;0,2,0'], ['mouse-3', '0,0,0'],
+    ['down-mouse-1', '0,3,0'], ['point', '0,3,0'],
   ]);
 }
 

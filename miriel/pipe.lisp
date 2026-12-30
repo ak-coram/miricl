@@ -4,10 +4,19 @@
 
 (defstruct el-process name pipe buffer mark status command query filter sentinel plist)
 (setf (gethash 'el-process *el-struct-types*) (el-intern "process"))
+(el-defvar (el-intern "delete-exited-processes") t)
+(el-defvar (el-intern "process-error-pause-time") 1)
 (defvar *el-processes* nil)
 (defvar *el-attach-process* nil)
 (defvar *el-buffer-process* nil)
 (defvar *el-process-output* nil)
+
+(setf (gethash 'el-process *el-order-keys*) #'el-process-name)
+
+(setf (gethash 'el-process *el-object-printers*)
+      (lambda (process out noescape)
+        (if noescape (write-string (el-process-name process) out)
+            (format out "#<process ~A>" (el-process-name process)))))
 
 (defun el-check-process (object)
   (if (el-process-p object) object (el-wrong-type "processp" object)))

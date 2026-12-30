@@ -90,4 +90,20 @@
                      (with-current-buffer source (and (= (point) 2) (equal (buffer-string) "ab"))))
           (error "Restriction restored in the wrong buffer"))))))
 
+(with-temp-buffer
+  (insert "abcdef")
+  (set-mark 1)
+  (narrow-to-region 3 6)
+  (goto-char 4)
+  (let ((transient-mark-mode t) (mark-even-if-inactive nil))
+    (unless (and (= (mark) 1) (= (region-beginning) 3) (= (region-end) 4)
+                 (progn (deactivate-mark t) (= (mark t) 1))
+                 (condition-case nil (mark) (mark-inactive t))
+                 (condition-case nil (region-beginning) (mark-inactive t))
+                 (condition-case nil (region-end) (mark-inactive t))
+                 (let ((mark-even-if-inactive t)) (= (region-beginning) 3))
+                 (let ((transient-mark-mode nil)) (= (region-end) 4))
+                 (progn (set-mark 7) (= (region-end) 6)))
+      (error "Inactive or inaccessible mark in a region"))))
+
 'narrow-ok

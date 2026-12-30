@@ -1,8 +1,9 @@
-import {applyPatch, browserKey, cells, characterAt, layout, startDrag} from './display.mjs';
+import {applyPatch, browserKey, cells, characterAt, layout, mouseTarget, displayTimers, startDrag} from './display.mjs';
 import {canvasDisplay} from './canvas.mjs';
 
 const byId = id => document.getElementById(id);
 const lines = byId('lines'), input = byId('input'), mode = byId('mode'), echo = byId('echo');
+const selection = byId('selection');
 const file = byId('file'), open = byId('open'), download = byId('download'), help = byId('help');
 const ctrl = byId('ctrl'), meta = byId('meta');
 const cursor = document.createElement('span');
@@ -11,6 +12,7 @@ const canvas = canvasDisplay(byId('buffer'));
 const worker = new Worker(new URL('./worker.mjs', import.meta.url), {type: 'module'});
 const buffer = [];
 let columns, rows, cell, view, latest, scheduled, faces, density;
+const schedule = displayTimers(send);
 let wheel = 0, pendingWheel;
 
 function flushWheel() {
@@ -19,14 +21,14 @@ function flushWheel() {
   if (amount && !input.disabled) worker.postMessage({kind: 'wheel', value: String(amount), columns, rows});
 }
 
-function send(kind, value = '', width = columns, height = rows) {
+function send(kind, value = '', width = columns, height = rows, primary) {
   // Keep the tail of a wheel burst ahead of later keys or buffer changes.
   if (pendingWheel !== undefined) {
     cancelAnimationFrame(pendingWheel);
     pendingWheel = undefined;
     flushWheel();
   }
-  worker.postMessage({kind, value, columns: width, rows: height});
+  worker.postMessage({kind, value, columns: width, rows: height, primary});
 }
 
 function size() {
@@ -72,6 +74,7 @@ function draw() {
   // Point-only motion repositions a single cursor without repainting text.
   const line = row < height ? lines : echo;
   if (cursor.parentNode !== line) line.append(cursor);
+  cursor.hidden = !!frame.cursorHidden;
   cursor.style.top = row < height ? 'calc(' + row + ' * var(--line))' : '';
   const text = screen[row];
   const glyph = /[^ -~]/u.test(text) && [...text][characterAt(text, column)];
@@ -84,6 +87,7 @@ function draw() {
 }
 
 function stop(message, state) {
+  schedule();
   cancelAnimationFrame(scheduled);
   cancelAnimationFrame(pendingWheel);
   cursor.remove();
@@ -107,6 +111,7 @@ worker.onmessage = ({data}) => {
     return;
   }
   if (frame.quit) return stop('Editor closed. Reload to restart.', 'closed');
+  if (kind !== 'redisplay') schedule(frame);
   if (frame.colors) {
     for (const [face, color] of Object.entries(frame.colors))
       if (color) byId('editor').style.setProperty('--' + face, color);
@@ -163,31 +168,143 @@ byId('viewport').addEventListener('wheel', event => {
   });
 }, {passive: false});
 
-let drag;
+let drag, middle, right;
+const touches = new Map();
 function pointerCell(event) {
   const box = lines.getBoundingClientRect();
   return [(event.clientX - box.left) / cell.width, Math.floor((event.clientY - box.top) / cell.height)];
 }
+function touchPoint(event) {
+  const [x, y] = pointerCell(event);
+  return [event.pointerId, Math.floor(x), y].join(',');
+}
+// A canvas has no native text selection. Give the browser the clicked
+// window's text for the duration of a real drag, leaving the keyboard
+// and IME input empty. Only the browser can export the drag to PRIMARY.
+function selectWindow({win, position}, column, row) {
+  const {x = 0, y = 0, rows: height = rows, raw, leftMargin, textColumns, tabWidth} = win;
+  const style = selection.style;
+  style.left = (x + leftMargin) * cell.width + 'px';
+  style.top = y * cell.height + 'px';
+  style.width = textColumns * cell.width + 'px';
+  style.height = height * cell.height + 'px';
+  style.tabSize = tabWidth;
+  selection.value = raw.join('\n');
+  // Fallback fonts need not advance by the canvas cell width. Align
+  // both ends of a real drag before mouseup exports the native range.
+  function offset(line, index) {
+    let units = 0;
+    for (let i = 0; i < line; ++i) units += raw[i].length + 1;
+    return units + [...raw[line]].slice(0, index).join('').length;
+  }
+  const start = position(column, row, offset);
+  return (column, row) => {
+    const end = position(column, row, offset);
+    if (start !== end) selection.setSelectionRange(Math.min(start, end), Math.max(start, end));
+  };
+}
+function finishSelection() {
+  selection.removeAttribute('style');
+  selection.value = '';
+  if (document.activeElement === selection) input.focus({preventScroll: true});
+}
 lines.onpointerdown = event => {
-  if (!view || input.disabled || event.button !== 0 || !event.isPrimary) return;
-  event.preventDefault();
-  input.focus({preventScroll: true});
-  const update = startDrag(view, send, ...pointerCell(event));
-  if (!update) return;
-  lines.setPointerCapture(event.pointerId);
-  drag = {id: event.pointerId, update};
+  const touch = event.pointerType === 'touch';
+  if (!view || input.disabled || (!touch && !event.isPrimary)) return;
+  if (touch) {
+    event.preventDefault();
+    input.focus({preventScroll: true});
+    lines.setPointerCapture(event.pointerId);
+    const point = touchPoint(event);
+    touches.set(event.pointerId, point);
+    send('touchscreen-begin', point);
+    return;
+  }
+  const cell = pointerCell(event);
+  const target = mouseTarget(view, ...cell);
+  if (event.button === 2 && target && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    event.preventDefault();
+    input.focus({preventScroll: true});
+    right = target.anchor;
+    event.target.setPointerCapture(event.pointerId);
+    return;
+  }
+  if (event.button === 1 && target) {
+    middle = target.anchor;
+    return;
+  }
+  if (event.button !== 0 || !target) {
+    event.preventDefault();
+    input.focus({preventScroll: true});
+    return;
+  }
+  const update = startDrag(target, send);
+  const select = event.pointerType === 'mouse' ? selectWindow(target, ...cell) : undefined;
+  if (!select) event.preventDefault();
+  event.target.setPointerCapture(event.pointerId);
+  drag = {id: event.pointerId, update, select};
 };
 lines.onpointermove = event => {
+  if (touches.has(event.pointerId)) {
+    const point = touchPoint(event);
+    if (point !== touches.get(event.pointerId)) {
+      touches.set(event.pointerId, point);
+      send('touchscreen-update', [...touches.values()].join(';'));
+    }
+    return;
+  }
   if (drag?.id === event.pointerId) drag.update(...pointerCell(event));
 };
 lines.onpointerup = event => {
+  if (touches.delete(event.pointerId)) {
+    send('touchscreen-end', touchPoint(event));
+    return;
+  }
+  if (event.button === 2 && right) {
+    if (mouseTarget(view, ...pointerCell(event))?.anchor === right) send('mouse-3', right);
+    right = undefined;
+    return;
+  }
   if (drag?.id !== event.pointerId) return;
-  drag.update(...pointerCell(event), true);
+  const cell = pointerCell(event);
+  drag.select?.(...cell);
+  drag.update(...cell, true);
   drag = undefined;
 };
-lines.onlostpointercapture = event => {
-  if (drag?.id === event.pointerId) drag = undefined;
+lines.onpointercancel = lines.onlostpointercapture = event => {
+  // Capture is also lost after pointerup. Only cancel a live contact.
+  const point = touches.get(event.pointerId);
+  if (touches.delete(event.pointerId)) send('touchscreen-cancel', point);
+  if (event.pointerType === 'mouse') right = undefined;
+  if (drag?.id === event.pointerId) {
+    drag = undefined;
+    finishSelection();
+  }
 };
+selection.oncontextmenu = event => {
+  if (event.button === 2 && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
+      mouseTarget(view, ...pointerCell(event))) event.preventDefault();
+};
+// Firefox copies the selection in mouseup's default action.
+selection.onclick = finishSelection;
+// On X11 the default action of a middle click in an editable area
+// delivers PRIMARY in a paste event. Never fall back to CLIPBOARD.
+selection.onpaste = event => {
+  event.preventDefault();
+  if (middle) {
+    send('mouse-2', middle, columns, rows, clipboardText(event));
+    middle = undefined;
+  }
+};
+selection.onauxclick = event => {
+  if (event.button !== 1) return;
+  requestAnimationFrame(() => {
+    if (middle) send('mouse-2', middle);
+    middle = undefined;
+    finishSelection();
+  });
+};
+selection.onbeforeinput = event => event.preventDefault();
 echo.onclick = event => {
   if (!view || input.disabled || event.button !== 0 || event.altKey || event.ctrlKey ||
       event.metaKey || event.shiftKey) return;
@@ -219,11 +336,14 @@ input.onkeydown = event => {
   if (!prefix || key !== 'escape') send('key', key);
   if (prefix) arm();
 };
+function clipboardText(event) {
+  return event.clipboardData?.getData('text/plain').replace(/\r\n?/gu, '\n') ?? '';
+}
 input.onpaste = event => {
   if (!event.clipboardData) return;
   event.preventDefault();
   arm();
-  send('text', event.clipboardData.getData('text/plain').replace(/\r\n?/gu, '\n'));
+  send('text', clipboardText(event));
 };
 input.addEventListener('compositionstart', () => {arm(); input.classList.add('composing');});
 input.addEventListener('compositionend', event => {

@@ -5,6 +5,37 @@
 (setq visual-order-cursor-movement nil)
 (setq display-buffer-base-action '(display-buffer-same-window))
 
+(defun mirimacs--compiled-closure (form)
+  ;; A function object is already executable. A bare lambda such as a
+  ;; generated CC Mode matcher belongs to the caller's Lisp dialect.
+  (cond ((interpreted-function-p form) form)
+        ((eq (car-safe form) 'lambda) (eval form lexical-binding))))
+
+(with-eval-after-load 'bytecomp
+  (advice-add 'byte-compile :before-until #'mirimacs--compiled-closure))
+
+(defvar quail-current-translations)
+(defvar quail-guidance-translations-starting-column)
+
+(defun mirimacs--quail-fit-page (update &rest args)
+  ;; Quail retries a candidate on the next page when its width plus
+  ;; three label columns reaches the available width. If a candidate
+  ;; cannot fit even on an empty page, that retry makes no progress.
+  ;; Give the calculation room for one candidate. Display still uses
+  ;; the actual window width and the user's guidance position.
+  (let ((candidates (cdr quail-current-translations))
+        (limit (- (window-width) 4))
+        (quail-guidance-translations-starting-column quail-guidance-translations-starting-column))
+    (dotimes (index (length candidates))
+      (let* ((item (aref candidates index))
+             (width (if (integerp item) (char-width item) (string-width item))))
+        (setq quail-guidance-translations-starting-column
+              (min quail-guidance-translations-starting-column (- limit width)))))
+    (apply update args)))
+
+(with-eval-after-load 'quail
+  (advice-add 'quail-update-current-translations :around #'mirimacs--quail-fit-page))
+
 (defun mirimacs--palette-face-p (face)
   (or (string-prefix-p "font-lock-" (symbol-name face))
       (memq face '(error warning success shadow link))))
@@ -40,11 +71,20 @@
       (unless (numberp status) (error "%s: external command failed: %s" program status))
       t)))
  (:browser
+  ;; The browser supplies already decoded text only for the current
+  ;; middle click.  Defer macro expansion until loadup loads cl-generic.
+  (defvar mirimacs--primary-selection nil)
+  (with-eval-after-load 'select
+    (eval '(cl-defmethod gui-backend-get-selection
+               ((_selection (eql 'PRIMARY)) (_type (eql 'STRING)))
+             mirimacs--primary-selection)
+          t))
+
   ;; Use Emacs's own color names, including X11 names which CSS either
   ;; doesn't recognize or assigns different RGB values (e.g. Purple).
   (defun mirimacs--rgb (color)
     (when color
-      (let ((rgb (cdr (assoc (tty-color-canonicalize color) color-name-rgb-alist))))
+      (let ((rgb (tty-color-standard-values (tty-color-canonicalize color))))
         (when rgb (format "#%06x" (tty-color-24bit rgb))))))
 
   (defun mirimacs--display-colors ()
@@ -58,17 +98,56 @@
             (when color (js-set colors (symbol-name face) color)))))
       colors))))
 
-(defun mirimacs--display-foreground (face)
-  ;; Modes loaded after startup can add faces. Ask faces.el to resolve
-  ;; their inherited foreground against the current frame.
+(defun mirimacs--color (color)
+  (when (stringp color)
+    (miriel-target-case
+     (:node (tty-color-translate color))
+     (:browser (mirimacs--rgb color)))))
+
+(defun mirimacs--face-filter-p (filter window)
+  (or (null filter) face-filters-always-match
+      (and (eq (car-safe filter) :window)
+           (equal (proper-list-p filter) 3)
+           (symbolp (cadr filter))
+           (let ((pair (assq (cadr filter) (window-parameters window))))
+             (put (cadr filter) :filtered t)
+             (and pair (eq (cdr pair) (caddr filter)))))))
+
+(defun mirimacs--face-color (face attribute window seen)
+  ;; A remapping replaces the face. A reference back to it uses the
+  ;; original definition, as in (font-lock-keyword-face bold font-lock-keyword-face).
+  (cond
+   ((null face) nil)
+   ((stringp face)
+    (mirimacs--face-color (intern-soft face) attribute window seen))
+   ((symbolp face)
+    (let ((entry (and (not (memq face seen)) (assq face face-remapping-alist))))
+      (cond (entry (mirimacs--face-color (cdr entry) attribute window (cons face seen)))
+            ((and (eq attribute :foreground) (mirimacs--palette-face-p face))
+             (symbol-name face))
+            ((facep face) (mirimacs--color (face-attribute face attribute nil t))))))
+   ((and (consp face) (not (memq face seen)))
+    (let ((visited (cons face seen)))
+      (cond
+       ((eq (car face) (if (eq attribute :foreground) 'foreground-color 'background-color))
+        (mirimacs--color (cdr face)))
+       ((not (proper-list-p face)) nil)
+       ((eq (car face) :filtered)
+        (when (mirimacs--face-filter-p (cadr face) window)
+          (mirimacs--face-color (caddr face) attribute window visited)))
+       ((keywordp (car face))
+        (or (mirimacs--color (plist-get face attribute))
+            (mirimacs--face-color (plist-get face :inherit) attribute window visited)))
+       (t (catch 'found
+            (dolist (item face)
+              (let ((color (mirimacs--face-color item attribute window visited)))
+                (when color (throw 'found color)))))))))))
+
+(defun mirimacs--display-face (face &optional window)
   (save-match-data
-    (cond ((mirimacs--palette-face-p face) (symbol-name face))
-          ((facep face)
-           (let ((color (face-foreground face nil t)))
-             (when color
-               (miriel-target-case
-                (:node (tty-color-translate color))
-                (:browser (mirimacs--rgb color)))))))))
+    (let ((fg (mirimacs--face-color face :foreground window nil))
+          (bg (mirimacs--face-color face :background window nil)))
+      (if bg (js-array fg bg) fg))))
 
 (defun mirimacs--fontify (start end)
   ;; The hosts redisplay after input. Finish pending syntax invalidation
@@ -79,32 +158,52 @@
       (jit-lock-context-fontify))
     (font-lock-ensure start end)))
 
+(defun mirimacs--default-temporary-directory ()
+  ;; A Node host's temp directory can be on another volume or outside
+  ;; the mount. The browser has its own /tmp/ directory.
+  (miriel-target-case
+   (:node
+    (catch 'found
+      ;; The editor passes a limited environment to subprocesses. Ask
+      ;; Node for the system default without exporting more variables.
+      (dolist (dir (list (getenv "TMPDIR") (getenv "TMP") (getenv "TEMP")
+                         (js-invoke (js-invoke (js-global "process")
+                                               "getBuiltinModule" "node:os")
+                                    "tmpdir")))
+        (when (and dir (file-name-absolute-p dir)
+                   (condition-case nil (file-accessible-directory-p dir) (file-error nil)))
+          (throw 'found (file-name-as-directory (expand-file-name dir)))))
+      "/tmp/"))
+   (:browser "/tmp/")))
+
+;; Keep the host-aware expression when cus-start installs the other
+;; properties and queues this option for initialization after mounting.
+(put 'temporary-file-directory 'standard-value '((mirimacs--default-temporary-directory)))
+
+(defvar mirimacs--delayed-options nil
+  "Options from the saved editor to reevaluate after --init-directory.")
+
 (defun mirimacs--initialize-paths ()
-  ;; The build has no user home, program search path or writable mount.
-  ;; Recompute dependent Custom defaults in the connected editor. Eshell
-  ;; itself creates its private directory when the user starts a shell.
+  ;; Follow normal-top-level once the editor has a home and a filesystem.
+  ;; Setting the marker also lets later libraries use custom-initialize-delay.
+  (setq abbreviated-home-dir nil
+        read-file-name-completion-ignore-case
+        (file-name-case-insensitive-p default-directory))
+  (when (listp custom-delayed-init-variables)
+    (setq mirimacs--delayed-options (reverse custom-delayed-init-variables)))
+  (let ((user-emacs-directory-warning nil))
+    (mapc #'custom-reevaluate-setting mirimacs--delayed-options))
+  (setq custom-delayed-init-variables t)
+  ;; Eshell was preloaded before the host's paths were available. Let
+  ;; Eshell create its private directory when the user starts a shell.
   (let ((noninteractive t))
-    (setq abbreviated-home-dir nil)
-    ;; minibuffer.el sees system-type 'mirimacs while building the image.
-    ;; Learn the mounted filesystem's default before loading user settings.
-    (setq read-file-name-completion-ignore-case
-          (file-name-case-insensitive-p default-directory))
-    (dolist (option '(user-mail-address rmail-spool-directory
-                      eshell-directory-name eshell-aliases-file
+    (dolist (option '(eshell-directory-name eshell-aliases-file
                       eshell-history-file-name eshell-last-dir-ring-file-name
                       eshell-login-script eshell-rc-script eshell-no-grep-available))
       (when (get option 'standard-value)
         (custom-reevaluate-setting option)))
     (miriel-target-case
      (:node
-      ;; The host's temp directory can be on another volume or outside
-      ;; the mount.  Keep /tmp/ unless a host setting resolves here.
-      (catch 'found
-        (dolist (dir (list (getenv "TMPDIR") (getenv "TMP") (getenv "TEMP")))
-          (when (and dir (file-name-absolute-p dir)
-                     (condition-case nil (file-accessible-directory-p dir) (file-error nil)))
-            (setq temporary-file-directory (file-name-as-directory (expand-file-name dir)))
-            (throw 'found t))))
       (add-to-list 'eshell-interpreter-alist
                    '(mirimacs--local-program-p . mirimacs--run-program) t))
      (:browser nil))))
@@ -119,15 +218,7 @@
   (let ((cmd (intern name)))
     (unless (commandp cmd) (error "No such command: %s" name))
     (setq this-command cmd)
-    ;; A mode whose option was fully declared in this image already has
-    ;; its defaults. Keep Customize's normal value and theme tracking, but
-    ;; avoid rediscovering C-only variables in cus-start on every toggle.
-    (let ((custom-load-recursion
-           (or custom-load-recursion
-               (and (get cmd 'standard-value)
-                    (not (get cmd 'custom-autoload))
-                    (not (get cmd 'custom-loads))))))
-      (command-execute cmd))))
+    (command-execute cmd)))
 
 ;; A prompt is resumed by the display on each keystroke.  Complete its
 ;; text up to point without entering a recursive minibuffer read.
@@ -182,7 +273,261 @@
     (let ((completion-ignore-case read-file-name-completion-ignore-case))
       (mirimacs--try-completion input #'completion-file-name-table))))
 
+;; As dired.el is preloaded before its package autoloads are generated,
+;; finish its normal require when the archive is available.
+(defun mirimacs--dired-loaddefs ()
+  (require 'dired-loaddefs))
+
+(defun mirimacs--dired-directory (command label switches)
+  (let ((dir default-directory))
+    (mirimacs--prompt
+     label
+     (lambda (value)
+       (funcall command (if (equal value "") dir (substitute-in-file-name value))
+                (unless (equal switches "") switches)))
+     #'mirimacs--complete-file)))
+
+(defun mirimacs--read-dired (command label prefix)
+  ;; Follow dired-read-dir-and-switches without a recursive minibuffer.
+  (if prefix
+      (mirimacs--prompt
+       "Dired listing switches: "
+       (lambda (switches) (mirimacs--dired-directory command label switches)))
+    (mirimacs--dired-directory command label nil)))
+
+(defun mirimacs--dired (&optional prefix)
+  (interactive "P")
+  (mirimacs--read-dired #'dired "Dired (directory): " prefix))
+
+(defun mirimacs--dired-other-window (&optional prefix)
+  (interactive "P")
+  (mirimacs--read-dired #'dired-other-window "Dired in other window (directory): " prefix))
+
+;; Read in the minibuffer's actual buffer and run the local command map.
+;; GNU minibuffer.el supplies completion, history navigation and exit
+;; commands. Each wait yields to the same display dispatcher as Quail.
+(defvar minibuffer-history-variable 'minibuffer-history)
+(defvar minibuffer-history-position nil)
+(defvar minibuffer-prompt-properties '(read-only t))
+(defvar minibuffer-default nil)
+(defvar minibuffer-setup-hook nil)
+(defvar minibuffer-exit-hook nil)
+(defvar minibuffer-message-timeout 2)
+(defvar history-add-new-input t)
+(defvar read-minibuffer-restore-windows t)
+(defvar read-hide-char nil)
+(defvar enable-recursive-minibuffers nil)
+(defvar read-buffer-function nil)
 (defvar read-buffer-completion-ignore-case nil)
+(defvar buffer-name-history nil)
+(defvar last-event-frame nil)
+(defvar mirimacs--prompt-window nil)
+(defvar mirimacs--prompt-text nil)
+
+(defun minibuffer-selected-window () mirimacs--prompt-window)
+(defun minibuffer-prompt () mirimacs--prompt-text)
+(defun innermost-minibuffer-p (&optional buffer) (minibufferp buffer t))
+(defun minibuffer-innermost-command-loop-p (&optional buffer) (minibufferp buffer t))
+(defun minibuffer-prompt-end ()
+  (if (and (minibufferp) (get-char-property (point-min) 'field))
+      (field-end (point-min)) (point-min)))
+(defun minibuffer-contents () (buffer-substring (minibuffer-prompt-end) (point-max)))
+(defun minibuffer-contents-no-properties ()
+  (buffer-substring-no-properties (minibuffer-prompt-end) (point-max)))
+
+(define-error 'minibuffer-quit "Quit" 'quit)
+(define-error 'inhibited-interaction "User interaction while inhibited")
+(defun abort-minibuffers ()
+  (interactive)
+  (unless (innermost-minibuffer-p) (error "Not in a minibuffer"))
+  (minibuffer-quit-recursive-edit))
+
+(defun mirimacs--read-key-loop ()
+  (let ((last-command nil) (this-command nil) (last-command-event nil)
+        (real-last-command nil) (real-this-command nil)
+        (prefix-arg nil) (current-prefix-arg nil)
+        (mini (minibuffer-window)))
+    (catch 'exit
+      (while t
+        (mirimacs--minibuffer-view
+         (minibuffer-prompt)
+         (concat (minibuffer-contents-no-properties)
+                 (when (overlayp minibuffer--message-overlay)
+                   (overlay-get minibuffer--message-overlay 'after-string)))
+         (- (point) (minibuffer-prompt-end)))
+        ;; Leave the editing window selected while the display takes
+        ;; its snapshot. Read keys against the minibuffer's local map.
+        (let* ((keys (unwind-protect
+                         (progn
+                           (select-window mirimacs--prompt-window t)
+                           (with-current-buffer (window-buffer mini)
+                             (prog1 (read-key-sequence-vector nil)
+                               ;; A paste may have advanced point while
+                               ;; the minibuffer window was unselected.
+                               (set-window-point mini (point)))))
+                       (select-window mini t)))
+               (cmd (key-binding keys)))
+          (setq num-input-keys (1+ num-input-keys))
+          (setq last-command-event (aref keys (1- (length keys))) this-command cmd real-this-command cmd)
+          (run-hooks 'pre-command-hook)
+          (when this-command
+            (condition-case err (command-execute this-command nil keys)
+              (error (minibuffer-message "%s" (error-message-string err)))))
+          (run-hooks 'post-command-hook)
+          (setq last-command this-command real-last-command real-this-command))))))
+
+(defun mirimacs--read-in-minibuffer (prompt text pos map default inherit)
+  (let ((origin-dir default-directory)
+        (windows (window-list nil 'nomini))
+        (input-method (and inherit current-input-method))
+        (allow-props minibuffer-allow-text-properties)
+        (inhibit-read-only nil)
+        (minibuffer-completing-file-name
+         (and minibuffer-completing-file-name
+              (not (eq minibuffer-completing-file-name 'lambda)) 'lambda)))
+    (save-current-buffer
+      (unwind-protect
+          (progn
+            (mirimacs--minibuffer-view prompt text 0)
+            (select-window (minibuffer-window) t)
+            (let ((inhibit-read-only t) (inhibit-modification-hooks t))
+              (erase-buffer)
+              (delete-all-overlays))
+            (minibuffer-mode)
+            (setq default-directory origin-dir)
+            (insert (apply #'propertize prompt 'field t 'front-sticky t
+                           'rear-nonsticky t minibuffer-prompt-properties))
+            (insert text)
+            (when pos (forward-char (- (max 1 pos) 1 (length text))))
+            (use-local-map map)
+            (when (stringp input-method) (activate-input-method input-method))
+            (let ((minibuffer-default default))
+              (unwind-protect
+                  (progn
+                    (run-hooks 'minibuffer-setup-hook)
+                    (setq buffer-undo-list nil)
+                    (let ((exit (mirimacs--read-key-loop)))
+                      (cond ((functionp exit) (funcall exit))
+                            (exit (signal 'quit nil))))
+                    (if (or allow-props minibuffer-allow-text-properties)
+                        (minibuffer-contents) (minibuffer-contents-no-properties)))
+                (condition-case err (run-hooks 'minibuffer-exit-hook)
+                  (error (message "Error in minibuffer-exit-hook: %s"
+                                  (error-message-string err)))))))
+        (unwind-protect
+            (with-current-buffer (window-buffer (minibuffer-window))
+              (let ((inhibit-read-only t) (inhibit-modification-hooks t))
+                (erase-buffer))
+              (delete-all-overlays)
+              (minibuffer-inactive-mode))
+          (mirimacs--minibuffer-view nil)
+          (when (window-live-p mirimacs--prompt-window)
+            (select-window mirimacs--prompt-window t))
+          (when read-minibuffer-restore-windows
+            (let ((mirimacs--completion-window (get-buffer-window "*Completions*")))
+              (unless (memq mirimacs--completion-window windows)
+                (mirimacs--hide-completions)))))))))
+
+(defun mirimacs--read-from-minibuffer (prompt &optional initial keymap read hist default inherit)
+  (when inhibit-interaction (signal 'inhibited-interaction nil))
+  (when (active-minibuffer-window)
+    (user-error "Command attempted to use minibuffer while in minibuffer"))
+  (unless (stringp prompt) (signal 'wrong-type-argument (list 'stringp prompt)))
+  (unless (or (not keymap) (keymapp keymap))
+    (signal 'wrong-type-argument (list 'keymapp keymap)))
+  (let* ((text (if (consp initial) (car initial) (or initial "")))
+         (pos (cdr-safe initial))
+         (minibuffer-history-variable (or (if (symbolp hist) hist (car-safe hist))
+                                          'minibuffer-history))
+         (minibuffer-history-position (or (cdr-safe hist) 0))
+         (mirimacs--prompt-text prompt)
+         (mirimacs--prompt-window (selected-window)))
+    (unless (stringp text) (signal 'wrong-type-argument (list 'stringp text)))
+    (unless (or (not pos) (fixnump pos)) (signal 'wrong-type-argument (list 'fixnump pos)))
+    (unless (boundp minibuffer-history-variable) (set minibuffer-history-variable nil))
+    (let* ((result (mirimacs--read-in-minibuffer prompt text pos (or keymap minibuffer-local-map)
+                                                 default inherit))
+           (value (if (equal result "") (if (consp default) (car default) default) result)))
+      (when (and (stringp value) history-add-new-input (not (eq minibuffer-history-variable t)))
+        (add-to-history minibuffer-history-variable value))
+      (if read
+          (let* ((source (if (stringp value) value result))
+                 (object (if (equal source "") (signal 'end-of-file nil)
+                           (read-from-string source))))
+            (unless (string-match-p "\\`[ \t\n]*\\'" (substring source (cdr object)))
+              (signal 'invalid-read-syntax '("Trailing garbage following expression")))
+            (car object))
+        result))))
+
+(defun read-string (prompt &optional initial hist default inherit)
+  (let* ((minibuffer-completion-table nil)
+         (val (read-from-minibuffer prompt initial nil nil hist default inherit)))
+    (if (and (equal val "") default) (if (consp default) (car default) default) val)))
+
+(defun mirimacs--read-symbol (prompt default predicate hist)
+  (let ((name (completing-read prompt obarray predicate t nil hist
+                               (if (and default (symbolp default)) (symbol-name default) default))))
+    (and name (intern name))))
+(defun read-variable (prompt &optional default)
+  (mirimacs--read-symbol prompt default #'custom-variable-p 'custom-variable-history))
+(defun read-command (prompt &optional default)
+  (mirimacs--read-symbol prompt default #'commandp nil))
+
+(defun internal-complete-buffer (string pred action)
+  (if (eq action 'metadata) '(metadata (category . buffer) (cycle-sort-function . identity))
+    (let ((table (mapcar (lambda (buf) (cons (buffer-name buf) buf)) (buffer-list))))
+      (cond ((not action) (try-completion string table pred))
+            ((eq action 'lambda) (test-completion string table pred))
+            ((eq action t)
+             (let* ((values (all-completions string table pred))
+                    (visible (if (equal string "")
+                                 (delq nil (mapcar (lambda (s) (unless (string-prefix-p " " s) s))
+                                                   values))
+                               values)))
+               (if (and (null visible) (= (length values) (length table))) values visible)))))))
+
+(defun read-buffer (prompt &optional default require predicate)
+  (let ((completion-ignore-case read-buffer-completion-ignore-case)
+        (def (if (bufferp default) (buffer-name default) default)))
+    (if read-buffer-function
+        (if predicate (funcall read-buffer-function prompt def require predicate)
+          (funcall read-buffer-function prompt def require))
+      (when def
+        (setq prompt (format-prompt (string-trim-right prompt ":? ?") (or (car-safe def) def))))
+      (completing-read prompt #'internal-complete-buffer predicate require nil 'buffer-name-history def))))
+
+(defvar coding-system-history nil)
+
+(defun read-coding-system (prompt &optional default)
+  (let* ((completion-ignore-case t)
+         (name (completing-read prompt coding-system-alist nil t nil 'coding-system-history
+                                (if (symbolp default) (symbol-name default) default))))
+    (unless (equal name "") (intern name))))
+
+(defun read-non-nil-coding-system (prompt)
+  (let ((name ""))
+    (while (equal name "")
+      (setq name (completing-read prompt coding-system-alist nil t nil 'coding-system-history)))
+    (intern name)))
+
+(defun mirimacs--read-argument (code prompt)
+  (cond ((eq code ?a) (intern (completing-read prompt obarray #'fboundp t)))
+        ((eq code ?b) (read-buffer prompt (if (minibufferp) (other-buffer) (current-buffer)) t))
+        ((eq code ?B) (read-buffer prompt (other-buffer)))
+        ((eq code ?C) (read-command prompt))
+        ((eq code ?D) (read-file-name prompt nil default-directory 'lambda nil #'file-directory-p))
+        ((eq code ?f) (read-file-name prompt nil nil 'lambda))
+        ((eq code ?F) (read-file-name prompt))
+        ((eq code ?G) (read-file-name prompt nil nil nil ""))
+        ((eq code ?M) (read-string prompt nil nil nil t))
+        ((memq code '(?n ?N)) (read-number prompt))
+        ((eq code ?s) (read-string prompt))
+        ((eq code ?S) (intern (read-string prompt)))
+        ((eq code ?v) (read-variable prompt))
+        ((eq code ?z) (read-coding-system prompt))
+        ((eq code ?Z) (read-non-nil-coding-system prompt))
+        ((eq code ?x) (read-minibuffer prompt))
+        ((eq code ?X) (eval-minibuffer prompt))))
 
 (defun mirimacs--complete-buffer (input)
   (let ((completion-ignore-case read-buffer-completion-ignore-case))
@@ -202,6 +547,38 @@
                       (when (and (> start 0) (eq (aref input (1- start)) ?\())
                         #'fboundp))))
           (when (stringp match) (concat (substring input 0 start) match)))))))
+
+(defun mirimacs--read-input-method (label default callback)
+  (mirimacs--prompt
+   (format-prompt label default)
+   (lambda (input)
+     (let* ((name (if (equal input "") default input))
+            (method (and name (car (assoc-string name input-method-alist t)))))
+       (unless method (error "No valid input method is specified"))
+       (add-to-history 'input-method-history method)
+       (funcall callback method)))
+   (lambda (input)
+     (let ((completion-ignore-case t))
+       (mirimacs--try-completion input input-method-alist)))))
+
+(defun mirimacs--set-input-method ()
+  (interactive)
+  (mirimacs--read-input-method
+   "Select input method" (or (car input-method-history) default-input-method)
+   (lambda (method) (set-input-method method t))))
+
+(defun mirimacs--toggle-input-method (&optional arg)
+  (interactive "P")
+  (let ((default (or (car input-method-history) default-input-method)))
+    (if (and (not arg) (or current-input-method default))
+        (toggle-input-method nil t)
+      (when (and (equal current-input-method default) (cdr input-method-history))
+        (setq default (cadr input-method-history)))
+      (mirimacs--read-input-method
+       "Input method" default
+       (lambda (method)
+         (if default-input-method (activate-input-method method)
+           (set-input-method method t)))))))
 
 (defun execute-extended-command (&optional prefixarg)
   (interactive "P")
@@ -241,7 +618,10 @@
 
 (defun keyboard-quit ()
   (interactive)
-  (setq mark-active nil prefix-arg nil)
+  (when (and defining-kbd-macro (fboundp 'kmacro-keyboard-quit))
+    (kmacro-keyboard-quit))
+  (let (select-active-regions) (deactivate-mark))
+  (setq defining-kbd-macro nil prefix-arg nil)
   (message "Quit"))
 
 (defun isearch-forward ()
@@ -259,8 +639,6 @@
 ;; Platform translation normally installed by terminal initialization.
 (define-key global-map "\t" 'insert-tab)
 (define-key global-map [delete] 'delete-char)
-(define-key global-map [C-right] 'forward-word)
-(define-key global-map [C-left] 'backward-word)
 (dolist (table (cdr global-map))
   (when (char-table-p table)
     (set-char-table-range table '(256 . #x10ffff) 'self-insert-command)))

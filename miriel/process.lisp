@@ -3,9 +3,28 @@
 (in-package #:miriel)
 
 (el-defvar (el-intern "default-directory") "/")
+;; Use callproc.c's partitioning default on systems without _SC_ARG_MAX.
+;; The host still decides whether it can execute a particular command.
+(el-defvar (el-intern "command-line-max-length") 4096)
 (defvar *el-process-receiver* nil)
 (defvar *el-process-region* nil)
 (defvar *el-process-available* nil)
+
+;; Lisp runs on a virtual filesystem, including in an image saved on
+;; another machine. The editor identifies its additional services at startup.
+(el-defvar (el-intern "system-type") (el-intern "miriel"))
+(el-defvar (el-intern "system-configuration")
+           (concatenate 'string "wasm-miricl-"
+                        (miricl:target-case (:portable "portable") (:node "node")
+                                            (:browser "browser") (:wasi "wasi"))))
+(def-el "system-name" () (string-downcase (symbol-name (miricl:host-kind))))
+;; No launcher starts in daemon mode or inherits an Emacs server socket.
+(def-el "daemonp" () nil)
+(el-defvar (el-intern "internal--daemon-sockname") nil)
+
+;; No target links GnuTLS. As in a GNU Emacs build without it, the
+;; capability query is always defined and its list of features is empty.
+(def-el "gnutls-available-p" () nil)
 
 ;; The build VM and hosts without a process service have a virtual home.
 ;; Keep these lists distinct: env.el changes cons cells in place.
@@ -29,6 +48,38 @@
 (defvar *el-group-gid* -1)
 (defvar *el-real-gid* -1)
 
+(defun el-host-processors (all)
+  (miricl:target-case
+    (:wasi 1)
+    (t
+     (let ((count
+             (if (miricl:node-p)
+                 (let ((os (js:invoke (js:global "process") "getBuiltinModule" (js:to-js "node:os"))))
+                   (el-from-js (if all (js:property (js:invoke os "cpus") "length")
+                                   (js:invoke os "availableParallelism"))))
+                 ;; A browser exposes only the parallelism of this worker's host.
+                 (el-from-js (js:property (js:global "navigator") "hardwareConcurrency")))))
+       (if (and (integerp count) (plusp count)) count 1)))))
+
+;; Like gnulib's num_processors, use the initial OS environment rather
+;; than the environment Lisp has prepared for future subprocesses.
+(defvar *el-omp-threads* nil)
+(defvar *el-omp-limit* nil)
+
+(defun el-omp-count (value)
+  (when (stringp value)
+    (let* ((space (list #\Space #\Tab #\Newline #\Return #\Page (code-char 11)))
+           (first (string-trim space (subseq value 0 (position #\, value)))))
+      (when (and (plusp (length first)) (every (lambda (c) (char<= #\0 c #\9)) first))
+        (let ((n (parse-integer first))) (when (plusp n) n))))))
+
+(def-el "num-processors" (&optional query)
+  "Return the available processor count, ignoring OpenMP for `current' or `all'."
+  (cond ((eq query (el-intern "all")) (el-host-processors t))
+        ((eq query (el-intern "current")) (el-host-processors nil))
+        (t (let ((count (or *el-omp-threads* (el-host-processors nil))))
+             (if *el-omp-limit* (min count *el-omp-limit*) count)))))
+
 (def-el "emacs-pid" ()
   ;; A browser worker and a standalone WASI image each have one process
   ;; in their own virtual filesystem. Node uses the running host's PID.
@@ -42,6 +93,9 @@
 (def-el "group-gid" () *el-group-gid*)
 (def-el "group-real-gid" () *el-real-gid*)
 (def-el "user-real-login-name" () (el-value (el-intern "user-real-login-name")))
+;; The host supplies the current login, without an account enumeration
+;; service. Use the fallback specified for system-users in this case.
+(def-el "system-users" () (list (el-value (el-intern "user-real-login-name"))))
 (def-el "user-login-name" (&optional uid)
   (cond ((null uid) (el-value (el-intern "user-login-name")))
         ((not (numberp uid)) (el-wrong-type "numberp" uid))
@@ -80,6 +134,24 @@
           (let* ((value (subseq entry (1+ (length name))))
                  (decoded (and (el-byte-string-p value) (el-utf8-decode value))))
             (return (if (stringp decoded) decoded value))))))))
+
+(defun el-locale-name (category &optional explicit)
+  ;; POSIX precedence, including empty environment variables. Keep the
+  ;; C locale distinct from C.UTF-8 for case-insensitive collation.
+  (let* ((environment (el-value (el-intern "initial-environment")))
+         (raw (or explicit
+                  (loop for key in (list "LC_ALL" category "LANG")
+                        for value = (el-environment-entry key environment)
+                        when (and (el-string-p value) (plusp (length value))) return value)
+                  "C"))
+         (value (el-string raw))
+         (end (position-if (lambda (c) (find c ".@")) value))
+         (name (subseq value 0 end)))
+    (if (or (string-equal name "C") (string-equal name "POSIX") (zerop (length name)))
+        (values nil (if (and end (or (search "UTF-8" value :test #'char-equal)
+                                     (search "UTF8" value :test #'char-equal)))
+                        :unicode :ascii))
+        (values (substitute #\- #\_ name) :unicode))))
 
 (def-el "getenv-internal" (variable &optional env)
   "Look up VARIABLE in ENV or process-environment.
@@ -137,13 +209,18 @@ In an explicit nonempty ENV, return t for a name with no value."
   (let ((*el-locals* nil) (entries (list "HOME=/")) (separator ":")
         (login "unknown") (full-name "unknown"))
     (setq *el-user-uid* -1 *el-real-uid* -1 *el-group-gid* -1 *el-real-gid* -1)
-    (setq *el-process-available* nil)
+    (setq *el-process-available* nil *el-omp-threads* nil *el-omp-limit* nil)
     (miricl:target-case
       (:browser)
       (:wasi)
       (t
        (when (miricl:node-p)
-         (let* ((host (el-host-environment)) (value (js:from-js host)))
+         (let* ((host (el-host-environment)) (value (js:from-js host))
+                (env (js:property (js:global "process") "env")))
+           ;; Read just the counts. Keep the environment inherited by
+           ;; child programs independent of the host's OpenMP settings.
+           (setq *el-omp-threads* (el-omp-count (js:from-js (js:property env "OMP_NUM_THREADS")))
+                 *el-omp-limit* (el-omp-count (js:from-js (js:property env "OMP_THREAD_LIMIT"))))
            (setq *el-process-available* (not (eq value js:+undefined+)))
            (when (and *el-process-available* (not (eq value js:+null+)))
              (setq separator (js:from-js (js:property host "separator"))
@@ -182,10 +259,13 @@ In an explicit nonempty ENV, return t for a name with no value."
   (values))
 
 (defun el-require-process-host ()
-  (miricl:target-case
-    (:browser (el-error "Subprocesses are unavailable in the browser"))
-    (:wasi (el-error "Subprocesses are unavailable on WASI"))
-    (t (unless *el-process-available* (el-error "Subprocesses are unavailable in this session")))))
+  ;; Libraries probing optional executables catch file-error when a
+  ;; program cannot be run, including on hosts with no process service.
+  (let ((message (miricl:target-case
+                   (:browser "Subprocesses are unavailable in the browser")
+                   (:wasi "Subprocesses are unavailable on WASI")
+                   (t (unless *el-process-available* "Subprocesses are unavailable in this session")))))
+    (when message (el-signal "file-error" (list message)))))
 
 (defun el-run-process (program args capture merge &optional (input ""))
   (declare (ignorable program args capture merge input))

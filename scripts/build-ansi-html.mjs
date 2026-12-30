@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {renderAnsiPage} from './ansi-report.mjs';
 
 const statuses = {pass: 'Passed', fail: 'Failed', blocked: 'Blocked', timeout: 'Timed out'};
 const escape = value => String(value ?? '').replace(/[&<>"']/g,
@@ -102,22 +103,17 @@ export function renderAnsiReport(report, {commit = '', runURL = ''} = {}) {
   ].map(([key, value]) => `<dt>${escape(key)}</dt><dd>${escape(value)}</dd>`).join('\n');
   // Only allow web URLs in the optional workflow link.
   const workflowLink = /^https?:\/\//.test(runURL) ? `<a href="${escape(runURL)}">Workflow run</a>` : '';
-  const substitutions = {
-    '@@SUMMARY@@': `<p id="completion" class="${complete ? '' : 'fail'}">${complete ? 'Complete run' : 'Incomplete run'} · ${number(tests.length)} / ${expected === undefined ? 'unknown' : number(expected)} tests accounted for</p>
+  return renderAnsiPage({
+    summary: `<p id="completion" class="${complete ? '' : 'fail'}">${complete ? 'Complete run' : 'Incomplete run'} · ${number(tests.length)} / ${expected === undefined ? 'unknown' : number(expected)} tests accounted for</p>
       <div class="totals">${Object.entries(totals).map(([status, count]) =>
         `<div><strong class="${status}">${number(count)}</strong><span>${statuses[status]}</span></div>`).join('')}
         <div><strong>${number(loadErrors.length)}</strong><span>Load errors</span></div></div>
       <p>${tests.length ? (100 * totals.pass / tests.length).toFixed(1) : '0.0'}% of recorded tests passed.</p>
       ${report.error ? `<div class="run-error">${pre('Run error', report.error)}</div>` : ''}`,
-    '@@METADATA@@': `<dl>${metadata}</dl>${workflowLink ? `<p>${workflowLink}</p>` : ''}`,
-    '@@DIAGNOSTICS@@': diagnostics('Load errors', loadErrors) + diagnostics('Inventory mismatches', mismatches),
-    '@@TESTS@@': groupHTML || '<p>No test results were recorded.</p>',
-    '@@TOTAL@@': number(tests.length),
-  };
-  const template = fs.readFileSync(new URL('./ansi-report.html', import.meta.url), 'utf8');
-  return template.replace(/@@[A-Z]+@@/g, marker => {
-    if (!Object.hasOwn(substitutions, marker)) throw new Error(`Unknown template marker: ${marker}`);
-    return substitutions[marker];
+    metadata: `<dl>${metadata}</dl>${workflowLink ? `<p>${workflowLink}</p>` : ''}`,
+    diagnostics: diagnostics('Load errors', loadErrors) + diagnostics('Inventory mismatches', mismatches),
+    tests: groupHTML || '<p>No test results were recorded.</p>',
+    total: number(tests.length),
   });
 }
 

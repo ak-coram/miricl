@@ -4,10 +4,9 @@ import {copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/p
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {gzipSync} from 'node:zlib';
-import {HostLoopback} from '../../scripts/host-loopback.mjs';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
-import {editorPort} from './nrepl/application.mjs';
-import {connect, readForms} from './nrepl/wire.mjs';
+import {withEditor} from './nrepl/application.mjs';
+import {readForms} from './nrepl/wire.mjs';
 
 const [image = 'build/miriclj/miriclj-image.wasm', library = 'miriclj-nrepl.wasm'] = process.argv.slice(2);
 const forms = await readForms('../js-modules.clj');
@@ -115,17 +114,15 @@ async function prepareProject(root) {
 }
 
 async function checkEditor(vm, project) {
-  vm.mountFile('/nrepl.wasm', await readFile(library));
-  const sockets = new HostLoopback(vm, [editorPort]);
   globalThis.miricljExample = {
     call() {getters++;},
     get costly() {getters++; return {hidden: 42};},
     data: Object.create({inherited() {getters++;}}),
   };
-  let peer;
-  try {
-    await vm.evaluateClojure(forms.start.replace('@PORT@', String(editorPort)));
-    peer = await connect(editorPort);
+  try {await withEditor(vm, library, check);}
+  finally {delete globalThis.miricljExample;}
+
+  async function check(peer) {
     async function query(op, fields) {
       const replies = await peer.request({op, ns: 'sample.logic', ...fields});
       assert.ok(!replies.some(r => r.status?.includes('error')), JSON.stringify(replies));
@@ -202,8 +199,7 @@ async function checkEditor(vm, project) {
     assert.deepEqual(await complete('@sample/', forms.static), ['@sample/local', specifier]);
     assert.equal((await query('cider/info', {sym: 'installed/double'}))['js-kind'], 'unknown');
     assert.equal((await vm.evaluateClojure(forms.installed)).value, '[42 0]');
-    await vm.evaluateClojure(forms.stop);
-  } finally {peer?.close(); sockets.close(); delete globalThis.miricljExample;}
+  }
 }
 
 const root = await mkdtemp(join(tmpdir(), 'miriclj-completion-'));

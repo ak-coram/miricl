@@ -10,6 +10,15 @@ export async function packageCharsets(upstream, sources, data) {
   const awk = process.env.AWK || 'awk', env = {...process.env, LC_ALL: 'C'};
   const generated = [];
   try {
+    // Let GNU's install rule produce the reference card version file.
+    // This private tree has no configured manuals or top-level Makefile.
+    for (const file of ['etc/refcards/emacsver.tex.in', 'build-aux/move-if-change'])
+      await cp(path.join(upstream, file), path.join(temp, file));
+    execFileSync('make', ['-s', '-f', path.join(upstream, 'Makefile.in'), 'SHELL=/bin/sh',
+      'srcdir=.', 'version=31.1', 'texi_misc=', 'MAKEFILE_NAME=do-not-make-Makefile', 'etc-emacsver'],
+      {cwd: temp, env});
+    data.set('refcards/emacsver.tex', await readFile(path.join(temp, 'etc/refcards/emacsver.tex')));
+
     await cp(path.join(upstream, 'admin/charsets'), path.join(temp, 'src'), {recursive: true});
     await mkdir(path.join(temp, 'etc/charsets'), {recursive: true});
     await mkdir(path.join(temp, 'lisp/international'), {recursive: true});
@@ -38,24 +47,5 @@ export async function packageCharsets(upstream, sources, data) {
     sources.set('international/' + name + '.el', bytes);
     generated.push('international/' + name + '.el');
   }
-  // Keep the large name table in the library archive. Loadup registers
-  // its two properties and Mule fetches the table on first use.
-  const local = file => readFile(new URL('../mirimacs/' + file, import.meta.url), 'utf8');
-  const unicode = file => readFile(path.join(upstream, 'admin/unidata', file), 'utf8');
-  const generator = await unicode('unidata-gen.el');
-  const start = generator.indexOf('(defsubst unidata-decode-word ');
-  const end = generator.indexOf('(defun unidata-get-decomposition ');
-  if (start < 0 || end <= start) throw Error('Missing GNU Unicode name functions');
-  const names = (await unicode('UnicodeData.txt')).trimEnd().split(/\r?\n/u).map(line => {
-    const fields = line.split(';'), [code, name] = fields, old = fields[10];
-    if (!/^[0-9A-F]+$/u.test(code) || !name || old === undefined) throw Error('Invalid UnicodeData record');
-    return '(#x' + code + ' ' + JSON.stringify(name) + (old ? ' ' + JSON.stringify(old) : '') + ')';
-  });
-  const table = (await local('uni-name.el.in'))
-    .replace('@name-functions@', () => generator.slice(start, end))
-    .replace('@names@', () => names.join('\n'));
-  sources.set('international/charprop.el', Buffer.from(await local('charprop.el')));
-  sources.set('international/uni-name.el', Buffer.from(table));
-  generated.push('international/charprop.el', 'international/uni-name.el');
   return generated;
 }

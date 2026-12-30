@@ -1,4 +1,4 @@
-;;;; Indentation, word motion and literal search share a scalar scan of the UTF-8 gap.
+;;;; Indentation, word motion and literal search share a character scan of the gap.
 (in-package #:miriel)
 
 (defun el-scan-code (text byte backward)
@@ -13,17 +13,18 @@
     (let ((lead (aref data index)))
       (if (< lead #x80)
           (values lead (if backward (1- byte) (1+ byte)))
-          (let* ((n (cond ((< lead #xe0) 2) ((< lead #xf0) 3) (t 4)))
+          (let* ((n (el-multibyte-width lead))
                  (code (logand lead (ash #x7f (- n)))))
             (loop for i from 1 below n
                   do (setf code (+ (ash code 6) (logand #x3f (aref data (+ index i))))))
-            (values code (if backward (- byte n) (+ byte n))))))))
+            (values (if (< lead #xc2) (+ code #x3fff80) code)
+                    (if backward (- byte n) (+ byte n))))))))
 
 (def-el "current-indentation" ()
   (let* ((text (el-current-text)) (line (el-current-line))
          (start (el-line-bound line nil))
          (byte (if (el-buffer-restriction *el-buffer*) (el-byte-offset text (1- start))
-                   (el-line-offset text line t)))
+               (el-line-offset text line t)))
          (width (editor-tab-width)) (column 0) (boundary start) hidden)
     (loop for pos from start below (el-point-max) do
       (when (= pos boundary)
@@ -47,30 +48,79 @@
 (el-defvar (el-intern "ctl-arrow") t)
 (el-make-variable-buffer-local (el-intern "ctl-arrow"))
 
-(def-el "string-width" (string &optional from to)
-  ;; CHARACTER_WIDTH in GNU Emacs's buffer.h.  Each tab contributes
-  ;; tab-width columns regardless of where it occurs in the string.
-  (unless (el-string-p string) (el-wrong-type "stringp" string))
-  (when (and from (not (integerp from))) (el-wrong-type "integerp" from))
-  (when (and to (not (integerp to))) (el-wrong-type "integerp" to))
-  (let ((text (if (or from to) (el-subseq string from to) string))
-        (table (editor-variable "char-width-table"))
-        (tab (editor-tab-width))
-        (control (if (editor-variable "ctl-arrow") 2 4)))
-    (loop for i below (length text) for code = (el-string-code text i)
-          sum (cond ((<= 32 code 126) 1)
-                    ((= code 9) tab)
-                    ((= code 10) 0)
-                    ((< code 128) control)
-                    (t (let ((width (el-char-ref table code)))
-                         ;; sanitize_char_width maps invalid widths to 1000.
-                         (if (typep width '(integer 0 1000)) width 1000)))))))
+(defun editor-character-width (code table tab control)
+  ;; CHARACTER_WIDTH in GNU Emacs's buffer.h.
+  (cond ((<= 32 code 126) 1)
+        ((= code 9) tab)
+        ((= code 10) 0)
+        ((< code 128) control)
+        (t (let ((width (el-char-ref table code)))
+             ;; sanitize_char_width maps invalid widths to 1000.
+             (if (typep width '(integer 0 1000)) width 1000)))))
 
-(defun el-scan-column (end &optional goal)
-  ;; Return the reached column and position, and the last visible tab
-  ;; and its starting column if GOAL fell inside it. Hidden text is
+(defun editor-composition-width (components relative)
+  ;; Static compositions stack glyphs. Rules encode one reference
+  ;; point on the composite and another on the next glyph (composite.c).
+  (let ((table (editor-variable "char-width-table"))
+        (control (if (editor-variable "ctl-arrow") 2 4)))
+    (flet ((width (code) (editor-character-width (el-check-char-code code) table 1 control)))
+      (if relative
+          (loop for code across components maximize (width code) into w finally (return (or w 0)))
+          (let ((left 0) (right (width (aref components 0))))
+            (loop for i from 1 below (ceiling (length components) 2) by 2
+                  for rule = (logand (aref components i) #xff)
+                  for w = (width (aref components (1+ i)))
+                  for x = (+ left (/ (- (* (mod (floor rule 12) 3) (- right left)) (* (mod rule 3) w)) 2.0d0))
+                  do (setq left (min left x) right (max right (+ x w))))
+            (ceiling (- right left)))))))
+
+(defun editor-display-table ()
+  (loop for name in '("buffer-display-table" "standard-display-table")
+        for table = (editor-variable name)
+        when (and (el-char-table-p table) (eq (el-char-table-purpose table) (el-intern "display-table"))
+                  (= (length (el-char-table-extras table)) 18))
+          return table))
+
+(defun editor-display-width (code display table tab control)
+  (let ((replacement (and display (el-char-ref display code))))
+    (if (el-character-vector-p replacement)
+        ;; A display glyph packs its face above the 22 character bits
+        ;; or uses (CHAR . FACE-ID). FACE_ID_BITS is 20 in dispextern.h.
+        (loop for glyph across replacement
+              for c = (cond ((typep glyph '(unsigned-byte 42)) (logand glyph #x3fffff))
+                            ((and (consp glyph) (typep (car glyph) '(unsigned-byte 22))
+                                  (typep (cdr glyph) '(unsigned-byte 20))) (car glyph)))
+              when c sum (editor-character-width c table tab control))
+        (editor-character-width code table tab control))))
+
+(defun editor-char-width (char)
+  (editor-display-width (el-check-char-code char) (editor-display-table)
+                        (editor-variable "char-width-table") (editor-tab-width)
+                        (if (editor-variable "ctl-arrow") 2 4)))
+
+(el-primitives ("char-width" (char) editor-char-width))
+
+(def-el "string-width" (string &optional from to)
+  (multiple-value-bind (start end) (el-string-bounds string from to)
+    (let ((display (editor-display-table)) (table (editor-variable "char-width-table"))
+          (tab (editor-tab-width)) (control (if (editor-variable "ctl-arrow") 2 4))
+          (runs (el-string-runs string)) (width 0))
+      (loop while (< start end) do
+        (let* ((composition (and runs (el-static-composition start end string t)))
+               (stop (if composition (min end (second composition)) end))
+               (columns (and composition (<= start (first composition)) (sixth composition))))
+          (loop for i from start below (if columns (first composition) stop)
+                do (incf width (editor-display-width (el-string-code string i) display table tab control)))
+          (when columns (incf width columns))
+          (setq start stop)))
+      width)))
+
+(defun el-scan-column (end &optional goal (line (el-current-line)))
+  ;; Return the column and position reached, the tab containing GOAL
+  ;; if any, and the last glyph's starting column. Hidden text is
   ;; skipped even after reaching GOAL, before placing the cursor.
-  (let* ((text (el-current-text)) (line (el-current-line))
+  ;; A display query can measure another row without changing point.
+  (let* ((text (el-current-text))
          (pos (el-line-bound line nil))
          (byte (if (el-buffer-restriction *el-buffer*) (el-byte-offset text (1- pos))
                    (el-line-offset text line t)))
@@ -89,14 +139,14 @@
       (when (and (not hidden) goal (>= column goal)) (return))
       (multiple-value-bind (code next) (el-scan-code text byte nil)
         (unless hidden
+          (setq before column)
           (cond ((or (= code 10) (and selective (= code 13))) (return))
                 ((= code 9)
-                 (setq before column)
                  (incf column (- width (mod column width)))
                  (when (and goal (> column goal)) (setq tab pos)))
                 ((<= 32 code 126) (incf column))
                 ((< code 128) (incf column (if arrow 2 4)))
-                (t (incf column (truncate (editor-cells (string (code-char code)) width))))))
+                (t (incf column (truncate (editor-cells (string (code-char (el-display-code code))) width))))))
         (incf pos)
         (setq byte next)))
     (values column pos tab before)))
@@ -117,24 +167,72 @@
           ((and (eq force t) (< reached column)) (editor-indent-from reached column))
           (t reached))))
 
-(def-el "forward-word" (&optional count)
-  (unless count (setf count 1))
-  (unless (integerp count) (el-wrong-type "fixnump" count))
+(el-defvar (el-intern "find-word-boundary-function-table") (el-make-char-table nil))
+
+(defun el-custom-word-boundary (code pos backward)
+  ;; POS has crossed one word character.  Like scan_words in syntax.c,
+  ;; pass its position to the handler and keep that one-character step
+  ;; if the handler doesn't return a usable boundary.
+  (let ((fn (el-char-ref (editor-variable "find-word-boundary-function-table") code)))
+    (when (and fn (el-fboundp fn))
+      (let* ((buffer *el-buffer*) (text (el-current-text)) (tick (el-text-chars-tick text))
+             (start (el-point-min)) (end (el-point-max))
+             (other (el-funcall fn (if backward pos (1- pos)) (if backward start end))))
+        (unless (and (eq buffer *el-buffer*) (eq text (el-current-text))
+                     (= tick (el-text-chars-tick text))
+                     (= start (el-point-min)) (= end (el-point-max)))
+          (el-error "Buffer changed during word boundary search"))
+        (if (and (typep other 'fixnum) (if backward (<= start other pos) (<= pos other end)))
+            other pos)))))
+
+(defun el-scan-words (count)
+  (unless (typep count 'fixnum) (el-wrong-type "fixnump" count))
   (let* ((text (el-current-text)) (pos (el-point)) (byte (el-byte-offset text (1- pos)))
          (backward (minusp count)) (step (if backward -1 1))
          (limit (if backward (el-point-min) (el-point-max)))
-         (left (abs count)) (table (el-syntax-table)) word)
+         (left (abs count)) (table (el-syntax-table)) (property (el-parse-property text))
+         (escapes (el-value (el-intern "words-include-escapes"))) previous)
     (loop while (and (plusp left) (/= pos limit)) do
       (multiple-value-bind (code next) (el-scan-code text byte backward)
-        (let ((kind (el-word-class code table)))
-          (when (and word (not (eq kind word)) (not (eq kind :mark))
-                     (not (and kind (eq word :mark))))
-            (when (zerop (decf left)) (return)))
-          (unless (and word (eq kind :mark)) (setf word kind))
-          (setf byte next)
-          (incf pos step))))
-    (el-goto pos)
-    (or (zerop left) (and (= left 1) word t))))
+        (let* ((syntax (el-parse-syntax table property (if backward (1- pos) pos) code))
+               (class (logand 255 syntax))
+               (word (or (= class 2) (and escapes (or (= class 9) (= class 10))))))
+          ;; Use the same script and category boundaries as regexp
+          ;; searches. The category pairs are ordered even going back.
+          (when (and previous
+                     (or (not word)
+                         (if backward (el-regexp-word-break code previous table)
+                             (el-regexp-word-break previous code table))))
+            (when (zerop (decf left)) (return))
+            (setq previous nil))
+          (incf pos step)
+          (let ((boundary (and word (not previous) (el-custom-word-boundary code pos backward))))
+            (if boundary
+                (progn
+                  (setq pos boundary)
+                  (when (or (zerop (decf left)) (= pos limit)) (return))
+                  ;; A callback may also have changed the syntax for later words.
+                  (setq byte (el-byte-offset text (1- pos))
+                        table (el-syntax-table) property (el-parse-property text)
+                        escapes (editor-variable "words-include-escapes")))
+                (setq previous (and word code) byte next))))))
+    (values pos (or (zerop left) (and (= left 1) previous t)))))
+
+(def-el "forward-word" (&optional count)
+  (multiple-value-bind (pos complete) (el-scan-words (or count 1))
+    (let ((target (el-constrain-to-field pos (el-point))))
+      (el-goto target)
+      (and complete (= target pos)))))
+
+(defun el-case-word (count action)
+  ;; The higher bound follows any expansions, also for negative counts.
+  (let ((end (el-scan-words count)))
+    (el-goto (el-case-span (el-point) end action)))
+  nil)
+
+(def-el "upcase-word" (arg) (el-case-word arg :up))
+(def-el "downcase-word" (arg) (el-case-word arg :down))
+(def-el "capitalize-word" (arg) (el-case-word arg :capitalize))
 
 (defun el-search-pattern (string backward fold)
   ;; Knuth-Morris-Pratt prefixes keep repeated partial matches linear,
@@ -142,7 +240,7 @@
   (let* ((n (length string)) (codes (make-array n))
          (prefix (make-array n :initial-element 0)) (matched 0))
     (dotimes (i n)
-      (let ((code (char-code (char string (if backward (- n i 1) i)))))
+      (let ((code (el-string-code string (if backward (- n i 1) i))))
         (setf (aref codes i) (el-search-code code fold))))
     (loop for i from 1 below n for code = (aref codes i) do
       (loop while (and (plusp matched) (/= code (aref codes matched)))
@@ -170,7 +268,7 @@
       (el-record-match pos 0 backward)
       (return-from el-literal-search pos))
     (when (<= size (abs (- limit pos)))
-      (multiple-value-bind (codes prefix) (el-search-pattern (el-string string) backward fold)
+      (multiple-value-bind (codes prefix) (el-search-pattern (el-buffer-input string) backward fold)
         (let* ((text (el-current-text)) (byte (el-byte-offset text (1- pos))) (matched 0))
           (loop until (= pos limit) do
             (multiple-value-bind (value next) (el-scan-code text byte backward)

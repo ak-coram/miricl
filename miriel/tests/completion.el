@@ -22,4 +22,22 @@
                (let ((completion-ignore-case t) (completion-regexp-list '("TER$")))
                  (equal (try-completion "LE" names) "letter")))
     (error "Failed basic completion")))
+;; The private characters in language/ind-util.el reach completion
+;; through regexp-opt.  Common substrings retain the original codes.
+(let* ((prefix (string #x180000))
+       (one (concat prefix "a")) (two (concat prefix "b"))
+       (table (make-hash-table :test 'equal))
+       (raw (unibyte-string 233)))
+  (puthash one 1 table)
+  (unless (and (equal (try-completion "" (list one two)) prefix)
+               (eq (try-completion one (list one (copy-sequence one))) t)
+               (test-completion one table)
+               (let ((completion-ignore-case t) (completion-regexp-list '("A$")))
+                 (equal (all-completions prefix (list one "abc" two)) (list one)))
+               (not (test-completion "é" (list raw)))
+               (test-completion (string #x3fffe9) (list raw))
+               (condition-case nil (progn (all-completions "" nil nil t) nil)
+                 (wrong-number-of-arguments t))
+               (equal (all-completions "" (list " " prefix)) (list " " prefix)))
+    (error "Completion lost a raw byte or an Emacs character")))
 'completion-ok

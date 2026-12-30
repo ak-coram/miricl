@@ -2,7 +2,7 @@
 (defun mirimacs-file-test-handler (operation path)
   (list operation path))
 (put 'mirimacs-file-test-handler 'operations
-     '(file-name-case-insensitive-p file-accessible-directory-p file-writable-p))
+     '(file-name-case-insensitive-p file-accessible-directory-p file-writable-p substitute-in-file-name))
 
 (defun mirimacs-file-test-expand (_operation name _directory)
   name)
@@ -12,6 +12,21 @@
   (unless (and (equal (file-name-directory path) "/bin/")
                (equal (file-name-nondirectory path) "sh"))
     (error "Failed to split a multibyte shell path")))
+
+(let ((process-environment '("DIR=/tmp" "OTHER=$DIR" "name-with-dashes=abc"))
+      (plain (copy-sequence "plain-file")))
+  (unless (and (eq (substitute-in-file-name plain) plain)
+               (equal (substitute-in-file-name "old/$DIR/λ/$OTHER") "/tmp/λ/$DIR")
+               (equal (substitute-in-file-name "old//dir/${name-with-dashes}/$$DIR")
+                      "/dir/abc/$DIR")
+               (equal (substitute-in-file-name "old/~/${DIR}2") "/tmp2")
+               (equal (substitute-in-file-name "old/~/$UNSET") "~/$UNSET")
+               (equal (substitute-in-file-name "old//:/$DIR//x") "/:/$DIR//x")
+               (condition-case nil (substitute-in-file-name 3) (wrong-type-argument t))
+               (let ((file-name-handler-alist '(("^/virtual" . mirimacs-file-test-handler))))
+                 (condition-case nil (substitute-in-file-name "old//virtual/file") (error t)))
+               (equal (substitute-in-file-name "$DIR") "/tmp"))
+    (error "File name substitution or handler dispatch failed")))
 
 (unless (and (equal (file-name-concat "a" "" nil "b/" "/c" "..") "a/b//c/..")
              (equal (file-name-concat nil "a" "" nil) "a")

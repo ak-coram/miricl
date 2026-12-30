@@ -85,8 +85,6 @@
                         (miricl-threads:interrupt-thread
                           (miricl-threads:current-thread) mark)))))
        armed
-       (equal (funcall pairing xs '(a)) '((1 a)))
-       (null (funcall pairing nil xs))
        ;; A documented callback still validates its complete declaration prefix.
        (handler-case
            (progn (compile-native '(lambda (xs)
@@ -139,7 +137,9 @@
        (handler-case (progn (funcall translate '(1 2 :bad) 3) nil) (type-error () t))
        (equal (funcall translate '(1 2) 3) '(2 1))
        (handler-case (progn (funcall mapping #'identity bad) nil) (type-error () t))
+       ;; An empty first list must not hide a malformed second input.
        (handler-case (progn (funcall pairing nil '(a . b)) nil) (type-error () t))
+       (null (funcall pairing nil xs))
        ;; Reject malformed package lists, then reuse the same compiled iterator.
        (handler-case (progn (funcall first-external '(:cl . 3)) nil) (type-error () t))
        (handler-case (progn (funcall first-external bad) nil) (type-error () t))

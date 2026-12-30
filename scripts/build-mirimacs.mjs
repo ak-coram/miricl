@@ -1,11 +1,12 @@
 // node scripts/build-mirimacs.mjs [plain miricl.wasm] [site]
 import {execFileSync} from 'node:child_process';
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
+import {availableParallelism} from 'node:os';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
-import {bundle, extendImageAdapter, loaderSource} from './build-adapter.mjs';
-import {loadMiricl} from './miricl-loader.mjs';
+import {Worker} from 'node:worker_threads';
+import {bundle, loaderSource} from './build-adapter.mjs';
 import {packageCharsets} from './mirimacs-charsets.mjs';
+import {packageDoc} from './mirimacs-doc.mjs';
 import {writeLibraries} from './mirimacs-archive.mjs';
 import {collectAutoloads, packageEshellModules} from './mirimacs-loaddefs.mjs';
 
@@ -13,93 +14,37 @@ const [base = 'miricl.wasm', site = 'build/mirimacs'] = process.argv.slice(2);
 const root = path.resolve(import.meta.dirname, '..');
 const upstream = path.join(root, 'miriel/upstream');
 const revision = 'a360712c9d272d950d8d8255ef74570f7e90b7d9';
+const dictionaries = [
+  ['CXTERM-DIC/Punct.tit', 'Punct.el'], ['CXTERM-DIC/Punct-b5.tit', 'Punct-b5.el'],
+  ['CXTERM-DIC/TONEPY.tit', 'TONEPY.el'], ['CXTERM-DIC/PY-b5.tit', 'PY-b5.el'],
+  ['MISC-DIC/pinyin.map', 'PY.el'],
+];
+// Inputs and installed names from admin/grammars/Makefile.in.
+const grammars = [
+  ['scheme.by', 'semantic/bovine/scm-by.el'], ['make.by', 'semantic/bovine/make-by.el'],
+  ['c.by', 'semantic/bovine/c-by.el'], ['grammar.wy', 'semantic/grammar-wy.el'],
+  ['srecode-template.wy', 'srecode/srt-wy.el'], ['js.wy', 'semantic/wisent/js-wy.el'],
+  ['java-tags.wy', 'semantic/wisent/javat-wy.el'], ['python.wy', 'semantic/wisent/python-wy.el'],
+];
 const git = (...args) => execFileSync('git', args, {cwd: upstream, encoding: 'utf8'}).trim();
 if (git('rev-parse', 'HEAD') !== revision) throw Error('Expected GNU Emacs 31.1 in miriel/upstream.');
-git('diff', '--quiet', 'HEAD', '--', 'lisp', 'etc', 'COPYING', 'admin/charsets', 'admin/unidata');
+git('diff', '--quiet', 'HEAD', '--', 'lisp', 'src', 'etc', 'COPYING', 'Makefile.in', 'build-aux/move-if-change',
+  'admin/charsets', 'admin/unidata', 'admin/grammars',
+  'leim/leim-ext.el', ...dictionaries.map(([file]) => 'leim/' + file));
 const catalog = git('ls-files', '-z', '--', 'lisp/*.el').split('\0').filter(Boolean)
   .map(file => file.slice('lisp/'.length));
 
 const read = file => readFile(path.join(root, file));
 const write = (name, data) => writeFile(path.join(site, name), data);
-const lines = names => Buffer.from([...names].join('\n') + '\n');
 const autoloadInputs = new Set(), autoloadOutputs = new Set();
 const notices = ['GNU Emacs 31.1 (https://git.savannah.gnu.org/git/emacs.git, ' + revision + ')'];
 notices.push('Lisp sources are in lisp.tar. The images contain Emacs data files from etc/.');
+notices.push('The DOC file contains primitive documentation from GNU Emacs src/.');
 notices.push(await readFile(path.join(upstream, 'COPYING'), 'utf8'));
-
-async function build(target) {
-  const start = performance.now();
-  // Select the final host before compiling. Never attach a project directory
-  // to the build VM. It only has access to the packaged library catalog.
-  const source = async name => {
-    if (!sources.has(name)) throw Error('Missing library ' + name);
-    return decodeSource(sources.get(name), name);
-  };
-  const options = {imports: editorImports({source}), processDirectory: false, onOutput: text => process.stdout.write(text)};
-  let vm = await loadMiricl(base, {target, ...options});
-  async function stage(name) {
-    const source = '/mirimacs/' + name + '.lisp';
-    await vm.evaluateAsync((await read(source)).toString('utf8'), {source, eof: true});
-  }
-  try {
-    if (vm.evaluateClojure || vm.evaluateElisp) throw Error('Build mirimacs from plain miricl.');
-    for (const file of [
-      ...['packages', 'reader', 'runtime', 'numbers', 'builder', 'lower', 'library-loader',
-        'eieio', 'struct', 'terminal', 'coding', 'char-table', 'case-table',
-        'category', 'syntax', 'regexp', 'completion', 'threads',
-        'process', 'pipe', 'interop', 'time', 'session'].map(name => 'miriel/' + name + '.lisp'),
-      'compatibility/utf8.lisp',
-      ...['buffer', 'properties', 'overlay', 'characters', 'charset-map', 'keymap', 'regexp', 'threads', 'motion', 'syntax', 'parse',
-        'comments', 'scan', 'platform', 'window', 'files', 'process', 'pipe',
-        'evaluation', 'faces', 'commands']
-        .map(name => 'mirimacs/' + name + '.lisp'),
-      'miriel/target.el', 'miriel/interop.el', 'mirimacs/editor.el',
-      'mirimacs/cua.el',
-      ...(target === 'node' ? ['mirimacs/command-line.el'] : []),
-    ]) vm.mountFile('/' + file, await read(file));
-    await stage('build');
-    await stage('compile');
-    for (const [file, bytes] of data) vm.mountFile(dataRoot + file, bytes);
-    vm.mountFile('/mirimacs/data', lines(data.keys()));
-    vm.mountFile('/mirimacs/libraries', lines(catalog));
-    await stage('bootstrap');
-    vm.mountFile('/mirimacs/BidiBrackets.txt', await read('miriel/upstream/admin/unidata/BidiBrackets.txt'));
-    await stage('preload');
-    vm.mountFile('/mirimacs/libraries', lines(autoloadOutputs));
-    await stage('applications');
-    const image = await extendImageAdapter(vm.saveImage(), '../miriel/session.mjs');
-    if (!WebAssembly.validate(image)) throw Error('Invalid mirimacs image.');
-    // Test a fresh restore. Do not retain test functions or temporary
-    // buffers, or override the target saved in the image.
-    vm.close();
-    vm = await loadMiricl(image, options);
-    for (const [file, bytes] of data)
-      if (!bytes.equals(await vm.readFile(dataRoot + file))) throw Error('Data mismatch after restore: ' + file);
-    await stage('tests/native-entry');
-    await stage('tests/preload');
-    await stage('tests/applications');
-    for (const test of ['languages', 'faces', 'oclosure']) {
-      const file = '/mirimacs/tests/' + test + '.el';
-      const {value} = await vm.evaluateElisp((await read(file)).toString('utf8'), {file, mode: 'native'});
-      if (value !== test + '-ok') throw Error('Failed to restore ' + test);
-    }
-    // Generate the shared source files once. This verification VM is
-    // discarded, so build-only bindings never enter either saved image.
-    if (target === 'node') {
-      vm.mountFile('/mirimacs/autoload-inputs', lines(autoloadInputs));
-      vm.mountFile('/mirimacs/autoload-outputs', lines(autoloadOutputs));
-      await stage('loaddefs');
-      for (const name of autoloadOutputs)
-        sources.set(name, await vm.readFile('/mirimacs/' + name));
-      console.log('Generated', autoloadOutputs.size, 'package autoload libraries');
-    }
-    const filename = 'mirimacs-' + target + '.wasm';
-    await write(filename, image);
-    console.log('Built', filename, image.length, 'bytes in', Math.round(performance.now() - start), 'ms');
-  } catch (error) {
-    throw Error(error.diagnostic?.text ?? error.message);
-  } finally {vm.close();}
-}
+notices.push('Chinese input methods in lisp.tar retain the CXTERM and CCE notices in leim/quail/.');
+notices.push('Generated parsers in lisp.tar retain the Ecma and Python Software Foundation notices in cedet/semantic/wisent/.');
+notices.push('Unicode 17.0 character and emoji data (https://www.unicode.org/license.txt)');
+notices.push(await readFile(path.join(root, 'mirimacs/UNICODE-LICENSE.txt'), 'utf8'));
 
 await mkdir(site, {recursive: true});
 // Keep optional libraries byte for byte, outside the startup download.
@@ -115,19 +60,20 @@ console.log('Packaged', catalog.length, 'GNU Emacs Lisp sources');
 // inputs. Generate the installed version file as in etc-emacsver.
 const dataRoot = '/.mirimacs/31.1/etc/', data = new Map();
 for (const file of git('ls-files', '-z', '--', 'etc/').split('\0').filter(Boolean)) {
-  if (path.basename(file).startsWith('ChangeLog')) continue;
+  if (path.basename(file).startsWith('ChangeLog') || file === 'etc/refcards/emacsver.tex.in') continue;
   const bytes = await readFile(path.join(upstream, file));
-  if (file === 'etc/refcards/emacsver.tex.in')
-    data.set('refcards/emacsver.tex', Buffer.from(bytes.toString().replace('@majorversion@', '31')));
-  else data.set(file.slice('etc/'.length), bytes);
+  data.set(file.slice('etc/'.length), bytes);
 }
+data.set('DOC', await packageDoc(upstream, new Set(git('ls-files', '-z', '--', 'src/*.c', 'src/*.m').split('\0'))));
 const generated = await packageCharsets(upstream, sources, data);
-generated.push(packageEshellModules(sources));
+const leim = 'leim/leim-list.el', emoji = 'international/emoji-labels.el';
+const quail = dictionaries.map(([, file]) => 'leim/quail/' + file);
+const parsers = grammars.map(([, file]) => 'cedet/' + file);
+generated.push(packageEshellModules(sources), leim, emoji, ...quail, ...parsers);
 for (const name of autoloadOutputs) {
   if (catalog.includes(name) || generated.includes(name)) throw Error('Duplicate Lisp library ' + name);
 }
 catalog.push(...generated);
-console.log('Packaged', data.size, 'data files and', generated.length, 'generated Lisp libraries');
 for (const name of ['index.html', 'style.css', 'browser.mjs', 'worker.mjs', 'display.mjs', 'canvas.mjs', 'host.mjs', 'terminal.mjs'])
   await write(name, await read('mirimacs/' + name));
 await write('node.mjs', await read('scripts/npm-bin.mjs'));
@@ -136,6 +82,67 @@ await write('miricl-loader.mjs', await loaderSource());
 await write('node-files.mjs', await bundle('../mirimacs/node-files.mjs', {node: true}));
 await write('LICENSE', await read('LICENSE'));
 await write('DEPENDENCY-LICENSES.txt', notices.join('\n\n'));
-const {editorImports, decodeSource} = await import(pathToFileURL(path.resolve(site, 'host.mjs')));
-for (const target of ['node', 'browser']) await build(target);
+
+// Each target has its own compiler and load history. Forward just the
+// generated files, in dependency order. Only Unicode discovers new names.
+const outputs = {
+  node: {unicode: null, leim: [...quail, leim], loaddefs: [emoji, ...autoloadOutputs]},
+  browser: {grammars: parsers},
+};
+const parallel = availableParallelism() > 1;
+const workers = new Map();
+function build(target) {
+  return new Promise((resolve, reject) => {
+    const start = performance.now();
+    const worker = new Worker(new URL('./mirimacs-image.mjs', import.meta.url), {
+      workerData: {base, site, target, parallel, dictionaries, grammars, outputs, dataRoot, data,
+        sources, catalog, autoloadInputs, autoloadOutputs},
+    });
+    workers.set(target, worker);
+    const expected = Object.keys(outputs[target]);
+    let image;
+    const fail = error => reject(Error(target + ': ' + error.message, {cause: error}));
+    worker.on('error', fail);
+    worker.on('messageerror', fail);
+    worker.on('message', message => {
+      try {
+        if (!expected.length && !image && message.image instanceof Uint8Array) {
+          image = message.image;
+          return;
+        }
+        const {batch, files} = message;
+        if (!batch || batch !== expected.shift()) throw Error('Unexpected library batch ' + batch);
+        const names = outputs[target][batch];
+        if (!files.size || names && (files.size !== names.length || names.some(name => !files.has(name))))
+          throw Error('Incomplete library batch ' + batch);
+        for (const [name, bytes] of files) {
+          if (sources.has(name)) throw Error('Duplicate Lisp library ' + name);
+          if (!(bytes instanceof Uint8Array)) throw Error('Missing library ' + name);
+          sources.set(name, bytes);
+        }
+        if (batch === 'unicode') {
+          catalog.push(...files.keys());
+          console.log('Packaged', data.size, 'data files and', generated.length + files.size, 'generated Lisp libraries');
+        }
+        if (target === 'node') workers.get('browser')?.postMessage(message);
+      } catch (error) {fail(error);}
+    });
+    worker.once('exit', code => {
+      if (code || !image) return fail(Error('Image worker exited without success (code ' + code + ')'));
+      const filename = 'mirimacs-' + target + '.wasm';
+      console.log('Built', filename, image.length, 'bytes in', Math.round(performance.now() - start), 'ms');
+      resolve([filename, image]);
+    });
+  });
+}
+
+let images;
+try {
+  images = parallel ? await Promise.all([build('node'), build('browser')])
+    : [await build('node'), await build('browser')];
+} catch (error) {
+  await Promise.allSettled([...workers.values()].map(worker => worker.terminate()));
+  throw error;
+}
+for (const [filename, image] of images) await write(filename, image);
 await writeLibraries(path.join(site, 'lisp.tar'), sources);

@@ -37,4 +37,19 @@
     (error "Expected %S reading %S" (cadr test) (car test))))
 (unless (eq (get-text-property 0 'face (read "#(\"\\377\" 0 1 (face ok))")) 'ok)
   (error "Reading properties after invalid input failed"))
+;; text-properties-at exposes the plist to Lisp. Reject malformed tails
+;; before following or copying a property list, then accept the repair.
+(let* ((text (propertize "x" 'face 'bold))
+       (plist (text-properties-at 0 text))
+       (value (cdr plist)))
+  (unwind-protect
+      (progn
+        (setcdr value plist)
+        (dolist (fn '(copy-sequence substring concat))
+          (unless (condition-case nil (progn (funcall fn text) nil) (circular-list t))
+            (error "Malformed properties accepted by %S" fn))))
+    (setcdr value nil))
+  (unless (eq (get-text-property 0 'face (copy-sequence text)) 'bold)
+    (error "Copy failed after repairing text properties")))
+
 'read-properties-ok

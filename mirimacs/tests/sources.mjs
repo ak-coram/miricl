@@ -1,7 +1,7 @@
 // The catalog stays byte-identical. The host decoder supplies a scalar
 // offset and the original code for each exceptional character.
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
+import {readFile, readdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -63,6 +63,23 @@ for (const name of files) {
 }
 assert.deepEqual(groups.sort(), expected.sort());
 await assert.rejects(library('../host.mjs'), /No such library/u);
+
+// Discover the feature names independently of the packaging manifest.
+for (const name of await readdir(new URL('admin/grammars/', upstream))) {
+  if (!/\.(?:by|wy)$/u.test(name)) continue;
+  const input = 'admin/grammars/' + name;
+  const grammar = await readFile(new URL(input, upstream), 'utf8');
+  const feature = /^%provide\s+([^\s]+)$/mu.exec(grammar)[1];
+  const prefix = /^%package\s+([^\s]+)$/mu.exec(grammar)[1];
+  const text = new TextDecoder().decode(await library('cedet/' + feature + '.el'));
+  assert.ok(text.includes(';; This file was generated from ' + input + '.'), name);
+  assert.ok(text.includes(/^;; Copyright \(C\) .+$/mu.exec(grammar)[0]), name);
+  assert.ok(text.includes(`(defconst ${prefix}--parse-table`), name);
+  assert.ok(text.includes(`(defun ${prefix}--install-parser ()`), name);
+  assert.ok(text.includes(`(provide '${feature})`), name);
+  assert.match(text, /^;; no-update-autoloads: t$/mu);
+  assert.doesNotMatch(text, /^(?:;;;###|;; Author:|;; Created:)/mu);
+}
 
 // Exercise the real static server, including index reuse and seeking past
 // the start of the archive. Keep one complete-response fallback per reader.

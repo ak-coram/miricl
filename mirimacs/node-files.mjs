@@ -1,9 +1,13 @@
 // Ordinary reads use the mounted CL filesystem. Editor saves need an
 // exclusive create or a checked replacement, neither provided by OPEN.
 import fs from 'node:fs/promises';
-import {accessSync, existsSync, lstatSync, opendirSync, readlinkSync, realpathSync, statSync} from 'node:fs';
+import {accessSync, existsSync, lstatSync, opendirSync, readlinkSync, realpathSync, statSync, statfsSync} from 'node:fs';
 import path from 'node:path';
 import {HostFilesystem} from '../scripts/host-filesystem.mjs';
+
+// Node treats negative numeric timestamps as "now". Date preserves the
+// sign, with millisecond precision for times before the Unix epoch.
+const fileTime = seconds => seconds < 0 ? new Date(seconds * 1000) : seconds;
 
 // Node has no pathconf(_PC_CASE_SENSITIVE). On macOS, compare a changed
 // spelling of an existing entry without creating a test file or following
@@ -21,7 +25,7 @@ class EditorFilesystem extends HostFilesystem {
   checked(resolved) {
     const relative = path.relative(this.root, resolved);
     if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
-      throw Error('File is outside the selected directory.');
+      throw Object.assign(Error('File is outside the selected directory.'), {code: 'EACCES'});
     return resolved;
   }
 
@@ -82,12 +86,23 @@ class EditorFilesystem extends HostFilesystem {
     if (file !== this.root) this.checked(realpathSync(path.dirname(file)));
     return file;
   }
-  attributes(name) {
-    try {return lstatSync(this.entry(name), {bigint: true});}
+  attributes(name, follow) {
+    try {
+      return follow ? statSync(this.checked(realpathSync(this.resolve(name))), {bigint: true})
+        : lstatSync(this.entry(name), {bigint: true});
+    } catch {return null;}
+  }
+  fileSystemInfo(name) {
+    try {return statfsSync(this.checked(realpathSync(this.resolve(name))), {bigint: true});}
     catch {return null;}
   }
   symlink(name) {
-    try {return readlinkSync(this.entry(name)).split(path.sep).join('/');}
+    try {
+      const target = readlinkSync(this.entry(name)).split(path.sep).join('/');
+      const root = this.root.split(path.sep).join('/').replace(/\/$/u, '');
+      if (root && target === root) return '/';
+      return root && target.startsWith(root + '/') ? target.slice(root.length) : target;
+    }
     catch {return null;}
   }
 
@@ -96,11 +111,19 @@ class EditorFilesystem extends HostFilesystem {
     if (this.root !== path.parse(this.root).root) {
       try {await this.canonical(this.resolve(name));}
       catch (error) {
-        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+        // A link with an inaccessible target cannot be read. Let the
+        // directory service continue listing its accessible siblings.
+        if (['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP'].includes(error.code)) return null;
         throw error;
       }
     }
     return super.stat(name);
+  }
+
+  async list(name) {
+    if (this.root !== path.parse(this.root).root && !(await this.stat(name))) return null;
+    // HostFilesystem appends a slash before looking up symbolic links.
+    return super.list(name.endsWith('/') ? name.slice(0, -1) : name);
   }
 
   defaultFileModes() {
@@ -114,6 +137,10 @@ class EditorFilesystem extends HostFilesystem {
     // must be new, including when a dangling symlink occupies that name.
     const file = replace ? await this.canonical(requested)
       : path.join(await this.canonical(path.dirname(requested)), path.basename(requested));
+    return this.checkEntry(file, name);
+  }
+
+  checkEntry(file, name) {
     const top = path.relative(this.root, file).split(path.sep, 1)[0];
     if (top === '.mirimacs' || (top.toLowerCase() === '.mirimacs' && this.caseInsensitive(name)))
       throw Error('Reserved editor library.');
@@ -125,9 +152,177 @@ class EditorFilesystem extends HostFilesystem {
     this.refresh();
   }
 
-  save = async (name, text, previous, modes) => {
+  async metadataPath(name, nofollow) {
+    const file = await this.writablePath(name, !nofollow);
+    if (file === this.root) throw Error('Cannot change the selected directory.');
+    const info = await fs.lstat(file);
+    if (!info.isFile() && !info.isDirectory() && !(nofollow && info.isSymbolicLink()))
+      throw Error('Not a regular file or directory.');
+    return {file, link: info.isSymbolicLink()};
+  }
+
+  async setFileModes(name, mode, nofollow) {
+    const {file, link} = await this.metadataPath(name, nofollow);
+    if (link) {
+      if (process.platform !== 'darwin') throw Error('Cannot change symbolic link permissions.');
+      await fs.lchmod(file, mode & 0o7777);
+    } else {
+      // chmod also works when the owner cannot open the file for reading.
+      await fs.chmod(file, mode & 0o7777);
+    }
+    this.refresh();
+  }
+
+  async setFileTimes(name, stamp, nofollow) {
+    const {file, link} = await this.metadataPath(name, nofollow);
+    const time = fileTime(stamp);
+    if (link) await fs.lutimes(file, time, time);
+    else await fs.utimes(file, time, time);
+    this.refresh();
+  }
+
+  // Only resolve the parent. Deletion and rename act on the directory
+  // entry itself, even when it is a link to a different file.
+  async deleteFile(name, directory) {
+    const file = await this.writablePath(name, false);
+    if (directory) await fs.rmdir(file);
+    else await fs.unlink(file);
+    this.refresh();
+  }
+
+  async renameFile(name, destination, replace) {
+    const source = await this.writablePath(name, false);
+    const target = await this.writablePath(destination, false);
+    if (replace) {
+      await fs.rename(source, target);
+      this.refresh();
+    } else {
+      // Node has no RENAME_NOREPLACE. Publish the new name exclusively
+      // before removing the old one, including for symbolic links.
+      await fs.link(source, target);
+      try {await fs.unlink(source);}
+      finally {this.refresh();}
+    }
+  }
+
+  async checkLinkTarget(target, file) {
+    // Targets may not exist yet. Check their closest existing ancestor
+    // without changing the relative spelling stored in the link.
+    // Keep '..' after a symlink intact for realpath: it refers to the
+    // parent of the link target, which need not contain the link itself.
+    let current = path.isAbsolute(target) ? target : path.dirname(file) + path.sep + target;
+    this.checkEntry(this.checked(current), '/');
+    while (current !== this.root) {
+      try {
+        this.checkEntry(await this.canonical(current), '/');
+        return;
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        const parent = path.dirname(current);
+        if (parent === current) throw error;
+        current = parent;
+      }
+    }
+  }
+
+  async linkFile(name, destination, symbolic, replace) {
+    const file = await this.writablePath(destination, false);
+    let create;
+    if (symbolic) {
+      const base = this.root.endsWith(path.sep) ? this.root.slice(0, -1) : this.root;
+      const target = name.startsWith('/') ? base + name : name;
+      await this.checkLinkTarget(target, file);
+      create = path => fs.symlink(target, path);
+    } else {
+      const source = await this.writablePath(name, false);
+      const info = await fs.lstat(source);
+      if (info.isSymbolicLink()) await this.checkLinkTarget(await fs.readlink(source), file);
+      else if (!info.isFile()) throw Error('Not a regular file.');
+      create = path => fs.link(source, path);
+    }
+    if (!replace) await create(file);
+    else {
+      // Prepare the link first so a failed replacement preserves the old
+      // entry. rename is a no-op if both names refer to the same inode.
+      const temporary = path.join(path.dirname(file), '.mirimacs-' + crypto.randomUUID());
+      await create(temporary);
+      try {await fs.rename(temporary, file);}
+      finally {
+        try {await fs.unlink(temporary);}
+        catch (error) {if (error.code !== 'ENOENT') throw error;}
+      }
+    }
+    this.refresh();
+  }
+
+  async copyFile(name, destination, replace, keepTime, ownership, permissions, modes) {
+    // Follow an existing target only after checking its canonical path.
+    // Never truncate first: source and destination may share an inode.
+    const {O_RDONLY, O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW = 0, O_NONBLOCK = 0} = fs.constants;
+    const flags = O_NOFOLLOW | O_NONBLOCK;
+    const regular = async path => {
+      const file = await this.writablePath(path, true);
+      if (!(await fs.stat(file)).isFile()) throw Error('Not a regular file.');
+      return file;
+    };
+    const source = await fs.open(await regular(name), O_RDONLY | flags);
+    try {
+      const info = await source.stat({bigint: true});
+      if (!info.isFile()) throw Error('Not a regular file.');
+      const mode = Number(info.mode) & 0o777;
+      const target = await this.writablePath(destination, false);
+      let out;
+      try {
+        out = await fs.open(target, O_WRONLY | O_CREAT | O_EXCL | flags, mode & modes);
+      } catch (error) {
+        if (error.code !== 'EEXIST' || !replace) throw error;
+        out = await fs.open(await regular(destination), O_WRONLY | flags);
+      }
+      try {
+        const to = await out.stat({bigint: true});
+        if (!to.isFile()) throw Error('Not a regular file.');
+        if (info.ino === to.ino && info.dev === to.dev)
+          throw Error('Input and output files are the same.');
+        await out.truncate(0);
+        await out.writeFile(source.createReadStream({autoClose: false}));
+        if (ownership && process.platform !== 'win32') {
+          try {await out.chown(Number(info.uid), Number(info.gid));}
+          catch (error) {if (error.code !== 'EPERM') throw error;}
+        }
+        if (permissions) await out.chmod(mode);
+        if (keepTime) {
+          try {await out.utimes(fileTime(Number(info.atimeNs) / 1e9), fileTime(Number(info.mtimeNs) / 1e9));}
+          catch (error) {throw Object.assign(Error(error.message), {code: 'FILEDATE'});}
+        }
+      } finally {
+        this.refresh();
+        await out.close();
+      }
+    } finally {await source.close();}
+  }
+
+  save = async (name, text, previous, modes, sync, append) => {
     const replace = typeof previous === 'string';
     const file = await this.writablePath(name, replace);
+    if (append && replace) {
+      // write-region with APPEND writes through existing links. Check
+      // and append on the same descriptor, preserving ownership and mode.
+      if (!text.startsWith(previous)) throw Error('Invalid append.');
+      if (!(await fs.stat(file)).isFile()) throw Error('Not a regular file.');
+      const {O_RDWR, O_APPEND, O_NOFOLLOW = 0} = fs.constants;
+      const out = await fs.open(file, O_RDWR | O_APPEND | O_NOFOLLOW);
+      try {
+        if (!(await out.stat()).isFile()) throw Error('Not a regular file.');
+        if (!(await out.readFile()).equals(Buffer.from(previous, 'utf8')))
+          throw Error('File changed on disk. Save to a different file.');
+        await out.appendFile(text.slice(previous.length), 'utf8');
+        if (sync) await out.sync();
+      } finally {
+        this.refresh();
+        await out.close();
+      }
+      return;
+    }
     let temporary = path.join(path.dirname(file), '.mirimacs-' + crypto.randomUUID());
     const out = await fs.open(temporary, 'wx', replace ? 0o600 : modes & 0o666);
     try {
@@ -139,6 +334,7 @@ class EditorFilesystem extends HostFilesystem {
           await fs.access(file, fs.constants.W_OK);
           await out.chmod(info.mode & 0o777);
         }
+        if (sync) await out.sync();
       } finally {
         await out.close();
       }

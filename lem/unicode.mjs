@@ -11,7 +11,6 @@ export const unicodeNames = ['lists.lisp', 'hash-tables.lisp', 'methods.lisp'];
 const pins = { 'cl-unicode': 'lem/deps/cl-unicode', 'cl-ppcre': 'vendor/asdf/ext/cl-ppcre',
   'flexi-streams': 'lem/deps/flexi-streams', 'trivial-gray-streams': 'lem/deps/trivial-gray-streams'};
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-export const lispString = value => '"' + value.replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"';
 export async function atomicWrite(file, bytes) {
   await fs.mkdir(path.dirname(file), {recursive: true});
   const temporary = `${file}.${process.pid}.tmp`;
@@ -38,7 +37,9 @@ export async function unicodeData(directory, {workspace = root, onOutput = text 
     throw new Error('LEM_SBCL_DYNAMIC_SPACE_SIZE must be a positive number of MiB.');
   const heapArguments = localHeap ? ['--dynamic-space-size', localHeap] : [];
   const {stdout: version} = await run(executable, ['--version']);
-  const hash = createHash('sha256').update(version).update(await fs.readFile(import.meta.filename));
+  const script = path.join(import.meta.dirname, 'generate-unicode.lisp');
+  const hash = createHash('sha256').update(version).update(await fs.readFile(import.meta.filename))
+    .update(await fs.readFile(script));
   const pristine = new Map();
   for (const [name, relative] of Object.entries(pins)) {
     const source = path.join(workspace, relative), state = await inspectCheckout(source);
@@ -71,16 +72,9 @@ export async function unicodeData(directory, {workspace = root, onOutput = text 
       await fs.mkdir(path.dirname(file), {recursive: true}); await fs.writeFile(file, bytes);
     }
     const unicode = path.join(temporary, 'cl-unicode') + '/';
-    const script = path.join(temporary, 'generate.lisp');
-    await fs.writeFile(script, `(require :asdf)
-(asdf:initialize-source-registry '(:source-registry ${Object.keys(pins).map(name => `(:directory ${lispString(path.join(temporary, name) + '/')})`).join(' ')} :ignore-inherited-configuration))
-(asdf:initialize-output-translations '(:output-translations (t ${lispString(path.join(temporary, 'cache') + '/')}) :ignore-inherited-configuration))
-(asdf:load-asd ${lispString(unicode + 'cl-unicode.asd')})
-(assert (equal (asdf:system-source-directory "cl-unicode/build") (pathname ${lispString(unicode)})))
-(asdf:load-system "cl-unicode/build")
-`);
     await new Promise((resolve, reject) => {
-      const child = spawn(executable, [...heapArguments, '--noinform', '--no-sysinit', '--no-userinit', '--non-interactive', '--load', script],
+      const child = spawn(executable, [...heapArguments, '--noinform', '--no-sysinit', '--no-userinit',
+        '--script', script, temporary, ...Object.keys(pins)],
         {stdio: ['ignore', 'pipe', 'pipe']});
       child.stdout.on('data', bytes => onOutput(bytes.toString()));
       child.stderr.on('data', bytes => onOutput(bytes.toString()));

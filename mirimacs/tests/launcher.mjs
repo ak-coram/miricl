@@ -9,10 +9,17 @@ const launcher = path.resolve(process.argv[2] ?? 'build/mirimacs/node.mjs');
 const cwd = await mkdtemp(path.join(tmpdir(), 'mirimacs-launch-'));
 const work = path.join(cwd, 'editor project');
 const at = name => path.join(work, name);
+const env = {...process.env, TMPDIR: work, TEMP: work, TMP: work, TERM: 'xterm-256color'};
+if (process.platform === 'win32') {
+  // An npm prefix can be on a different volume from the working directory.
+  const key = Object.keys(env).find(name => name.toUpperCase() === 'PATH') ?? 'PATH';
+  const drive = /^c:/iu.test(cwd) ? 'D:' : 'C:';
+  env[key] = `${drive}\\npm bin;${env[key] ?? ''}`;
+}
 function run(args, status = 0) {
   const result = launcher.endsWith('.mjs')
-    ? spawnSync(process.execPath, [launcher, ...args], {cwd, encoding: 'utf8'})
-    : spawnSync(launcher, args, {cwd, encoding: 'utf8'});
+    ? spawnSync(process.execPath, [launcher, ...args], {cwd, env, encoding: 'utf8'})
+    : spawnSync(launcher, args, {cwd, env, encoding: 'utf8'});
   if (result.error) throw result.error;
   assert.equal(result.status, status, args.join(' ') + '\n' + result.stdout + result.stderr);
   return result;
@@ -29,7 +36,7 @@ try {
   await writeFile(at('--batch'), 'literal');
   const result = run(['--node-arg', '--no-warnings', '--node-arg=--trace-warnings',
     '-Q', '-nw', '--batch', '--chdir', work, '--init-directory=conf',
-    '-L', 'lib one', '--directory=lib two', '-L', ':last', '--load=mirimacs-test-launch',
+    '-L', 'lib one', '--directory=lib two', '-L', path.delimiter + 'last', '--load=mirimacs-test-launch',
     '-f', 'mirimacs-test-launch', '--insert', 'one.txt', '--execute', '(princ (buffer-string))',
     '--eval=(message "diagnostic")', '--eval', "(require 'radix-tree)"]);
   assert.equal(result.stdout, 'loaded a\nαbc');

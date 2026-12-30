@@ -54,4 +54,13 @@
                (= (length syllable) 1) (= (aref syllable 0) #x190140)
                (equal syllable (cdr (assoc "ཕྱྭ" tibetan-precomposition-rule-alist))))
     (error "Emacs-private characters did not survive source loading")))
+(with-temp-buffer
+  (let* ((file (locate-library "ethiopic.el"))
+         (data (insert-file-contents file)))
+    (unless (and (> (cadr data) 0)
+                 (= (point-min) (point))
+                 (search-forward (string #x1a01ca) nil t)
+                 (= #x1a01ca (char-before)))
+      (error "Archived language library lost Emacs character codes"))))
+
 'languages-ok

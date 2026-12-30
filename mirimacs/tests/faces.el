@@ -1,5 +1,11 @@
 ;;; Face declarations and per-frame attributes.  -*- lexical-binding: t; -*-
 
+(unless (and (condition-case nil (color-values-from-color-spec 'bad)
+               (wrong-type-argument t))
+             (null (color-values-from-color-spec "#aaaλ"))
+             (equal (tty-color-standard-values "#abc") '(43690 48059 52428)))
+  (error "Numeric color handling failed"))
+
 (when (eq system-type 'mirimacs)
   (unless (and (tty-display-color-p (frame-terminal))
                (display-color-p)
@@ -56,5 +62,39 @@
              (condition-case nil (progn (internal-char-font nil 'bad) nil)
                (wrong-type-argument t)))
   (error "Text frame font queries failed"))
+
+(when (eq system-type 'mirimacs)
+  (require 'face-remap)
+  (with-temp-buffer
+    (let* ((win (selected-window))
+           (base (mirimacs--display-face 'font-lock-keyword-face win))
+           (other (mirimacs--display-face 'font-lock-string-face win))
+           (cookie (face-remap-add-relative 'font-lock-keyword-face 'font-lock-string-face)))
+      (unless (and (local-variable-p 'face-remapping-alist)
+                   (equal (mirimacs--display-face 'font-lock-keyword-face win) other)
+                   (with-temp-buffer (equal (mirimacs--display-face 'font-lock-keyword-face win) base))
+                   (face-remap-remove-relative cookie)
+                   (equal (mirimacs--display-face 'font-lock-keyword-face win) base))
+        (error "Relative remapping failed"))
+      (let ((face-remapping-alist
+             '((font-lock-keyword-face
+                (:filtered (:window mirimacs-highlight t) (:inherit font-lock-string-face))
+                font-lock-keyword-face))))
+        (unwind-protect
+            (progn
+              (unless (and (equal (mirimacs--display-face 'font-lock-keyword-face win) base)
+                           (let ((face-filters-always-match t))
+                             (equal (mirimacs--display-face 'font-lock-keyword-face win) other)))
+                (error "Failed to filter face"))
+              (set-window-parameter win 'mirimacs-highlight t)
+              (unless (equal (mirimacs--display-face 'font-lock-keyword-face win) other)
+                (error "Window filter failed")))
+          (set-window-parameter win 'mirimacs-highlight nil)))
+      (let ((cycle (list nil)))
+        (setcar cycle cycle)
+        (when (mirimacs--display-face cycle win) (error "Recursive face spec")))
+      (unless (equal (mirimacs--display-face '((:foreground "red") font-lock-keyword-face))
+                     (mirimacs--color "red"))
+        (error "Foreground precedence failed")))))
 
 'faces-ok

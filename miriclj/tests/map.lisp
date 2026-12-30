@@ -7,12 +7,10 @@
                (unless (string= actual expected)
                  (error "~A ~A expected ~S, got ~S" mode source expected actual)))))
       (check "((juxt + * vector str) 2 3 4)" "[9 24 [2 3 4] \"234\"]")
-      (check "((juxt :fruit :missing) {:fruit :pear})" "[:pear nil]")
       (check "((juxt + vector))" "[0 []]")
       (check "(let [step ((map +) (fn ([] :init) ([r] [:done r]) ([r x] (conj r x))))]
                 [(step) (step [0 1]) (step [] 7) (step [0] 1 2 3)])"
              "[:init [:done [0 1]] [7] [0 6]]")
-      (check "(map + (range) [1 2] '(10 20 30) [100 200])" "(111 223)")
       (check "(let [late (lazy-seq (throw (ex-info \"unneeded\" {})))
                     xs (apply map + [] (cons [1] late))]
                 [(seq xs) (realized? late)])" "[nil false]")

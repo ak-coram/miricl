@@ -4,6 +4,8 @@
 (assert (not (probe-file "/deps/cl-unicode/build/data/UnicodeData.txt")))
 (assert (probe-file "/deps/quri/data/effective_tld_names.dat"))
 (assert (probe-file "/lem/resources/lem.png"))
+(with-open-file (input "/lem/revision.txt")
+  (assert (string= (lem-core:lem-git-revision) (read-line input))))
 (dolist (name '("lists" "hash-tables" "methods"))
   (let ((file (asdf:find-component "cl-unicode" name)))
     (assert (asdf:component-loaded-p file))

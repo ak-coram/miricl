@@ -7,7 +7,7 @@
 
 (defun editor-attach-process (process target)
   (let* ((buffer (when target
-                   (if (el-string-p target) (el-create-buffer (el-string target))
+                   (if (el-string-p target) (el-create-buffer target)
                        (el-live-buffer target))))
          (mark (or (el-process-mark process) (make-el-marker))))
     (when (and buffer (not (eq buffer (el-process-buffer process)))
@@ -16,8 +16,7 @@
     (setf (el-process-mark process) mark (el-process-buffer process) buffer)))
 
 (defun editor-buffer-process (target)
-  (let ((buffer (if target (el-get-buffer (if (el-string-p target) (el-string target) target))
-                    *el-buffer*)))
+  (let ((buffer (if target (el-get-buffer target) *el-buffer*)))
     (when buffer (find buffer *el-processes* :key #'el-process-buffer))))
 
 (defun editor-delete-buffer-processes (buffer)

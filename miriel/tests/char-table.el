@@ -49,7 +49,25 @@
   (set-char-table-range table nil 'default)
   (miriel-char-table-check
    (and (eq (char-table-range table nil) 'default)
-        (eq (aref table 200) 'default)) 'default))
+        (eq (aref table 200) 'default)) 'default)
+  (let ((value (list 'new)))
+    (miriel-char-table-check
+     (and (eq (fillarray table value) table)
+          (eq (char-table-range table nil) value)
+          (eq (aref table 200) value) (eq (aref table #x1ffff) value)
+          (eq (aref table (max-char)) value)
+          (eq (char-table-extra-slot table 0) parent)
+          (eq (char-table-parent table) parent)
+          (eq (fillarray table nil) table)
+          (null (char-table-range table nil)) (not (aref table #x1ffff))
+          (eq (aref table 200) 'inherited)) 'fill)))
+
+(let ((items (list 'a 'b)))
+  (miriel-char-table-check
+   (and (condition-case err (progn (fillarray items t) nil)
+          (wrong-type-argument (eq (cadr err) 'arrayp)))
+        (equal items '(a b))
+        (equal (fillarray (vector 1 2) 'new) [new new])) 'array-only))
 
 (let ((table (make-char-table nil)) spans)
   (set-char-table-range table '(10 . 15) 'one)
@@ -61,5 +79,52 @@
                       (setq spans (cons (list range value) spans)))) table)
   (miriel-char-table-check
    (equal spans '((17 two) ((13 . 15) two) ((10 . 12) one))) 'map-ranges))
+
+(let ((text "THE 77TH-hAtTED cat") (case-symbols-as-words nil))
+  (miriel-char-table-check
+   (and (equal (capitalize text) "The 77th-Hatted Cat")
+        (equal (upcase-initials text) "THE 77TH-HAtTED Cat")
+        (equal text "THE 77TH-hAtTED cat")
+        (not (eq text (upcase-initials text)))
+        (equal (capitalize "Aa_bb Cc_dd") "Aa_Bb Cc_Dd")
+        (let ((case-symbols-as-words t))
+          (equal (capitalize "Aa_bb Cc_dd") "Aa_bb Cc_dd"))
+        (= (upcase-initials ?a) ?A)
+        (= (upcase #x8000061) #x8000041)
+        (= (upcase #x10000061) #x10000061)
+        (condition-case err (progn (capitalize -1) nil)
+          (wrong-type-argument (eq (cadr err) 'char-or-string-p))))
+   'case-conversion)
+  (let ((old (syntax-table)) (new (copy-syntax-table)))
+    (unwind-protect
+        (progn
+          (modify-syntax-entry ?- "w" new)
+          (set-syntax-table new)
+          (miriel-char-table-check
+           (and (equal (capitalize text) "The 77th-hatted Cat")
+                (equal (upcase-initials text) "THE 77TH-hAtTED Cat"))
+           'word-syntax))
+      (set-syntax-table old))))
+
+(let ((old (current-case-table)) (new (make-char-table 'case-table)))
+  (unwind-protect
+      (progn
+        (aset new ?X ?q)
+        (aset new ?q ?q)
+        (set-case-table new)
+        (miriel-char-table-check
+         (and (= (upcase ?q) ?X) (equal (downcase "XAB") "qAB")
+              (equal (upcase "qab") "Xab") (equal (capitalize "qXX") "Qqq"))
+         'current-case-table))
+    (set-case-table old)))
+
+(let ((a (make-char-table nil)) (b (make-char-table nil)))
+  (aset a ?a '(1)) (aset a ?z a)
+  (aset b ?z b) (aset b ?a '(1))
+  (unless (and (equal a b) (equal a (copy-sequence a))
+               (= (sxhash-equal a) (sxhash-equal b)))
+    (error "Character table comparison"))
+  (aset b ?a '(2))
+  (when (equal a b) (error "Ignored character table changes")))
 
 'char-table-ok

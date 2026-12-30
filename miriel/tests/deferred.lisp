@@ -53,6 +53,13 @@
   (eval-source
    ";;; -*- lexical-binding: t; -*-
     (defvar deferred-test-special 7)
+    (fset 'deferred-test-op (symbol-function 'if))
+    (fset 'deferred-test-op-alias 'deferred-test-op)
+    (defmacro deferred-test-choose (&rest forms)
+      (cons (symbol-function 'deferred-test-op) forms))
+    (defun deferred-test-choice (flag)
+      (list (deferred-test-choose flag 41 42)
+            (deferred-test-op-alias flag 43 44)))
     (defun deferred-test-first (x &optional y &rest z) (list 1 x y z))
     (fset 'deferred-test-frozen (symbol-function 'deferred-test-first))
     (fset 'deferred-test-live 'deferred-test-first)

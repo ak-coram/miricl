@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {renderImageSizesPage} from './image-sizes.mjs';
 import {measureFile, measureWasm} from './wasm-size.mjs';
 
 const runtime = [
@@ -373,23 +374,19 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
   const metadata = `<dl><dt>Measured at</dt><dd>${escape(report.generatedAt)} (UTC)</dd>${commit}
     <dt>Compression tools</dt><dd>Node ${escape(report.tools?.node)} · zlib ${escape(report.tools?.zlib)}</dd></dl>
     ${webURL(report.runURL) ? `<p><a href="${escape(report.runURL)}">Workflow run</a></p>` : ''}`;
-  const replacements = {'@@ROWS@@': rows, '@@SECTIONS@@': sections, '@@METADATA@@': metadata,
-    '@@ACL2@@': report.artifacts.some(artifact => artifact.file === 'acl2/')
-      ? `<a href="acl2/">${initializedAcl2 ? 'ACL2' : 'ACL2 preview'}</a>` : '',
-    '@@COALTON@@': report.artifacts.some(artifact => artifact.file === 'coalton/') ? '<a href="coalton/">Lisp + Coalton REPL</a>' : '',
-    '@@MIRICLJ@@': report.artifacts.some(a => a.file === 'miriclj/') ? '<a href="miriclj/">miriclj Clojure REPL</a>' : '',
-    '@@MIRIEL@@': report.artifacts.some(a => a.file === 'miriel/') ? '<a href="miriel/">miriel Emacs Lisp REPL</a>' : '',
-    '@@MIRIMACS@@': report.artifacts.some(a => a.file === 'mirimacs/') ? '<a href="mirimacs/">mirimacs editor</a>' : '',
-    '@@BUNDLES@@': bundledApps.map(([site]) => report.artifacts.some(a => a.file === site.file)
-      ? `<a href="${site.file}">${site.file.slice(0, -1)}</a>` : '').join(''),
-    '@@LEM@@': report.artifacts.some(artifact => artifact.file === 'lem/') ? '<a href="lem/">LEM Lisp editor</a>' : '',
-    '@@MCCLIM@@': report.artifacts.some(artifact => artifact.file === 'mcclim/') ? '<a href="mcclim/">McCLIM</a>' : '',
-    '@@QUIL@@': report.artifacts.some(artifact => artifact.file === 'quil/') ? '<a href="quil/">Quil</a>' : '',
-    '@@REPL@@': escape(replPage), '@@JSON@@': escape(jsonPage)};
-  const template = fs.readFileSync(new URL('./image-sizes.html', import.meta.url), 'utf8');
-  return template.replace(/@@[A-Z0-9]+@@/g, marker => {
-    if (!Object.hasOwn(replacements, marker)) throw new Error(`Unknown template marker: ${marker}`);
-    return replacements[marker];
+  const appLink = (file, label) => report.artifacts.some(artifact => artifact.file === file)
+    ? `<a href="${file}">${label}</a>` : '';
+  return renderImageSizesPage({
+    rows, sections, metadata, replPage: escape(replPage), jsonPage: escape(jsonPage),
+    bundles: bundledApps.map(([site]) => appLink(site.file, site.file.slice(0, -1))).join(''),
+    acl2: appLink('acl2/', initializedAcl2 ? 'ACL2' : 'ACL2 preview'),
+    coalton: appLink('coalton/', 'Lisp + Coalton REPL'),
+    miriclj: appLink('miriclj/', 'miriclj Clojure REPL'),
+    miriel: appLink('miriel/', 'miriel Emacs Lisp REPL'),
+    mirimacs: appLink('mirimacs/', 'mirimacs editor'),
+    mcclim: appLink('mcclim/', 'McCLIM'),
+    lem: appLink('lem/', 'LEM Lisp editor'),
+    quil: appLink('quil/', 'Quil'),
   });
 }
 

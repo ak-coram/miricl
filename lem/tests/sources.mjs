@@ -135,10 +135,12 @@ test('browser source preparation preserves real sources and rejects unsafe input
   assert.equal(live.files.get('/lem/src/modeline.lisp').toString(), modelineSource.replace(versionQuery, browserVersionQuery));
   const versionSource = await fs.readFile(path.join(root, 'vendor/lem/src/version.lisp'), 'utf8');
   const upstream = await inspectCheckout(path.join(root, 'vendor/lem'));
+  assert.equal(image.get('/lem/revision.txt').toString(), upstream.revision);
+  const browserGitHelper = await fs.readFile(path.join(root, 'lem/revision.lisp'), 'utf8');
   const gitHelper = versionSource.slice(versionSource.indexOf('(defun get-git-hash ()'), versionSource.indexOf('(defvar *git-revision*'));
   assert.equal(live.files.get('/lem/src/version.lisp').toString(), versionSource
     .replace(versionQuery, browserVersionQuery)
-    .replace(gitHelper, `(defun get-git-hash ()\n  "Return the pinned browser source revision without running Git."\n  "${upstream.revision}")\n\n`));
+    .replace(gitHelper, browserGitHelper));
   assert(!live.files.has('/lem/src/common/socket.lisp'));
   assert.deepEqual(await lemFiles(), live.files);
   for (const value of ['../escape', '/absolute', 'a//b', 'a\\b', 'a/./b', 'a\0b', 'a/.git/config'])

@@ -54,7 +54,10 @@ function paintRow(ctx, grid, view, row) {
         if (offset < runs[run]) end = Math.min(end, runs[run]);
         else {
           const name = runs[run + 2];
-          if (name === 'mode-line' || name === 'mode-line-inactive') fill = face(name);
+          if (Array.isArray(name)) {
+            if (name[0] !== false) color = face(name[0]);
+            if (!grid.forced) fill = face(name[1]);
+          } else if (name === 'mode-line' || name === 'mode-line-inactive') fill = face(name);
           else color = face(name);
           end = Math.min(end, runs[run + 1]);
         }
@@ -117,7 +120,7 @@ export function canvasDisplay(surface) {
     const style = getComputedStyle(lines);
     const color = key => style.getPropertyValue('--' + key).trim();
     const palette = new Map();
-    grid = {scale, cell, background: color('background'), text: color('text'),
+    grid = {scale, cell, forced: contrast.matches, background: color('background'), text: color('text'),
       region: color('region'), selected: color('selected'),
       face(name) {
         if (contrast.matches)

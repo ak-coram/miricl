@@ -2,6 +2,29 @@
 
 (defvar mirimacs-reset-variable 'default)
 
+(let ((local (make-symbol "local")) (alias (make-symbol "alias"))
+      (automatic (make-symbol "automatic")))
+  (defvaralias alias local)
+  (make-variable-buffer-local automatic)
+  (with-temp-buffer
+    (unless (and (eq (variable-binding-locus 'major-mode) (current-buffer))
+                 (eq (variable-binding-locus 'last-command) (frame-terminal))
+                 (condition-case nil (progn (make-local-variable 'last-command) nil) (error t))
+                 (condition-case nil (progn (make-variable-buffer-local 'last-command) nil) (error t))
+                 (not (local-variable-p 'last-command))
+                 (not (variable-binding-locus alias))
+                 (not (variable-binding-locus automatic)))
+      (error "Wrong binding location for a global, terminal or built-in local"))
+    (make-local-variable alias)
+    (set automatic 2)
+    (unless (and (not (boundp local))
+                 (eq (variable-binding-locus local) (current-buffer))
+                 (eq (variable-binding-locus alias) (current-buffer))
+                 (eq (variable-binding-locus automatic) (current-buffer))
+                 (with-temp-buffer (not (variable-binding-locus alias)))
+                 (eq (variable-binding-locus alias) (current-buffer)))
+      (error "Buffer switching lost the binding location of an alias"))))
+
 (with-temp-buffer
   (buffer-enable-undo)
   (insert "one")

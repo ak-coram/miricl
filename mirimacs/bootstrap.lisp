@@ -4,20 +4,22 @@
 (editor-enable-data)
 (editor-enable-libraries)
 
-(defun editor-preload (through &optional after)
-  (let* ((path (editor-expand "loadup.el" *editor-root*))
-         (source (el-read-library path)) (active (null after)) last)
+(defun editor-loadup (include)
+  (let ((path (editor-expand "loadup.el" *editor-root*)))
     (progv (mapcar #'el-intern '("load-file-name" "load-in-progress")) (list path t)
-      (block preload
-        (eval-source source :file path :mode *el-evaluation-mode*
-                     :include
-                     (lambda (form)
-                       (when (equal last through) (return-from preload))
-                       (when (equal last after) (setq active t))
-                       (when (el-guest-form-p form "load")
-                         (setq last (second form))
-                         (when active (format t "Loading ~A~%" last)))
-                       active))))
+      (eval-source (el-read-library path) :file path :mode *el-evaluation-mode* :include include))))
+
+(defun editor-preload (through &optional after)
+  (let ((active (null after)) last)
+    (block preload
+      (editor-loadup
+       (lambda (form)
+         (when (equal last through) (return-from preload))
+         (when (equal last after) (setq active t))
+         (when (el-guest-form-p form "load")
+           (setq last (second form))
+           (when active (format t "Loading ~A~%" last)))
+         active)))
     (unless (and active (equal last through)) (error "Missing loadup.el milestone ~A" through))))
 
 (defun editor-bindings (library)
@@ -44,9 +46,13 @@
                    (and (el-guest-form-p form "autoload")
                         (or (eq (sixth form) t)
                             (equal (sixth form) (el-quote (el-intern "macro")))
-                            (member (third form) '("rx" "regexp-opt") :test #'equal)))))))
+                            (member (third form) '("rx" "regexp-opt" "quail" "quail/hangul"
+                                                   "quail/uni-input") :test #'equal)))))))
 
 (let ((*el-evaluation-mode* :native) (*el-deferred-functions* (list nil)))
+  ;; subr.el's cancel-change-group must bind this dynamically for undo-more.
+  ;; Its defvar in simple.el runs later in loadup.
+  (el-mark-special (el-intern "pending-undo-list"))
   (editor-preload "window")
   ;; loadup.el inserts its bootstrap directories ahead of the catalog.
   ;; Keep that precedence without probing the same directory twice.
@@ -75,10 +81,8 @@
   (el-finish-definitions)
   (editor-autoloads))
 
-(editor-set "buffer-undo-list" nil)
 (el-funcall (el-intern "make-local-variable") (el-intern "lexical-binding"))
 (editor-set "lexical-binding" t)
-(editor-set "load-prefer-newer" (editor-variable "load--prefer-newer"))
 (editor-set "dump-mode" nil)
 (let ((*el-evaluation-mode* :native) (*el-deferred-functions* (list nil)))
   (format t "Compiling editor modes and their upstream dependencies~%")

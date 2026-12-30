@@ -13,9 +13,23 @@ export async function testProcessMount(open, ...extra) {
     await mkdir(path.join(base, 'other'));
     await symlink(path.join(base, 'other'), path.join(directory, 'escape'), 'junction');
     await copyFile(new URL('process.child.mjs', import.meta.url), path.join(directory, 'work', 'child.mjs'));
-    const vm = await open(directory);
+    // gnulib looks at the host settings, independent of setenv in Lisp.
+    const omp = ['OMP_NUM_THREADS', 'OMP_THREAD_LIMIT'];
+    const original = omp.map(name => process.env[name]);
+    let vm;
+    try {
+      process.env.OMP_NUM_THREADS = ' 4,2';
+      process.env.OMP_THREAD_LIMIT = '3';
+      vm = await open(directory);
+    } finally {
+      omp.forEach((name, i) => {
+        if (original[i] === undefined) delete process.env[name];
+        else process.env[name] = original[i];
+      });
+    }
     try {
       assert.equal((await vm.evaluateElisp('(emacs-pid)')).value, String(process.pid));
+      assert.equal((await vm.evaluateElisp('(num-processors)')).value, '3');
       const cases = [[new URL('process.el', import.meta.url), 'process-ok'], ...extra];
       for (const [url, expected] of cases) {
         const source = await readFile(url, 'utf8'), file = url.pathname;

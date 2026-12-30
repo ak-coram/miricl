@@ -6,6 +6,8 @@
 (el-defvar (el-intern "minibuffer-prompt-properties") (list (el-intern "read-only") t))
 
 (el-defvar (el-intern "face-font-rescale-alist") nil)
+(el-defvar (el-intern "face-remapping-alist") nil)
+(el-defvar (el-intern "face-filters-always-match") nil)
 
 (def-el "window-system" (&optional frame) (editor-frame-for frame) nil)
 ;; Both hosts use a text grid. Canvas can display all RGB colors, so
@@ -20,6 +22,45 @@
  ("display-color-cells" (&optional display) editor-tty-colors)
  ("tty-display-color-cells" (&optional terminal) editor-tty-colors))
 (def-el "tty-display-color-p" (&optional terminal) (plusp (editor-tty-colors terminal)))
+
+;; tty-color-standard-values looks up named colors after trying the
+;; numeric forms in xfaces.c. Hex values are scaled down with truncation,
+;; whereas the decimal intensities are rounded to the nearest integer.
+(defun editor-color-component (text start end intensity)
+  (if intensity
+      (let* ((word (subseq text start end))
+             (value (cond ((= start end) 0)
+                          ((every (lambda (c) (find c "0123456789.+-eE")) word)
+                           (el-decimal word)))))
+        (when (and value (<= 0 value 1)) (round (* #xffff value))))
+      (when (<= 1 (- end start) 4)
+        (let ((value 0))
+          (loop for i from start below end for digit = (digit-char-p (char text i) 16)
+                unless digit do (return-from editor-color-component nil)
+                do (setq value (+ (* value 16) digit)))
+          (floor (* value #xffff) (1- (ash 1 (* 4 (- end start)))))))))
+
+(def-el "color-values-from-color-spec" (spec)
+  "Return the 16-bit RGB components of a #RGB, rgb: or rgbi: color specification."
+  (unless (el-string-p spec) (el-wrong-type "stringp" spec))
+  (let* ((text (el-string-punctuation spec))
+         (end (or (position (code-char 0) text) (length text)))
+         (width (and (member end '(4 7 10 13)) (char= (char text 0) #\#)
+                     (truncate (1- end) 3)))
+         (intensity (and (>= end 5) (string= "rgbi:" text :end2 5)))
+         (start (cond (width 1) (intensity 5)
+                      ((and (>= end 4) (string= "rgb:" text :end2 4)) 4))))
+    ;; The punctuation scanner masks non-ASCII bytes. Only an actual
+    ;; NUL terminates a specification in xfaces.c.
+    (when (and start (or (= end (length text)) (zerop (el-string-code spec end))))
+      (loop for index below 3
+            for stop = (cond (width (+ start width)) ((= index 2) end)
+                             (t (position #\/ text :start start :end end)))
+            for value = (and stop (editor-color-component text start stop intensity))
+            unless value return nil
+            collect value
+            do (setq start (if width stop (1+ stop)))))))
+
 (def-el "clear-face-cache" (&optional thoroughly)
   ;; The host owns the fonts. Drop the rendered view on our single frame.
   (declare (ignore thoroughly))
@@ -76,6 +117,15 @@
 (defun editor-face-index (attr)
   (or (position (el-check-symbol attr) *editor-face-attributes* :start 1)
       (el-signal "error" (list "Invalid face attribute name" attr))))
+
+(defun editor-frame-color (key value)
+  (let ((face (gethash (el-intern "default") *editor-frame-faces*))
+        (background (eq key (el-intern "background-color"))))
+    (when face
+      (when background (el-funcall (el-intern "frame-set-background-mode") *editor-frame*))
+      (setf (aref face (editor-face-index (el-intern (if background ":background" ":foreground"))))
+            (if (el-string-p value) value (el-intern "unspecified")))
+      (el-reset-viewport))))
 
 (defun editor-face-name (face)
   (when (el-string-p face) (setq face (el-intern (copy-seq (el-string face)))))

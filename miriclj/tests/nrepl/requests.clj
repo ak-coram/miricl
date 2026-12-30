@@ -1,3 +1,9 @@
+;; load
+(miriclj/load-library "/miriclj-nrepl.wasm")
+
+;; stop
+(nrepl.server/stop-server editor)
+
 ;; multi
 (ns live.editor)
 (defn charge "Return charge and note." ([x] (inc x)) ([x note] [(inc x) note]))

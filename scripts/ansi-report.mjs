@@ -1,4 +1,5 @@
-<!doctype html>
+export function renderAnsiPage({summary, metadata, diagnostics, tests, total}) {
+  return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -79,12 +80,12 @@
     <nav aria-label="Related pages"><a href="index.html">Browser REPL</a> · <a href="image-sizes.html">Image sizes</a> · <a href="https://github.com/ak-coram/miricl">miricl GitHub</a></nav>
   </header>
   <section class="overview" aria-label="Run summary">
-    @@SUMMARY@@
+    ${summary}
     <p class="muted">Test bodies run in WebAssembly. Blocked tests could not register; timed out tests exceeded their deadline.
       Expand a category, source file, or test to inspect its recorded details.</p>
   </section>
-  <details class="run-info"><summary>Run information</summary>@@METADATA@@</details>
-  @@DIAGNOSTICS@@
+  <details class="run-info"><summary>Run information</summary>${metadata}</details>
+  ${diagnostics}
   <div class="toolbar" id="controls" hidden>
     <label>Search <input id="search" type="search" placeholder="Test name or source file" autocomplete="off"></label>
     <label>Status <select id="status">
@@ -99,9 +100,9 @@
     <button id="collapse" type="button">Collapse all</button>
   </div>
   <noscript><p>All results are available below. Enable JavaScript to search or filter them.</p></noscript>
-  <p id="visible-count" role="status" aria-live="polite">@@TOTAL@@ tests recorded</p>
+  <p id="visible-count" role="status" aria-live="polite">${total} tests recorded</p>
   <p id="empty" hidden>No tests match these filters.</p>
-  <section id="tests" aria-label="Test results">@@TESTS@@</section>
+  <section id="tests" aria-label="Test results">${tests}</section>
   <footer>Standalone report. All styles and results are included in this file; no network access is needed.
     Output and source excerpts are preserved as recorded by the test runner.</footer>
 </main>
@@ -138,16 +139,16 @@ function filter() {
         if (match) fileCount++;
       }
       file.element.hidden = fileCount === 0;
-      file.counter.textContent = filtering ? `(${fileCount.toLocaleString('en-US')} matching)` : '';
+      file.counter.textContent = filtering ? \`(\${fileCount.toLocaleString('en-US')} matching)\` : '';
       if (filtering && fileCount) file.element.open = true;
       groupCount += fileCount;
     }
     group.element.hidden = groupCount === 0;
-    group.counter.textContent = filtering ? `(${groupCount.toLocaleString('en-US')} matching)` : '';
+    group.counter.textContent = filtering ? \`(\${groupCount.toLocaleString('en-US')} matching)\` : '';
     if (filtering && groupCount) group.element.open = true;
     visible += groupCount;
   }
-  document.getElementById('visible-count').textContent = `${visible.toLocaleString('en-US')} tests shown`;
+  document.getElementById('visible-count').textContent = \`\${visible.toLocaleString('en-US')} tests shown\`;
   document.getElementById('empty').hidden = visible !== 0;
 }
 search.addEventListener('input', filter);
@@ -164,3 +165,5 @@ document.getElementById('controls').hidden = false;
 </script>
 </body>
 </html>
+`;
+}

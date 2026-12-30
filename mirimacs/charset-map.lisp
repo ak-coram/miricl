@@ -71,28 +71,55 @@
                  do (el-add-mapping cs mapping a b (el-check-char-code (aref source (1+ i))))))
           (t (el-signal "error" (list "Invalid charset mapping" source))))
     (setf (el-mapping-characters mapping) (sort (el-mapping-characters mapping) #'<))
-    (when (el-charset-unified cs)
-      (let ((table (el-check-char-table (el-value (el-intern "char-unify-table"))))
-            (start (el-charset-offset cs)) (base (el-charset-start cs)))
-        (el-clear-char-range table start (+ start (- (el-charset-end cs) base)))
-        (maphash (lambda (index char) (el-char-set table (+ start (- index base)) char))
-                 (el-mapping-decode mapping))))
-    (setf (el-charset-mapping cs) mapping)))
+    mapping))
 
+;; During loadup the language libraries use the maps, but the image
+;; only needs the original files and Mule's unexpanded range markers.
 (defun el-get-mapping (cs)
   (when (or (el-charset-map cs) (el-charset-unified cs))
-    (or (el-charset-mapping cs) (el-load-mapping cs))))
+    (or (el-charset-mapping cs)
+        (if (el-value (el-intern "inhibit-load-charset-map"))
+            (or (gethash cs *el-temporary-charset-maps*)
+                (setf (gethash cs *el-temporary-charset-maps*) (el-load-mapping cs)))
+            (setf (el-charset-mapping cs) (el-load-mapping cs))))))
+
+(def-el "clear-charset-maps" ()
+  (clrhash *el-temporary-charset-maps*)
+  (let ((table (el-value (el-intern "char-unify-table"))))
+    (when (el-char-table-p table) (el-funcall (el-intern "optimize-char-table") table)))
+  nil)
+
+;; Only a decoder expands a range. If private ranges overlap, the
+;; marker identifies which charset owns the conversion at this point.
+(defun el-unify-character (char)
+  (let* ((table (el-value (el-intern "char-unify-table")))
+         (entry (el-char-ref table char)))
+    (cond ((null entry) char)
+          ((integerp entry) (el-check-char-code entry))
+          (t
+           (let* ((cs (el-charset entry)) (start (el-charset-offset cs))
+                  (base (el-charset-start cs))
+                  (end (and start (+ start (- (el-charset-end cs) base)))))
+             (unless (and (el-charset-unified cs) end (<= start char end))
+               (el-error "Unexpected charset ~S for character ~D" entry char))
+             (let ((decode (el-mapping-decode (el-get-mapping cs))))
+               (unless (el-value (el-intern "inhibit-load-charset-map"))
+                 (el-clear-char-range table start end)
+                 (maphash (lambda (i c) (el-char-set table (+ start (- i base)) c)) decode))
+               (values (gethash (+ base (- char start)) decode char))))))))
 
 (defun el-decode-charset (cs code)
   (when (and (el-charset-ascii cs) (<= 0 code 127)) (return-from el-decode-charset code))
   (let ((index (el-charset-index cs code)))
     (when index
-      (let ((map (el-get-mapping cs)))
-        (or (and map (gethash index (el-mapping-decode map)))
-            (and (el-charset-offset cs) (+ (el-charset-offset cs) (- index (el-charset-start cs))))
-            (loop for (parent low high delta) in (el-charset-parents cs)
-                  for n = (- code delta)
-                  thereis (and (<= low n high) (el-decode-charset parent n))))))))
+      (cond ((el-charset-offset cs)
+             (let ((char (+ (el-charset-offset cs) (- index (el-charset-start cs)))))
+               (if (and (el-charset-unified cs) (< char #x3fff80))
+                   (el-unify-character char) char)))
+            ((el-charset-map cs) (values (gethash index (el-mapping-decode (el-get-mapping cs)))))
+            (t (loop for (parent low high delta) in (el-charset-parents cs)
+                     for n = (- code delta)
+                     thereis (and (<= low n high) (el-decode-charset parent n))))))))
 
 (defun el-encode-charset (cs char)
   (when (and (el-charset-ascii cs) (< char 128)) (return-from el-encode-charset char))
@@ -150,6 +177,13 @@
                      when (el-encode-charset (el-charset name) ch) return name))))))
 
 (el-primitives ("char-charset" (character &optional restriction) el-char-charset))
+(def-el "split-char" (ch)
+  (let* ((name (el-char-charset ch))
+         (cs (el-charset name))
+         (code (el-encode-charset cs ch)))
+    (cons name (loop for i downfrom (1- (el-charset-dimension cs)) to 0
+                     collect (ldb (byte 8 (* i 8)) code)))))
+
 (def-el "charset-after" (&optional pos)
   (let ((ch (el-char-at (el-position (or pos (el-point))))))
     (and ch (el-char-charset ch))))
@@ -197,3 +231,149 @@
     (el-map-charset function cs arg
                     (or from-code (el-charset-lo cs)) (or to-code (el-charset-hi cs))))
   nil)
+
+(el-defvar (el-intern "enable-character-translation") t)
+(el-defvar (el-intern "standard-translation-table-for-encode") nil)
+(el-defvar (el-intern "standard-translation-table-for-decode") nil)
+
+(defun el-encoding-tables (attrs &optional decode)
+  (when (el-value (el-intern "enable-character-translation"))
+    (let ((local (el-plist-get attrs (el-intern (if decode ":decode-translation-table"
+                                                   ":encode-translation-table"))))
+          (standard (el-value (el-intern (if decode "standard-translation-table-for-decode"
+                                            "standard-translation-table-for-encode"))))
+          tables)
+      (when (consp local) (el-list-length local))
+      (dolist (item (if (listp local) local (list local)))
+        (let ((table (if (symbolp item) (el-get item (el-intern "translation-table")) item)))
+          (when (el-char-table-p table) (push table tables))))
+      (when (el-char-table-p standard) (push standard tables))
+      (nreverse tables))))
+
+(defun el-encoding-charsets (attrs)
+  (let ((names (el-plist-get attrs (el-intern ":charset-list"))))
+    (cond ((eq names (el-intern "iso-2022"))
+           (loop for name in *el-charset-order* for cs = (el-charset name)
+                 when (el-charset-final cs) collect cs))
+          ((eq names (el-intern "emacs-mule"))
+           (loop for name in *el-charset-order* for cs = (el-charset name)
+                 when (el-plist-get (el-charset-plist cs) (el-intern ":emacs-mule-id")) collect cs))
+          (t (el-list-length names)
+             (mapcar #'el-charset names)))))
+
+(defun el-encodable-code-p (code tables charsets)
+  (dolist (table tables) (setq code (el-translated-char code table)))
+  (loop for cs in charsets thereis (el-encode-charset cs code)))
+
+(defun editor-charset-codec (spec encode)
+  ;; A single map suffices for one ASCII-compatible byte per character.
+  ;; Other encodings require their own parsers or conversion functions.
+  (let* ((attrs (el-coding-plist spec))
+         (sets (el-encoding-charsets attrs)) (cs (first sets))
+         (tables (el-encoding-tables attrs (not encode))))
+    (unless (and cs (null (rest sets)) (= (el-charset-dimension cs) 1)
+                 (el-charset-ascii cs) (<= (el-charset-hi cs) 255)
+                 (not (el-plist-get attrs (el-intern (if encode ":pre-write-conversion"
+                                                         ":post-read-conversion")))))
+      (el-error "Unsupported string coding system: ~A" (el-symbol-name (el-coding-base spec))))
+    (let ((name (el-plist-get (el-charset-plist cs) (el-intern ":name"))))
+      (values (if encode
+                  (lambda (c) (el-encodable-code-p c tables sets))
+                  (lambda (byte)
+                    (let ((c (el-decode-charset cs byte)))
+                      (when c (dolist (table tables c) (setq c (el-translated-char c table)))))))
+              (unless (eq name (el-intern "ascii")) name)))))
+
+(setq *el-charset-codec* #'editor-charset-codec)
+
+(defun el-coding-candidates (names exclude all)
+  (el-list-length exclude)
+  (let (entries)
+    (el-matching-tail
+     names
+     (lambda (name)
+       (unless (member name exclude)
+         (let ((spec (or (gethash name *el-codings*) (el-signal "coding-system-error" (list name)))))
+           (when (or (not all) (eq name (el-coding-base spec)))
+             (let ((attrs (el-coding-plist spec)))
+               (push (list name (el-encoding-tables attrs) (el-encoding-charsets attrs) nil)
+                     entries)))))
+       nil)
+     t)
+    (nreverse entries)))
+
+(defun el-walk-coding-text (string from to skip-ascii visit)
+  ;; Scan buffer bytes on either side of the gap without copying text.
+  ;; The three callers disagree on whether narrowing limits the region.
+  (let* ((text (unless string (el-current-text)))
+         (byte (when text (el-byte-offset text (1- from)))))
+    (unless (cond (string (el-byte-string-p string))
+                  ((not (el-value (el-intern "enable-multibyte-characters"))) t)
+                  (skip-ascii (= (- to from) (- (el-byte-offset text (1- to)) byte))))
+      (loop with code for pos from from below to do
+        (if text (multiple-value-setq (code byte) (el-scan-code text byte nil))
+            (setq code (el-string-code string pos)))
+        (when (or (not skip-ascii) (>= code 128)) (funcall visit pos code))))))
+
+(defun el-coding-check-text (start end names &optional all exclude)
+  ;; find-coding-systems-region-internal and check-coding-systems-region
+  ;; use absolute positions, even outside narrowing. Unibyte input and
+  ;; ASCII are accepted without resolving coding names or charset maps.
+  (let* ((string (and (el-string-p start) start))
+         (from (if string 0 (el-position start)))
+         (to (if string (length start) (el-position end)))
+         entries seen checked)
+    (unless (or string (<= 1 from to (1+ (el-text-size (el-current-text)))))
+      (el-signal "args-out-of-range" (list start end)))
+    (el-walk-coding-text
+     string from to t
+     (lambda (pos code)
+       (unless checked
+         (setq entries (el-coding-candidates names exclude all) checked t)
+         (when all (setq seen (make-hash-table :test 'eql))))
+       (unless (and seen (gethash code seen))
+         (when seen (setf (gethash code seen) t))
+         (loop for entry in entries
+               unless (or (and all (fourth entry))
+                          (el-encodable-code-p code (second entry) (third entry)))
+                 do (push pos (fourth entry))))))
+    (cond ((not all)
+           (loop for (name nil nil positions) in entries
+                 when positions collect (cons name (nreverse positions))))
+          ((not checked) t)
+          (t (nconc (loop for entry in entries unless (fourth entry) collect (first entry))
+                    (list (el-intern "raw-text") (el-intern "no-conversion")))))))
+
+(def-el "find-coding-systems-region-internal" (start end &optional exclude)
+  (el-coding-check-text start end (el-value (el-intern "coding-system-list")) t exclude))
+
+(def-el "check-coding-systems-region" (start end coding-system-list)
+  (el-coding-check-text start end coding-system-list))
+
+(def-el "unencodable-char-position" (start end coding-system &optional count string)
+  (let ((attrs (el-coding-plist (el-coding (or coding-system (el-intern "undecided"))))))
+    (unless (eq (el-plist-get attrs (el-intern ":coding-type")) (el-intern "raw-text"))
+      (multiple-value-bind (from to)
+          (if string
+              (progn
+                (unless (el-string-p string) (el-wrong-type "stringp" string))
+                (let* ((size (length string)) (a (or start 0)) (b (or end size)))
+                  (unless (integerp a) (el-wrong-type "integerp" a))
+                  (unless (integerp b) (el-wrong-type "integerp" b))
+                  (when (minusp a) (incf a size))
+                  (when (minusp b) (incf b size))
+                  (unless (<= 0 a b size) (el-signal "args-out-of-range" (list string start end)))
+                  (values a b)))
+              (el-region-bounds start end))
+        (let ((tables (el-encoding-tables attrs)) (charsets (el-encoding-charsets attrs))
+              (ascii (el-plist-get attrs (el-intern ":ascii-compatible-p")))
+              (left (or count 1)) positions)
+          (block done
+            (el-walk-coding-text
+             string from to ascii
+             (lambda (pos code)
+               (unless (and (typep left 'fixnum) (>= left 0)) (el-wrong-type "wholenump" left))
+               (unless (el-encodable-code-p code tables charsets)
+                 (push pos positions)
+                 (when (and (plusp left) (zerop (decf left))) (return-from done))))))
+          (if count (nreverse positions) (first positions)))))))

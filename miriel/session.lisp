@@ -20,7 +20,7 @@
     (el-map-completion-symbols
      (js:from-js value)
      (lambda (name symbol)
-       (when (or (el-symbol-function symbol) (el-default-boundp symbol) (gethash symbol *el-operators*))
+       (when (or (el-fboundp symbol) (el-default-boundp symbol))
          (push name matches))))
     (apply #'js:array (sort matches #'string<))))
 
@@ -54,7 +54,7 @@
 (defun initialize-session ()
   (reset-terminal-history)
   (el-initialize-process-environment)
-  (setq *js-adapters* nil)
+  (setq *js-adapters* nil *el-stdout-newline* nil)
   (setf miricl-debugger::*frame-frontend* #'frame-frontend)
   (register-lookup (js:callback #'lookup-function))
   (register-completion (js:callback #'complete-symbol))

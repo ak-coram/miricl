@@ -15,46 +15,21 @@
   (progv (mapcar #'el-intern '("dump-mode" "noninteractive")) (list "pbootstrap" t)
     (editor-preload "case-table" "window")
     (el-finish-definitions)
-    ;; The Emacs build stores these in compressed sub-char-tables. Build
-    ;; the same decoded cells directly in our sparse tables before dumping.
-    (let* ((purpose (el-intern "char-code-property-table"))
-           (pairs (el-make-char-table purpose))
-           (types (el-make-char-table purpose))
-           (pair (el-char-table-extras pairs))
-           (kind (el-char-table-extras types)))
-      (setf (aref pair 0) (el-intern "paired-bracket") (aref pair 2) 0
-            (aref kind 0) (el-intern "bracket-type") (aref kind 1) 0 (aref kind 2) 1
-            (aref kind 4) (vector nil (el-intern "n") (el-intern "o") (el-intern "c")))
-      (el-set-char-range types t 1)
-      (el-set-char-range types nil 1)
-      (with-open-file (in "/mirimacs/BidiBrackets.txt")
-        (loop for line = (read-line in nil) while line
-              for end = (or (position #\# line) (length line))
-              for first = (position #\; line :end end)
-              for last = (position #\; line :end end :from-end t)
-              when (position-if-not (lambda (c) (member c '(#\Space #\Tab #\Return))) line :end end)
-              do (unless (and first last (< first last)) (error "Malformed BidiBrackets entry ~S" line))
-                 (let ((code (parse-integer line :end first :radix 16))
-                       (other (parse-integer line :start (1+ first) :end last :radix 16))
-                       (type (string-trim '(#\Space #\Tab #\Return) (subseq line (1+ last) end))))
-                   (el-char-set pairs code (el-check-char-code other))
-                   (el-char-set types code (cond ((equal type "o") 2) ((equal type "c") 3)
-                                                 (t (error "Invalid bracket type ~S" type)))))))
-      (el-funcall (el-intern "define-char-code-property") (aref pair 0) pairs)
-      (el-funcall (el-intern "define-char-code-property") (aref kind 0) types))
-    (delete-file "/mirimacs/BidiBrackets.txt")
     (editor-preload "minibuffer" "case-table")
     (el-finish-definitions)
+    ;; international/characters.el has finished the standard case table.
+    ;; Refresh the derived slots and select it for the initial buffer too.
+    (el-select-cases (el-cases-down (el-default-cases)))
+    ;; Casing text must also work in a standalone browser image.
+    (dolist (name '("titlecase" "special-uppercase" "special-lowercase" "special-titlecase"))
+      (el-funcall (el-intern "unicode-property-table-internal") (el-intern name)))
     (editor-preload "rfn-eshadow" "minibuffer")
     (el-finish-definitions)
     (editor-preload "uniquify" "rfn-eshadow")
     (el-finish-definitions)
     (editor-preload "emacs-lisp/cconv" "uniquify")
     (el-finish-definitions)
-    ;; cus-start validates built-in variables which this text editor
-    ;; does not yet implement. The following loads are independent.
-    (dolist (library '("tooltip" "international/iso-transl" "emacs-lisp/rmc"))
-      (el-load library))
+    (editor-preload "emacs-lisp/rmc" "emacs-lisp/cconv")
     (el-finish-definitions))
   (dolist (library '("cl-lib" "map" "warnings"))
     (el-require (el-intern library))
@@ -62,6 +37,11 @@
   (el-funcall (el-intern "tty-register-default-colors"))
   (editor-enable-file-visits)
   (setq *editor-display-commands* (make-hash-table :test 'eq))
+  ;; These prompts use Mule's input methods.
+  (dolist (name '("set-input-method" "toggle-input-method"))
+    (push (cons (el-intern name)
+                (el-function (el-intern (concatenate 'string "mirimacs--" name))))
+          display))
   (dolist (entry display)
     (let ((fn (el-function (car entry))) (adapter (cdr entry)))
       (unless (eq fn adapter)
@@ -69,8 +49,7 @@
   ;; The host owns the file visit and this display uses logical lines.
   (el-funcall (el-intern "remove-hook") (el-intern "find-file-hook") (el-intern "vc-refresh-state"))
   (editor-set "line-move-visual" nil)
-  (editor-set "line-move-ignore-invisible" nil)
-  (editor-set "buffer-undo-list" nil))
+  (editor-set "line-move-ignore-invisible" nil))
 ;; Parse the built-in Font Lock patterns once, before saving the image.
 ;; Keep only private copies as keys, never mutable user-supplied patterns.
 (let ((keywords (editor-variable "lisp-el-font-lock-keywords-2"))

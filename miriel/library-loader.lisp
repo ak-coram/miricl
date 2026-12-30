@@ -67,24 +67,28 @@
     (dolist (items (list types reps))
       (el-list-length items)
       (dolist (suffix items)
-        (unless (stringp suffix) (el-wrong-type "stringp" suffix))))
+        (unless (el-string-p suffix) (el-wrong-type "stringp" suffix))))
     (append (loop for type in types append
-              (loop for rep in reps collect (concatenate 'string type rep)))
+              (loop for rep in reps collect (el-concat type rep)))
             (when (or nosuffix (not must-suffix)) (copy-list reps)))))
 
 (def-el "get-load-suffixes" () (el-file-suffixes nil t))
 
 (defun el-locate-library (file nosuffix must-suffix)
-  (unless (stringp file) (el-wrong-type "stringp" file))
+  (unless (el-string-p file) (el-wrong-type "stringp" file))
+  (setq file (el-string file))
   (let ((suffixes (el-file-suffixes nosuffix must-suffix))
         (dirs (if (and (plusp (length file)) (char= (char file 0) #\/))
                   '(nil) (el-value (el-intern "load-path")))))
     (el-list-length dirs)
     (dolist (dir dirs)
+      (when dir
+        (unless (el-string-p dir) (el-wrong-type "stringp" dir))
+        (setq dir (el-string dir)))
       (let ((path (if (or (not dir) (equal dir ".")) file
                       (concatenate 'string (string-right-trim "/" dir) "/" file))))
         (dolist (suffix suffixes)
-          (let ((candidate (concatenate 'string path suffix)))
+          (let ((candidate (concatenate 'string path (el-string suffix))))
             (when (if (el-private-library-p candidate)
                       (gethash candidate *el-library-files*)
                       (probe-file candidate))
@@ -175,11 +179,20 @@
       (if missing-ok (return-from el-load nil) (el-signal "file-missing" (list "Cannot open load file" file))))
     (when (> (count path *el-loading* :test #'equal) 3)
       (el-error "Recursive load of ~A" path))
-    (let ((*el-loading* (cons path *el-loading*)))
+    (let ((*el-loading* (cons path *el-loading*))
+          (unescaped (el-intern "lread--unescaped-character-literals")))
       (progv (list (el-intern "load-file-name") (el-intern "load-in-progress")
-                   (el-intern "current-load-list")) (list path t (list path))
-        (el-call-with-file-shorthands source
-          (lambda () (eval-source source :file path :mode *el-evaluation-mode*)))
+                   (el-intern "current-load-list") unescaped)
+             (list path t (list path) (el-binding-value unescaped nil))
+        ;; Like lread.c, report deprecated literals once per file even
+        ;; if loading aborts. The formatter is defined by byte-run.el.
+        (unwind-protect
+             (el-call-with-file-shorthands source
+               (lambda () (eval-source source :file path :mode *el-evaluation-mode*)))
+          (when (el-cell unescaped)
+            (let* ((fn (el-intern "byte-run--unescaped-character-literals-warning"))
+                   (warning (and (el-symbol-function fn) (el-funcall fn))))
+              (when warning (el-funcall (el-intern "message") "Loading `%s': %s" file warning)))))
         (let ((history (el-intern "load-history")))
           (el-list-length (el-value history))
           (el-list-length (el-value (el-intern "current-load-list")))
@@ -251,7 +264,7 @@
   (let ((fn (el-symbol-function function)))
     (when (or (null fn) (el-autoload-p fn))
       (el-fset function (list (el-intern "autoload") filename docstring interactive type)
-               (when (stringp docstring) docstring)))))
+               (when (el-string-p docstring) docstring)))))
 
 (defun el-run-hook (hook args &optional stop (wrap-function nil wrapped-p))
   (labels ((invoke (fn)
@@ -318,7 +331,9 @@
    '("when" "unless" "static-if" "static-when" "static-unless" "xor" "dolist" "dotimes"
      "ignore-errors" "ignore-error" "ignore" "always" "apply-partially" "gensym" "with-mutex"
      "error" "user-error" "define-error" "error-type-p" "error--p" "error-type"
-     "error-has-type-p" "error-slot-value" "delete-dups"
+     "error-has-type-p" "error-slot-value" "last" "butlast" "nbutlast" "delete-dups"
+     "number-sequence" "string-to-list" "string-to-vector"
+     "string-prefix-p" "string-suffix-p" "string-equal-ignore-case"
      "zerop" "plusp" "minusp" "oddp" "evenp" "fixnump" "bignump" "lsh"
      "caar" "cadr" "cdar" "cddr" "caaar" "caadr" "cadar" "caddr" "cdaar" "cdadr" "cddar" "cdddr"
      "caaaar" "caaadr" "caadar" "caaddr" "cadaar" "cadadr" "caddar" "cadddr"
@@ -342,6 +357,8 @@
    "/miriel/upstream/lisp/subr.el"
    '("subr-primitive-p" "primitive-function-p"
      "ensure-list" "handler-bind" "alist-get" "take-while" "drop-while" "drop" "copy-tree"
+     "string-match-p" "split-string-default-separators" "split-string" "string-split"
+     "string-replace" "string-trim-left" "string-trim-right" "string-trim" "string-lines"
      "assoc-default" "assoc-delete-all" "assq-delete-all" "rassq-delete-all" "member-ignore-case"
      "define-symbol-prop" "plistp" "process-lines" "process-lines-ignore-status"
      "start-process" "process-live-p" "process-get" "process-put"))
@@ -356,8 +373,9 @@
    "/miriel/upstream/lisp/emacs-lisp/cl-extra.el"
    '("cl-coerce" "cl-equalp" "cl--mapcar-many" "cl-map" "cl-maplist" "cl-mapc" "cl-mapl"
      "cl-mapcan" "cl-mapcon" "cl-some" "cl-every" "cl-notany" "cl-notevery" "cl-gcd"
-     "cl-lcm" "cl-floor" "cl-ceiling" "cl-truncate" "cl-round" "cl-mod" "cl-rem"
-     "cl-signum" "cl-revappend" "cl-nreconc" "cl-list-length" "cl-tailp" "cl-get" "cl-getf"))
+     "cl-lcm" "cl-isqrt" "cl-floor" "cl-ceiling" "cl-truncate" "cl-round" "cl-mod" "cl-rem"
+     "cl-signum" "cl-concatenate" "cl-revappend" "cl-nreconc" "cl-list-length" "cl-tailp"
+     "cl-get" "cl-getf" "cl--set-getf" "cl--do-remf" "cl-remprop"))
   (el-library-definitions
    "/miriel/upstream/lisp/emacs-lisp/cl-macs.el"
    '("cl--pop2" "cl--simple-funcs" "cl--safe-funcs" "cl--simple-expr-p" "cl--simple-exprs-p"
@@ -369,7 +387,7 @@
      "cl--loop-result-explicit" "cl--loop-result-var" "cl--loop-steps" "cl--loop-symbol-macs"
      "cl--parse-loop-clause" "cl--unused-var-p" "cl--loop-let" "cl--loop-handle-accum"
      "cl--loop-build-ands" "cl-do" "cl-do*" "cl--expand-do-loop" "cl-dolist" "cl-dotimes"
-     "cl-assert")))
+     "cl-assert" "cl-with-gensyms" "cl--gensym-counter" "cl-gensym" "cl-progv" "cl-the")))
 
 (defun el-bootstrap-collections ()
   (el-library-definitions "/miriel/upstream/lisp/emacs-lisp/cl-preloaded.el"

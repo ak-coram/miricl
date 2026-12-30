@@ -4,6 +4,10 @@
              (date-leap-year-p 2000) (not (date-leap-year-p 1900))
              (dired-switches-recursive-p "-alR") (not (dired-switches-recursive-p "-alr"))
              (equal (expand-file-name "~/.emacs.d/") user-emacs-directory)
+             (eq custom-delayed-init-variables t)
+             (equal package-user-dir (expand-file-name "elpa" user-emacs-directory))
+             (stringp compile-command)
+             global-font-lock-mode
              (miriel-target-case
               (:browser (and (equal (expand-file-name "~/.emacs") "/.emacs")
                              (equal user-emacs-directory "/.emacs.d/")
@@ -157,14 +161,108 @@
              (featurep 'rx) (featurep 'regexp-opt))
   (error "Restored regexp functions and macros failed"))
 
+;; Org folding wraps editing commands in advice.  Resolve the interactive
+;; form on the wrapper each time the command is invoked.
+(defun mirimacs-double (n) (interactive "p") (* n 2))
+(defalias 'mirimacs-double-alias 'mirimacs-double)
+(advice-add 'mirimacs-double :filter-return #'1+)
+(unwind-protect
+    (unless (and (commandp 'mirimacs-double-alias t)
+                 (equal (interactive-form 'mirimacs-double) '(interactive "p"))
+                 (let ((current-prefix-arg 3))
+                   (= 7 (call-interactively 'mirimacs-double-alias))))
+      (error "Advice lost the command's interactive arguments"))
+  (advice-remove 'mirimacs-double #'1+))
+(unless (let ((current-prefix-arg 3)) (= 6 (call-interactively 'mirimacs-double)))
+  (error "Removing advice changed the command"))
+
+(defun mirimacs-test-search-view ()
+  (with-temp-buffer
+    (insert "one\n二\nthree\n")
+    (goto-char 1)
+    (unless (and (looking-at "\\`one") (equal (match-end 0) 4))
+      (error "first search"))
+    (goto-char 5)
+    (unless (and (looking-at "^二$") (not (looking-at "\\`二"))
+                 (not (looking-at "二\\'")))
+      (error "interior search"))
+    (save-restriction
+      (narrow-to-region 5 6)
+      (unless (and (looking-at "\\`二\\'") (= (point) 5) (= (match-end 0) 6))
+        (error "narrowed search")))
+    (unless (and (not (looking-at "\\`二")) (not (looking-at "二\\'")))
+      (error "widened search"))
+    (save-excursion (delete-char 1) (insert "λ"))
+    (unless (and (looking-at "^λ$") (not (looking-at "二")))
+      (error "stale text after replacement"))
+    (with-temp-buffer (insert "one\n😀") (goto-char 5)
+                      (unless (looking-at "😀") (error "second text")))
+    (unless (looking-at "λ") (error "stale text after switch"))
+    (goto-char (point-max))
+    (unless (and (= (re-search-backward "^three$") 7)
+                 (= (re-search-backward "^λ$") 5))
+      (error "failed backward search"))
+    t))
+
 (defun mirimacs-test-command (count)
   (interactive "p")
   (if (called-interactively-p 'interactive)
-      (insert-char ?λ count)
+      (progn
+        (mirimacs-test-search-view)
+        (insert-char ?λ count)
+        (let ((seen nil))
+          (let ((pre-redisplay-function
+                 (lambda (_windows)
+                   (when seen (error "Recursive redisplay"))
+                   (setq seen (eq (current-buffer) (window-buffer)))
+                   (redisplay))))
+            (with-temp-buffer
+              (let ((buffer (current-buffer)))
+                (unless (and (redisplay t) seen (eq buffer (current-buffer))
+                             (let ((executing-kbd-macro [1])) (not (redisplay))))
+                  (error "Explicit redisplay changed the current buffer or skipped the hook")))))))
     'direct))
 (unless (eq (mirimacs-test-command 2) 'direct)
   (error "Direct calls must not be interactive"))
 (keymap-set global-map "C-c t" #'mirimacs-test-command)
+
+(let (overlays)
+  (keymap-set global-map "C-c j"
+              (lambda ()
+                (interactive)
+                (if overlays
+                    (while overlays (delete-overlay (pop overlays)))
+                  (run-with-idle-timer
+                   0 nil
+                   (lambda ()
+                     (when (current-idle-time)
+                       (let ((ink (make-overlay 1 2)) (paper (make-overlay 1 2)))
+                         (overlay-put ink 'face 'font-lock-string-face)
+                         (overlay-put paper 'face 'show-paren-match)
+                         (overlay-put paper 'priority 5)
+                         (setq overlays (list ink paper))))))))))
+
+(defun mirimacs-test-button ()
+  (interactive)
+  ;; Exercise link translation without depending on the test runner's speed.
+  (setq-local mouse-1-click-follows-link t)
+  (insert-text-button "Button" 'action
+                      (lambda (button)
+                        (kill-local-variable 'mouse-1-click-follows-link)
+                        (message "Followed %s" (button-label button)))))
+
+(defun mirimacs-test-reader ()
+  (interactive)
+  (let* ((origin (current-buffer))
+         (window (selected-window))
+         (completion-ignore-case t)
+         (word (read-string "First: " nil t))
+         (choice (completing-read "Second: " '("ONE" "TWO") nil t nil t)))
+    (unless (and (eq (current-buffer) origin) (eq window (selected-window))
+                 (zerop (minibuffer-depth)))
+      (error "Reader lost the invoking window"))
+    (message "%s/%s" word choice)))
+(keymap-set global-map "C-c y" #'mirimacs-test-reader)
 ;; A user can assign a key that reaches the page to a reserved chord.
 ;; Do not feed translated events back through the translation map.
 (define-key key-translation-map [f5] [3 116])
@@ -202,11 +300,6 @@
     (error "Clear or resize input history failed"))
   (add-hook 'post-command-hook #'mirimacs-test-after-command))
 (keymap-set global-map "C-c w" #'mirimacs-test-warn)
-(setq pre-redisplay-function
-      (lambda (windows)
-        (setq pre-redisplay-function #'ignore)
-        (when (and (null windows) (eq (current-buffer) (window-buffer)))
-          (message "Before redisplay"))))
 ;; Loading the parser exercises file-local prefixes across nested requires
 ;; and numbered fields emitted by the upstream macros.
 (require 'icalendar-parser)
@@ -237,4 +330,78 @@
   (setcdr keys nil)
   (unless (get-text-property 0 'primary (propertize "x" 'alternate t))
     (error "Failed property alias recovery")))
+
+(save-window-excursion
+  (let ((main (selected-window)) (frame (selected-frame)) (events nil))
+    (redisplay)
+    (let ((window-buffer-change-functions
+           (list (lambda (f) (when (eq f frame) (push 'buffers events)))))
+          (window-size-change-functions
+           (list (lambda (f) (when (eq f frame) (push 'sizes events)))))
+          (window-selection-change-functions
+           (list (lambda (f) (when (and (eq f frame) (eq main (old-selected-window)))
+                               (push 'selection events)))))
+          (window-state-change-functions
+           (list (lambda (f) (when (eq f frame) (push 'state events)))))
+          (window-configuration-change-hook (list (lambda () (push 'layout events))))
+          (window-state-change-hook (list (lambda () (push 'done events)))))
+      (save-window-excursion (split-window-right))
+      (redisplay)
+      (when events (error "Transient layout reported as a change: %S" events))
+      (let ((side (split-window-right)))
+        (unless (and (not (window-old-buffer side))
+                     (zerop (window-old-pixel-width side))
+                     (eq (window-old-buffer main) (window-buffer))
+                     (> (window-old-body-pixel-width main) (window-body-width main t)))
+          (error "Old dimensions after splitting"))
+        (redisplay)
+        (unless (equal events '(done layout state sizes buffers))
+          (error "Change after split: %S" events))
+        (setq events nil)
+        (select-window side)
+        (redisplay)
+        (unless (and (equal events '(done state selection))
+                     (eq frame (old-selected-frame))
+                     (eq side (frame-old-selected-window)))
+          (error "Change after selection: %S" events))
+        (setq events nil)
+        (set-frame-window-state-change frame t)
+        (redisplay)
+        (unless (and (not (frame-window-state-change frame))
+                     (equal events '(done state)))
+          (error "Explicit window state change: %S" events))))))
+
+(with-temp-buffer
+  (let ((cycle (list nil)))
+    (setcar cycle cycle)
+    (let ((translation-table-for-input cycle))
+      (unless (condition-case nil (self-insert-command 1 ?x) (circular-list t))
+        (error "Accepted nested cyclic translation table")))
+    (setcar cycle nil)
+    (setcdr cycle cycle)
+    (let ((translation-table-for-input cycle))
+      (unless (condition-case nil (self-insert-command 1 ?x) (circular-list t))
+        (error "Accepted cyclic translation table list")))
+    (self-insert-command 1 ?y)
+    (unless (equal (buffer-string) "y")
+      (error "Failed to recover after cyclic input mapping"))))
+(unless (and (custom-variable-p 'hscroll-step)
+             (get 'word-wrap 'safe-local-variable)
+             (custom-variable-p 'temporary-file-directory)
+             (local-variable-if-set-p 'cursor-type)
+             (local-variable-if-set-p 'word-wrap))
+  (error "Missing built-in Custom declarations"))
+(require 'cus-start)
+(unless (and (get 'cursor-type 'custom-type) (get 'fill-column 'custom-type)
+             (eq (get 'case-fold-search 'custom-type) 'boolean)
+             (eq (get 'temporary-file-directory 'custom-type) 'directory))
+  (error "Missing built-in Custom types"))
+
+;; Arm this one-shot hook after the window tests have finished redisplaying.
+;; The first C-c in exercise.mjs checks its message.
+(setq pre-redisplay-function
+      (lambda (windows)
+        (setq pre-redisplay-function #'ignore)
+        (when (and (null windows) (eq (current-buffer) (window-buffer)))
+          (message "Before redisplay"))))
 (miriel-build-target)

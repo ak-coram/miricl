@@ -19,6 +19,14 @@
   (puthash 'x 7 h)
   (list (hash-table-weakness h) (gethash 'x (copy-hash-table h))))
 (condition-case nil (make-hash-table :weakness 'key) (error 'unavailable))
+;; Documentation must survive without weak tables, including on closures
+;; whose computed docstring and body read a binding at different times.
+(let ((n 4))
+  (let ((add (lambda (x &optional y) "Add to N." (+ n x (or y 0))))
+        (get (lambda () (:documentation (format "N=%d" n)) n)))
+    (setq n 8)
+    (list (documentation add t) (func-arity add) (funcall add 2)
+          (documentation get t) (funcall get) (eval 'n (aref get 2)))))
 (load "/tests/lowering.el")
 (miriel-test-sum 10)
 (require 'eieio)

@@ -90,4 +90,90 @@
     (syntax-propertize (point-max))
     (mirimacs-syntax-check (get-text-property 2 'syntax-table) 'after-edit)))
 
+(with-temp-buffer
+  (insert "a!b")
+  (setq-local parse-sexp-lookup-properties t)
+  (setq-local syntax-propertize-function
+              (lambda (start end) (put-text-property 2 3 'syntax-table (string-to-syntax "w"))))
+  (mirimacs-syntax-check
+   (and (not (forward-comment (- (point)))) (= (point) 4)
+        (equal (get-text-property 2 'syntax-table) (string-to-syntax "w"))
+        (= (skip-syntax-backward "w") -3)
+        (= (skip-chars-forward "[:word:]") 1)
+        (= (let ((parse-sexp-lookup-properties nil)) (skip-syntax-forward "w")) 0)
+        (= (skip-syntax-forward "w") 2))
+   'implicit-syntax-properties))
+
+(with-temp-buffer
+  (insert "λ!β!γ!δ!ε!ζ")
+  (setq-local parse-sexp-lookup-properties t)
+  (let ((table (make-syntax-table))
+        (syntax-propertize-chunks 1)
+        (syntax-propertize-extend-region-functions nil))
+    (modify-syntax-entry ?! "w" table)
+    (setq-local syntax-propertize-function
+                (lambda (start end) (put-text-property start end 'syntax-table table)))
+    (goto-char 1)
+    (mirimacs-syntax-check
+     (and (= (skip-syntax-forward "w") 11)
+          (= (skip-syntax-backward "w") -11)
+          (bobp))
+     'syntax-property-table)))
+
+(with-temp-buffer
+  (insert "abc")
+  (setq-local parse-sexp-lookup-properties t)
+  (setq-local syntax-propertize-function (lambda (_start _end) (insert "!")))
+  (mirimacs-syntax-check
+   (condition-case nil (progn (skip-syntax-backward "w") nil) (error t))
+   'reject-syntax-edit)
+  (setq-local syntax-propertize-function nil)
+  (goto-char 1)
+  (mirimacs-syntax-check (not (zerop (skip-syntax-forward "^ "))) 'recover-syntax-edit))
+
+(with-temp-buffer
+  (insert "~##")
+  (setq-local parse-sexp-lookup-properties t)
+  (put-text-property 1 2 'syntax-table (string-to-syntax "/"))
+  (put-text-property 2 3 'syntax-table (string-to-syntax "  p"))
+  (put-text-property 3 4 'syntax-table (string-to-syntax "'"))
+  (mirimacs-syntax-check
+   (and (not (backward-prefix-chars)) (= (point) 3)
+        (= (skip-syntax-forward "'") 1)
+        (= (skip-syntax-backward "'") -1))
+   'prefix-syntax-properties))
+(with-temp-buffer
+  (insert "a!b")
+  (setq-local parse-sexp-lookup-properties t)
+  (setq-local syntax-propertize-function
+              (lambda (start end) (put-text-property 2 3 'syntax-table (string-to-syntax "w"))))
+  (goto-char 2)
+  (mirimacs-syntax-check
+   (and (looking-at "!") (not (looking-at "[[:word:]]"))
+        (not (get-text-property 2 'syntax-table))
+        (looking-at "\\w") (looking-at "\\sw") (not (looking-at "\\b"))
+        (equal (get-text-property 2 'syntax-table) (string-to-syntax "w"))
+        (= (re-search-forward "\\w+") 4)
+        (= (re-search-backward "\\<") 1))
+   'regexp-syntax-properties))
+
+(with-temp-buffer
+  (insert "a!b x\\y")
+  (setq-local parse-sexp-lookup-properties t)
+  (setq-local syntax-propertize-function
+              (lambda (start end) (put-text-property 2 3 'syntax-table (string-to-syntax "w"))))
+  (set-syntax-table (make-syntax-table))
+  (modify-syntax-entry ?\\ "\\")
+  (goto-char 1)
+  (mirimacs-syntax-check
+   (and (forward-word) (= (point) 4)
+        (let ((parse-sexp-lookup-properties nil)) (forward-word -1))
+        (= (point) 3)
+        (forward-word -1) (bobp)
+        (forward-word 2) (= (point) 6)
+        (backward-word) (= (point) 5)
+        (let ((words-include-escapes t)) (forward-word))
+        (eobp))
+   'motion-syntax-properties))
+
 'syntax-ok

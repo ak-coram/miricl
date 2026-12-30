@@ -57,4 +57,14 @@
                  (malformed-keyword-arg-list t))
                (not (get-process name)))
     (error "Invalid process request was registered")))
+(let* ((bytes (unibyte-string ?p 255))
+       (buffer (get-buffer-create bytes))
+       (proc (make-pipe-process :name "generated" :buffer bytes :noquery t)))
+  (unwind-protect
+      (unless (and (eq (process-buffer proc) buffer)
+                   (eq proc (get-buffer-process bytes)))
+        (error "Raw byte process buffer name changed"))
+    (delete-process proc)
+    (kill-buffer buffer)))
+
 'pipe-ok

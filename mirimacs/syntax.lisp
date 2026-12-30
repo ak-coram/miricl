@@ -36,6 +36,7 @@
          (start (el-point)) (pos start) (byte (el-byte-offset text (1- start)))
          (bound (cond (limit (el-clip-position (el-position limit)))
                       (backward (el-point-min)) (t (el-point-max))))
+         (property (and syntax (el-parse-property text)))
          (mask 0) ascii ranges classes table)
     (if syntax
         (loop for i from offset below (length s)
@@ -46,7 +47,9 @@
     (loop while (if backward (> pos bound) (< pos bound)) do
       (multiple-value-bind (c next) (el-scan-code text byte backward)
         (let ((match
-                (if syntax (logbitp (el-syntax-class (el-char-ref table c)) mask)
+                (if syntax
+                    (logbitp (logand 255 (el-parse-syntax table property (if backward (1- pos) pos) c))
+                             mask)
                     (or (if (< c 128) (= 1 (aref ascii c))
                             (loop for (lo . hi) in ranges thereis (<= lo c hi)))
                         (loop for class in classes thereis (el-skip-class-p class c table))))))
@@ -61,25 +64,15 @@
 (def-el "skip-chars-forward" (string &optional lim) (el-skip string lim nil nil))
 (def-el "skip-chars-backward" (string &optional lim) (el-skip string lim t nil))
 
-(defun el-prefix-quoted-p (text byte table)
-  ;; An odd run of escapes or character quotes protects the prefix.
-  (let ((limit (el-byte-offset text (1- (el-point-min)))) quoted)
-    (loop while (> byte limit) do
-      (multiple-value-bind (c next) (el-scan-code text byte t)
-        (unless (member (el-syntax-class (el-char-ref table c)) '(9 10)) (return))
-        (setq byte next quoted (not quoted))))
-    quoted))
-
 (def-el "backward-prefix-chars" ()
-  ;; Like skip-syntax, this currently ignores syntax-table text properties.
   (let* ((table (el-syntax-table)) (text (el-current-text))
+         (property (el-parse-property text))
          (pos (el-point)) (byte (el-byte-offset text (1- pos))))
     (loop while (> pos (el-point-min)) do
       (multiple-value-bind (c next) (el-scan-code text byte t)
-        (let ((entry (el-char-ref table c)))
-          (unless (and (or (= (el-syntax-class entry) 6)
-                           (and entry (logbitp 20 (car entry)))) ; p flag
-                       (not (el-prefix-quoted-p text next table)))
+        (let ((syntax (el-parse-syntax table property (1- pos) c)))
+          (unless (and (or (= (logand 255 syntax) 6) (logbitp 20 syntax)) ; p flag
+                       (not (el-parse-quoted-p text table property (1- pos) next)))
             (return)))
         (setq byte next)
         (decf pos)))

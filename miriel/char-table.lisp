@@ -6,6 +6,16 @@
 (defstruct el-char-table purpose default parent extras
   (entries (make-hash-table :test 'eql)) ranges)
 (setf (gethash 'el-char-table *el-struct-types*) (el-intern "char-table"))
+(setf (gethash 'el-char-table *el-equal-components*)
+      (lambda (table)
+        ;; Entries and disjoint intervals can be assigned in any order.
+        (list (el-char-table-purpose table) (el-char-table-default table)
+              (el-char-table-parent table) (el-char-table-extras table)
+              (sort (copy-list (el-char-table-ranges table)) #'< :key #'car)
+              (sort (loop for index being the hash-keys of (el-char-table-entries table)
+                          using (hash-value value) collect (cons index value))
+                    #'< :key #'car))))
+
 
 (defun el-check-char-table (table)
   (if (el-char-table-p table) table (el-wrong-type "char-table-p" table)))
@@ -112,9 +122,27 @@
                     (push (list a b value) spans)))))
     (nreverse spans)))
 
+;; GNU chartab.c maps the decoded values of indexed Unicode properties.
+;; aref and char-table-range still expose their raw indices.
+(defun el-property-values (slots)
+  (let ((values (aref slots 4)))
+    (unless (and (vectorp values) (not (el-string-p values)) (not (bit-vector-p values)))
+      (el-wrong-type "vectorp" values))
+    values))
+
+(defun el-unicode-value (slots value)
+  (if (and (eql 0 (aref slots 1)) (typep value '(integer 0 *)))
+      (let ((values (el-property-values slots)))
+        (if (< value (length values)) (aref values value) value))
+      value))
+
 (defun el-map-char-table (function table)
-  (loop for (a b v) in (el-char-spans table 0 #x3fffff)
-        do (el-funcall function (if (= (1+ a) b) a (cons a (1- b))) v))
+  (let* ((slots (el-char-table-extras (el-check-char-table table)))
+         (property (and (= (length slots) 5)
+                        (eq (el-char-table-purpose table) (el-intern "char-code-property-table")))))
+    (loop for (a b v) in (el-char-spans table 0 #x3fffff)
+          do (el-funcall function (if (= (1+ a) b) a (cons a (1- b)))
+                         (if property (el-unicode-value slots v) v))))
   nil)
 
 (defun el-char-extras (table n)

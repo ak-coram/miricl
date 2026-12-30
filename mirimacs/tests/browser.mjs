@@ -160,15 +160,36 @@ try {
     const cell = document.querySelector('#measure').getBoundingClientRect();
     return {x: box.left + 2 * cell.width, y: box.top + cell.height + 2};
   })()`);
-  const mouse = (type, where) => command('Input.dispatchMouseEvent',
-    {...where, type, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1});
+  const mouse = (type, where, button = 'left') => command('Input.dispatchMouseEvent',
+    {...where, type, button, buttons: type === 'mouseReleased' ? 0 : button === 'right' ? 2 : 1, clickCount: 1});
   await mouse('mousePressed', point);
   await mouse('mouseMoved', end);
   await wait('paint.rows[0]?.selected && paint.rows[1]?.selected');
+  await js(`document.addEventListener('mouseup', ({target}) => {
+    window.dragText = target.value.slice(target.selectionStart, target.selectionEnd);
+  }, {once: true})`);
   await mouse('mouseReleased', end);
+  assert.equal(await js('window.dragText'), 'ö\n😀');
   await prefix('w');
   await line(0, 'A界');
   await ctrl('y');
+  await line(0, 'Aö'); await line(1, '😀界');
+  for (const type of ['mousePressed', 'mouseReleased']) await mouse(type, point, 'right');
+  await wait('paint.rows[0]?.selected && paint.rows[1]?.selected');
+  for (const type of ['mousePressed', 'mouseReleased']) await mouse(type, point, 'right');
+  await line(0, 'A界');
+  await ctrl('a');
+  // Headless Chromium has no X11 PRIMARY. Deliver text at the click
+  // and verify that the editor uses the mouse position instead of point.
+  await js(`(() => {
+    const {x, y} = ${JSON.stringify(point)};
+    const area = document.elementFromPoint(x, y), clipboardData = new DataTransfer();
+    const options = {button: 1, pointerType: 'mouse', isPrimary: true, clientX: x, clientY: y, bubbles: true};
+    area.dispatchEvent(new PointerEvent('pointerdown', options));
+    area.dispatchEvent(new MouseEvent('auxclick', options));
+    clipboardData.setData('text/plain', 'ö\\n😀');
+    area.dispatchEvent(new ClipboardEvent('paste', {clipboardData, cancelable: true}));
+  })()`);
   await line(0, 'Aö'); await line(1, '😀界');
   await js('document.querySelector("#ctrl").click()');
   await key('x'); await ctrl('s');

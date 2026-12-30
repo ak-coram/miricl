@@ -1,4 +1,24 @@
 ;;; Lazy charset maps in the two applications.  -*- lexical-binding: t; -*-
+;; The second charset owns the overlapping part of the private range.
+;; Code 34 is at different indices in the two maps.
+(define-charset 'mirimacs-overlap-a "First private range."
+  :code-space [33 126] :code-offset #x300000 :unify-map [34 #x2603])
+(define-charset 'mirimacs-overlap-b "Overlapping range."
+  :code-space [34 126] :code-offset #x300001 :unify-map [34 #x2602])
+(unify-charset 'mirimacs-overlap-a)
+(unify-charset 'mirimacs-overlap-b)
+(let ((inhibit-load-charset-map t))
+  (unless (and (= (decode-char 'chinese-gb2312 #x2121) #x3000)
+               (= (decode-char 'mirimacs-overlap-a 34) #x2602))
+    (error "Temporary charset mapping failed")))
+(clear-charset-maps)
+;; Using the encoder first must still allow lazy unification on decode.
+(unless (and (= (encode-char #x3000 'chinese-gb2312) #x2121)
+             (= (decode-char 'chinese-gb2312 #x2121) #x3000)
+             (= (decode-char 'mirimacs-overlap-a 34) #x2602)
+             (= (decode-char 'mirimacs-overlap-b 34) #x2602))
+  (error "Charset conversion after clearing temporary maps failed"))
+
 ;; Compare the actual pinned Emacs mappings, including cases where
 ;; the host's built-in Japanese and Chinese decoders differ.
 (dolist (entry '((chinese-gb2312 #x2124 #x30fb)

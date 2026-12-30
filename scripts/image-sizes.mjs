@@ -1,4 +1,6 @@
-<!doctype html>
+export function renderImageSizesPage({rows, sections, metadata, replPage, jsonPage,
+  bundles, acl2, coalton, miriclj, miriel, mirimacs, mcclim, lem, quil}) {
+  return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -63,7 +65,7 @@
 <body>
 <main>
   <header><strong>miricl / Image sizes</strong><nav aria-label="Related pages">
-    <a href="@@REPL@@">REPL</a><a href="todo.html">TODO</a><a href="game-of-life/">Game of Life</a>@@BUNDLES@@<a href="maxima/">Maxima</a><a href="fricas/">FriCAS</a>@@ACL2@@@@COALTON@@@@MIRICLJ@@@@MIRIEL@@@@MIRIMACS@@@@MCCLIM@@ @@LEM@@ @@QUIL@@<a href="ansi-results.html">ANSI results</a><a href="https://github.com/ak-coram/miricl">miricl GitHub</a>
+    <a href="${replPage}">REPL</a><a href="todo.html">TODO</a><a href="game-of-life/">Game of Life</a>${bundles}<a href="maxima/">Maxima</a><a href="fricas/">FriCAS</a>${acl2}${coalton}${miriclj}${miriel}${mirimacs}${mcclim} ${lem} ${quil}<a href="ansi-results.html">ANSI results</a><a href="https://github.com/ak-coram/miricl">miricl GitHub</a>
   </nav></header>
   <div class="workspace">
     <h1>Image sizes</h1>
@@ -71,7 +73,7 @@
     <div class="table-wrap" role="region" aria-label="Artifact sizes" tabindex="0">
       <table id="artifact-sizes"><caption hidden>Raw, gzip and Brotli sizes of generated artifacts</caption>
         <thead><tr><th scope="col">Artifact</th><th scope="col">Raw</th><th scope="col">Download</th><th scope="col">Gzip</th><th scope="col">Brotli</th></tr></thead>
-        @@ROWS@@
+        ${rows}
       </table>
     </div>
     <p class="note">The REPL and TODO HTML pages are standalone files, including their interpreter and adapter.
@@ -100,13 +102,15 @@
     <h2>Inside the Wasm images</h2>
     <p>Section sizes include their binary headers. Repeated section names are combined;
       each byte is counted once. The file header is listed separately.</p>
-    @@SECTIONS@@
+    ${sections}
     <h2>Build</h2>
-    @@METADATA@@
-    <p><a href="@@JSON@@" download>Download measurements as JSON</a></p>
+    ${metadata}
+    <p><a href="${jsonPage}" download>Download measurements as JSON</a></p>
     <p>Build this report locally with <code>just build-sizes</code>.</p>
   </div>
   <footer>Measured from build artifacts. This page works offline and needs no JavaScript.</footer>
 </main>
 </body>
 </html>
+`;
+}

@@ -27,7 +27,8 @@ const input = transcript.trimEnd().replace(/\r?\n/gu, '\r\n') + '\r\n(+ 1';
 const output = await terminal(input, 0, ['--dir', import.meta.dirname + '::/tests']);
 for (const part of ['(:wasi :wasi t nil)', 'standalone-wasi', 'More than one sexp', '(bound nil)', '...> 42\n',
   'recover here', '(42 30 20)', '("árvíz" "\\\"quoted\\\"" "a\\\\b" "🍓")', '(4 5)', '(nil 7)',
-  'matched', 'unavailable', 'ELISP> 55\n', '(slot 9)', 'end-of-file']) {
+  'matched', 'unavailable', '("Add to N." (1 . 2) 10 "N=4" 8 8)',
+  'ELISP> 55\n', '(slot 9)', 'end-of-file']) {
   assert(output.includes(part), `Missing ${part}\n${output}`);
 }
 

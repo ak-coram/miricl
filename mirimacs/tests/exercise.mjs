@@ -36,20 +36,77 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.echo === 'mirimacs-test-signal error', 'Command error and recovery');
     await send('C-c', 'w');
     check(frame.echo.includes('Queued from a hook'), 'Warning queued by the post-command hook');
+    let intermediate;
+    editor.onRedisplay = view => {intermediate = view;};
     await send('C-c', 't');
-    check(frame.lines[0] === 'λ', 'Live interactive function');
+    editor.onRedisplay = undefined;
+    check(intermediate?.lines[0] === 'λ' && frame.lines[0] === 'λ' && !frame.echo,
+      'Explicit redisplay during an interactive function and subsequent frame');
+    await send('C-c', 'j', 'C-c');
+    check(frame.timerDelay === 0, 'Request an idle wakeup after input');
+    frame = await editor.dispatch('timer');
+    const style = frame.faces?.[0]?.[2];
+    check(style?.[0] === 'font-lock-string-face' && style[1] != null,
+      'Merge overlay foreground and background on an idle callback');
+    await send('j');
+    check(!frame.faces?.[0]?.length && frame.lines[0] === 'λ',
+      'Retain the key prefix and redraw after removing overlays');
     await send('M-x', {text: 'emacs-vers'}, 'TAB');
     check(frame.echo === 'M-x emacs-version', 'Complete an installed command');
     await send('RET');
     check(frame.echo.includes('GNU Emacs 31.1') && frame.echo.includes(target), 'Version command');
     await send('M-:', {text: '(+ 40 2)'}, 'RET');
     check(frame.echo === '42', 'Live evaluation');
+    await send('M-:', {text: '(internal-show-cursor nil nil)'}, 'RET');
+    check(frame.cursorHidden, 'Hide the cursor in the selected window');
+    await send('M-:');
+    check(!frame.cursorHidden, 'Keep the minibuffer cursor visible');
+    await send({text: '(internal-show-cursor nil t)'}, 'RET');
+    check(!frame.cursorHidden && frame.row === 0, 'Restore the cursor in the selected window');
     await send('M-:', {text: '(eq (current-thr'}, 'TAB', {text: ') main-thread)'}, 'RET');
     check(frame.echo === 't', 'Main thread identity after editor callbacks');
+    await send('C-c', 'y', {text: 'ab'}, 'C-b', 'x', 'RET', 'q', 'RET');
+    check(frame.echo.includes('Second: q [No match]'), 'Invalid completion keeps the prompt open');
+    await send('DEL', 'o', 'TAB', 'RET');
+    check(frame.echo === 'axb/ONE' && frame.lines[0] === 'λ', 'Two minibuffer reads in one command');
+    await send('M-x', {text: 'mirimacs-test-reader'}, 'RET', 'b', 'RET', 't', 'TAB');
+    check(frame.echo === 'Second: TWO', 'Read from a command invoked by name');
+    await send('C-g');
+    check(frame.row === 0 && frame.lines[0] === 'λ', 'Quit an active reader');
+    await send('C-x', '8', 'RET', {text: '03bb'});
+    check(frame.echo === 'Insert character (Unicode name or hex): 03bb', 'Prompt for a Unicode character');
+    await send('C-g');
+    check(frame.lines[0] === 'λ' && frame.row === 0, 'Cancel Unicode insertion');
+    await send('C-x', '8', "'", 'e');
+    check(frame.lines[0] === 'λé', 'Translate a multi-event ISO prefix in the command loop');
+    await send('DEL');
+    await send('C-q', '1', '0', '1', 'RET', 'C-q', '1', '0', '2', 'x');
+    check(frame.lines[0] === 'λABx', 'Quoted character entry, RET and unread terminating key');
+    await send('DEL', 'DEL', 'DEL');
+    await send('M-x', {text: 'set-input-method'}, 'RET', {text: 'French-pr'}, 'TAB');
+    check(frame.echo.endsWith('french-prefix'), 'Complete a registered input method');
+    await send('RET', "'");
+    check(frame.lines[0] === "λ'" && frame.echo.includes("'"), 'Show Quail guidance between keystrokes');
+    await send('e', "'", 'DEL', 'C-\\', 'C-\\', "'", 'e');
+    check(frame.lines[0] === 'λéé', 'Translate, cancel and reactivate an input method');
+    await send('C-\\', 'DEL', 'DEL');
+    check(frame.lines[0] === 'λ', 'Deactivate the input method and resume editing');
+    await send('C-x');
+    check(!frame.echo && frame.keyEcho && frame.echoDelay === 1000, 'Wait to echo a prefix key');
+    const prefix = frame.keyEcho;
+    frame = await editor.dispatch('echo-keys', prefix);
+    check(frame.echo === 'C-x- (C-h for help)' && !frame.keyEcho, 'Echo incomplete command with help');
+    await send('C-g');
+    frame = await editor.dispatch('echo-keys', prefix);
+    check(!frame.echo.startsWith('C-x-'), 'Discard a canceled prefix echo');
     await send('C-h', 'e');
     check(frame.mode.includes('*Messages*') && frame.lines.includes('42'), 'View previous messages');
     await send('C-x', 'b', {text: '*scra'}, 'TAB', 'RET');
     check(frame.mode.includes('*scratch*'), 'Complete a buffer name');
+    await send('S-<left>');
+    check(frame.column === 0 && frame.region?.from === 0 && frame.region.to === 1, 'Shift selection');
+    await send('right');
+    check(frame.column === 1 && !frame.region, 'Unshifted motion deactivates the temporary region');
     await send('C-a', 'C-SPC', 'C-e');
     check(frame.region.from === 0 && frame.region.to === 1, 'Visible active region');
     await send('C-w', 'C-y', 'C-y');
@@ -68,6 +125,26 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.lines[0] === 'λ', 'Translated command sequence');
     await send('<f6>');
     check(frame.lines[0] === '', 'Translation function');
+    await send('C-x', '(', 'C-u', '2', 'b', 'C-x', ')', 'C-x', 'e', 'e');
+    check(frame.lines[0] === 'bbbbbb', 'Record a numeric prefix and repeat a keyboard macro');
+    await send('<f3>', 'x', 'C-g', '<f4>');
+    check(frame.lines[0] === 'bbbbbbxbb', 'Cancel the new macro and keep the previous one');
+    await send('<f3>', '<f3>', '<f4>', '<f4>');
+    check(frame.lines[0] === 'bbbbbbxbb01', 'Insert and advance the keyboard macro counter');
+    await send('C-a', 'C-k', 'x', 'C-x', 'z', 'z', 'y');
+    check(frame.lines[0] === 'xxxy', 'Repeat a command with C-x z and z');
+    await send('C-a', 'M-x', {text: 'keymap-local-set'}, 'RET', '<f7>');
+    check(frame.echo === 'Set key <f7> locally to command: ', 'Describe a key in the next prompt');
+    await send({text: 'forward-char'}, 'RET', '<f7>');
+    check(frame.column === 1 && frame.lines[0] === 'xxxy', 'Invoke a new local binding');
+    await send('M-x', {text: 'keymap-local-unset'}, 'RET', '<f7>', '<f7>');
+    check(frame.column === 1 && frame.lines[0] === 'xxxy', 'Remove the local binding');
+    await send('C-a', 'C-k', 'M-x', {text: 'mirimacs-test-button'}, 'RET');
+    frame = await editor.dispatch('down-mouse-1', '0,2,0');
+    check(frame.column === 6 && frame.lines[0] === 'Button', 'Press starts a gesture');
+    frame = await editor.dispatch('point', '0,2,0');
+    check(frame.echo === 'Followed Button', 'Follow a text button through mouse.el');
+    await send('C-a', 'C-k');
     await send('M-x', {text: 'cua-mode'}, 'RET');
     check(/enabled/iu.test(frame.echo), 'Enable CUA mode');
     await send({text: 'hello'}, 'C-a', 'C-SPC', 'C-e', 'C-c', 'C-v');
@@ -86,7 +163,7 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     const form = '(defun f (x) (if x 123 "string")) ;; hello';
     await send({text: form});
     check(JSON.stringify(frame.faces?.[0]) === JSON.stringify([
-      1, 6, 'font-lock-keyword-face', 7, 8, 'font-lock-function-name-face',
+      1, 6, 'font-lock-keyword-face', 7, 8, 'font-lock-function-name-face', 14, 16, 'font-lock-keyword-face',
       23, 31, 'font-lock-string-face', 34, 37, 'font-lock-comment-delimiter-face',
       37, 42, 'font-lock-comment-face',
     ]), 'Font Lock keyword faces');
@@ -112,10 +189,13 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     frame = await editor.dispatch('resize', '', 100, 30);
     check(frame.windows.some(win => win.width === 100) &&
       frame.windows.some(win => win.x + win.width === 100 && win.y + win.height === 31), 'Resize splits');
+    await editor.dispatch('down-mouse-1', '0,1,0');
     frame = await editor.dispatch('point', '0,1,0');
     check(frame.y === 0 && frame.column === 1, 'Select window by position');
+    await editor.dispatch('down-mouse-1', '0,9,0');
     frame = await editor.dispatch('drag-mouse-1', '0,9,0;0,2,0');
     check(frame.column === 2 && frame.region?.from === 2 && frame.region.to === 9, 'Drag backwards');
+    await editor.dispatch('down-mouse-1', '0,1,0');
     frame = await editor.dispatch('point', '0,1,0');
     check(!frame.region && frame.column === 1, 'Click clears the region');
     await send('C-x', 'o', 'C-x', 'b', {text: 'lines'}, 'RET');
@@ -136,6 +216,11 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     await send('M-\\');
     check(frame.column === 0 && frame.lines[0] === 'x', 'Delete horizontal space');
     await send('C-d');
+    await send({text: 'a\tb'}, 'C-b', 'C-u', '2', 'C-x', '<');
+    check(frame.lines[0] === '\tb' && frame.column === 1, 'Scroll into a tab');
+    await send('C-u', '2', 'C-x', '>');
+    check(frame.lines[0] === 'a\tb' && frame.column === 2, 'Scroll back without moving point');
+    await send('C-e', 'DEL', 'DEL', 'DEL');
     const text = 'abcd'.repeat(25000);
     await send({text});
     check(frame.column < 80 && frame.lines[0].length <= 80, 'Clip long lines');
@@ -145,6 +230,10 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.lines.length === 24 && frame.lines[frame.row] === 'x', 'Scrolled viewport');
     frame = await editor.dispatch('wheel', '-1000');
     check(frame.lines[0] === 'z' + text.slice(0, 79) && frame.row === 23, 'Wheel scroll and keep point visible');
+    await send('C-v');
+    check(frame.top === 22 && frame.row === 1 && !frame.echo, 'Scroll forward with two context lines');
+    await send('M-v');
+    check(frame.top === 0 && frame.row === 23 && !frame.echo, 'Scroll backward while retaining point');
     const languages = await editor.vm.evaluateElisp(languagesSource, {mode: 'native', file: '/tests/languages.el'});
     check(languages.value === 'languages-ok', 'Multilingual libraries and Emacs character codes');
     const faces = await editor.vm.evaluateElisp(facesSource, {mode: 'native', file: '/tests/faces.el'});

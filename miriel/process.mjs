@@ -9,7 +9,7 @@ export function processEnvironment(directory) {
   if (directory === false || !host?.getBuiltinModule) return undefined;
   if (typeof directory !== 'function') return null;
   const entries = [];
-  for (const name of ['PATH', 'SHELL', 'USER', 'LOGNAME', 'LANG']) {
+  for (const name of ['PATH', 'SHELL', 'TERM', 'TZ', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_COLLATE', 'LC_TIME']) {
     const value = host.env[name];
     if (value !== undefined) entries.push(name + '=' + value);
   }

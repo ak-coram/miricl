@@ -32,6 +32,13 @@ for (const [target, dispatch, loaded] of [
         assert.equal(await run('(direct 41)'), '42');
       }
     }
+    if (target === 'browser') {
+      // The standalone frontend supplies prog2 until subr.el defines it.
+      assert(guest.elispCompletions('prog2').includes('prog2'));
+      await guest.evaluateElisp("(fmakunbound 'prog2)");
+      assert.equal((await guest.evaluateElisp("(fboundp 'prog2)")).value, 'nil');
+      assert(!guest.elispCompletions('prog2').includes('prog2'));
+    }
   } finally {guest.close();}
 }
 const modules = {test: {

@@ -1,25 +1,31 @@
 ;;;; One text frame. window.el owns display actions and buffer history.
 (in-package #:miriel)
 
-(defvar *editor-columns*)
-(defvar *editor-rows*)
+;; Like GNU Emacs in batch mode, give Lisp a usable text frame even
+;; before a display attaches. The 25 lines include mode and echo lines.
+(defvar *editor-columns* 80)
+(defvar *editor-rows* 23)
 (defvar *editor-prompt*)
+(defvar *editor-redisplaying* nil)
 ;; A live window holds a buffer, a combination holds ordered children
 ;; and a deleted window has neither. Keep buffer history on the leaf.
 (defstruct el-window contents (start (make-el-marker)) (point (make-el-marker))
-  dedicated parameters previous next parent children horizontal limit
+  dedicated display-table parameters previous next parent children horizontal limit
   (x 0) (y 0) (width 1) (height 1) (left 0) (normal 1d0) (use-time 0)
-  (new-pixel 0) (new-total 0) new-normal)
+  (new-pixel 0) (new-total 0) new-normal cursor-hidden (end-offset 0) recorded
+  (left-margin 0) (right-margin 0) (min-left 0) hscroll-point)
 (defstruct el-frame root minibuffer selected (clock 0))
 (setf (gethash 'el-window *el-struct-types*) (el-intern "window")
       (gethash 'el-frame *el-struct-types*) (el-intern "frame"))
 (defvar *editor-frame*
-  (let ((root (make-el-window :contents *el-buffer*)))
+  (let* ((height (1+ *editor-rows*))
+         (root (make-el-window :contents *el-buffer* :width *editor-columns* :height height)))
     (make-el-frame :root root :selected root
-                   :minibuffer (make-el-window :contents (el-create-buffer " *Minibuf-0*")))))
+                   :minibuffer (make-el-window :contents (el-create-buffer " *Minibuf-0*")
+                                               :width *editor-columns* :y height))))
 
 (el-defvar (el-intern "window-persistent-parameters") (list (cons (el-intern "clone-of") t)))
-(dolist (name '("default-frame-alist" "default-frame-scroll-bars"
+(dolist (name '("default-frame-alist" "default-frame-scroll-bars" "default-minibuffer-frame"
                 "window-combination-resize" "window-resize-pixelwise"
                 "window-point-insertion-type" "window-scroll-functions"
                 "window-configuration-change-hook" "buffer-list-update-hook"))
@@ -27,6 +33,7 @@
 (el-defvar (el-intern "window-combination-limit") (el-intern "window-size"))
 (el-defvar (el-intern "initial-major-mode") (el-intern "lisp-interaction-mode"))
 (el-defvar (el-intern "pre-redisplay-function") (el-intern "ignore"))
+(el-defvar (el-intern "global-mode-string") nil)
 ;; simple.el registers the next-error marker here. Display adapters do
 ;; not paint overlay arrows yet.
 (el-defvar (el-intern "overlay-arrow-string") "=>")
@@ -58,18 +65,30 @@
 (defun editor-mini-p (&optional window)
   (eq (editor-valid-window window) (el-frame-minibuffer *editor-frame*)))
 
+(defun editor-any-window (window)
+  (cond ((null window) (editor-window))
+        ((el-window-p window) window)
+        (t (el-wrong-type "windowp" window))))
+
 (defun editor-window-buffer (&optional window)
   ;; SET-BUFFER changes only the current buffer. In particular a visit
   ;; or a with-current-buffer must leave the visible window alone.
-  (unless (or (null window) (el-window-p window)) (el-wrong-type "windowp" window))
-  (el-window-contents (or window (editor-window))))
+  (el-window-contents (editor-any-window window)))
+
+(def-el "internal-show-cursor" (window show)
+  (unless *editor-redisplaying*
+    (setf (el-window-cursor-hidden (editor-any-window window)) (null show)))
+  nil)
+
+(def-el "internal-show-cursor-p" (&optional window)
+  (not (el-window-cursor-hidden (editor-any-window window))))
 
 (defun editor-leaves (&optional (root (el-frame-root *editor-frame*)))
   (if (el-window-contents root) (list root)
       (loop for child in (el-window-children root) nconc (editor-leaves child))))
 
 (def-el "force-window-update" (&optional object)
-  (let ((buffer (cond ((stringp object) (el-get-buffer object))
+  (let ((buffer (cond ((el-string-p object) (el-get-buffer object))
                       ((el-buffer-p object) object))))
     (when (or (null object) (editor-live-window-p object)
               (and buffer (find buffer (editor-windows nil t) :key #'editor-window-buffer)))
@@ -96,14 +115,24 @@
           (when previous (setf (cdr previous) nil))))))
   nil)
 
+(defun editor-note-display (buffer)
+  ;; Record assignments, even repeated set-window-buffer calls. Redisplay
+  ;; may repaint the same contents without making a new assignment.
+  (let* ((table (el-buffer-locals buffer))
+         (count (el-intern "buffer-display-count")))
+    (when (integerp (gethash count table)) (incf (gethash count table)))
+    (setf (gethash (el-intern "buffer-display-time") table) (el-time-convert nil nil))))
+
 (defun editor-forget-buffer (buffer)
   ;; KILL-BUFFER has detached the markers and replaced the current buffer.
   (dolist (win (editor-windows nil t))
     (editor-discard-window-buffer win buffer t)
     (when (eq (el-window-contents win) buffer)
-      (setf (el-window-dedicated win) nil
+      (setf (el-window-dedicated win) nil (el-window-end-offset win) 0 (el-window-left win) 0
+            (el-window-min-left win) 0 (el-window-hscroll-point win) nil
             (el-window-contents win) (if (editor-mini-p win) (el-create-buffer " *Minibuf-0*")
                                          *el-buffer*))
+      (editor-note-display (editor-window-buffer win))
       (editor-remember-point win))))
 
 (defun editor-remember-point (win)
@@ -157,24 +186,73 @@
                  (or (and (not redisplayed) (not (eq win (editor-window))))
                      (= top (el-line-index text (1- (el-marker-position marker))))))
       (el-set-marker marker (1+ (el-line-offset text top)) buffer))
+    ;; GNU window-end stores the distance from the unrestricted buffer
+    ;; end. Record this only on redisplay, not when point or start moves.
+    (when redisplayed
+      (setf (el-window-end-offset win)
+            (- (1+ (el-text-size text)) (el-line-bound (+ top (editor-body-height win)) nil))))
     (el-marker-position marker)))
 
+(def-el "window-end" (&optional window update)
+  (let ((win (editor-window window)))
+    (el-with-thread-buffer ((editor-window-buffer win))
+      (let ((text (el-current-text)))
+        (if update
+            (let* ((start (el-clip-position (editor-window-start win)))
+                   (top (el-line-index text (1- start))))
+              (el-line-bound (+ top (editor-body-height win)) nil))
+            (- (1+ (el-text-size text)) (el-window-end-offset win)))))))
+
+(dolist (name '("left-margin-width" "right-margin-width"))
+  (el-defvar (el-intern name) 0)
+  (el-make-variable-buffer-local (el-intern name)))
+
+(defun editor-margin-width (width)
+  ;; window.c's extract_dimension accepts nil or a nonnegative C int.
+  (cond ((null width) 0)
+        ((not (integerp width)) (el-wrong-type "integerp" width))
+        ((<= 0 width #x7fffffff) width)
+        (t (el-signal "args-out-of-range" (list width 0 #x7fffffff)))))
+
+(defun editor-set-margins (win left right)
+  (let ((l (editor-margin-width left)) (r (editor-margin-width right)))
+    (when (and (>= (- (el-window-width win) l r) (editor-min-cells win t))
+               (or (/= (el-window-left-margin win) l) (/= (el-window-right-margin win) r)))
+      (setf (el-window-left-margin win) l (el-window-right-margin win) r)
+      t)))
+
+(def-el "set-window-margins" (window left &optional right)
+  (editor-set-margins (editor-window window) left right))
+
+(def-el "window-margins" (&optional window)
+  (let* ((win (editor-window window)) (l (el-window-left-margin win)) (r (el-window-right-margin win)))
+    (cons (when (plusp l) l) (when (plusp r) r))))
+
+(def-el "set-window-scroll-bars" (window &optional width vertical-type height horizontal-type persistent)
+  ;; Like window.c on a text terminal, validate only the live window.
+  (declare (ignore width vertical-type height horizontal-type persistent))
+  (editor-window window)
+  nil)
+
 (defun editor-set-window-buffer (window buffer-or-name &optional keep-margins)
-  (declare (ignore keep-margins))
   (let* ((win (editor-window window)) (buffer (el-live-buffer buffer-or-name))
          (old (editor-window-buffer win)))
     (unless (eq old buffer)
       (when (eq (el-window-dedicated win) t)
-        (el-error "Window is dedicated to ~A" (el-buffer-name old)))
+        (el-error "Window is dedicated to ~A" (el-display-string (el-buffer-name old))))
       (setf (el-window-dedicated win) nil)
       (el-funcall (el-intern "record-window-buffer") win)
-      (setf (el-window-contents win) (el-live-buffer buffer))
+      (setf (el-window-contents win) (el-live-buffer buffer)
+            (el-window-end-offset win) 0 (el-window-left win) 0
+            (el-window-min-left win) 0 (el-window-hscroll-point win) nil)
       (editor-remember-point win)
       (el-set-marker (el-window-start win) nil)
       (editor-discard-window-buffer win buffer nil))
+    (editor-note-display buffer)
     (el-with-thread-buffer (buffer)
-      (el-run-hook (el-intern "window-scroll-functions") (list win (editor-window-start win)))
-      (el-run-hook (el-intern "window-configuration-change-hook") nil)))
+      (unless keep-margins
+        (editor-set-margins win (editor-variable "left-margin-width") (editor-variable "right-margin-width")))
+      (el-run-hook (el-intern "window-scroll-functions") (list win (editor-window-start win)))))
   nil)
 
 (el-primitives
@@ -220,6 +298,11 @@
 (def-el "terminal-live-p" (object) (editor-terminal-live-p object))
 (def-el "terminal-list" () (list *editor-terminal*))
 (def-el "tty-top-frame" (&optional terminal) (editor-terminal terminal) *editor-frame*)
+(el-defvar (el-intern "mirimacs--tty-type") nil)
+(def-el "tty-type" (&optional terminal)
+  (editor-terminal terminal)
+  (let ((type (editor-variable "mirimacs--tty-type")))
+    (when (el-string-p type) (copy-seq type))))
 (def-el "terminal-name" (&optional terminal) (el-terminal-name (editor-terminal terminal)))
 (def-el "terminal-parameters" (&optional terminal)
   (copy-alist (el-terminal-parameters (editor-terminal terminal))))
@@ -246,7 +329,7 @@
     ;; One anonymous frame. Hidden buffers never contribute to the menu.
     (setf (aref state 0) *editor-frame* (aref state 1) nil)
     (dolist (buffer *el-buffers*)
-      (unless (char= #\Space (char (el-buffer-name buffer) 0))
+      (unless (= 32 (el-string-code (el-buffer-name buffer) 0))
         (setf (aref state index) buffer
               (aref state (1+ index)) (gethash (el-intern "buffer-read-only") (el-buffer-locals buffer))
               (aref state (+ index 2)) (el-buffer-modified buffer))
@@ -259,26 +342,60 @@
               (t (setq *editor-frame-state* state)))
         t))))
 
+;; The host owns the size and visibility of the single text frame.
+;; Keep other parameters, including settings for graphical displays.
+(defvar *editor-frame-properties*
+  (mapcar #'el-intern '("width" "height" "buffer-list" "minibuffer" "modeline"
+                        "unsplittable" "visibility")))
+(defvar *editor-frame-parameters*
+  (list (cons (el-intern "display-type") (el-intern "color"))
+        (cons (el-intern "background-mode")
+              (el-intern (miricl:target-case (:browser "light") (:node "dark"))))))
+
 (defun editor-frame-parameter (frame parameter)
   (editor-frame-for frame)
   (el-check-symbol parameter)
   (cond ((eq parameter (el-intern "width")) *editor-columns*)
         ((eq parameter (el-intern "height")) (+ 2 *editor-rows*))
-        ((eq parameter (el-intern "display-type")) (el-intern "color"))
-        ((eq parameter (el-intern "background-mode"))
-         (el-intern (miricl:target-case (:browser "light") (:node "dark"))))
         ((eq parameter (el-intern "buffer-list")) (copy-list *el-buffers*))
         ((or (eq parameter (el-intern "minibuffer")) (eq parameter (el-intern "modeline"))
-             (eq parameter (el-intern "visibility"))) t)))
+             (eq parameter (el-intern "visibility"))) t)
+        (t (cdr (assoc parameter *editor-frame-parameters*)))))
 (el-primitives ("frame-parameter" (frame parameter) editor-frame-parameter))
 (def-el "frame-parameters" (&optional frame)
-  (loop for name in '("width" "height" "display-type" "background-mode" "buffer-list"
-                      "minibuffer" "modeline" "unsplittable" "visibility")
-        for key = (el-intern name) collect (cons key (editor-frame-parameter frame key))))
+  (nconc (loop for key in *editor-frame-properties* collect (cons key (editor-frame-parameter frame key)))
+         (copy-alist *editor-frame-parameters*)))
+
+(def-el "modify-frame-parameters" (frame alist)
+  (editor-frame-for frame)
+  (el-list-length alist)
+  (let (pending)
+    ;; Snapshot and validate all entries before applying them. On text
+    ;; frames earlier entries in ALIST take precedence over later ones.
+    (dolist (pair alist)
+      (unless (listp pair) (el-wrong-type "listp" pair))
+      (push (cons (car pair) (cdr pair)) pending))
+    (dolist (pair pending)
+      (let ((key (car pair)) (value (cdr pair)))
+        (when (and (eq key (el-intern "minibuffer")) (not (eq value t)))
+          (el-error "Can't change the `minibuffer' parameter of this frame"))
+        (when (and value (or (eq key (el-intern "parent-frame")) (eq key (el-intern "delete-before"))))
+          (el-error "~A `~A' frame parameter"
+                    (if (eq value *editor-frame*) "Circular specification of" "Invalid") (el-symbol-name key)))
+        (unless (member key *editor-frame-properties*)
+          (let ((old (assoc key *editor-frame-parameters* :test #'el-eq)))
+            (if old (setf (cdr old) value) (push pair *editor-frame-parameters*)))
+          (when (or (eq key (el-intern "foreground-color")) (eq key (el-intern "background-color")))
+            (editor-frame-color key value)))))))
 ;; Emacs text terminals measure pixels in cells. Canvas scale belongs to
 ;; the display host and does not change window.el's coordinate system.
 (def-el "frame-internal-border-width" (&optional frame) (editor-frame-for frame) 0)
 (el-defvar (el-intern "scroll-margin") 0)
+(el-defvar (el-intern "maximum-scroll-margin") 0.25d0)
+(el-defvar (el-intern "scroll-step") 0)
+(el-defvar (el-intern "scroll-conservatively") 0)
+(el-defvar (el-intern "next-screen-context-lines") 2)
+(el-defvar (el-intern "scroll-preserve-screen-position") nil)
 (def-el "recenter" (&optional count redisplay)
   (let* ((win (editor-window)) (height (editor-body-height win))
          (row (cond ((listp count) (floor height 2))
@@ -293,12 +410,22 @@
 (def-el "frame-char-height" (&optional frame) (editor-frame-for frame) 1)
 (def-el "frame-native-width" (&optional frame) (editor-frame-for frame) *editor-columns*)
 (def-el "frame-native-height" (&optional frame) (editor-frame-for frame) (+ 2 *editor-rows*))
+(def-el "tty-display-pixel-width" (&optional display)
+  (declare (ignore display))
+  *editor-columns*)
+(def-el "tty-display-pixel-height" (&optional display)
+  (declare (ignore display))
+  (+ 2 *editor-rows*))
 (def-el "frame-text-width" (&optional frame) (editor-frame-for frame) *editor-columns*)
 (def-el "frame-text-height" (&optional frame) (editor-frame-for frame) (+ 2 *editor-rows*))
 (defvar *editor-bell* nil)
 (el-defvar (el-intern "ring-bell-function") nil)
 (def-el "ding" (&optional do-not-terminate)
-  (declare (ignore do-not-terminate))
+  ;; Like dispnew.c, distinguish batch startup from a temporary
+  ;; noninteractive binding inside an interactive command.
+  (when (and (not do-not-terminate) (editor-variable "executing-kbd-macro")
+             (not (editor-variable "mirimacs--batch-output")))
+    (el-signal "user-error" (list "Keyboard macro terminated by a command ringing the bell")))
   (let ((fn (editor-variable "ring-bell-function")))
     (if fn (el-funcall fn) (setq *editor-bell* t)))
   nil)
@@ -313,16 +440,241 @@
 (def-el "window-pixel-top" (&optional window) (el-window-y (editor-valid-window window)))
 (def-el "window-left-column" (&optional window) (el-window-x (editor-valid-window window)))
 (def-el "window-top-line" (&optional window) (el-window-y (editor-valid-window window)))
-(def-el "window-margins" (&optional window) (editor-window window) (list nil))
+(def-el "window-hscroll" (&optional window) (el-window-left (editor-window window)))
+(defun editor-set-hscroll (win columns &optional minimum)
+  ;; A manual scroll suspends automatic scrolling until point moves.
+  (let ((left (max 0 (min most-positive-fixnum columns))))
+    (when minimum (setf (el-window-min-left win) left))
+    (setf (el-window-hscroll-point win) (editor-window-point win)
+          (el-window-left win) left)))
+
+(def-el "set-window-hscroll" (window columns)
+  (unless (typep columns 'fixnum) (el-wrong-type "fixnump" columns))
+  (editor-set-hscroll (editor-window window) columns))
+
+(defun editor-scroll-columns (direction arg minimum)
+  (let* ((win (editor-window))
+         (step (if arg (editor-prefix-number arg) (- (editor-body-width win) 2))))
+    (editor-set-hscroll win (+ (el-window-left win) (* direction step)) minimum)))
+
+(def-el "scroll-left" (&optional arg set-minimum)
+  (editor-scroll-columns 1 arg set-minimum))
+(def-el "scroll-right" (&optional arg set-minimum)
+  (editor-scroll-columns -1 arg set-minimum))
+
+(defun editor-hscroll-other-lines (win)
+  (when (and (not (el-window-hscroll-point win))
+             (eq (editor-variable "auto-hscroll-mode") (el-intern "current-line")))
+    (el-window-min-left win)))
+
+(defun editor-line-hscroll (win line)
+  (let ((other (editor-hscroll-other-lines win)))
+    (if (and other (/= line (el-line-index (el-current-text) (1- (editor-window-point win)))))
+        other (el-window-left win))))
+
+(defun editor-auto-hscroll (win)
+  (unless (eql (el-window-hscroll-point win) (el-point))
+    (setf (el-window-hscroll-point win) nil)
+    (when (editor-variable "auto-hscroll-mode")
+      (let* ((width (editor-body-width win)) (left (el-window-left win))
+             (right (+ left width)) (col (editor-current-column))
+             (setting (editor-variable "hscroll-margin"))
+             (margin (if (integerp setting) (max 0 setting) 0))
+             (far (and (>= col (- right margin))
+                       (or (>= col right) (>= (el-scan-column (el-line-end) right) right)))))
+        (when (or far (and (plusp left) (<= col (+ left margin))))
+          (let* ((step (editor-variable "hscroll-step"))
+                 (amount (cond ((and (integerp step) (plusp step)) step)
+                               ((and (floatp step) (<= 0 step 1)) (* width step))))
+                 (target (cond (amount (truncate (if far (- width margin amount) (+ margin amount))))
+                               ((= (el-point) (el-line-end)) (- width 4))
+                               (t (floor width 2)))))
+            (setf (el-window-left win)
+                  (max (el-window-min-left win) (- col (min (1- width) (max 0 target)))))))))))
+
 (def-el "window-scroll-bars" (&optional window) (editor-window window) (list nil 0 t nil 0 t nil))
 (def-el "window-pixel-width" (&optional window) (el-window-width (editor-valid-window window)))
 (def-el "window-pixel-height" (&optional window) (el-window-height (editor-valid-window window)))
+(defun editor-mode-size (size)
+  ;; %I uses powers of 1000 and keeps a tenths digit below 10 units.
+  (let ((unit 0) (rem 0) (suffixes " kMGTPEZYRQ"))
+    (loop while (>= size 1000) do
+      (multiple-value-setq (size rem) (floor size 1000))
+      (incf unit))
+    (let ((tenths (+ (* size 10) (floor (+ rem 50) 100))))
+      (cond ((zerop unit) size)
+            ((< tenths 100)
+             (format nil "~D.~D~C" (floor tenths 10) (mod tenths 10) (char suffixes unit)))
+            ((and (= size 999) (>= rem 500))
+             (format nil "1.0~C" (char suffixes (1+ unit))))
+            (t (format nil "~D~C" (if (>= rem 500) (1+ size) size) (char suffixes unit)))))))
+
+(defun editor-mode-position (field win)
+  (let* ((min (el-point-min)) (max (el-point-max))
+         (top (max min (or (el-marker-position (el-window-start win)) min)))
+         (bottom (max min (- (1+ (el-text-size (el-current-text))) (el-window-end-offset win))))
+         (above (- top min)) (below (- max bottom)))
+    (flet ((percent (count &optional (total (- max min)))
+             (min 99 (ceiling (* 100 count) (max 1 total)))))
+      (cond ((and (zerop above) (<= below 0)) (if (char= field #\q) "All   " "All"))
+            ((char= field #\q)
+             (let ((x (percent above)) (y (if (<= below 0) 100 (percent (- bottom min)))))
+               (if (= x y) (format nil "~D%" x) (format nil "~D-~D%" x y))))
+            ((<= below 0) "Bottom")
+            ((char= field #\P)
+             (format nil "~A~2D%" (if (zerop above) "Top" "") (percent (- bottom min))))
+            ((zerop above) "Top")
+            ((char= field #\o) (format nil "~2D%" (percent above (+ above below))))
+            (t (format nil "~2D%" (percent above)))))))
+
+(defun editor-mode-field (field win)
+  (case field
+    (#\% "%")
+    (#\- "--")
+    (#\b (el-buffer-name *el-buffer*))
+    (#\f (or (editor-variable "buffer-file-name") ""))
+    (#\F (or (editor-frame-parameter nil (el-intern "name")) ""))
+    (#\c (editor-current-column))
+    (#\C (1+ (editor-current-column)))
+    (#\l (el-funcall (el-intern "line-number-at-pos")))
+    (#\i (- (el-point-max) (el-point-min)))
+    (#\I (editor-mode-size (- (el-point-max) (el-point-min))))
+    (#\n (if (el-buffer-restriction *el-buffer*) " Narrow" ""))
+    ((#\+ #\* #\&)
+     (cond ((and (char= field #\*) (editor-variable "buffer-read-only")) "%")
+           ((el-buffer-modified *el-buffer*) "*")
+           ((and (char= field #\+) (editor-variable "buffer-read-only")) "%")
+           (t "-")))
+    (#\@ (if (el-funcall (el-intern "file-remote-p") (editor-variable "default-directory")) "@" "-"))
+    (#\s (let ((p (el-funcall (el-intern "get-buffer-process") *el-buffer*)))
+           (if p (el-symbol-name (el-funcall (el-intern "process-status") p)) "no process")))
+    ((#\z #\Z)
+     (let ((coding (editor-variable "buffer-file-coding-system")))
+       (with-output-to-string (out)
+         (dolist (system (list (el-funcall (el-intern "keyboard-coding-system"))
+                               (el-funcall (el-intern "terminal-coding-system")) coding))
+           (write-char (if system (el-character (el-funcall (el-intern "coding-system-mnemonic") system))
+                           #\-) out))
+         (when (char= field #\Z)
+           (let ((end (if coding (el-funcall (el-intern "coding-system-eol-type-mnemonic") coding)
+                          (editor-variable "eol-mnemonic-undecided"))))
+             (cond ((integerp end) (write-char (el-character end) out))
+                   ((el-string-p end) (write-string (el-string end) out))
+                   (t (write-string "(*invalid*)" out))))))))
+    ((#\p #\P #\o #\q) (editor-mode-position field win))
+    (otherwise "")))
+
+(defun editor-mode-string (string win)
+  (with-output-to-string (out)
+    (loop for start = 0 then (1+ end)
+          for percent = (position #\% string :start start)
+          for end = (and percent (position-if-not #'digit-char-p string :start (1+ percent)))
+          do (write-string string out :start start :end percent)
+          while end do
+      (let* ((width (if (= (1+ percent) end) 0 (parse-integer string :start (1+ percent) :end end)))
+             (value (editor-mode-field (char string end) win))
+             (text (if (integerp value) (princ-to-string value) (el-string value))))
+        (when (>= width array-total-size-limit) (el-error "Mode line field too wide"))
+        (when (> width (length text))
+          (let ((pad (make-string (- width (length text)) :initial-element #\Space)))
+            (setq text (if (or (integerp value) (char= (char string end) #\I)) (concatenate 'string pad text)
+                           (concatenate 'string text pad)))))
+        (write-string text out)))))
+
+;; Prevent cycles through symbol values and nested :eval calls.
+(defvar *editor-mode-elements* nil)
+(defun editor-format-mode-line (form &optional face window buffer)
+  (let* ((win (editor-any-window window))
+         (buf (el-check-buffer (or buffer (el-window-contents win))))
+         (plain (integerp face))
+         (fallback (cond ((eq face t)
+                          (el-intern (if (eq win (editor-window)) "mode-line-active" "mode-line-inactive")))
+                         ((not plain) face)))
+         (face-key (el-intern "face"))
+         (index 0) (offset 0) runs)
+    (unless (el-buffer-name buf) (el-error "Attempt to format a mode line for a dead buffer"))
+    (when (or (null form) (editor-variable "noninteractive")) (return-from editor-format-mode-line ""))
+    (el-with-thread-buffer (buf)
+      (let ((text
+              (with-output-to-string (out)
+                (labels
+                    ((emit (s props limit)
+                       (let ((end (if limit (min (length s) (max 0 (- limit offset))) (length s))))
+                         (when (plusp end)
+                           (unless plain
+                             (let* ((plist (el-plist-put (copy-list props) (el-intern "mode-line-elt-no") index))
+                                    (own (el-plist-get plist face-key)))
+                               (when fallback
+                                 (setq plist (el-plist-put plist face-key (if own (list own fallback) fallback))))
+                               (push (cons offset plist) runs)))
+                           (write-string s out :end end)
+                           (incf offset end))))
+                     (walk (item props limit untrusted &optional literal)
+                       (incf index)
+                       (cond
+                         ((or (null item) (eq item t)) nil)
+                         ((el-string-p item)
+                          (let* ((text (el-string item))
+                                 (own (unless (or untrusted plain) (el-string-properties-at 0 item))))
+                            (el-check-property-list own)
+                            (let ((combined (append props (copy-list own))))
+                              (emit (if literal text (editor-mode-string text win)) combined limit))))
+                         ((member item *editor-mode-elements*) (emit "*too-deep*" nil limit))
+                         (t
+                          (let ((*editor-mode-elements* (cons item *editor-mode-elements*)))
+                            (cond
+                              ((symbolp item)
+                               ;; File-local values may not supply executable
+                               ;; forms or properties unless declared risky.
+                               (when (el-default-boundp item)
+                                 (let ((value (el-value item)))
+                                   (unless (eq item value)
+                                     (walk value props limit
+                                           (or untrusted (not (el-get item (el-intern "risky-local-variable"))))
+                                           (el-string-p value))))))
+                              ((not (consp item)) (emit "*invalid*" nil limit))
+                              (t
+                               (el-list-length item)
+                               (let ((head (car item)))
+                                 (cond
+                                   ((eq head (el-intern ":eval"))
+                                    (unless untrusted
+                                      (walk (handler-case (el-funcall (el-intern "eval") (second item))
+                                              (elisp-error () nil))
+                                            props limit nil)))
+                                   ((eq head (el-intern ":propertize"))
+                                    (unless untrusted
+                                      (el-check-property-list (cddr item))
+                                      (walk (second item) (append (cddr item) props) limit nil)))
+                                   ((symbolp head)
+                                    (walk (if (and (el-default-boundp head) (el-value head))
+                                              (second item) (third item)) props limit untrusted))
+                                   ((integerp head)
+                                    (when (>= (abs head) array-total-size-limit) (el-error "Mode line field too wide"))
+                                    (let ((target (+ offset (abs head))))
+                                      (walk (cdr item) props (if (minusp head)
+                                                                 (min target (or limit target)) limit) untrusted)
+                                      (when (and (plusp head) (< offset target))
+                                        (emit (make-string (- target offset) :initial-element #\Space) nil limit))))
+                                   ((or (consp head) (el-string-p head))
+                                    (dolist (value (copy-list item))
+                                      (when (and limit (>= offset limit)) (return))
+                                      (walk value props limit untrusted))))))))))))
+                  (walk form nil nil nil)))))
+        (el-store-string-runs text runs)))))
+(el-primitives ("format-mode-line" (format &optional face window buffer) editor-format-mode-line))
+
 (def-el "window-mode-line-height" (&optional window)
   (let ((win (editor-valid-window window)))
     (if (and (editor-live-window-p win) (> (el-window-height win) 1)) 1 0)))
 (def-el "window-header-line-height" (&optional window) (editor-window window) 0)
 (def-el "window-tab-line-height" (&optional window) (editor-window window) 0)
 (def-el "window-fringes" (&optional window) (editor-window window) (list 0 0 nil nil))
+(def-el "set-window-fringes" (window left &optional right outside persistent)
+  ;; As in Emacs, a text window has no fringe area to resize.
+  (declare (ignore left right outside persistent))
+  (editor-window window)
+  nil)
 (def-el "line-number-display-width" (&optional pixelwise)
   (if (eq pixelwise (el-intern "columns")) 0d0 0))
 (def-el "selected-window" () (editor-window))
@@ -396,12 +748,235 @@
   0)
 (def-el "window-total-width" (&optional window round)
   (declare (ignore round)) (el-window-width (editor-valid-window window)))
+
+;; Like the text terminal's frame-char-height, independent of canvas scale.
+(def-el "line-pixel-height" () 1)
+
+(defun editor-measure-edge (position backward)
+  ;; For a t endpoint xdisp.c skips blank lines but retains the adjacent
+  ;; line break and any horizontal whitespace on the first or last line.
+  (let ((edge (if backward (el-point-max) (el-point-min))))
+    (cond ((null position) edge)
+          ((eq position t)
+           (let* ((text (el-current-text)) (pos edge)
+                  (byte (el-byte-offset text (1- pos)))
+                  (limit (if backward (el-point-min) (el-point-max))))
+             (loop until (= pos limit) do
+               (multiple-value-bind (code next) (el-scan-code text byte backward)
+                 (case code
+                   ((10 13) (setq edge pos))
+                   ((9 32))
+                   (t (return)))
+                 (setq byte next)
+                 (incf pos (if backward -1 1))))
+             edge))
+          (t (el-clip-position (el-position position))))))
+
+(defun editor-text-size (win from to x-limit y-limit mode-lines ignore-line-at-end)
+  ;; Both Mirimacs text displays clip long rows. Use the line index to
+  ;; count rows, then stop scanning columns as soon as the limit is met.
+  (let* ((offset (if (consp from) (cdr from) 0))
+         (start (editor-measure-edge (if (consp from) (el-position (car from)) from) nil))
+         (text (el-current-text))
+         (end (max start (editor-measure-edge to t)))
+         (first (el-line-index text (1- start))))
+    (unless (typep offset 'fixnum) (el-wrong-type "fixnump" offset))
+    (unless (zerop offset)
+      (setq first (max (el-first-accessible-line) (min (+ first offset) (el-last-accessible-line)))
+            start (el-line-bound first nil)
+            end (max start end)))
+    (let* ((last (el-line-index text (1- end)))
+           ;; GNU's default reserves the final terminal column for the
+           ;; truncation indicator. A non-numeric X-LIMIT removes the cap.
+           (max-x (cond ((null x-limit) (+ (el-window-left win) (max 0 (1- (editor-body-width win)))))
+                        ((typep x-limit '(unsigned-byte 31)) x-limit)))
+           (max-y (cond ((null y-limit) (1+ (- last first)))
+                        ((typep y-limit '(unsigned-byte 31)) y-limit)
+                        (t 0)))
+           (partial (or (> end (el-line-bound last nil))
+                        (and (not (zerop offset)) (= start end) (< end (el-point-max)))))
+           (height (min max-y (+ (- last first) (if (and partial (not ignore-line-at-end)) 1 0))))
+           (width 0))
+      (loop for line from first to (min last (+ first max-y -1))
+            until (and max-x (>= width max-x))
+            unless (and (= line first) (eql (el-char-at start) 10))
+              do (let ((limit (min end (el-line-bound line t))))
+                   (setq width (max width (el-scan-column limit max-x line)))))
+      (when max-x (setq width (min width max-x)))
+      ;; A multi-row span has at least one row starting at column zero.
+      (when (and (or (= first last) (zerop max-y)) (> start (el-line-bound first nil)))
+        (decf width (el-scan-column start nil first)))
+      (when (and (or (eq mode-lines t) (eq mode-lines (el-intern "mode-line")))
+                 (> (el-window-height win) 1)
+                 (or (not (el-default-boundp (el-intern "mode-line-format")))
+                     (editor-variable "mode-line-format")))
+        (incf height))
+      (if (zerop offset) (cons width height) (list width height start)))))
+
+(def-el "window-text-pixel-size" (&optional window from to x-limit y-limit mode-lines ignore-line-at-end)
+  (let ((win (editor-window window)))
+    (el-with-thread-buffer ((editor-window-buffer win))
+      (editor-text-size win from to x-limit y-limit mode-lines ignore-line-at-end))))
+
+(def-el "buffer-text-pixel-size" (&optional buffer-or-name window x-limit y-limit)
+  (let ((win (editor-window window)))
+    (el-with-thread-buffer ((el-live-buffer (or buffer-or-name *el-buffer*)))
+      (editor-text-size win nil nil x-limit y-limit nil nil))))
+
 (defun editor-body-width (win)
   ;; Text frames reserve the last column for a vertical border.
-  (max 1 (- (el-window-width win)
+  (max 1 (- (el-window-width win) (el-window-left-margin win) (el-window-right-margin win)
             (if (< (+ (el-window-x win) (el-window-width win)) *editor-columns*) 1 0))))
 (defun editor-body-height (win)
   (max 1 (1- (el-window-height win))))
+
+(el-defvar (el-intern "truncate-partial-width-windows") 50)
+
+(defun editor-screen-motion (count win &optional column)
+  ;; Both text displays currently clip long lines. A displayed row
+  ;; therefore has the same index as its logical line in the gap.
+  (let* ((origin (el-current-line)) (first (el-first-accessible-line))
+         (last (el-last-accessible-line)) (wanted (+ origin count))
+         (line (max first (min wanted last))))
+    (el-goto
+     (cond ((> wanted last) (el-point-max))
+           ((null column) (el-line-bound line nil))
+           (t
+            ;; Unlike move-to-column, a cell inside a wide glyph or tab
+            ;; belongs to the character on its left.
+            (let* ((offset (if (integerp column) column (floor (+ column 0.5d0))))
+                   (goal (max 0 (+ (editor-line-hscroll win line) offset))))
+              (multiple-value-bind (reached pos) (el-scan-column (el-line-bound line t) goal line)
+                (if (> reached goal) (1- pos) pos))))))
+    (- line origin)))
+
+(def-el "vertical-motion" (lines &optional window cur-col)
+  (let ((column (when (consp lines)
+                  (unless (realp (car lines)) (el-wrong-type "numberp" (car lines)))
+                  (pop lines))))
+    (unless (typep lines 'fixnum) (el-wrong-type "fixnump" lines))
+    (let ((win (editor-window window))
+          (interactive (not (editor-variable "noninteractive"))))
+      ;; GNU Emacs uses vmotion in batch mode, ignoring both columns.
+      (when (and interactive cur-col (not (realp cur-col))) (el-wrong-type "numberp" cur-col))
+      (editor-screen-motion lines win (and interactive column)))))
+
+(def-el "move-to-window-line" (arg)
+  (let* ((win (editor-window)) (height (editor-body-height win)))
+    (unless (eq (editor-window-buffer win) *el-buffer*)
+      (el-error "move-to-window-line called from unrelated buffer"))
+    (let ((start (editor-window-start win)))
+      (cond ((<= (el-point-min) start (el-point-max)) (el-goto start))
+            (t (editor-screen-motion (- (floor height 2)) win)
+               (el-set-marker (el-window-start win) (el-point) *el-buffer*)
+               (setf (el-buffer-top *el-buffer*) (el-current-line)))))
+    (let ((n (if arg (editor-prefix-number arg) (floor height 2))))
+      (editor-screen-motion (if (minusp n) (+ height n) n) win))))
+
+(defun editor-window-coordinates (win position)
+  ;; Both text displays have whole rows and clip long lines horizontally.
+  ;; Like pos-visible-in-window-p, check only the vertical extent here.
+  (let* ((start (editor-window-start win))
+         (top (el-line-index (el-current-text) (1- start)))
+         (height (editor-body-height win))
+         (pos (cond ((null position) (editor-window-point win))
+                    ((eq position t) (el-line-bound (+ top height -1) nil))
+                    (t (el-position position)))))
+    (when (<= (el-point-min) start pos (el-point-max))
+      (let* ((line (el-line-index (el-current-text) (1- pos))) (y (- line top))
+             (left (editor-line-hscroll win line)))
+        (when (< y height)
+          (values (- (el-scan-column pos nil line) left)
+                  y pos))))))
+
+(def-el "pos-visible-in-window-p" (&optional position window partially)
+  (let ((win (editor-window window)))
+    (el-with-thread-buffer ((editor-window-buffer win))
+      (multiple-value-bind (x y) (editor-window-coordinates win position)
+        (when x (if partially (list x y) t))))))
+
+(defun editor-position-list (win pos x y &optional (time 0) area (dx 0))
+  (list win (or area pos) (cons x y) time nil pos (cons x y) nil (cons dx 0) (cons 1 0)))
+
+(def-el "posn-at-point" (&optional pos window)
+  (let ((win (editor-window window)))
+    (el-with-thread-buffer ((editor-window-buffer win))
+      (multiple-value-bind (x y point) (editor-window-coordinates win pos)
+        (when (and x (<= 0 x) (< x (editor-body-width win)))
+          (editor-position-list win point x y))))))
+
+(def-el "window-text-width" (&optional window pixelwise)
+  ;; GNU window_box_width excludes margins. In a split text frame the
+  ;; vertical border occupies its last column, unlike window-body-width.
+  (declare (ignore pixelwise))
+  (let ((win (editor-window window)))
+    (- (el-window-width win) (el-window-left-margin win) (el-window-right-margin win))))
+
+(def-el "window-text-height" (&optional window pixelwise)
+  (declare (ignore pixelwise))
+  (editor-body-height (editor-window window)))
+
+(defun editor-window-contains-p (win x y)
+  (and (<= (el-window-x win) x) (< x (+ (el-window-x win) (el-window-width win)))
+       (<= (el-window-y win) y) (< y (+ (el-window-y win) (el-window-height win)))))
+
+(defun editor-window-at (x y)
+  (find-if (lambda (win) (editor-window-contains-p win x y)) (editor-windows nil t)))
+
+(def-el "window-at" (x y &optional frame)
+  (editor-frame-for frame)
+  (unless (integerp x) (el-wrong-type "integerp" x))
+  (unless (integerp y) (el-wrong-type "integerp" y))
+  (editor-window-at x y))
+
+(defun editor-cell-area (win col row)
+  ;; COL and ROW count cells from the top left of the whole window.
+  ;; As in window.c, the mode line takes precedence at the corner.
+  (cond ((>= row (editor-body-height win)) (el-intern "mode-line"))
+        ((and (= col (1- (el-window-width win))) (< (+ (el-window-x win) col 1) *editor-columns*))
+         (el-intern "vertical-line"))
+        ((< col (el-window-left-margin win)) (el-intern "left-margin"))
+        ((>= col (- (el-window-width win) (el-window-right-margin win))) (el-intern "right-margin"))))
+
+(def-el "coordinates-in-window-p" (coordinates window)
+  (let ((win (editor-window window)))
+    (unless (consp coordinates) (el-wrong-type "consp" coordinates))
+    (let ((x (el-funcall (el-intern "truncate") (car coordinates)))
+          (y (el-funcall (el-intern "truncate") (cdr coordinates))))
+      (when (editor-window-contains-p win x y)
+        (let ((col (- x (el-window-x win))) (row (- y (el-window-y win))))
+          (or (editor-cell-area win col row) (cons (- col (el-window-left-margin win)) row)))))))
+
+(defun editor-position-at-cell (win col y &optional (time 0))
+  (let ((area (editor-cell-area win col y)) (x (- col (el-window-left-margin win))))
+    (if area (editor-position-list win nil x y time area)
+        (el-with-thread-buffer ((editor-window-buffer win))
+          (let* ((top (el-line-index (el-current-text) (1- (editor-window-start win))))
+                 (line (+ top y)) (end (el-line-bound line t))
+                 (goal (+ x (editor-line-hscroll win line))))
+            ;; move-to-column stops *after* a tab or wide glyph. An
+            ;; event in the middle belongs to the underlying glyph.
+            (multiple-value-bind (column pos) (el-scan-column end goal line)
+              (editor-position-list win (if (> column goal) (1- pos) pos) x y
+                                    time nil (max 0 (- goal column)))))))))
+
+(defun editor-frame-position (x y time)
+  (let ((win (editor-window-at x y)))
+    (if win (editor-position-at-cell win (- x (el-window-x win)) (- y (el-window-y win)) time)
+        (list *editor-frame* nil (cons x y) time))))
+
+(def-el "posn-at-x-y" (x y &optional frame-or-window whole)
+  (dolist (n (list x y))
+    (unless (typep n 'fixnum) (el-wrong-type "fixnump" n))
+    (when (< n -1) (el-wrong-type "wholenump" n)))
+  (if (or (null frame-or-window) (el-window-p frame-or-window))
+      (let ((win (editor-window frame-or-window)))
+        (unless whole (incf x (el-window-left-margin win)))
+        (incf x (el-window-x win))
+        (incf y (el-window-y win)))
+      (editor-frame-for frame-or-window))
+  (editor-frame-position x y 0))
+
 (def-el "window-body-width" (&optional window pixelwise)
   (declare (ignore pixelwise)) (editor-body-width (editor-window window)))
 (def-el "window-total-height" (&optional window round)
@@ -411,6 +986,10 @@
 (def-el "window-dedicated-p" (&optional window) (el-window-dedicated (editor-window window)))
 (def-el "set-window-dedicated-p" (window flag)
   (setf (el-window-dedicated (editor-window window)) flag))
+(def-el "window-display-table" (&optional window)
+  (el-window-display-table (editor-window window)))
+(def-el "set-window-display-table" (window table)
+  (setf (el-window-display-table (editor-window window)) table))
 (def-el "window-parameters" (&optional window)
   (copy-alist (el-window-parameters (editor-valid-window window))))
 (def-el "window-parameter" (window parameter)
@@ -418,7 +997,8 @@
 (def-el "set-window-parameter" (window parameter value)
   (let* ((win (editor-valid-window window))
          (entry (assoc parameter (el-window-parameters win) :test #'el-eq)))
-    (if entry (setf (cdr entry) value) (push (cons parameter value) (el-window-parameters win))))
+    (if entry (setf (cdr entry) value) (push (cons parameter value) (el-window-parameters win)))
+    (when (and (symbolp parameter) (el-get parameter (el-intern ":filtered"))) (el-reset-viewport)))
   value)
 (def-el "window-discard-buffer-from-window" (buffer window &optional all)
   (editor-discard-window-buffer (editor-window window) (el-live-buffer (el-check-buffer buffer)) all))
@@ -443,7 +1023,7 @@
 (def-el "get-scratch-buffer-create" () (el-create-buffer "*scratch*"))
 (def-el "set-buffer-major-mode" (buffer)
   (el-live-buffer (el-check-buffer buffer))
-  (let ((mode (if (equal (el-buffer-name buffer) "*scratch*")
+  (let ((mode (if (el-string-equal (el-buffer-name buffer) "*scratch*")
                   (editor-variable "initial-major-mode")
                   (or (gethash (el-intern "major-mode") *el-globals*)
                       (let ((current (editor-variable "major-mode")))
@@ -580,7 +1160,10 @@
                         (if across (el-window-width parent) (el-window-height parent)))
                      (= extent (+ size (el-window-new-pixel old)))))
       (el-error "Invalid split size or window"))
-    (let ((new (make-el-window :contents buffer :new-pixel size :normal normal)))
+    (let ((new (make-el-window :contents buffer :new-pixel size :normal normal
+                               :left (el-window-left source) :min-left (el-window-min-left source)
+                               :left-margin (el-window-left-margin source)
+                               :right-margin (el-window-right-margin source))))
       (el-set-marker (el-window-point new) (editor-window-point source) buffer)
       (setf (el-marker-advance (el-window-point new)) (editor-variable "window-point-insertion-type"))
       (el-set-marker (el-window-start new) (editor-window-start source) buffer)
@@ -595,6 +1178,7 @@
                   collect child
                   when (and (not before) (eq old child)) collect new))
       (editor-arrange-frame (if across :width :height))
+      (editor-note-display buffer)
       new)))
 
 (def-el "run-window-scroll-functions" (&optional window)

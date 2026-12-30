@@ -1,5 +1,42 @@
 ;;; Replacement in strings and buffers  -*- lexical-binding: t; -*-
 (save-match-data
+  (let ((text (propertize (string ?λ #x19008e #x3fff80 ?z) 'face 'bold)))
+    (string-match "λ\\(..\\)" text)
+    (let ((result (replace-match (propertize "x\\1" 'face 'italic) t nil text)))
+      (unless (and (equal result (string ?x #x19008e #x3fff80 ?z))
+                   (eq 'italic (get-text-property 0 'face result))
+                   (eq 'bold (get-text-property 1 'face result))
+                   (eq 'bold (get-text-property 3 'face result)))
+        (error "Replacement lost backreference codes or text properties"))))
+  (let ((text "ABcd"))
+    (string-match "\\(..\\)\\(..\\)" text)
+    (unless (and (equal "SS CDcd" (replace-match "ß \\2" nil nil text 1))
+                 (equal "λ\377cd" (replace-match "λ\377" t t text 1))
+                 (equal "" (replace-match "\\9" t nil text)))
+      (error "Replacement confused case conversion, raw bytes or an unmatched group")))
+  (with-temp-buffer
+    (insert "preabcpost")
+    (set-match-data (list (copy-marker 4) (copy-marker 7)))
+    (let ((inside (copy-marker 5 t)) (end (copy-marker 7))
+          (changes nil))
+      (let ((after-change-functions (list (lambda (&rest args) (push (append args (list (match-end 0))) changes)))))
+        (replace-match "x"))
+      (unless (and (equal (buffer-string) "prexpost") (= 4 inside) (= 5 end)
+                   (= 5 (point)) (equal changes '((4 5 3 5))))
+        (error "Replacement lost a marker or announced the wrong edit"))))
+  (dolist (multi '(t nil))
+    (with-temp-buffer
+      (unless multi (set-buffer-multibyte nil))
+      (insert (unibyte-string 255) "xy")
+      (goto-char 1)
+      (re-search-forward "\\(.\\)x")
+      (replace-match (concat (unibyte-string 155) "\\1") t)
+      (unless (and (= (if multi 3 4) (point) (match-end 0))
+                   (equal (string-to-list (buffer-string))
+                          (if multi '(#x3fff9b #x3fffff ?y) '(194 155 255 ?y))))
+        (error "Raw backreference changed buffer characters")))))
+
+(save-match-data
   (list
    (let ((s "😀ONE-Two!"))
      (string-match "\\(ONE\\)-\\(Two\\)" s)

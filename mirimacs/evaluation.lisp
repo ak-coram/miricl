@@ -13,16 +13,33 @@
     (unless (el-buffer-name buffer) (el-signal "end-of-file" (list buffer)))
     (let ((start (if marker (el-marker-position input) (el-buffer-point buffer)))
           (end (el-point-max buffer))
-          (text (el-buffer-text buffer)))
+          (text (el-buffer-text buffer)) (skip 0))
       (flet ((advance (position)
                (if marker (setf (el-marker-position input) position)
                    (setf (el-buffer-point buffer) position))))
         (handler-case
-            (let* ((source (if (>= start end) ""
-                               (el-text-slice text (el-byte-offset text (1- start))
-                                              (el-byte-offset text (1- end)))))
-                   (pair (el-read-from-string source)))
-              (advance (+ start (cdr pair)))
+            (let* ((source
+                     (cond
+                       ((>= start end) "")
+                       ((eq input *el-buffer*)
+                        ;; Search/read loops can share the private decoded
+                        ;; text. Tokens copy their spelling. Check bounds
+                        ;; here so a reader error can never expose the slice.
+                        (multiple-value-bind (slice base)
+                            (el-search-buffer-string (1- start) (1- end))
+                          (let ((at (- start 1 base)))
+                            (unless (<= 0 at (length slice))
+                              (el-error "Invalid buffer read position ~D" start))
+                            (if (stringp slice)
+                                (progn (setq skip at) slice)
+                                ;; Extended character conversion has its
+                                ;; own source-offset map. Limit it to input.
+                                (subseq slice at)))))
+                       (t
+                        (el-buffer-output (el-text-slice text (el-byte-offset text (1- start))
+                                                         (el-byte-offset text (1- end)) t) buffer))))
+                   (pair (el-read-from-string source skip)))
+              (advance (+ start (- (cdr pair) skip)))
               (car pair))
           (incomplete-input ()
             (when (< start end) (advance end))
@@ -30,8 +47,16 @@
           (elisp-error (condition)
             (when (eq (el-error-symbol condition) (el-intern "invalid-read-syntax"))
               (let ((offset (second (el-error-data condition))))
-                (when (and (integerp offset) (<= 0 offset) (< start end))
-                  (advance (min end (+ start offset 1))))))
+                (when (and (integerp offset) (<= skip offset) (< start end))
+                  (advance (min end (+ start (- offset skip) 1)))
+                  ;; GNU reports the reader's current buffer location
+                  ;; after consuming the offending token. A marker only
+                  ;; advances its independent cursor.
+                  (setf (cdr (el-error-data condition))
+                        (unless marker
+                          (el-with-thread-buffer (buffer)
+                            (list (1+ (- (el-current-line) (el-first-accessible-line)))
+                                  (editor-current-column))))))))
             (error condition)))))))
 
 (setq *el-read-stream* #'editor-read-stream)
@@ -68,10 +93,11 @@
 (defun el-evaluate-text (source buffer position file &optional include)
   (let* ((text (el-buffer-text buffer)) (start (1- position))
          (line (el-line-index text start)))
-    (eval-source source :mode *el-evaluation-mode* :file (or file (el-buffer-name buffer))
-                 :lexical (el-buffer-dialect buffer)
-                 :start start :line (1+ line) :column (- position (el-line-offset text line))
-                 :include include)))
+    (multiple-value-bind (input *el-source-codes*) (el-reader-source source)
+      (eval-source input :mode *el-evaluation-mode* :file (el-display-string (or file (el-buffer-name buffer)))
+                   :lexical (el-buffer-dialect buffer)
+                   :start start :line (1+ line) :column (- position (el-line-offset text line))
+                   :include include))))
 
 (defun el-evaluation-history (file replace)
   (let* ((key (el-intern "load-history")) (history (el-value key))
@@ -79,7 +105,7 @@
     (el-list-length history)
     (el-list-length items)
     (let* ((definitions (reverse items))
-           (old (assoc file history :test #'equal)))
+           (old (assoc file history :test #'el-equal)))
       (when (and old (not replace))
         (el-list-length old)
         (setf definitions
@@ -108,15 +134,38 @@
             (el-goto saved)
             (el-set-marker saved nil)))))))
 
+(setf (gethash 'el-buffer *el-object-printers*)
+      (lambda (b out noescape)
+        (let ((name (and (el-buffer-name b) (el-display-string (el-buffer-name b)))))
+          (cond ((not name) (write-string "#<killed buffer>" out))
+                (noescape (write-string name out))
+                (t (format out "#<buffer ~A>" name)))))
+      (gethash 'el-marker *el-object-printers*)
+      (lambda (m out noescape)
+        (declare (ignore noescape))
+        (write-string "#<marker " out)
+        (when (el-marker-advance m) (write-string "(moves after insertion) " out))
+        (if (el-marker-buffer m)
+            (format out "at ~D in ~A>" (el-marker-position m)
+                    (el-display-string (el-buffer-name (el-marker-buffer m))))
+            (write-string "in no buffer>" out))))
+
+(setq *el-unibyte-output*
+      (lambda (stream)
+        (let ((buffer (cond ((el-buffer-p stream) stream)
+                            ((el-marker-p stream) (el-marker-buffer stream)))))
+          (and buffer
+               (not (gethash (el-intern "enable-multibyte-characters") (el-buffer-locals buffer)))))))
+
 (setq *el-output-receiver* #'editor-output)
 
 (defun el-evaluate-buffer-forms (buffer from to file stream print whole)
-  (when (and file (not (stringp file))) (el-wrong-type "stringp" file))
+  (when (and file (not (el-string-p file))) (el-wrong-type "stringp" file))
   (when (el-value (el-intern "load-read-function"))
     (el-error "Custom load-read-function is unsupported"))
   ;; Read a snapshot, so editing during evaluation cannot invalidate source
   ;; ranges. Each top-level form takes effect before reading the next.
-  (let ((source (el-buffer-substring from to buffer))
+  (let ((source (el-buffer-value from to buffer))
         (*el-loading* (cons file *el-loading*)))
     (progv (mapcar #'el-intern '("current-load-list" "eval-buffer-list"
                                  "standard-input" "standard-output"))
@@ -173,8 +222,9 @@
     (or last (el-error "No preceding expression"))))
 
 (def-el "eval-last-sexp" (prefix)
-  (let* ((buffer *el-buffer*) (text (el-buffer-substring 1 (el-point)))
-         (start (el-preceding-form-start text))
+  (let* ((buffer *el-buffer*) (text (el-buffer-value 1 (el-point)))
+         (start (multiple-value-bind (input *el-source-codes*) (el-reader-source text)
+                  (el-preceding-form-start input)))
          (value (el-evaluate-text (subseq text start) buffer (1+ start) (el-buffer-file buffer)))
          (printed (print-elisp value)))
     (if (or (null prefix) (eq prefix (el-intern "-")))

@@ -1,5 +1,15 @@
 ;;; Minimal ERT assertions for selected upstream tests.  -*- lexical-binding: t; -*-
 
+(define-error 'ert-test-failed "Test failed")
+
+(defvar ert--infos nil)
+(defmacro ert-info (spec &rest body)
+  (unless (or (= (length spec) 1) (and (= (length spec) 3) (eq (cadr spec) :prefix)))
+    (error "Unsupported ert-info specification %S" spec))
+  `(let ((ert--infos (cons (cons ,(if (cdr spec) (caddr spec) "Info: ") ,(car spec))
+                          ert--infos)))
+     ,@body))
+
 (defmacro ert-deftest (name args &rest body)
   ;; Run tests immediately in a fresh lexical scope. An upstream change
   ;; requiring tags, expected failures or a fixture needs explicit review.
@@ -9,14 +19,14 @@
   `(let () ,@body ',name))
 
 (defmacro should (form)
-  `(or ,form (signal 'ert-test-failed '(,form))))
+  `(or ,form (signal 'ert-test-failed (cons ',form ert--infos))))
 
 ;; The selected suites require their declared capabilities. A missing
 ;; prerequisite must fail this run instead of being counted as a pass.
 (defmacro skip-unless (form) `(should ,form))
 
 (defmacro should-not (form)
-  `(if ,form (signal 'ert-test-failed '((not ,form))) nil))
+  `(if ,form (signal 'ert-test-failed (cons '(not ,form) ert--infos)) nil))
 
 (defmacro should-error (form &rest keys)
   ;; In this subset all type arguments are quoted names. Use real Elisp
@@ -29,4 +39,4 @@
         (condition (make-symbol "condition")))
     `(or (condition-case ,condition (progn ,form nil)
            (,type ,condition))
-         (signal 'ert-test-failed '(expected-error ,type ,form)))))
+         (signal 'ert-test-failed (append '(expected-error ,type ,form) ert--infos)))))

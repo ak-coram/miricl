@@ -23,6 +23,7 @@
                            visit FILE
   +LINE[:COLUMN]           position point in the next file (one-based)
   -L, --directory DIR      prepend DIR to load-path, or append with :DIR
+                           (use ;DIR on Windows)
   -l, --load FILE          load an Emacs Lisp file
   -f, --funcall FUNC       call a Lisp function
   --eval EXPR, --execute EXPR
@@ -102,6 +103,7 @@
          (t (push (if takes-value option arg) actions)
             (when takes-value (push value actions))))))
     (unless (or batch kill tty) (error "mirimacs requires a terminal or --batch"))
+    (when batch (setq baud-rate 0))
     (when directory
       (let ((expanded (file-name-as-directory (expand-file-name directory))))
         (js-invoke (js-global "process") "chdir" directory)
@@ -110,6 +112,7 @@
       (setq user-emacs-directory (file-name-as-directory (expand-file-name init-dir)))
       (mirimacs--initialize-paths))
     (setq noninteractive batch
+          mirimacs--tty-type (and tty (not batch) (getenv "TERM"))
           mirimacs--batch-output batch
           command-line-default-directory default-directory
           command-line-processed t

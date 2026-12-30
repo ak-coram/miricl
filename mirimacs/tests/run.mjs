@@ -36,6 +36,7 @@ try {
     for (const lexical of [false, true]) {
       for (const [file, expected] of Object.entries({
         '../../miriel/tests/hooks.el': 'hooks-ok', 'invisible.el': 'invisible-ok',
+        '../../miriel/tests/arity.el': 'arity-ok',
         '../../miriel/tests/error-message.el': 'error-message-ok',
         '../../miriel/tests/shorthands.el': 'shorthands-ok', '../../miriel/tests/time.el': 'time-ok',
         '../../miriel/tests/char-table.el': 'char-table-ok',
@@ -43,13 +44,17 @@ try {
         'indent-scroll.el': 'indent-scroll-ok', 'file-case.el': 'file-case-ok',
         'local-variables.el': 'local-variables-ok',
         '../../miriel/tests/coding.el': 'coding-ok', '../../miriel/tests/reader-chars.el': 'reader-chars-ok',
+        'coding-region.el': 'coding-region-ok',
         'pipe.el': 'pipe-ok', 'subst-char.el': 'subst-char-ok',
         'output.el': 'output-ok', 'move-column.el': 'move-column-ok', 'fields.el': 'fields-ok',
         'insert-inherit.el': 'insert-inherit-ok',
         'copy-keymap.el': 'copy-keymap-ok',
         'read-only.el': 'read-only-ok',
         'where-is.el': 'where-is-ok', 'narrow.el': 'narrow-ok', 'parse.el': 'parse-ok', 'scan.el': 'scan-ok',
-        'buffer.el': 't', 'characters.el': 'characters-ok', 'motion.el': 'motion-ok', 'window.el': 'window-ok',
+        'buffer.el': 't', 'characters.el': 'characters-ok', 'input.el': 'input-ok',
+        'minibuffer.el': 'minibuffer-ok', 'timers.el': 'timer-ok',
+        'motion.el': 'motion-ok', 'window.el': 'window-ok',
+        'configuration.el': 'configuration-ok',
         'category.el': 'category-ok', 'read-properties.el': 'read-properties-ok', 'overlay.el': 'overlay-ok',
         'skip-chars.el': 'skip-chars-ok', 'threads.el': 'editor-threads-ok',
         'evaluation.el': 'evaluation-ok', 'handler.el': 'handler-ok', 'syntax.el': 'syntax-ok',
@@ -72,6 +77,12 @@ try {
   }
   await vm.evaluateAsync(await read('viewport.lisp'), {source: '/tests/viewport.lisp', eof: true});
   console.log('Guest editor tests passed in lexical and dynamic modes, HIR and native.');
+  for (const name of ['grammars', 'text-tables']) {
+    const file = name + '.el';
+    const {value} = await vm.evaluateElisp(await read(file), {file, mode: 'hir'});
+    assert.equal(value, name + '-ok');
+  }
+  console.log('Generated CEDET libraries and Unicode text tables passed after restore.');
 } catch (error) {
   console.error(error.diagnostic?.text ?? error.message);
   process.exitCode = 1;

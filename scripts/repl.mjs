@@ -466,9 +466,9 @@ export async function runMiricl(asset) {
           if (kind === 'lsp') {
             await interpreter.evaluateAsync(`(miricl-lsp:start-server :port ${port})`, {eof: true});
           } else if (clojure) {
-            const result = await interpreter.evaluateClojure(embedded('startup').toString().replace('@PORT@', port));
+            const result = await interpreter.evaluateClojure(embedded('startup').toString());
             if (result.aborted) throw new Error(result.diagnostic?.message ?? 'Could not start nREPL.');
-            bound = Number(result.value);
+            bound = await interpreter.clojureFunction(result.namespace + '/start-nrepl!')(port);
             if (!Number.isInteger(bound) || bound < 1 || bound > 65535 || (port && port !== bound))
               throw new Error('Invalid nREPL listener port.');
           } else {

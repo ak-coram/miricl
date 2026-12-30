@@ -1,5 +1,6 @@
-;;;; Run after the loadup prefix. Process every catalog entry, including
-;;;; libraries whose names do not match the features they provide.
+;;;; Run after the loadup prefix. Process every Lisp library, including
+;;;; those whose names do not match the features they provide. The same
+;;;; catalog also indexes etc/ files for file access.
 (in-package #:miriel)
 (let* ((*el-evaluation-mode* :native)
        (driver (editor-expand "loadup.el" *editor-root*))
@@ -7,7 +8,9 @@
        ;; as dolist. Install those global changes after current callers.
        (obsolete (editor-expand "obsolete/" *editor-root*))
        (files (stable-sort (sort (loop for path being the hash-keys of *el-library-files*
-                                       unless (equal path driver) collect path)
+                                       when (and (eq (gethash path *el-library-files*) :external)
+                                                 (not (equal path driver)))
+                                         collect path)
                                  #'string<)
                            #'< :key (lambda (path) (if (eql (search obsolete path) 0) 1 0))))
        (failures nil))

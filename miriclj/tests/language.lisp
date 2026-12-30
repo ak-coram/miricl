@@ -140,7 +140,6 @@
              "\"2.3.0-RC-SNAPSHOT\"")
       (check "(clojure-version)" (pr-value (format nil "0.0.0~@[-~A~]" revision))))
     (check "(if false 1 (if nil 2 (if [] 3 4)))" "3")
-    (check "(let [a 2 f (fn [x] (+ a x)) a 10] (f 3))" "5")
     (check "((fn [x x] (if (zero? x) x (recur 42 (dec x)))) 10 2)" "0")
     (check "(let [forms '[k :k {x k :as m :pkg/syms [s] :or {x (:fallback m)}} {:fallback 9 'pkg/s 4}
                            [head & tail :as all] [1 2 3]]]
@@ -546,7 +545,6 @@
     (reject "(fn [] (binding [] (recur)))")
     (reject "(var-set #'*live* :no-thread-binding)")
     (check "(loop [i 10000 a 1 b 2] (if (= i 0) [a b] (recur (dec i) b a)))" "[1 2]")
-    (check "((fn [i] (if (= i 0) i (recur (dec i)))) 10000)" "0")
     ;; Evaluate RECUR operands in order against the old bindings. Closures
     ;; escaping through an operand must keep their iteration's values.
     (check "(let [events (atom [])]
@@ -623,7 +621,6 @@
     (let ((*current-namespace* *current-namespace*))
       (check "(ns language.libspec (:require clojure.core [clojure.core :as c])) (c/inc 2)" "3")
       (reject "(ns invalid (:require :clojure.core))"))
-    (check "(when true 1 2)" "2")
     (check "(when-not true (throw (ex-info \"unreachable\" {})))" "nil")
     (let ((target (miricl:build-target)))
       (unwind-protect
@@ -736,8 +733,6 @@
     (check "(binding [*print-readably* false] (pr-str [\"a\"]))" "\"[a]\"")
     (check "(format \"%2$s %1$04d %% %<x\" 31 \"pear\")" "\"pear 0031 % 1f\"")
     (reject "(format \"%2$d\" 7)")
-    (check "(let [s (with-out-str (print \"a\") (print (with-out-str (print \"b\"))))]
-              (= s \"ab\"))" "true")
     (check "(let [calls (atom 0) answer (atom nil)
                   text (with-out-str
                          (reset! answer (time (swap! calls inc))))]

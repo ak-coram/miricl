@@ -1,6 +1,6 @@
 // node mirimacs/tests/files.mjs [build/mirimacs]
 import assert from 'node:assert/strict';
-import {chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile} from 'node:fs/promises';
+import {chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile} from 'node:fs/promises';
 import {homedir, tmpdir} from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -10,7 +10,8 @@ const {openEditor} = await import(pathToFileURL(path.join(site, 'host.mjs')));
 const columns = 80, rows = 24;
 const options = {target: 'node', image: path.join(site, 'mirimacs-node.wasm'), columns, rows};
 const cwd = process.cwd();
-const directory = await mkdtemp(path.join(tmpdir(), 'mirimacs-files-'));
+const sandbox = await mkdtemp(path.join(tmpdir(), 'mirimacs-files-'));
+const directory = path.join(sandbox, 'mount');
 const at = name => path.join(directory, name);
 const disk = name => readFile(at(name), 'utf8');
 const diskSeconds = async name => Math.floor((await stat(at(name))).mtimeMs / 1000);
@@ -25,6 +26,11 @@ const command = async (key, name) => {
 };
 const visit = name => command('C-f', name);
 const save = () => command('C-s');
+const execute = async name => {
+  await send('key', 'M-x');
+  await send('text', name);
+  return send('key', 'RET');
+};
 const complete = async prefix => {
   await send('text', prefix);
   return (await send('key', 'TAB')).echo;
@@ -33,9 +39,16 @@ const exported = async () => (await send('export')).text;
 const visited = () => editor.vm.elispFunction('buffer-file-name')();
 const modified = () => editor.vm.elispFunction('buffer-modified-p')();
 const visitedSeconds = () => editor.vm.elispFunction('mirimacs-test-visited-seconds')();
+const visitedIdentity = () => editor.vm.elispFunction('mirimacs-test-visited-identity')();
 
 try {
+  await mkdir(directory);
   await mkdir(at('sub'));
+  if (process.platform !== 'win32') {
+    await writeFile(path.join(sandbox, 'outside'), 'unchanged');
+    await symlink('..', at('parent'));
+    await symlink('../outside', at('link'));
+  }
   const file = 'sub/one.txt';
   const original = '\ufeffα😀\r\nend';
   await writeFile(at(file), original);
@@ -44,12 +57,19 @@ try {
   await chmod(at(file), 0o750);
   await writeFile(at('one.txt'), 'other');
   await writeFile(at('one.txt~'), 'backup');
+  await writeFile(at('append'), 'λ');
+  await link(at('append'), at('other-link'));
+  const before = await stat(at('append'));
   await writeFile(at('bad.txt'), Uint8Array.of(0x61, 0xc3));
+  if (process.platform !== 'win32') await symlink(file, at('alias-copy'));
   editor = await openEditor({...options, directory, file});
   const access = editor.vm.elispFunction('file-accessible-directory-p');
   assert.equal(access('/sub'), true);
   assert.equal(access('/sub/one.txt'), false);
   assert.equal(access('/no-such-directory'), false);
+  const newer = editor.vm.elispFunction('file-newer-than-file-p');
+  assert.equal(newer('/one.txt', '/sub/one.txt'), true);
+  assert.equal(newer('/sub/one.txt', '/one.txt'), false);
   if (process.platform !== 'darwin')
     assert.equal(editor.vm.elispFunction('file-name-case-insensitive-p')('~/.emacs'), process.platform === 'win32');
   assert.equal(editor.vm.elispFunction('expand-file-name')('~/.emacs'), '/.emacs');
@@ -59,6 +79,14 @@ try {
   assert.equal(await exported(), original);
   await editor.vm.evaluateElisp(await readFile(new URL('files.el', import.meta.url), 'utf8'),
     {file: '/tests/files.el', mode: 'native'});
+  const after = await stat(at('append'));
+  for (const key of ['uid', 'gid', 'mode', 'dev', 'ino', 'nlink']) assert.equal(after[key], before[key]);
+  assert.equal(await disk('other-link'), 'λ😀');
+  assert.equal(await disk('append-created'), 'λ');
+  assert.deepEqual(await readFile(at('binary-copy')), await readFile(at('bad.txt')));
+  assert.equal(await disk(file), original);
+  if (process.platform !== 'win32')
+    assert.equal(await readFile(path.join(sandbox, 'outside'), 'utf8'), 'unchanged');
   assert.equal(visitedSeconds(), await diskSeconds(file));
 
   await command('C-f');
@@ -131,6 +159,7 @@ try {
   await command('C-w', 'copy.txt');
   assert.equal(await disk('sub/copy.txt'), edited);
   assert.equal(visited(), '/sub/copy.txt');
+  assert.equal(visitedIdentity(), true);
   assert.match((await visit('../bad.txt')).echo, /UTF-8/iu);
   assert.equal(await exported(), edited);
   assert.match((await visit('../.mirimacs/31.1/lisp/subr.el')).echo, /reserved/iu);
@@ -140,14 +169,136 @@ try {
   await visit('blank.txt');
   assert.equal(await exported(), '');
   assert.equal(visitedSeconds(), -1);
+  assert.equal(visitedIdentity(), true);
   await assert.rejects(() => stat(at('sub/blank.txt')), {code: 'ENOENT'});
   await save();
   assert.equal(await disk('sub/blank.txt'), '');
   assert.equal(visitedSeconds(), await diskSeconds('sub/blank.txt'));
+  assert.equal(visitedIdentity(), true);
   await send('text', 'a\r\nb\nc');
   await save();
   assert.equal(await disk('sub/blank.txt'), 'a\r\nb\nc');
   assert.deepEqual((await readdir(at('sub'))).sort(), ['blank.txt', 'copy.txt', 'one.txt']);
+
+  await send('key', 'C-a');
+  await send('key', 'C-SPC');
+  await send('key', 'C-e');
+  assert.equal((await execute('write-region')).echo, 'Write region to file: ');
+  await send('text', '/part.txt');
+  await send('key', 'RET');
+  assert.equal(await disk('part.txt'), 'c');
+  assert.equal((await execute('rename-file')).echo, 'Rename file: ');
+  await send('text', '/part.');
+  assert.equal((await send('key', 'RET')).echo, 'Rename file: /part.');
+  assert.equal(await complete('t'), 'Rename file: /part.txt');
+  assert.equal((await send('key', 'RET')).echo, 'Rename /part.txt to file: ');
+  await send('text', '/one.txt');
+  assert.match((await send('key', 'RET')).echo, /already exists/iu);
+  await send('key', 'C-g');
+  assert.equal(await disk('one.txt'), 'other');
+  await execute('rename-file');
+  await send('text', '/part.txt');
+  await send('key', 'RET');
+  await send('text', '/moved');
+  await send('key', 'RET');
+  await assert.rejects(() => stat(at('part.txt')), {code: 'ENOENT'});
+  assert.equal(await disk('moved'), 'c');
+  // C-u requests KEEP-TIME even when a separate overwrite prompt follows.
+  await utimes(at('moved'), 946684800, 946684800);
+  await writeFile(at('copied'), 'old');
+  await send('key', 'C-u');
+  assert.equal((await execute('copy-file')).echo, 'Copy file: ');
+  await send('text', '/moved');
+  assert.equal((await send('key', 'RET')).echo, 'Copy /moved to file: ');
+  await send('text', '/copied');
+  assert.match((await send('key', 'RET')).echo, /already exists/iu);
+  await send('text', 'yes');
+  await send('key', 'RET');
+  assert.equal(await disk('copied'), 'c');
+  assert.equal(await diskSeconds('copied'), 946684800);
+  assert.equal(visited(), '/sub/blank.txt');
+  if (process.platform !== 'win32') {
+    await execute('set-file-modes');
+    await send('text', '../copied');
+    assert.match((await send('key', 'RET')).echo, /File modes/u);
+    await send('text', 'u=rw,go=');
+    await send('key', 'RET');
+    assert.equal((await stat(at('copied'))).mode & 0o777, 0o600);
+  }
+
+  // A file visit should load GNU python.el and fontify on the first display.
+  const python = "def greet(name):\n    # Salute\n    return 'Hi ' + name\n";
+  await writeFile(at('hello.py'), python);
+  const sample = await visit('../hello.py');
+  assert.match(sample.mode, /hello\.py.*Python/u);
+  assert.deepEqual(sample.faces?.[0], [
+    0, 3, 'font-lock-keyword-face', 4, 9, 'font-lock-function-name-face',
+  ]);
+  assert.ok(sample.faces[1].includes('font-lock-comment-face'));
+  assert.ok(sample.faces[2].includes('font-lock-string-face'));
+  assert.equal(visited(), '/hello.py');
+  assert.equal(modified(), false);
+  assert.equal(await exported(), python);
+
+  await mkdir(at('listing'));
+  await writeFile(at('listing/entry.txt'), 'directory entry');
+  await command('d');
+  assert.equal(await complete('lis'), 'Dired (directory): listing/');
+  const listing = await send('key', 'RET');
+  assert.match(listing.mode, /Dired by name/u);
+  assert.ok(listing.lines.some(line => line.endsWith('entry.txt') && !line.includes('Unk  0  0000')));
+  const entry = '/listing/entry.txt';
+  assert.ok(editor.vm.elispFunction('dired-goto-file')(entry));
+  await send('key', 'm');
+  assert.ok((await send('key', 'g')).lines.some(line => /^\*.*entry\.txt$/u.test(line)));
+  await send('key', 'p');
+  await send('key', 'u');
+  assert.match((await send('key', 's')).mode, /Dired by date/u);
+  assert.ok(editor.vm.elispFunction('dired-goto-file')(entry));
+  assert.match((await send('key', 'H')).echo, /Hardlink/u);
+  await send('text', 'additional-name');
+  assert.match((await send('key', 'RET')).echo, /1 file done/u);
+  assert.equal((await stat(at('listing/entry.txt'))).nlink, 2);
+  assert.equal(await disk('listing/additional-name'), 'directory entry');
+  await send('key', 'g');
+  const extra = '/listing/additional-name';
+  for (const [prefix, finish] of [['draft-', 'C-k'], ['final-', 'C-c']]) {
+    assert.ok(editor.vm.elispFunction('dired-goto-file')(extra));
+    await send('key', 'C-x');
+    assert.match((await send('key', 'C-q')).mode, /Editable Dired/u);
+    await send('text', prefix);
+    await send('key', 'C-c');
+    assert.match((await send('key', finish)).mode, /Dired by date/u);
+  }
+  assert.deepEqual((await readdir(at('listing'))).sort(), ['entry.txt', 'final-additional-name']);
+  assert.equal(await disk('listing/final-additional-name'), 'directory entry');
+  assert.ok(editor.vm.elispFunction('dired-goto-file')(entry));
+  await send('key', 'RET');
+  assert.equal(visited(), entry);
+  assert.equal(await exported(), 'directory entry');
+  assert.match((await visit('/listing/')).mode, /Dired/u);
+  if (process.platform !== 'win32') {
+    await symlink('sub/one.txt', at('alias'));
+    assert.equal(newer('/alias', '/sub/one.txt'), false);
+    assert.equal(newer('/sub/one.txt', '/alias'), false);
+    await visit('/alias');
+    assert.equal(visitedIdentity(), true);
+    assert.equal(visitedSeconds(), await diskSeconds('sub/one.txt'));
+    assert.equal(editor.vm.elispFunction('verify-visited-file-modtime')(), true);
+  }
+
+  const menu = await execute('buffer-menu');
+  assert.match(menu.mode, /Buffer Menu/u);
+  assert.ok(menu.lines.some(line => line.includes('hello.py')));
+  const ibuffer = await execute('ibuffer');
+  assert.match(ibuffer.mode, /IBuffer/u);
+  assert.ok(ibuffer.lines.some(line => line.includes('hello.py')));
+
+  await visit('/wide.txt');
+  const wide = await send('text', 'x'.repeat(columns + 30));
+  assert.equal(editor.vm.elispFunction('window-hscroll')(), columns + 30 - wide.column);
+  await send('key', 'C-a');
+  assert.equal(editor.vm.elispFunction('window-hscroll')(), 0);
 
   // With native paths the launcher resolves names against the process
   // working directory. Reopen saved data in a fresh image via that mode.
@@ -169,5 +320,5 @@ try {
 } finally {
   process.chdir(cwd);
   await editor?.close();
-  await rm(directory, {recursive: true, force: true});
+  await rm(sandbox, {recursive: true, force: true});
 }

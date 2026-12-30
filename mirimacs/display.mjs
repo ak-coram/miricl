@@ -16,18 +16,18 @@ function width(char) {
   return /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Emoji_Presentation}\u3000-\u303f\uff01-\uff60]/u.test(char) ? 2 : 1;
 }
 
-export function cells(text, count = Infinity, tabWidth = 8) {
-  if (/^[ -~]*$/u.test(text)) return Math.min(count, text.length);
-  let cell = 0;
+export function cells(text, count = Infinity, tabWidth = 8, origin = 0) {
+  if (/^[ -~]*$/u.test(text)) return origin + Math.max(0, Math.min(count, text.length));
+  let cell = origin;
   for (const char of text) {
-    if (count-- === 0) break;
+    if (count-- <= 0) break;
     cell += width(glyph(char, cell, tabWidth));
   }
   return cell;
 }
 
-export function characterAt(text, position, tabWidth = 8) {
-  let cell = 0, index = 0;
+export function characterAt(text, position, tabWidth = 8, origin = 0) {
+  let cell = origin, index = 0;
   for (const char of text) {
     const size = width(glyph(char, cell, tabWidth));
     if (position < cell + size / 2) break;
@@ -39,18 +39,27 @@ export function characterAt(text, position, tabWidth = 8) {
 
 // Capture the original window and its painted cells until button 1 is
 // released. Lisp resolves character offsets in that window's buffer.
-export function startDrag(view, send, column, row) {
+export function mouseTarget(view, column, row) {
   if (!view || column < 0 || column >= view.columns || row < 0 || row >= view.screen.length - 2) return;
   const win = view.windows ? view.windows.find(w => w.x <= column && column < w.x + w.columns &&
     w.y <= row && row < w.y + w.rows) : view;
   if (!win?.raw.length) return;
-  const {x = 0, y = 0, raw, start, tabWidth} = win;
-  function position(column, row) {
+  const {x = 0, y = 0, raw, start, tabWidth, leftMargin, textColumns} = win;
+  if (column < x + leftMargin || column >= x + leftMargin + textColumns) return;
+  const coordinates = (line, index) => (y + line) + ',' + index + ',' + x;
+  function position(column, row, encode = coordinates) {
     const line = Math.max(0, Math.min(row - y, raw.length - 1));
-    const cell = row < y ? 0 : row >= y + raw.length ? Infinity : column - x + start;
-    return (y + line) + ',' + characterAt(raw[line], cell, tabWidth) + ',' + x;
+    const [origin, first] = win.clips?.[line] ?? [0, start];
+    const cell = row < y ? 0 : row >= y + raw.length ? Infinity : column - x - leftMargin + first;
+    return encode(line, characterAt(raw[line], cell, tabWidth, origin));
   }
-  const anchor = position(column, row);
+  return {win, anchor: position(column, row), position};
+}
+
+export function startDrag(target, send) {
+  if (!target) return;
+  const {anchor, position} = target;
+  send('down-mouse-1', anchor);
   let last = anchor;
   return (column, row, release = false) => {
     const end = position(column, row);
@@ -64,9 +73,9 @@ export function startDrag(view, send, column, row) {
   };
 }
 
-function visible(text, start, end, tabWidth = 8, offsets) {
-  if (/^[ -~]*$/u.test(text)) return text.slice(start, end);
-  let line = '', cell = 0;
+function visible(text, start, end, tabWidth = 8, offsets, origin = 0) {
+  if (/^[ -~]*$/u.test(text)) return text.slice(start - origin, end - origin);
+  let line = '', cell = origin;
   offsets?.push(0);
   for (const char of text) {
     const piece = glyph(char, cell, tabWidth), next = cell + width(piece);
@@ -80,7 +89,7 @@ function visible(text, start, end, tabWidth = 8, offsets) {
 }
 
 // Named faces from the initial palette. Modes loaded later supply
-// an Emacs terminal color index or a resolved RGB foreground.
+// an Emacs terminal color index or a resolved RGB value.
 const colors = new Map([
   ['mode-line', 7], ['mode-line-inactive', '2;7'],
   ['font-lock-comment-face', 90], ['font-lock-comment-delimiter-face', 90],
@@ -103,26 +112,33 @@ const terminalIndex = name => Number.isInteger(name) && name >= 0 && name < 8;
 export const faceColor = name => terminalIndex(name) ? 30 + name : colors.get(name);
 export const rgb = name => typeof name === 'string' && /^#[0-9a-f]{6}$/iu.test(name);
 
+const foreground = value => colors.has(value) || terminalIndex(value) || rgb(value);
+function validFace(name) {
+  if (!Array.isArray(name)) return foreground(name);
+  const [fg, bg] = name;
+  return name.length === 2 && (fg === false || foreground(fg)) && (terminalIndex(bg) || rgb(bg));
+}
+
 // Map raw scalar boundaries to printable UTF-16 offsets once per changed
 // row. For plain ASCII the clipping origin alone gives that mapping.
-function visibleFaces(runs, offsets, start, length) {
+function visibleFaces(runs, offsets, start, length, padding) {
   const at = i => offsets.length ? offsets[i] ?? length : Math.min(length, Math.max(0, i - start));
   let visible, last = 0;
   for (let i = 0; i < runs.length; i += 3) {
     const from = runs[i], to = runs[i + 1], name = runs[i + 2];
     if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < last || to <= from ||
-        !(colors.has(name) || terminalIndex(name) || rgb(name))) continue;
+        !validFace(name)) continue;
     last = to;
     const a = at(from), b = at(to);
-    if (a < b) (visible ??= []).push(a, b, name);
+    if (a < b) (visible ??= []).push(a + padding, b + padding, name);
   }
   return visible;
 }
 
 // Convert a buffer column to a UTF-16 boundary in the clipped, printable
 // string. Canvas and terminal string slices use the same offsets.
-function screenOffset(raw, text, start, column, tabWidth) {
-  const target = cells(raw, Math.max(0, column), tabWidth) - start;
+function screenOffset(raw, text, start, column, tabWidth, origin) {
+  const target = cells(raw, Math.max(0, column), tabWidth, origin) - start;
   if (/^[ -~]*$/u.test(text)) return Math.max(0, Math.min(text.length, target));
   let cell = 0, offset = 0;
   for (const char of text) {
@@ -197,15 +213,22 @@ export function layout(frame, columns, rows, previous) {
 }
 
 function layoutWindow(frame, columns, rows, previous) {
-  const {lines, faces, top, row, column, mode, echo, region, tabWidth = 8} = frame;
-  const cursor = row < rows ? cells(lines[row] ?? '', column, tabWidth) : cells(echo, column);
-  const left = Math.max(0, cursor - columns + 1);
+  const {lines, faces, top, row, column, mode, echo, region, clips, tabWidth = 8} = frame;
+  // The host can shrink before a resized frame arrives. Leave a text cell.
+  const leftMargin = Math.min(frame.leftMargin ?? 0, Math.max(0, columns - 1));
+  const textColumns = Math.max(1, columns - leftMargin - (frame.rightMargin ?? 0));
+  const padding = ' '.repeat(leftMargin);
+  // A scrolled row can start part-way through a tab or wide glyph.
+  // Lisp supplies the glyph's original column and the first visible cell.
+  const cursor = row < rows ? cells(lines[row] ?? '', column, tabWidth, clips?.[row]?.[0]) : cells(echo, column);
+  const left = row < rows && clips?.[row] ? clips[row][1] :
+    Math.max(0, cursor - (row < rows ? textColumns : columns) + 1);
   const start = row < rows ? left : 0;
   const bottom = row < rows ? 0 : left;
   // Several patches can update the row vector between paints. Align to
   // the last painted snapshot independently of any one Worker message.
-  const reuse = previous?.start === start && previous.columns === columns && previous.tabWidth === tabWidth &&
-    previous.screen.length === rows + 2;
+  const reuse = !clips && !previous?.clips && previous?.start === start && previous.columns === columns && previous.tabWidth === tabWidth &&
+    previous.leftMargin === leftMargin && previous.textColumns === textColumns && previous.screen.length === rows + 2;
   const scroll = reuse ? scrollRows(previous.raw, lines, top - previous.top) : 0;
   const styles = faces && [];
   const screen = Array.from({length: rows}, (_, i) => {
@@ -216,22 +239,26 @@ function layoutWindow(frame, columns, rows, previous) {
       return previous.screen[j];
     }
     const offsets = runs?.length ? [] : undefined;
-    const text = visible(lines[i] ?? '', start, start + columns, tabWidth, offsets);
-    if (offsets) styles[i] = visibleFaces(runs, offsets, start, text.length);
-    return text;
+    const [origin, first] = clips?.[i] ?? [0, start];
+    const text = visible(lines[i] ?? '', first, first + textColumns, tabWidth, offsets, origin);
+    if (offsets) styles[i] = visibleFaces(runs, offsets, first - origin, text.length, leftMargin);
+    return padding + text;
   });
   screen.push(visible(mode, 0, columns), visible(echo, bottom, bottom + columns));
   const ranges = [];
   if (region) {
     const {fromRow, from, toRow, to} = region;
     for (let i = Math.max(0, fromRow); i <= toRow && i < rows && i < lines.length; i++) {
-      const a = i === fromRow ? screenOffset(lines[i], screen[i], start, from, tabWidth) : 0;
-      const b = i === toRow ? screenOffset(lines[i], screen[i], start, to, tabWidth) : screen[i].length;
-      if (a < b) ranges[i] = [a, b];
+      const [origin, first] = clips?.[i] ?? [0, start];
+      const text = screen[i].slice(leftMargin);
+      const a = i === fromRow ? screenOffset(lines[i], text, first, from, tabWidth, origin) : 0;
+      const b = i === toRow ? screenOffset(lines[i], text, first, to, tabWidth, origin) : text.length;
+      if (a < b) ranges[i] = [a + leftMargin, b + leftMargin];
     }
   }
-  return {screen, ranges, faces: styles, rawFaces: faces?.slice(), row, column: cursor - left,
-    start, raw: lines.slice(), columns, top, scroll, tabWidth};
+  return {screen, ranges, faces: styles, rawFaces: faces?.slice(), row,
+    column: row < rows ? leftMargin + Math.min(textColumns - 1, Math.max(0, cursor - left)) : cursor - left,
+    start, clips, raw: lines.slice(), columns, leftMargin, textColumns, top, scroll, tabWidth};
 }
 
 // Lisp supplies rectangles in cells. Compose printable strings from left
@@ -244,7 +271,8 @@ function layoutWindows(frame, columns, rows, previous) {
     const border = x + width < columns;
     const body = Math.max(1, height - 1);
     const view = layoutWindow(pane, width - Number(border), body);
-    windows.push({x, y, columns: view.columns, rows: body, start: view.start,
+    windows.push({x, y, columns: view.columns, rows: body, start: view.start, clips: view.clips,
+      leftMargin: view.leftMargin, textColumns: view.textColumns,
       raw: view.raw, tabWidth: view.tabWidth});
     if (pane === frame) {
       row = y + view.row;
@@ -279,6 +307,41 @@ function layoutWindows(frame, columns, rows, previous) {
   return {screen, ranges, faces, row, column, columns, windows, scroll: 0};
 }
 
+// The display owns the input queue. Return a wakeup through the same
+// queue so a timer can never reenter a VM waiting on a host operation.
+export function displayTimers(send) {
+  let key, echo, timer;
+  function wait(ms, callback) {
+    // Node and browser timers take a signed 32-bit delay. Split longer
+    // waits so they cannot wrap to an immediate timeout.
+    let handle;
+    function arm(remaining) {
+      const span = Math.min(remaining, 0x7fffffff);
+      handle = setTimeout(remaining > span ? () => arm(remaining - span) : callback, span);
+    }
+    arm(ms);
+    return () => clearTimeout(handle);
+  }
+  return frame => {
+    timer?.();
+    timer = frame?.timerDelay == null ? undefined : wait(Number(frame.timerDelay), () => send('timer', ''));
+    // Idle callbacks must not restart the delay of an unfinished key.
+    if (key !== frame?.keyEcho) {
+      echo?.();
+      key = frame?.keyEcho;
+      echo = key && wait(Number(frame.echoDelay), () => send('echo-keys', key));
+    }
+  };
+}
+
+// Keep modifier bits on named keys. The command reader can then prefer
+// an explicit binding to Emacs shift translation.
+export function namedKey(name, ctrl, meta, shift) {
+  if (/^[Ff][1-9]\d*$/u.test(name) ||
+      ((ctrl || meta || shift) && /^(?:left|right|up|down|home|end|prior|next|delete)$/u.test(name)))
+    return (ctrl ? 'C-' : '') + (meta ? 'M-' : '') + (shift ? 'S-' : '') + '<' + name.toLowerCase() + '>';
+}
+
 // Keep native clipboard and IME events intact. Alt is Emacs Meta.
 const special = new Map(Object.entries({
   Enter: 'RET', Escape: 'escape', Tab: 'TAB', Backspace: 'DEL', Delete: 'delete',
@@ -292,8 +355,11 @@ export function browserKey(event, prefix) {
       (event.ctrlKey && shiftKey && key.toLowerCase() === 'v')) return;
   const ctrlKey = event.ctrlKey || prefix === 'Ctrl';
   const altKey = event.altKey || prefix === 'Meta';
-  if (ctrlKey && shiftKey && !altKey && /^[cx]$/iu.test(key)) return 'C-S-' + key.toLowerCase();
+  if (ctrlKey && shiftKey && /^[a-z]$/iu.test(key))
+    return (altKey ? 'C-M-S-' : 'C-S-') + key.toLowerCase();
   let name = special.get(key);
+  const named = namedKey(name ?? key, ctrlKey, altKey, shiftKey);
+  if (named) return named;
   if (!name) {
     if ([...key].length !== 1) return;
     name = ctrlKey ? key.toLowerCase() : key;

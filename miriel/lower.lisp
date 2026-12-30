@@ -68,9 +68,9 @@
                  (t (cons (el-intern "append") (nreverse parts))))))))))
 
 (defun el-expand-once (form environment &optional lowering)
-  (when (and (consp form) (symbolp (car form)))
+  (when (and (consp form) (or (symbolp (car form)) (el-special-form-p (car form))))
     (let* ((entry (assoc (car form) environment))
-           (function (if entry (cdr entry) (el-macro (car form)))))
+           (function (if entry (cdr entry) (el-macro (car form) lowering))))
       (cond
         (function
          (el-list-length form)
@@ -203,6 +203,11 @@
 (defun el-lower-let (form environment sequential)
   (el-arity form 1)
   (let ((bindings (second form)))
+    ;; A non-list has no bindings to lower. Signal only if execution
+    ;; reaches this form, with its surrounding condition handlers active.
+    (unless (listp bindings)
+      (return-from el-lower-let
+        (el-hir-call 'el-wrong-type (el-hir-constant "listp") (el-hir-constant bindings))))
     (el-list-length bindings)
     (el-hir-with-bindings
      (lambda ()
@@ -245,25 +250,29 @@
               (if and-p (el-hir-branch test #'more #'done)
                   (el-hir-branch test #'done #'more)))))))
 
-(defun el-lambda-parameters (parameters)
+(defun el-lambda-parameters (parameters &optional invalid)
+  ;; Only closure construction can defer a bad signature until invocation.
+  ;; Generic functions and methods need a usable parameter list immediately.
   (el-list-length parameters)
   (let ((state :required) (result nil))
     (dolist (parameter parameters)
       (cond
+        ((not (symbolp parameter)) (return (setq state :invalid)))
         ((eq parameter (el-intern "&optional"))
-         (unless (eq state :required) (el-error "Misplaced &optional"))
+         (unless (eq state :required) (return (setq state :invalid)))
          (setq state :optional)
          (push '&optional result))
         ((eq parameter (el-intern "&rest"))
-         (unless (member state '(:required :optional)) (el-error "Misplaced &rest"))
+         (unless (member state '(:required :optional)) (return (setq state :invalid)))
          (setq state :rest)
          (push '&rest result))
         (t
          (when (eq state :done) (el-error "Unexpected argument after &rest parameter"))
          (when (eq state :rest) (setq state :done))
          (push (el-writable-symbol parameter) result))))
-    (when (eq state :rest) (el-error "Missing &rest parameter"))
-    (nreverse result)))
+    (if (member state '(:invalid :rest))
+        (or invalid (el-signal "invalid-function" (list (list (el-intern "lambda") parameters))))
+        (nreverse result))))
 
 (defun el-emit-lambda (name parameters body environment)
   ;; Emacs binds repeated names from left to right. Preserve every guest
@@ -286,13 +295,80 @@
       (:hir (miricl-compiler:load-hir-code wire))
       (:native (miricl-compiler::compile-native-hir wire :name 'submission)))))
 
+(miricl:target-case
+  (:wasi
+   ;; Without weak keys, keep metadata on the callable itself. A global
+   ;; function table would retain every documented closure and its captures.
+   (defclass el-hir-lambda (miricl-mop:funcallable-standard-object)
+     ((info :initarg :info))
+     (:metaclass miricl-mop:funcallable-standard-class)))
+  (t))
+
 (defun el-lambda-info (function)
   (when (el-guest-form-p function "macro") (setq function (cdr function)))
-  (when *el-lambda-metadata* (gethash function *el-lambda-metadata*)))
+  (miricl:target-case
+    (:wasi (when (typep function 'el-hir-lambda) (slot-value function 'info)))
+    (t (when *el-lambda-metadata* (gethash function *el-lambda-metadata*)))))
+
+(defvar *el-native-parameters* nil)
+(defvar *el-generics*)
+
+(defun el-note-native-parameters (fn parameters)
+  ;; Preserve the direct call path of ordinary closures. Only native
+  ;; functions without the editor's metadata need this weak entry.
+  (unless *el-native-parameters*
+    (setq *el-native-parameters* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
+  (setf (gethash fn *el-native-parameters*) parameters)
+  fn)
+
+(defun el-function-parameters (fn)
+  (let ((subr (gethash fn *el-primitives*))
+        (info (el-lambda-info fn))
+        (gf (gethash fn *el-generics*)))
+    (when subr (return-from el-function-parameters (cdr subr)))
+    (when info (return-from el-function-parameters (getf info :args)))
+    (when gf (return-from el-function-parameters (miricl-mop:generic-function-lambda-list gf))))
+  (when *el-native-parameters*
+    (multiple-value-bind (args present) (gethash fn *el-native-parameters*)
+      (when present (return-from el-function-parameters args))))
+  ;; The same exported HIR used by DISASSEMBLE includes parameter slots.
+  ;; WASI runs HIR and never needs a weak table.
+  (let ((code (miricl-compiler::compiler-primitive 44 fn)))
+    (unless code (el-error "Closure argument list unavailable"))
+    (svref (svref (svref (car code) 1) (cdr code)) 8)))
+
+;; Walk the recorded guest call frames, resolving BASE and aliases the
+;; same way for one frame and for a complete traversal.
+(defun el-backtrace-from (base)
+  (if (null base) *el-frames*
+      (let ((offset 0))
+        (when (and (consp base) (typep (car base) 'fixnum))
+          (setq offset (car base) base (cdr base)))
+        (let ((fn (el-indirect base)))
+          (when fn
+            (el-nthcdr offset
+                       (member fn *el-frames*
+                               :key (lambda (frame) (el-indirect (second frame))))))))))
+
+(defun el-apply-frame (function frame)
+  (when frame
+    (el-funcall function (first frame) (second frame) (copy-list (cddr frame)) nil)))
+
+(def-el "backtrace-frame--internal" (function number base)
+  (unless (and (typep number 'fixnum) (>= number 0)) (el-wrong-type "wholenump" number))
+  (let* ((frame (list t (el-intern "backtrace-frame--internal") function number base))
+         (*el-frames* (cons frame *el-frames*)))
+    (el-apply-frame function (car (el-nthcdr number (el-backtrace-from base))))))
+
+(defun el-mapbacktrace (function &rest bases)
+  ;; Leave out an omitted BASE in the argument list of the current frame.
+  (let* ((frame (list* t (el-intern "mapbacktrace") function bases))
+         (*el-frames* (cons frame *el-frames*)))
+    (dolist (entry (el-backtrace-from (car bases)))
+      (el-apply-frame function entry))))
+(el-primitives ("mapbacktrace" (function &optional base) el-mapbacktrace))
 
 (defun el-install-lambda (info)
-  (unless *el-lambda-metadata*
-    (setq *el-lambda-metadata* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
   ;; A named Lisp frame is visible even after compilation, including through
   ;; an existing reference after the definition has been replaced. The
   ;; native body remains a direct call, with no compiler on the hot path.
@@ -300,8 +376,16 @@
            (lambda (&rest args)
              (let ((*el-frames* (cons (list* t (getf info :name) args) *el-frames*)))
                (apply (or (getf info :entry) (el-force-definition info)) args)))))
-    (setf (gethash function *el-lambda-metadata*) info)
-    function))
+    (miricl:target-case
+      (:wasi
+       (let ((object (make-instance 'el-hir-lambda :info info)))
+         (miricl-mop:set-funcallable-instance-function object function)
+         object))
+      (t
+       (unless *el-lambda-metadata*
+         (setq *el-lambda-metadata* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
+       (setf (gethash function *el-lambda-metadata*) info)
+       function))))
 
 (defun el-note-lambda (function info)
   (el-install-lambda (list* :entry function (copy-list info))))
@@ -315,24 +399,40 @@
   ;; OClosure copies replace the slot pairs and share the remaining
   ;; environment. Retain the accessors for those outer native bindings,
   ;; so a copy still sees SETQ by a sibling or the enclosing function.
-  (let ((env (list t)))
+  (let ((env (list t)) accessors)
+    (declare (ignorable accessors))
     (loop for name in names for cell in cells do
       (when (functionp cell)
-        (unless *el-outer-accessors*
-          (setq *el-outer-accessors* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
         (let ((pair (cons name (funcall cell))))
-          (setf (gethash pair *el-outer-accessors*) cell)
+          (miricl:target-case
+            (:wasi (push (cons pair cell) accessors))
+            (t
+             (unless *el-outer-accessors*
+               (setq *el-outer-accessors* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
+             (setf (gethash pair *el-outer-accessors*) cell)))
           (setq cell pair)))
       (push cell env))
-    env))
+    (miricl:target-case
+      (:wasi
+       ;; Only the closure retains its accessors. Refresh the same pairs
+       ;; for each inspection without ever sharing a global strong table.
+       (if accessors
+           (lambda ()
+             (dolist (entry accessors env)
+               (rplacd (car entry) (funcall (cdr entry)))))
+           env))
+      (t env))))
 
 (defun el-reflect-environment (env)
-  (when (and *el-outer-accessors* (consp env))
-    (el-list-length env)
-    (dolist (entry env)
-      (let ((access (and (consp entry) (gethash entry *el-outer-accessors*))))
-        (when access (rplacd entry (funcall access))))))
-  env)
+  (miricl:target-case
+    (:wasi (if (functionp env) (funcall env) env))
+    (t
+     (when (and *el-outer-accessors* (consp env))
+       (el-list-length env)
+       (dolist (entry env)
+         (let ((access (and (consp entry) (gethash entry *el-outer-accessors*))))
+           (when access (rplacd entry (funcall access))))))
+     env)))
 
 (defun el-hir-open-environment (environment)
   (if *el-lexical*
@@ -442,8 +542,17 @@
         (setf (car *el-deferred-functions*) tail))))
   (values))
 
+(defun el-invalid-lambda (info)
+  ;; GNU funcall_lambda checks the argument list when the closure is
+  ;; called. Keep the rejected signature out of the HIR parameter slots.
+  (let (fn)
+    (setq fn (el-note-lambda (lambda (&rest args)
+                               (declare (ignore args))
+                               (el-signal "invalid-function" (list fn)))
+                             info))))
+
 (defun el-lower-lambda (name arguments body environment)
-  (let* ((parameters (el-lambda-parameters arguments))
+  (let* ((parameters (el-lambda-parameters arguments :invalid))
          (computed (when (el-guest-form-p (car body) ":documentation")
                      (el-arity (car body) 1 1)
                      ;; Protect the following declarations across expansion.
@@ -462,13 +571,22 @@
     (let* ((closed (and (not environment) (not *el-eval-bindings*)
                         (not (miricl-compiler::hir-function-parent miricl-compiler::*hir-function*))))
            (defer (and *el-deferred-functions* closed))
-           (info (when (or computed defer (and *el-lambda-metadata* (or closed interactive)))
+           (argument-form (and *el-lexical* (consp (cdr interactive))
+                               (second interactive) (not (el-string-p (second interactive)))))
+           (info (when (or doc computed defer (eq parameters :invalid)
+                           (and *el-lambda-metadata* (or closed interactive)))
                    (list :name name :args arguments :doc doc :interactive interactive
                          :declarations (nreverse declarations) :mode *el-evaluation-mode*
                          :lexical *el-lexical* :file *el-source-file*))))
-      (cond (computed
+      ;; The interactive argument form runs later in this lexical scope.
+      ;; Deferred definitions already retain the file's bare defvars.
+      (when (and argument-form info *el-local-specials* (not defer))
+        (setf (getf info :specials) *el-local-specials*))
+      (cond ((eq parameters :invalid)
+             (el-hir-call 'el-invalid-lambda (el-hir-constant info)))
+            ((or computed (and argument-form info (or environment *el-eval-bindings*)))
              (el-hir-call 'el-note-open-lambda (el-emit-lambda name parameters body environment)
-                          computed (el-hir-open-environment environment)
+                          (or computed (el-hir-constant doc)) (el-hir-open-environment environment)
                           (el-hir-constant (or body '(nil))) (el-hir-constant info)))
             (defer
              (el-hir-call 'el-defer-definition
@@ -476,7 +594,10 @@
             ;; Commands defined after startup need an interactive spec too.
             (info (el-hir-call 'el-note-lambda (el-emit-lambda name parameters body environment)
                                (el-hir-constant info)))
-            (t (el-emit-lambda name parameters body environment))))))
+            (t (let ((fn (el-emit-lambda name parameters body environment)))
+                 (if (eq *el-evaluation-mode* :native)
+                     (el-hir-call 'el-note-native-parameters fn (el-hir-constant parameters))
+                     fn)))))))
 
 (defun el-lower-condition-case (form environment)
   (el-arity form 2)
@@ -542,12 +663,15 @@
 
 (defvar *el-operators*
   (let ((table (make-hash-table :test 'eq)))
-    (dolist (op '(:quote :function :lambda :if :cond :and :or :progn :prog1 :prog2 :while
-                  :let :let* :setq :defvar :defconst :defun :defmacro :defsubst
-                  :catch :unwind-protect :condition-case :condition-case-unless-debug
-                  :declare :interactive :eval-and-compile :eval-when-compile))
+    (dolist (op '(:lambda :defun :defmacro :defsubst :prog2 :declare
+                  :eval-and-compile :eval-when-compile :condition-case-unless-debug))
       (setf (gethash (el-intern (string-downcase (symbol-name op))) table) op))
     table))
+
+(dolist (group '((0 :cond :and :or :progn :setq :interactive)
+                 (1 :quote :function :prog1 :while :let :let* :defvar :catch :unwind-protect)
+                 (2 :if :condition-case :defconst)))
+  (dolist (op (cdr group)) (el-register-special op (car group))))
 
 (defun el-late-call (site &rest cells)
   ;; Only a previously unbound operator takes this path. Its arguments
@@ -628,7 +752,7 @@
      ;; A child macro can destructively change the parent after validation.
      ;; Snapshot just the list we traverse. Keep original operands for
      ;; source locations, cycle checks, quoted data and deferred definitions.
-     (let* ((op (gethash (car form) *el-operators*))
+     (let* ((op (el-operator (car form)))
             (form (case op
                     ((:quote :function :lambda :defun :defsubst :defmacro) form)
                     (otherwise (copy-list form))))
@@ -723,7 +847,7 @@
 (defun el-run-form (form cells debug)
   (let* ((*el-current-range* (el-form-range form))
          (expanded (el-macroexpand form nil t))
-         (op (and (consp expanded) (gethash (car expanded) *el-operators*))))
+         (op (and (consp expanded) (el-operator (car expanded)))))
     (cond
       ;; Avoid compiling a one-use wrapper around a literal. Leave malformed
       ;; quotes to normal validation and retain source steps under the debugger.
@@ -742,12 +866,13 @@
          (values (apply entry cells)))))))
 
 (defun eval-form (form &optional lexical)
-  "Evaluate a guest datum. LEXICAL is nil, t or an alist of variable bindings."
+  "Evaluate a guest datum. Non-nil LEXICAL selects lexical binding.
+A cons specifies the lexical environment."
   (let ((*el-lexical* (not (null lexical)))
         (*el-local-specials* nil) (*el-eval-bindings* nil)
         (*el-lowering-path* nil) (*el-current-range* nil)
         (*el-source-ranges* nil) (*el-source-file* nil) (cells nil))
-    (when (and lexical (not (eq lexical t)))
+    (when (consp lexical)
       (el-list-length lexical)
       (dolist (entry lexical)
         (if (symbolp entry)

@@ -1304,13 +1304,11 @@ jobs:
             repl/build/miriel.html
           if-no-files-found: error
 
-  mirimacs:
-    name: Application / mirimacs
+  mirimacs-build:
+    name: Build mirimacs
     needs: runtime
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    env:
-      CHROMIUM: google-chrome
     steps:
       - uses: actions/checkout@v7
       - *emacs-sources
@@ -1318,10 +1316,82 @@ jobs:
         with:
           just: 'true'
       - *runtime-images
-      - name: Build and test mirimacs in Node and Chromium
-        run: just build-mirimacs test-mirimacs
-      - name: Compress the browser image for distribution
-        run: node scripts/wasm-size.mjs --write-compressed build/mirimacs/mirimacs-browser.wasm
+      - run: just build-mirimacs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mirimacs-site
+          path: build/mirimacs/
+          if-no-files-found: error
+          overwrite: true
+
+  mirimacs-tests:
+    name: Test mirimacs / ${{ matrix.suite }}
+    needs: mirimacs-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CHROMIUM: google-chrome
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: applications
+            first: just _test-mirimacs-applications node
+            second: just _test-mirimacs-applications browser
+          - suite: editor and ERT
+            first: just _test-mirimacs-editor
+            second: just _test-mirimacs-ert
+          - suite: browser
+            first: just _test-mirimacs-browser
+            second: node scripts/wasm-size.mjs --write-compressed build/mirimacs/mirimacs-browser.wasm
+    steps:
+      - uses: actions/checkout@v7
+      - *emacs-sources
+      - uses: ./.github/actions/setup-miricl
+        with:
+          just: 'true'
+      - &mirimacs-site
+        uses: actions/download-artifact@v8
+        with:
+          name: mirimacs-site
+          path: build/mirimacs
+      - name: Run both tasks and check both exit statuses
+        run: |
+          ${{ matrix.first }} &
+          pid=$!
+          status=0
+          ${{ matrix.second }} || status=$?
+          wait "$pid" || status=$?
+          exit "$status"
+      - if: matrix.suite == 'browser'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mirimacs-compressed
+          path: |
+            build/mirimacs/mirimacs-browser.wasm.gz
+            build/mirimacs/mirimacs-browser.wasm.br
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  mirimacs:
+    name: Application / mirimacs
+    needs: mirimacs-tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
+      - *mirimacs-site
+      - uses: actions/download-artifact@v8
+        with:
+          name: mirimacs-compressed
+          path: build/mirimacs
+      - name: Check both downloads against the tested browser image
+        run: |
+          node --input-type=module <<'JS'
+          import {measureFile} from './scripts/wasm-size.mjs';
+          console.log(measureFile('build/mirimacs/mirimacs-browser.wasm', {compression: 'published'}));
+          JS
       - uses: actions/upload-artifact@v7
         with:
           name: mirimacs-node

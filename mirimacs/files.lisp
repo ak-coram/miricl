@@ -1,17 +1,27 @@
 ;;;; UTF-8 visits and saves for files.el's find-file.
 (in-package #:miriel)
 
+(el-defvar (el-intern "eol-mnemonic-unix") ":")
+(el-defvar (el-intern "eol-mnemonic-dos") "(DOS)")
+(el-defvar (el-intern "eol-mnemonic-mac") "(Mac)")
+(el-defvar (el-intern "eol-mnemonic-undecided") ":")
 (el-defvar (el-intern "buffer-file-coding-system") (el-intern "utf-8-unix"))
+(el-defvar (el-intern "default-file-name-coding-system") (el-intern "utf-8-unix"))
+(el-defvar (el-intern "file-name-coding-system") nil)
+(el-defvar (el-intern "coding-system-for-read") nil)
 (el-make-variable-buffer-local (el-intern "buffer-file-coding-system"))
 (el-defvar (el-intern "buffer-auto-save-file-name") nil)
 (el-make-variable-buffer-local (el-intern "buffer-auto-save-file-name"))
 ;; No idle auto-save timer and no user init file in the -Q editor.
 (el-defvar (el-intern "auto-save-timeout") nil)
 (el-defvar (el-intern "user-init-file") nil)
+(el-defvar (el-intern "write-region-inhibit-fsync") t)
 ;; No automatic saves have been made by the editor.
 (def-el "recent-auto-save-p" () nil)
 (dolist (name '("file-name-handler-alist" "inhibit-file-name-handlers" "inhibit-file-name-operation"
-                "save-buffer-coding-system" "last-coding-system-used"
+                "save-buffer-coding-system" "last-coding-system-used" "delete-by-moving-to-trash"
+                "write-region-annotate-functions" "write-region-post-annotation-function"
+                "write-region-annotations-so-far"
                 "find-file-hook" "before-save-hook" "after-save-hook" "after-insert-file-functions"))
   (el-defvar (el-intern name) nil))
 
@@ -42,7 +52,7 @@
     (when (find (code-char 0) text) (el-wrong-type "filenamep" name))
     text))
 
-(defun editor-expand-file-name (name &optional directory)
+(defun editor-expand-file-name (name &optional directory probe)
   ;; A handler may recognize the original name, the directory, or only
   ;; the expanded name. Keep internal catalog lookups on editor-expand.
   (let ((input (editor-filename-string name)) (op (el-intern "expand-file-name")))
@@ -57,15 +67,52 @@
              (base (if (el-string-p dir) (editor-filename-string dir) "/")))
         (handle base name base)
         (unless (editor-absolute-p base)
-          (setq base (editor-expand base (unless directory "/")))
+          (setq base (editor-expand base (unless directory "/") probe))
+          (unless base (return-from editor-expand-file-name nil))
           (handle base name base))
-        (let ((path (editor-expand (if (equal input "") "." input) base)))
-          (handle path path base)
+        (let ((path (editor-expand (if (equal input "") "." input) base probe)))
+          (when path (handle path path base))
           path)))))
 
 (el-primitives
  ("find-file-name-handler" (filename operation) editor-file-handler)
  ("expand-file-name" (name &optional directory) editor-expand-file-name))
+
+(defun editor-substitute-path (filename handlers)
+  ;; A slash followed by an absolute name starts a new path. Before
+  ;; expansion each such name gets a fresh handler lookup (e.g. /:).
+  (unless (el-string-p filename) (el-wrong-type "stringp" filename))
+  (let ((op (el-intern "substitute-in-file-name")) (start 0))
+    (flet ((dispatch (name)
+             (let ((handler (and handlers (editor-file-handler name op))))
+               (when handler
+                 (let ((result (el-funcall handler op name)))
+                   (unless (el-string-p result) (el-error "Invalid handler in `file-name-handler-alist'"))
+                   (return-from editor-substitute-path (values result t)))))))
+      (dispatch filename)
+      (let ((path (el-string filename)))
+        (when (and *editor-windows-root* (find #\\ path))
+          (setq path (substitute #\/ #\\ path) filename path))
+        (loop for i from 1 below (length path)
+              when (and (char= #\/ (char path (1- i)))
+                        (or (char= #\/ (char path i))
+                            (and (char= #\~ (char path i))
+                                 (or (= (1+ i) (length path)) (char= #\/ (char path (1+ i)))))
+                            (and (editor-drive-p path i) (< (+ i 2) (length path))
+                                 (char= #\/ (char path (+ i 2))))))
+              do (setq start i)
+                 (when (and handlers (editor-variable "file-name-handler-alist"))
+                   (dispatch (subseq filename start))))
+        (if (zerop start) filename (subseq filename start))))))
+
+(def-el "substitute-in-file-name" (filename)
+  ;; Upstream env.el handles quoting, undefined names and process-environment.
+  ;; Repeating that step would reinterpret dollar signs in variable values.
+  (multiple-value-bind (name handled) (editor-substitute-path filename t)
+    (let ((expand (el-intern "substitute-env-in-file-name")))
+      (if (or handled (not (el-symbol-function expand))) name
+          (let ((result (el-funcall expand name)))
+            (if (eq result name) name (editor-substitute-path result nil)))))))
 
 (def-el "file-name-concat" (directory &rest components)
   ;; Preserve leading slashes, dots and tildes verbatim. Only nonempty
@@ -86,16 +133,24 @@
    (js:define-import editor-host-access-p ("mirimacs" "access") (:string :i32) :boolean)
    (js:define-import editor-host-regular-p ("mirimacs" "regular") (:string) :boolean)
    (js:define-import editor-host-symlink ("mirimacs" "symlink") (:string) :value)
-   (js:define-import editor-host-attributes ("mirimacs" "attributes") (:string) :value)
+   (js:define-import editor-host-attributes ("mirimacs" "attributes") (:string :i32) :value)
+   (js:define-import editor-host-set-modes ("mirimacs" "setFileModes") (:string :i32 :i32) :promise)
+   (js:define-import editor-host-set-times ("mirimacs" "setFileTimes") (:string :number :i32) :promise)
+   (js:define-import editor-host-file-system-info ("mirimacs" "fileSystemInfo") (:string) :value)
    (js:define-import editor-host-accessible-directory-p ("mirimacs" "accessibleDirectory") (:string) :boolean))
   (:browser nil))
 
 (defun editor-file-predicate (filename operation local)
-  (let* ((path (editor-expand-file-name filename))
-         (op (el-intern operation))
-         (handler (editor-file-handler path op)))
-    (if handler (el-funcall handler op path)
-        (funcall local (editor-filename-string path)))))
+  (let ((path (editor-expand-file-name filename nil t)))
+    (when path
+      (let* ((op (el-intern operation))
+             (handler (editor-file-handler path op)))
+        (if handler (el-funcall handler op path)
+            (funcall local (editor-filename-string path)))))))
+
+(def-el "file-exists-p" (filename)
+  (editor-file-predicate filename "file-exists-p"
+                         (lambda (path) (editor-file-access-p path 0))))
 
 (def-el "file-directory-p" (filename)
   (editor-file-predicate filename "file-directory-p" #'editor-directory-p))
@@ -120,10 +175,22 @@
            (:node (editor-host-regular-p path))
            (:browser (let ((file (probe-file path))) (and file (not (null (pathname-name file)))))))))))
 
+;; The VM clock records the last write but cannot set a timestamp.  Keep
+;; explicit timestamps with the inode and mode until the next write.
+(defvar *editor-virtual-files* (make-hash-table :test 'equal))
+(defvar *editor-next-file-id* 0)
+(defstruct editor-entry id modes stamp)
+(defun editor-virtual-entry (path dir library &optional modes)
+  (let ((key (if dir (editor-as-directory path) path)))
+    (or (gethash key *editor-virtual-files*)
+        (setf (gethash (copy-seq key) *editor-virtual-files*)
+              (make-editor-entry :id (incf *editor-next-file-id*)
+                                 :modes (or modes (if library (if dir #o555 #o444)
+                                                      (if dir #o755 #o644))))))))
+
 (defun editor-file-access-p (path mode)
   ;; files.el combines executable, writable and readable into bits 0..2.
-  ;; The packaged libraries are read-only. Only directories can be
-  ;; traversed as executables in the browser's in-memory filesystem.
+  ;; The packaged libraries are read-only. The browser has one owner.
   (and (typep mode '(integer 0 7))
        (if (editor-private-path-p path)
            (and (not (logbitp 1 mode))
@@ -131,8 +198,37 @@
                     (and (not (logbitp 0 mode)) (not (null (gethash path *el-library-files*))))))
            (miricl:target-case
              (:node (editor-host-access-p path mode))
-             (:browser (if (logbitp 0 mode) (editor-directory-p path)
-                           (not (null (probe-file path)))))))))
+             (:browser
+              (let ((file (probe-file path)))
+                (when file
+                  (let ((entry (editor-virtual-entry path (null (pathname-name file)) nil)))
+                    (= mode (logand mode (ash (editor-entry-modes entry) -6)))))))))))
+
+(defun editor-require-file-access (path mode)
+  (unless (editor-file-access-p path mode)
+    (el-signal "permission-denied" (list "Permission denied" path))))
+
+(defun editor-require-output (path existing)
+  (if existing (editor-require-file-access path 2)
+      (editor-require-file-access (editor-directory path) 3)))
+
+(def-el "file-readable-p" (filename)
+  (editor-file-predicate filename "file-readable-p" (lambda (path) (editor-file-access-p path 4))))
+
+(def-el "access-file" (filename message)
+  (let* ((path (editor-expand-file-name filename)) (op (el-intern "access-file")))
+    (unless (el-string-p message) (el-wrong-type "stringp" message))
+    (let ((handler (editor-file-handler path op)))
+      (cond (handler (el-funcall handler op path message))
+            ((editor-file-access-p path 4) nil)
+            ((editor-file-access-p path 0)
+             (el-signal "permission-denied" (list message "Permission denied" filename)))
+            (t (el-signal "file-missing" (list message "No such file or directory" filename)))))))
+
+(def-el "unhandled-file-name-directory" (filename)
+  ;; A handler may decline to provide any usable local directory.
+  (editor-name-operation filename "unhandled-file-name-directory"
+                         (lambda (name) (el-funcall (el-intern "file-name-as-directory") name)) t))
 
 (def-el "file-executable-p" (filename)
   (editor-file-predicate filename "file-executable-p" (lambda (path) (editor-file-access-p path 1))))
@@ -144,9 +240,9 @@
            (:node
             ;; An inaccessible file or dangling link still occupies the
             ;; name.  Check the entry without following the last link.
-            (and (eq (js:from-js (editor-host-attributes path)) js:+null+)
+            (and (eq (js:from-js (editor-host-attributes path 0)) js:+null+)
                  (if *editor-windows-root* t (editor-file-access-p dir 3))))
-           (:browser t)))))
+           (:browser (and (not (probe-file path)) (editor-file-access-p dir 3)))))))
 
 (def-el "file-writable-p" (filename)
   (editor-file-predicate
@@ -172,32 +268,107 @@
      (miricl:target-case
        (:node (if (editor-private-path-p path) (editor-directory-p path)
                   (editor-host-accessible-directory-p path)))
-       (:browser (editor-directory-p path))))))
+       (:browser (and (editor-directory-p path) (editor-file-access-p path 5)))))))
+
+(defun editor-coded-text (result)
+  ;; In a unibyte destination the decoder inserts the bytes of a
+  ;; character, whereas ordinary insertion would keep only its low byte.
+  (if (or (el-value (el-intern "enable-multibyte-characters")) (el-byte-string-p result))
+      result
+      (el-utf8-encode result t)))
 
 (defun editor-coding-receiver (buffer result)
   (unless (el-buffer-p buffer) (el-wrong-type "bufferp" buffer))
   (el-with-thread-buffer ((el-live-buffer buffer))
     (let ((point (el-point)))
-      (el-insert result)
+      (el-insert (editor-coded-text result))
       (el-goto point)))
   (length result))
 
 (setq *el-coding-receiver* #'editor-coding-receiver)
 
-(defun editor-decode-text (string)
+(defun editor-convert-in-place (from to coding encode)
+  ;; Read after the before-change hook, since it can relocate the region.
+  (multiple-value-bind (hooks start end) (el-before-change from to t)
+    (let* ((text (el-current-text)) (tick (el-text-tick text)))
+      (el-region-bounds start end)
+      (el-check-text-change start end)
+      (multiple-value-bind (result used)
+          (el-convert-string (el-buffer-value start end) coding encode t)
+        (let* ((output (editor-coded-text result))
+               (new (el-buffer-input output)))
+          (unless (eq output new) (el-store-string-runs new (el-string-runs output)))
+          (miricl-threads:without-interrupts
+            (unless (and (eq text (el-current-text)) (= tick (el-text-tick text)))
+              (el-error "Buffer modified during coding conversion"))
+            (el-region-bounds start end)
+            (el-check-text-change start end)
+            (el-check-property-edit text start end new)
+            ;; coding.c deletes first. Point inside the region moves to
+            ;; its start, while advancing markers move to its new end.
+            (let ((point (el-point))
+                  (inside (loop for m in (el-text-markers text)
+                                when (and (el-marker-advance m) (< start (el-marker-position m) end))
+                                  collect m)))
+              (el-commit-replacement start end new nil)
+              (dolist (m inside)
+                (when (el-marker-buffer m) (setf (el-marker-position m) (+ start (length new)))))
+              (when (and (<= start point) (< point end))
+                (setf (el-buffer-point *el-buffer*) start)))))
+        (el-after-change hooks start (+ start (length result)) (- end start))
+        (values (length result) used)))))
+
+(defun editor-code-region (beg end coding destination encode)
+  (setq coding (or coding (el-intern "no-conversion")))
+  (el-coding coding)
+  (unless (or (null destination) (eq destination t) (el-buffer-p destination))
+    (el-wrong-type "bufferp" destination))
+  (multiple-value-bind (a b) (el-region-bounds beg end)
+    (multiple-value-bind (answer used)
+        (if (or (null destination) (eq destination *el-buffer*))
+            (editor-convert-in-place a b coding encode)
+            (multiple-value-bind (result detected)
+                (el-convert-string (el-buffer-value a b) coding encode t)
+              (values (if (eq destination t) result (editor-coding-receiver destination result))
+                      detected)))
+      (editor-set "last-coding-system-used" used)
+      answer)))
+
+(def-el "encode-coding-region" (beg end coding &optional destination)
+  (editor-code-region beg end coding destination t))
+(def-el "decode-coding-region" (beg end coding &optional destination)
+  (editor-code-region beg end coding destination nil))
+
+(def-el "detect-coding-region" (beg end &optional highest)
+  (el-detect-coding-string (el-buffer-value beg end) highest))
+
+(defun editor-decode-text (string &optional codes)
   (let* ((signature (and (plusp (length string)) (= #xfeff (char-code (char string 0)))))
          (text (if signature (subseq string 1) string))
-         (base (el-intern (if signature "utf-8-with-signature" "utf-8")))
-         (eol (or (el-detect-eol text) 0)))
-    (values (el-convert-eol text eol nil) (aref (el-coding-eol (el-coding base)) eol))))
+         (base (el-intern (cond (codes "utf-8-emacs") (signature "utf-8-with-signature") (t "utf-8"))))
+         (eol (unless (editor-variable "inhibit-eol-conversion") (or (el-detect-eol text) 0)))
+         (body (el-convert-eol text eol nil)))
+    (when codes
+      ;; The source archive stores extended characters at scalar offsets
+      ;; before BOM and CRLF conversion. Preserve genuine U+FFFD as well.
+      (setq body (map '(vector (unsigned-byte 32)) #'char-code body))
+      (loop with offset = (if signature 1 0) for i below (length body) do
+        (when (and (eql eol 1) (= 10 (aref body i))) (incf offset))
+        (when (= #xfffd (aref body i)) (setf (aref body i) (gethash offset codes #xfffd)))
+        (incf offset)))
+    (values body (if eol (aref (el-coding-eol (el-coding base)) eol) base))))
 
 (defun editor-encode-text (text coding)
   (let* ((spec (el-coding coding))
          (base (el-coding-base spec))
          (signature (eq base (el-intern "utf-8-with-signature"))))
-    (unless (or signature (eq base (el-intern "utf-8")))
+    ;; For Unicode text these all have the same bytes before EOL conversion.
+    (unless (or signature (eq base (el-intern "utf-8"))
+                (eq base (el-intern "utf-8-emacs")) (eq base (el-intern "no-conversion"))
+                (eq base (el-intern "no-conversion-multibyte")))
       (el-error "Unsupported file coding system ~A" (el-symbol-name coding)))
-    (let ((body (el-convert-eol text (el-coding-eol spec) t)))
+    (let ((body (if (editor-variable "inhibit-eol-conversion")
+                    text (el-convert-eol text (el-coding-eol spec) t))))
       (if signature (concatenate 'string (string (code-char #xfeff)) body) body))))
 
 (defun editor-file-coding ()
@@ -205,12 +376,31 @@
       (editor-variable "buffer-file-coding-system") (el-intern "utf-8-unix")))
 
 (defun editor-export-text ()
-  (editor-encode-text (el-buffer-string) (editor-file-coding)))
+  (editor-encode-text (editor-output-string (el-buffer-string)) (editor-file-coding)))
 
 (defun editor-file-error (path message)
   (el-signal "file-error" (list message path)))
 
+(defun editor-require-directory (path &optional completion)
+  (unless (editor-directory-p path)
+    ;; locate-dominating-file callers such as project-try-vc retry missing
+    ;; directories, but surface a regular file in place of a directory.
+    ;; The file services return no entry for either kind of missing child.
+    (let* ((file (editor-directory-file path))
+           (name (if completion path file)))
+      (loop for prefix = file then (editor-directory-file parent)
+            for parent = (editor-directory prefix)
+            when (editor-file-access-p prefix 0)
+              do (unless (editor-directory-p prefix)
+                   (el-signal "file-error" (list "Opening directory" "Not a directory" name)))
+                 (unless (editor-file-access-p prefix 1)
+                   (el-signal "permission-denied" (list "Opening directory" "Permission denied" name)))
+                 (return)
+            while (and parent (< (length parent) (length prefix))))
+      (el-signal "file-missing" (list "Opening directory" "No such file or directory" name)))))
+
 (defun editor-directory-names (dir &optional subdirectories)
+  (miricl:target-case (:node nil) (:browser (editor-require-file-access dir 5)))
   ;; Preserve directory types when requested by completion. Both file
   ;; services supply them in the listing, avoiding a stat for each name.
   (if (editor-private-path-p dir)
@@ -234,25 +424,39 @@
                 collect name)
         (file-error () (editor-file-error dir "Cannot list directory")))))
 
-(def-el "directory-files" (directory &optional full match nosort count)
+(defun editor-directory-files (directory full match nosort count attributes id-format)
   (let* ((path (editor-expand-file-name directory))
-         (op (el-intern "directory-files")) (handler (editor-file-handler path op))
+         (op (el-intern (if attributes "directory-files-and-attributes" "directory-files")))
+         (handler (editor-file-handler path op))
          (dir (editor-as-directory path)))
-    (if handler (el-funcall handler op path full match nosort count)
-        (progn
-          (when (and count (not (and (typep count 'fixnum) (>= count 0))))
-            (el-wrong-type "wholenump" count))
-          (when (and match (not (el-string-p match))) (el-wrong-type "stringp" match))
-          (unless (editor-directory-p path) (editor-file-error path "Not a directory"))
-          (let (files)
-            (progv (list (el-intern "case-fold-search"))
-                   (list (and match (el-funcall (el-intern "file-name-case-insensitive-p") path)))
-              (dolist (name (list* "." ".." (editor-directory-names dir)))
-                (when (eql count 0) (return))
-                (when (or (null match) (el-string-match match name nil t nil))
-                  (push (if full (concatenate 'string dir name) (copy-seq name)) files)
-                  (when count (decf count)))))
-            (if nosort files (sort files #'string<)))))))
+    (cond (handler
+           (if attributes (el-funcall handler op path full match nosort id-format count)
+               (el-funcall handler op path full match nosort count)))
+          (t
+           (when (and count (not (and (typep count 'fixnum) (>= count 0))))
+             (el-wrong-type "wholenump" count))
+           (when (and match (not (el-string-p match))) (el-wrong-type "stringp" match))
+           (editor-require-directory path)
+           (let (files)
+             (progv (list (el-intern "case-fold-search"))
+                    (list (and match (el-funcall (el-intern "file-name-case-insensitive-p") path)))
+               (dolist (name (list* "." ".." (editor-directory-names dir)))
+                 (when (eql count 0) (return))
+                 (when (or (null match) (el-string-match match name nil t nil))
+                   (let* ((absolute (when (or full attributes) (concatenate 'string dir name)))
+                          (key (if full absolute (copy-seq name)))
+                          (attrs (and attributes (el-funcall (el-intern "file-attributes") absolute id-format))))
+                     (when (or (null attributes) attrs)
+                       (push (if attributes (cons key attrs) key) files)
+                       (when count (decf count)))))))
+             (cond (nosort files)
+                   (attributes (sort files #'string< :key #'car))
+                   (t (sort files #'string<))))))))
+
+(def-el "directory-files" (directory &optional full match nosort count)
+  (editor-directory-files directory full match nosort count nil nil))
+(def-el "directory-files-and-attributes" (directory &optional full match nosort id-format count)
+  (editor-directory-files directory full match nosort count t id-format))
 
 (el-defvar (el-intern "completion-ignored-extensions") nil)
 
@@ -286,8 +490,7 @@
            (include-all t) matches)
       (el-list-length extensions)
       (setq extensions (copy-list extensions))
-      (unless (editor-directory-p path)
-        (el-signal "file-missing" (list "Opening directory" "Not a directory" path)))
+      (editor-require-directory path t)
       ;; Match completion-regexp-list on bare names before appending
       ;; directory separators.  Like dired.c, call the predicate with the
       ;; relative completion and the directory dynamically bound.
@@ -312,7 +515,10 @@
 (def-el "file-name-all-completions" (file directory)
   (editor-file-completion file directory nil t))
 
-(dolist (name '("file-already-exists" "permission-denied"))
+;; Neither text display has a native file dialog.
+(def-el "next-read-file-uses-dialog-p" () nil)
+
+(dolist (name '("file-already-exists" "file-date-error" "permission-denied"))
   (let ((sym (el-intern name)))
     (el-put sym (el-intern "error-conditions") (list sym (el-intern "file-error") (el-intern "error")))))
 
@@ -335,13 +541,27 @@
   (setq *editor-file-modes* (logand mode #o777))
   nil)
 
-(defun editor-directory-error (path code message)
-  (if (equal code "EEXIST")
-      (el-signal "file-already-exists" (list message path))
-      (el-signal (cond ((equal code "ENOENT") "file-missing")
-                       ((equal code "EACCES") "permission-denied")
-                       (t "file-error"))
-                 (list "Creating directory" message path))))
+(miricl:target-case
+  (:node
+   (defun editor-node-file-error (condition operation path &optional destination)
+     (let* ((error (js:javascript-error-value condition))
+            (code (js:from-js (js:property error "code")))
+            (message (js:from-js (js:property error "message"))))
+       (cond ((and (eq operation :delete) (equal code "ENOENT")) nil)
+             ((equal code "FILEDATE") (el-signal "file-date-error" (list message destination)))
+             ((equal code "EEXIST")
+              (el-signal "file-already-exists" (list message (or destination path))))
+             (t (el-signal (cond ((equal code "ENOENT") "file-missing")
+                                 ((equal code "EACCES") "permission-denied")
+                                 (t "file-error"))
+                           (list* (ecase operation
+                                    (:mkdir "Creating directory") (:save "Writing to file")
+                                    (:delete "Removing old name") (:rename "Renaming")
+                                    (:rmdir "Removing directory") (:copy "Copying file")
+                                    (:chmod "Doing chmod") (:utimes "Setting file times")
+                                    (:link "Adding new name") (:symlink "Making symbolic link"))
+                                  message path (when destination (list destination)))))))))
+  (:browser nil))
 
 (defun editor-make-directory (directory)
   ;; files.el handles file name handlers, existing directories and PARENTS.
@@ -349,25 +569,24 @@
   (let ((path (editor-expand (editor-filename-string (editor-expand-file-name directory)))))
     (when (editor-private-path-p path)
       (editor-file-error path "Reserved editor library"))
-    (when (equal path "/") (editor-directory-error path "EEXIST" "File exists"))
+    (when (equal path "/") (el-signal "file-already-exists" (list "File exists" path)))
     (miricl:target-case
       (:node
        (unless (js:can-await-p) (editor-file-error path "Creating a directory requires an asynchronous callback"))
        (handler-case (js:await (editor-host-mkdir path (editor-file-modes)))
-         (js:javascript-error (c)
-           (let ((error (js:javascript-error-value c)))
-             (editor-directory-error path (js:from-js (js:property error "code"))
-                                     (js:from-js (js:property error "message")))))))
+         (js:javascript-error (c) (editor-node-file-error c :mkdir path))))
       (:browser
        (handler-case
            (let* ((name (string-right-trim "/" path)) (parent (editor-directory name)))
-             (when (probe-file name) (editor-directory-error path "EEXIST" "File exists"))
+             (when (probe-file name) (el-signal "file-already-exists" (list "File exists" path)))
              (unless (editor-directory-p parent)
                (if (probe-file parent)
                    (editor-file-error path "Not a directory")
-                   (editor-directory-error path "ENOENT" "No such file or directory")))
+                   (el-signal "file-missing" (list "Creating directory" "No such file or directory" path))))
+             (editor-require-file-access parent 3)
              (unless (nth-value 1 (ensure-directories-exist (editor-as-directory name)))
-               (editor-directory-error path "EEXIST" "File exists")))
+               (el-signal "file-already-exists" (list "File exists" path)))
+             (editor-virtual-entry name t nil (editor-file-modes)))
          (file-error () (editor-file-error path "Cannot create directory")))))
     nil))
 
@@ -382,9 +601,12 @@
       (editor-file-error path "Expected a file name"))
     path))
 
-(defun editor-read-file (path &optional start end)
+(defun editor-read-file (path &optional start end octets)
   ;; A missing file and a file of length zero are distinct. Decode before
   ;; creating a buffer, so an invalid file cannot leave a partial visit.
+  (miricl:target-case
+    (:node nil)
+    (:browser (when (probe-file path) (editor-require-file-access path 4))))
   (handler-case
       (with-open-file (in path :element-type '(unsigned-byte 8) :if-does-not-exist nil)
         (when in
@@ -395,9 +617,20 @@
             (when (plusp from) (file-position in from))
             (unless (= (read-sequence bytes in) (length bytes))
               (editor-file-error path "Incomplete file read"))
-            (handler-case (miricl-utf8:decode bytes)
-              (error (c) (editor-file-error path (princ-to-string c)))))))
-    (file-error () (editor-file-error path "Cannot read file"))))
+            (if octets bytes
+                (handler-case (miricl-utf8:decode bytes)
+                  (error (c) (editor-file-error path (princ-to-string c))))))))
+    (file-error ()
+      (when (editor-file-access-p path 0) (editor-require-file-access path 4))
+      (editor-file-error path "Cannot read file"))))
+
+;; DOC offsets are byte positions verified when the image is built.
+;; Do not treat user properties as file names or arbitrary read ranges.
+(defvar *editor-doc-path* nil)
+(defvar *editor-doc-ends* (make-hash-table :test 'eql))
+(defun editor-documentation-at (offset)
+  (let ((end (gethash offset *editor-doc-ends*)))
+    (when end (editor-read-file *editor-doc-path* offset end))))
 
 (defun editor-visiting (path)
   (find path *el-buffers* :key #'el-buffer-file :test #'equal))
@@ -410,7 +643,7 @@
 (miricl:target-case
   (:node
    (defun editor-node-attributes (path id-format)
-     (let ((info (js:from-js (editor-host-attributes path))))
+     (let ((info (js:from-js (editor-host-attributes path 0))))
        (unless (eq info js:+null+)
          (flet ((field (key) (el-from-js (js:property info key))))
            (let* ((mode (field "mode")) (uid (field "uid"))
@@ -429,12 +662,13 @@
                      nil (field "ino") (field "dev")))))))))
   (:browser nil))
 
-;; The private catalog and the browser filesystem have no hard links.
-;; Give each expanded path a stable identifier for this editor session.
-(defvar *editor-file-ids* (make-hash-table :test 'equal))
+(defun editor-virtual-timestamp (path entry &optional fixed)
+  (or (editor-entry-stamp entry)
+      (let ((date (unless fixed (editor-file-date path))))
+        (if date (* (- date 2208988800) 1000000000) 0))))
+
 (defun editor-virtual-attributes (path library)
   (let* ((dir (editor-directory-p path))
-         (name (if dir (editor-as-directory path) path))
          (size (cond (dir 0)
                      ((and library (not (eq (gethash path *el-library-files*) :data)))
                       (when (gethash path *el-library-files*)
@@ -447,15 +681,94 @@
                                                  :if-does-not-exist nil)
                           (when in (file-length in)))))))
     (when size
-      (let* ((date (unless (or library dir) (editor-file-date path)))
-             (stamp (el-time-convert (if date (- date 2208988800) 0) nil))
-             (id (or (gethash name *editor-file-ids*)
-                     (setf (gethash (copy-seq name) *editor-file-ids*)
-                           (1+ (hash-table-count *editor-file-ids*))))))
-        (list dir 1 0 0 stamp stamp stamp size
-              (if library (if dir "dr-xr-xr-x" "-r--r--r--")
-                  (if dir "drwxr-xr-x" "-rw-r--r--"))
-              nil id -1)))))
+      (let* ((entry (editor-virtual-entry path dir library))
+             (stamp (el-time-convert (cons (editor-virtual-timestamp path entry (or library dir)) 1000000000) nil))
+             (desc (if library (if dir "dr-xr-xr-x" "-r--r--r--")
+                       (el-funcall (el-intern "file-modes-number-to-symbolic")
+                                   (editor-entry-modes entry) (and dir (char-code #\d))))))
+        (list dir 1 0 0 stamp stamp stamp size desc nil (editor-entry-id entry) -1)))))
+
+;; files.el consults both attributes before making a backup, then falls
+;; back to file modes when no extended attributes could be restored.
+;; Neither Node's fs API nor the browser filesystem exposes ACLs or
+;; SELinux.  File handlers can still provide their own native support.
+(defun editor-extended-attribute (name filename &optional (value nil setting))
+  (let* ((op (el-intern name))
+         (path (if setting
+                   (editor-expand-file-name filename (editor-variable "default-directory"))
+                   (el-funcall (el-intern "directory-file-name") (editor-expand-file-name filename))))
+         (handler (editor-file-handler path op)))
+    (cond (handler (if setting (el-funcall handler op path value) (el-funcall handler op path)))
+          ((equal name "file-selinux-context") (list nil nil nil nil)))))
+
+(def-el "file-acl" (filename) (editor-extended-attribute "file-acl" filename))
+(def-el "set-file-acl" (filename acl) (editor-extended-attribute "set-file-acl" filename acl))
+(def-el "file-selinux-context" (filename) (editor-extended-attribute "file-selinux-context" filename))
+(def-el "set-file-selinux-context" (filename context)
+  (editor-extended-attribute "set-file-selinux-context" filename context))
+
+(def-el "file-modes" (filename &optional flag)
+  (let* ((path (el-funcall (el-intern "directory-file-name") (editor-expand-file-name filename)))
+         (op (el-intern "file-modes"))
+         (handler (editor-file-handler path op))
+         (library (editor-private-path-p path)))
+    (flet ((virtual ()
+             (let ((dir (editor-directory-p path)))
+               (when (or dir (if library (gethash path *el-library-files*) (probe-file path)))
+                 (editor-entry-modes (editor-virtual-entry path dir library))))))
+      (cond (handler (el-funcall handler op path flag))
+            (library (virtual))
+            (t (miricl:target-case
+                 (:node
+                  (let ((info (js:from-js (editor-host-attributes path (if flag 0 1)))))
+                    (unless (eq info js:+null+)
+                      (logand #o7777 (el-from-js (js:property info "mode"))))))
+                 (:browser (virtual))))))))
+
+(def-el "set-file-modes" (filename mode &optional flag)
+  (unless (typep mode 'fixnum) (el-wrong-type "fixnump" mode))
+  (let* ((path (editor-expand-file-name filename (editor-variable "default-directory")))
+         (op (el-intern "set-file-modes"))
+         (handler (editor-file-handler path op)))
+    (if handler (el-funcall handler op path mode flag)
+        (let ((file (editor-expand (editor-filename-string path))) (bits (logand mode #o7777)))
+          (when (or (equal file "/") (editor-private-path-p file))
+            (el-signal "permission-denied" (list "Cannot change permissions" file)))
+          (miricl:target-case
+            (:node
+             (unless (js:can-await-p) (editor-file-error file "Changing permissions requires an asynchronous callback"))
+             (handler-case (js:await (editor-host-set-modes file bits (if flag 1 0)))
+               (js:javascript-error (c) (editor-node-file-error c :chmod file))))
+            (:browser
+             (let ((existing (probe-file file)))
+               (unless existing (el-signal "file-missing" (list "Doing chmod" "No such file" file)))
+               (setf (editor-entry-modes (editor-virtual-entry file (null (pathname-name existing)) nil)) bits))))
+          nil))))
+
+(def-el "set-file-times" (filename &optional time flag)
+  ;; GNU fileio.c validates the timespec before dispatching a handler.
+  ;; Match the signed 64-bit time_t of the 31.1 reference build.
+  (let* ((ticks (car (el-time-convert time 1000000000)))
+         (seconds (floor ticks 1000000000)))
+    (unless (typep seconds '(signed-byte 64)) (el-error "Specified time is not representable"))
+    (let* ((path (editor-expand-file-name filename (editor-variable "default-directory")))
+           (op (el-intern "set-file-times"))
+           (handler (editor-file-handler path op)))
+      (if handler (el-funcall handler op path time flag)
+          (let ((file (editor-expand (editor-filename-string path))))
+            (when (or (equal file "/") (editor-private-path-p file))
+              (el-signal "permission-denied" (list "Cannot change file times" file)))
+            (miricl:target-case
+              (:node
+               (unless (js:can-await-p) (editor-file-error file "Setting file times requires an asynchronous callback"))
+               (let ((stamp (float (/ ticks 1000000000) 0d0)))
+                 (handler-case (js:await (editor-host-set-times file stamp (if flag 1 0)))
+                   (js:javascript-error (c) (editor-node-file-error c :utimes file)))))
+              (:browser
+               (let ((existing (probe-file file)))
+                 (unless existing (el-signal "file-missing" (list "Setting file times" "No such file" file)))
+                 (setf (editor-entry-stamp (editor-virtual-entry file (null (pathname-name existing)) nil)) ticks))))
+            t)))))
 
 (def-el "file-attributes" (filename &optional id-format)
   (let* ((path (editor-expand-file-name filename))
@@ -468,77 +781,257 @@
                (:node (editor-node-attributes path id-format))
                (:browser (editor-virtual-attributes path nil)))))))
 
+(defun editor-visited-date (path &optional identity)
+  ;; For a regular visit follow the final symlink, unlike file-attributes.
+  ;; Saving compares the original text even if a stat failed after I/O.
+  (miricl:target-case
+    (:node
+     (unless (editor-private-path-p path)
+       (let ((info (js:from-js (editor-host-attributes path 1))))
+         (return-from editor-visited-date
+           (unless (eq info js:+null+)
+             (flet ((field (key) (el-from-js (js:property info key))))
+               (values (cons (field "mtimeNs") (field "size"))
+                       (and identity (list (field "ino") (field "dev"))))))))))
+    (:browser nil))
+  (let ((attrs (editor-virtual-attributes path (editor-private-path-p path))))
+    (when attrs
+      (values (cons (car (el-time-convert (sixth attrs) 1000000000)) (eighth attrs))
+              (and identity (nthcdr 10 attrs))))))
+
+(defun editor-visit-truename (path)
+  (el-with-thread-buffer (*el-buffer*)
+    (el-funcall (el-intern "abbreviate-file-name") (el-funcall (el-intern "file-truename") path))))
+
+(defun editor-note-saved ()
+  ;; GNU fileio.c records the entire buffer length, even when narrowed
+  ;; or writing a different string through a file name handler.
+  (setf (el-buffer-modified *el-buffer*) nil)
+  (editor-set "buffer-saved-size" (el-text-size (el-current-text))))
+
+(defun editor-record-visit (path true original)
+  ;; Only the high-level visit and save operations maintain these fields.
+  ;; A new file has a canonical name before it has an inode.
+  (multiple-value-bind (date number) (if original (editor-visited-date path t) :missing)
+    (setf (el-buffer-visited-text *el-buffer*) original
+          (el-buffer-visited-date *el-buffer*) date)
+    (editor-note-saved)
+    (editor-set "buffer-file-truename" true)
+    (editor-set "buffer-file-number" number)))
+
+(def-el "file-newer-than-file-p" (file1 file2)
+  (unless (el-string-p file1) (el-wrong-type "stringp" file1))
+  (unless (el-string-p file2) (el-wrong-type "stringp" file2))
+  (flet ((expand (file)
+           (el-funcall (el-intern "directory-file-name") (editor-expand-file-name file))))
+    (let* ((a (expand file1)) (b (expand file2))
+           (op (el-intern "file-newer-than-file-p"))
+           (handler (or (editor-file-handler a op) (editor-file-handler b op))))
+      (if handler (el-funcall handler op a b)
+          ;; Like a visit, compare the targets of symbolic links.
+          (let ((left (editor-visited-date a)))
+            (and left (let ((right (editor-visited-date b)))
+                        (or (not right) (> (car left) (car right))))))))))
+
+(def-el "file-system-info" (filename)
+  (let* ((path (editor-expand-file-name filename))
+         (op (el-intern "file-system-info"))
+         (handler (editor-file-handler path op)))
+    (cond (handler
+           (let ((result (el-funcall handler op path)))
+             (unless (listp result) (el-error "Invalid handler in `file-name-handler-alist'"))
+             result))
+          ;; The private archive and the browser VFS have no disk capacity report.
+          ((not (editor-private-path-p path))
+           (miricl:target-case
+             (:browser nil)
+             (:node
+              (let ((info (js:from-js (editor-host-file-system-info path))))
+                (unless (eq info js:+null+)
+                  (let ((block (el-from-js (js:property info "bsize"))))
+                    (mapcar (lambda (key) (* block (el-from-js (js:property info key))))
+                            '("blocks" "bfree" "bavail")))))))))))
+
+(defun editor-insert-coding (beg end)
+  ;; For an explicit coding or a byte range, retain the original octets
+  ;; through decoding. Offsets can split a UTF-8 character. In a unibyte
+  ;; buffer only the requested conversion of line endings applies.
+  (let ((coding (editor-variable "coding-system-for-read")))
+    (cond ((editor-variable "enable-multibyte-characters")
+           (or coding (and (or beg end) (el-intern "undecided"))))
+          ((and coding (eq (el-coding-category (el-coding coding)) (el-intern "coding-category-raw-text"))) coding)
+          (t (el-coding-ending (el-intern "raw-text") (and coding (el-coding-eol (el-coding coding))))))))
+
+(defun editor-file-offset (value)
+  ;; fileio.c accepts integral floats representable as a file offset.
+  (when value
+    (let ((n (if (and (floatp value) (not (or (el-infinite-p value) (el-nan-p value)))
+                      (= value (truncate value)))
+                 (truncate value) value)))
+      (unless (typep n '(unsigned-byte 63)) (el-wrong-type "file-offset" value))
+      n)))
+
+(defun editor-replace-file-text (text point)
+  ;; Preserve the matching prefix and suffix. Like fileio.c, delete
+  ;; before inserting, so markers in the changed part follow their
+  ;; normal insertion types. Window points move proportionally instead.
+  (let* ((base (el-point-min)) (old (el-buffer-value base (el-point-max)))
+         (positions (cons (cons point (el-marker-position point))
+                          (loop for win in (editor-windows nil t)
+                                for m = (el-window-point win)
+                                when (eq *el-buffer* (el-marker-buffer m))
+                                  collect (cons m (el-marker-position m))))))
+    (multiple-value-bind (a b c d)
+        (el-trim-replacement old (el-buffer-input text) 0 (length old) 0 (length text))
+      (let ((start (+ base a)) (end (+ base b)) (count (- d c)))
+        (when (< start end) (el-delete-region start end))
+        (when (plusp count)
+          (el-goto start)
+          (el-insert (el-subseq text c d))
+          (el-goto start)
+          (dolist (entry positions)
+            (let ((p (cdr entry)) (marker (car entry)))
+              (when (and (< start p) (<= p end) (eq *el-buffer* (el-marker-buffer marker)))
+                (el-set-marker marker (+ start (floor (* count (- p start)) (- end start))))))))
+        count))))
+
+(defun editor-inserted-count (value)
+  (unless (and (typep value 'fixnum) (<= 0 value (- (el-point-max) (el-point))))
+    (el-wrong-type "inserted-chars" value))
+  value)
+
+(defun editor-after-file-read (count visit replace)
+  ;; Mule decides buffer-file-coding-system using the existing local
+  ;; settings and last-coding-system-used, including for non-visits.
+  (let ((fn (el-intern "after-insert-file-set-coding")))
+    (if (el-fboundp fn)
+        (let ((result (el-funcall fn count visit)))
+          (when result (setq count (editor-inserted-count result))))
+        (when visit (editor-set "buffer-file-coding-system" (editor-variable "last-coding-system-used")))))
+  (let ((hooks (editor-variable "after-insert-file-functions")))
+    (when (and (plusp count) hooks)
+      (el-list-length hooks)
+      (let ((names (mapcar #'el-intern '("inhibit-modification-hooks" "buffer-undo-list"))))
+        (progv names (mapcar (lambda (name) (el-binding-value name t)) names)
+          (dolist (fn (copy-list hooks))
+            ;; A format hook sees all the accessible contents when
+            ;; replacing, even if only a middle span needed updating.
+            (let ((point (el-point)) (tick (el-text-chars-tick (el-current-text))))
+              (when replace (el-goto (el-point-min)))
+              (let ((result (el-funcall fn (if replace (- (el-point-max) (el-point-min)) count))))
+                (when result
+                  (editor-inserted-count result)
+                  (if (and replace (= tick (el-text-chars-tick (el-current-text))))
+                      (el-goto point)
+                      (setq count result))))))))))
+  count)
+
 (defun editor-insert-file (filename &optional visit beg end replace)
+  (when (and visit (el-buffer-base *el-buffer*))
+    (el-error "Cannot do file visiting in an indirect buffer"))
+  (el-check-writable)
   (let* ((path (editor-expand-file-name filename))
          (operation (el-intern "insert-file-contents"))
-         (handler (editor-file-handler path operation)))
+         (handler (editor-file-handler path operation)) input-coding)
     (when handler
-      (return-from editor-insert-file (el-funcall handler operation path visit beg end replace)))
-    (when (and visit (or beg end)) (el-error "Cannot visit part of a file"))
-    (dolist (offset (list beg end))
-      (when (and offset (not (typep offset '(integer 0 *)))) (el-wrong-type "natnump" offset)))
-    (when (and beg end (> beg end)) (el-signal "args-out-of-range" (list beg end)))
-    (let ((source
-            (if (and (editor-private-path-p path) (not (eq (gethash path *el-library-files*) :data)))
-                (when (gethash path *el-library-files*)
-                  (when (or visit beg end) (editor-file-error path "Expected a complete library"))
-                  (multiple-value-bind (text codes) (el-read-library path)
-                    (when codes (editor-file-error path "Expected Unicode buffer text"))
-                    text))
-                (editor-read-file path beg end))))
+      (return-from editor-insert-file
+        (prog1 (el-funcall handler operation path visit beg end replace)
+          (when visit (editor-note-saved)))))
+    (when visit
+      (when (or beg end) (el-error "Attempt to visit less than an entire file"))
+      (when (and (not replace) (plusp (el-text-size (el-current-text))))
+        (el-error "Cannot do file visiting in a non-empty buffer")))
+    (setq beg (editor-file-offset beg) end (editor-file-offset end))
+    (when (and beg end) (setq end (max beg end)))
+    (multiple-value-bind (source codes)
+        (if (and (editor-private-path-p path) (not (eq (gethash path *el-library-files*) :data)))
+            (when (gethash path *el-library-files*)
+              (when (or visit beg end) (editor-file-error path "Expected a complete library"))
+              (el-read-library path))
+            (progn
+              (unless visit (setq input-coding (editor-insert-coding beg end)))
+              (editor-read-file path beg end input-coding)))
       (unless source (el-signal "file-missing" (list "Opening input file" path)))
-      (multiple-value-bind (text coding) (editor-decode-text source)
-        (let ((start (if replace (el-point-min) (el-point))) (count (length text)))
-          (when replace (el-delete-region start (el-point-max)))
-          (el-goto start)
-          (el-insert text)
-          (el-goto start)
-          (editor-set "last-coding-system-used" coding)
-          (when visit
-            (setf (el-buffer-file *el-buffer*) path
-                  (el-buffer-visited-text *el-buffer*) source
-                  (el-buffer-visited-date *el-buffer*) (editor-file-date path)
-                  (el-buffer-modified *el-buffer*) nil)
-            (editor-set "buffer-file-coding-system" coding))
-          (let ((hooks (editor-variable "after-insert-file-functions")))
-            (el-list-length hooks)
-            (dolist (fn (copy-list hooks))
-              (let ((result (el-funcall fn count)))
-                (when (integerp result) (setq count result)))))
-          (list path count))))))
+      (multiple-value-bind (body coding)
+          (if input-coding (el-convert-string source input-coding nil t)
+              (editor-decode-text source codes))
+        (let ((text (editor-coded-text body))
+              (point (when replace (el-copy-marker (el-point)))))
+          (unwind-protect
+               (let ((count (if replace (editor-replace-file-text text point)
+                                (let ((start (el-point)))
+                                  (el-insert text) (el-goto start) (length text)))))
+                 (editor-set "last-coding-system-used" coding)
+                 (when visit
+                   (setf (el-buffer-file *el-buffer*) path
+                         (el-buffer-visited-text *el-buffer*) source
+                         (el-buffer-visited-date *el-buffer*) (editor-visited-date path))
+                   (editor-note-saved))
+                 (list path (editor-after-file-read count visit replace)))
+            (when point
+              (when (eq *el-buffer* (el-marker-buffer point)) (el-goto point))
+              (el-set-marker point nil))))))))
 
 (el-primitives ("insert-file-contents" (filename &optional visit beg end replace) editor-insert-file))
 
+;; Unknown dates have no stamp, :missing denotes an absent visited file.
+;; A supplied timestamp has no recorded size to compare with the current one.
 (defun el-visited-file-modtime (buffer)
   (let ((date (el-buffer-visited-date buffer)))
     (cond ((null date) 0)
           ((eq date :missing) -1)
-          ;; FILE-WRITE-DATE counts from 1900. Lisp timestamps count from 1970.
-          (t (el-time-convert (- date 2208988800) nil)))))
+          (t (el-time-convert (cons (car date) 1000000000) nil)))))
 
 (def-el "visited-file-modtime" () (el-visited-file-modtime *el-buffer*))
+(def-el "set-visited-file-modtime" (&optional time)
+  (cond ((typep time 'fixnum)
+         (unless (<= -1 time 0) (el-signal "args-out-of-range" (list time -1 0)))
+         (setf (el-buffer-visited-date *el-buffer*) (when (minusp time) :missing))
+         nil)
+        (time
+         (setf (el-buffer-visited-date *el-buffer*) (list (car (el-time-convert time 1000000000))))
+         nil)
+        ((el-buffer-base *el-buffer*) (el-error "An indirect buffer does not have a visited file"))
+        (t
+         (let* ((path (editor-expand-file-name (editor-variable "buffer-file-name")))
+                (op (el-intern "set-visited-file-modtime"))
+                (handler (editor-file-handler path op)))
+           (if handler (el-funcall handler op nil)
+               (let ((date (editor-visited-date path)))
+                 (when date (setf (el-buffer-visited-date *el-buffer*) date))
+                 nil))))))
+
+(def-el "verify-visited-file-modtime" (&optional buffer)
+  (let* ((buf (el-check-buffer (or buffer *el-buffer*)))
+         (path (let ((*el-locals* (el-buffer-locals buf))) (editor-variable "buffer-file-name")))
+         (recorded (el-buffer-visited-date buf))
+         (op (el-intern "verify-visited-file-modtime")))
+    (or (not (el-string-p path)) (not recorded)
+        (let ((handler (editor-file-handler path op)))
+          (if handler (el-funcall handler op buffer)
+              (let ((now (editor-visited-date path)))
+                (if (eq recorded :missing) (not now)
+                    (and now (= (car now) (car recorded))
+                         (or (null (cdr recorded)) (eql (cdr now) (cdr recorded)))))))))))
 ;; Neither editor backend acquires lock files.
+(el-defvar (el-intern "create-lockfiles") nil)
+(def-el "lock-buffer" (&optional file)
+  (when (and file (not (el-string-p file))) (el-wrong-type "stringp" file))
+  (let ((target (or file (editor-variable "buffer-file-truename"))))
+    (when (and target (editor-variable "create-lockfiles") (el-buffer-modified *el-buffer*))
+      (editor-file-error target "Lock files are unavailable"))))
 (def-el "unlock-buffer" () nil)
 
 (defun editor-file-buffer (path original &optional imported)
   (multiple-value-bind (text coding) (editor-decode-text (or original ""))
-    (let* ((mode (cond ((el-funcall (el-intern "string-suffix-p") ".el" path)
-                        (el-intern "emacs-lisp-mode"))
-                       ((el-funcall (el-intern "string-suffix-p") ".org" path)
-                        (el-intern "org-mode"))))
-           (shorthands (when (eq mode (el-intern "emacs-lisp-mode")) (el-file-shorthands text)))
-           (date (if (and original (not imported)) (editor-file-date path) :missing))
+    (let* ((true (editor-visit-truename path))
            (buffer (el-create-buffer (el-unique-buffer-name (editor-basename path)))))
       (el-with-thread-buffer (buffer)
         (el-buffer-reset text path)
-        (setf (el-buffer-visited-text buffer) (unless imported original)
-              (el-buffer-visited-date buffer) date)
+        (editor-record-visit path true (unless imported original))
         (editor-set "default-directory" (editor-directory path))
         (editor-set "buffer-file-coding-system" coding)
         (editor-set "last-coding-system-used" coding)
-        (when mode
-          (handler-case (el-funcall mode)
-            (error (c) (el-kill-buffer buffer) (error c))))
         (when (eq (gethash path *el-library-files*) :data)
           ;; Use GNU format.el for the read-only distribution, including
           ;; text/enriched greetings. Never save decoded text over these files.
@@ -547,8 +1040,10 @@
                 (el-funcall (el-intern "format-decode-buffer")))
             (error (c) (el-kill-buffer buffer) (error c)))
           (editor-set "buffer-read-only" t))
-        (when shorthands
-          (setf (gethash (el-intern "read-symbol-shorthands") *el-locals*) shorthands))
+        ;; Let files.el select the mode and process safe local variables
+        ;; with the same precedence as an ordinary find-file visit.
+        (handler-case (el-funcall (el-intern "normal-mode") t)
+          (error (c) (el-kill-buffer buffer) (error c)))
         (el-run-hook (el-intern "find-file-hook") nil)
         (el-live-buffer buffer)))))
 
@@ -567,26 +1062,27 @@
 
 (miricl:target-case
   (:node
-   (js:define-import editor-host-save ("mirimacs" "save") (:string :string :value :i32) :promise)
-   (defun editor-write-file (path text previous)
+   (js:define-import editor-host-save ("mirimacs" "save") (:string :string :value :i32 :i32 :i32) :promise)
+   (defun editor-write-file (path text previous &optional append)
      (unless (js:can-await-p) (editor-file-error path "Saving requires an asynchronous callback"))
-     (handler-case (js:await (editor-host-save path text (js:to-js previous) (editor-file-modes)))
-       (js:javascript-error (c)
-         (let* ((error (js:javascript-error-value c))
-                (message (js:from-js (js:property error "message"))))
-           (if (equal (js:from-js (js:property error "code")) "EEXIST")
-               (el-signal "file-already-exists" (list message path))
-               (editor-file-error path message)))))))
+     (handler-case (js:await (editor-host-save path text (js:to-js previous) (editor-file-modes)
+                                               (if (editor-variable "write-region-inhibit-fsync") 0 1)
+                                               (if append 1 0)))
+       (js:javascript-error (c) (editor-node-file-error c :save path)))))
   (:browser
-   (defun editor-write-file (path text previous)
+   (defun editor-write-file (path text previous &optional append)
+     (declare (ignore append))
      (handler-case
          (let ((bytes (miricl-utf8:encode text)))
            (when (and previous (not (equal previous (editor-read-file path))))
              (editor-file-error path "File changed since visited"))
+           (editor-require-output path previous)
            (with-open-file (out path :direction :output :element-type '(unsigned-byte 8)
                                     :if-does-not-exist :create :if-exists (and previous :supersede))
              (unless out (el-signal "file-already-exists" (list "File already exists" path)))
-             (write-sequence bytes out)))
+             (write-sequence bytes out))
+           (let ((entry (editor-virtual-entry path nil nil (logand #o666 (editor-file-modes)))))
+             (setf (editor-entry-stamp entry) nil)))
        (file-error () (editor-file-error path "Cannot write file"))))))
 
 (defun editor-temp-token ()
@@ -623,6 +1119,319 @@
 (def-el "make-temp-name" (prefix)
   (editor-temp-file prefix 0 "" nil))
 
+(miricl:target-case
+  (:node
+   (js:define-import editor-host-delete ("mirimacs" "deleteFile") (:string :i32) :promise)
+   (js:define-import editor-host-rename ("mirimacs" "renameFile") (:string :string :i32) :promise)
+   (defun editor-change-entry (path &optional to replace)
+     (unless (js:can-await-p) (editor-file-error path "Changing files requires an asynchronous callback"))
+     (handler-case
+         (js:await (if to (editor-host-rename path to (if replace 1 0)) (editor-host-delete path 0)))
+       (js:javascript-error (c) (editor-node-file-error c (if to :rename :delete) path to)))
+     nil))
+  (:browser
+   (defun editor-move-virtual-file (from to)
+     ;; Do not inherit the source extension through MERGE-PATHNAMES.
+     (rename-file from (if (pathname-type to) to
+                           (make-pathname :defaults to :type :unspecific))))
+   (defun editor-change-entry (path &optional to replace)
+     (handler-case
+         (miricl-threads:without-interrupts
+           (when (probe-file path)
+             (editor-require-file-access (editor-directory path) 3)
+             (when (and to (editor-directory-p (editor-directory to)))
+               (editor-require-file-access (editor-directory to) 3)))
+           (cond ((not (probe-file path))
+                  (when to (el-signal "file-missing" (list "Renaming" "No such file" path to))))
+                 ((editor-directory-p path) (editor-file-error path "Expected a regular file"))
+                 ((null to) (delete-file path))
+                 ((not (editor-directory-p (editor-directory to)))
+                  (el-signal "file-missing" (list "Renaming" "No such directory" path to)))
+                 ((not (probe-file to)) (editor-move-virtual-file path to))
+                 ((not replace) (el-signal "file-already-exists" (list "File already exists" to)))
+                 ((equal path to) nil)
+                 ((editor-directory-p to) (editor-file-error to "Expected a regular file"))
+                 (t
+                  ;; The VM's Common Lisp rename requires a vacant target.
+                  ;; Retain the old entry in case the replacement fails.
+                  (let ((backup (editor-temp-file (concatenate 'string to "-") 0 "" nil)) moved)
+                    (editor-move-virtual-file to backup)
+                    (unwind-protect
+                         (progn (editor-move-virtual-file path to) (setq moved t))
+                      (if moved (delete-file backup) (editor-move-virtual-file backup to))))))
+           (let ((entry (gethash path *editor-virtual-files*)))
+             (remhash path *editor-virtual-files*)
+             (when to
+               (if entry (setf (gethash (copy-seq to) *editor-virtual-files*) entry)
+                   (remhash to *editor-virtual-files*)))))
+       (file-error () (editor-file-error path (if to "Cannot rename file" "Cannot delete file"))))
+     nil)))
+
+;; files.el implements delete-file, including magic filenames and trash.
+(def-el "delete-file-internal" (filename)
+  (editor-change-entry (editor-file-path (editor-expand-file-name filename))))
+
+;; files.el handles recursion, trash and file name handlers. This primitive
+;; only removes one empty directory and never follows a final symlink.
+(def-el "delete-directory-internal" (directory)
+  (let ((path (editor-file-path
+               (el-funcall (el-intern "directory-file-name") (editor-expand-file-name directory)))))
+    (miricl:target-case
+      (:node
+       (unless (js:can-await-p) (editor-file-error path "Changing directories requires an asynchronous callback"))
+       (handler-case (js:await (editor-host-delete path 1))
+         (js:javascript-error (c) (editor-node-file-error c :rmdir path))))
+      (:browser
+       (handler-case
+           (miricl-threads:without-interrupts
+             (unless (editor-directory-p path)
+               (if (probe-file path) (editor-file-error path "Not a directory")
+                   (el-signal "file-missing" (list "Removing directory" "No such directory" path))))
+             (editor-require-file-access (editor-directory path) 3)
+             (delete-file path)
+             (remhash (editor-as-directory path) *editor-virtual-files*))
+         (file-error () (editor-file-error path "Cannot remove directory")))))
+    nil))
+
+(defun editor-rename-target (from newname)
+  (let ((to (editor-expand-file-name newname)))
+    (if (equal (editor-basename to) "")
+        (concatenate 'string to (editor-basename from))
+        to)))
+
+(defun editor-entry-exists-p (path)
+  ;; A dangling symlink occupies the name even if its target is absent.
+  (or (el-funcall (el-intern "file-symlink-p") path)
+      (el-funcall (el-intern "file-exists-p") path)))
+
+(defun editor-query-overwrite (path)
+  (or (el-funcall (el-intern "y-or-n-p") (format nil "File ~A already exists, overwrite anyway? " path))
+      (el-signal "file-already-exists" (list "File already exists" path))))
+
+(defun editor-replace-entry-p (path ok)
+  (if (typep ok 'fixnum)
+      (and (editor-entry-exists-p path) (editor-query-overwrite path))
+      ok))
+
+(miricl:target-case
+  (:node
+   (js:define-import editor-host-link ("mirimacs" "linkFile") (:string :string :i32 :i32) :promise)
+   (js:define-import editor-host-copy ("mirimacs" "copyFile") (:string :string :i32 :i32 :i32 :i32 :i32) :promise)
+   (defun editor-copy-file (path dest replace keep-time ownership permissions)
+     (unless (js:can-await-p) (editor-file-error path "Copying files requires an asynchronous callback"))
+     (handler-case
+         (js:await (editor-host-copy path dest (if replace 1 0) (if keep-time 1 0)
+                                     (if ownership 1 0) (if permissions 1 0) (editor-file-modes)))
+       (js:javascript-error (c) (editor-node-file-error c :copy path dest)))))
+  (:browser
+   (defun editor-copy-file (path dest replace keep-time ownership permissions)
+     ;; All writable VM files share one owner.
+     (declare (ignore ownership))
+     (when (editor-directory-p path) (editor-file-error path "Not a regular file"))
+     (handler-case
+         (with-open-file (in path :element-type '(unsigned-byte 8) :if-does-not-exist nil)
+           (unless in (el-signal "file-missing" (list "Opening input file" "No such file" path)))
+           (when (and replace (equal path dest)) (editor-file-error path "Input and output files are the same"))
+           (when (editor-directory-p dest)
+             (if replace (editor-file-error dest "Not a regular file")
+                 (el-signal "file-already-exists" (list "File exists" dest))))
+           (unless (editor-directory-p (editor-directory dest))
+             (el-signal "file-missing" (list "Opening output file" "No such directory" dest)))
+           (let ((existing (probe-file dest)))
+             (editor-require-file-access path 4)
+             (when (and existing (not replace))
+               (el-signal "file-already-exists" (list "File exists" dest)))
+             (editor-require-output dest existing)
+             (with-open-file (out dest :direction :output :element-type '(unsigned-byte 8)
+                                      :if-exists (and replace :supersede) :if-does-not-exist :create)
+               (unless out (el-signal "file-already-exists" (list "File exists" dest)))
+               (loop with bytes = (make-array 65536 :element-type '(unsigned-byte 8))
+                     for n = (read-sequence bytes in) while (plusp n)
+                     do (write-sequence bytes out :end n)))
+             (let* ((from (editor-virtual-entry path nil nil))
+                    (to (editor-virtual-entry dest nil nil))
+                    (mode (editor-entry-modes from)))
+               (when (or permissions (not existing))
+                 (setf (editor-entry-modes to) (if permissions mode (logand mode (editor-file-modes)))))
+               (setf (editor-entry-stamp to) (and keep-time (editor-virtual-timestamp path from))))))
+       (file-error () (editor-file-error path "Cannot copy file"))))))
+
+(def-el "copy-file" (file newname &optional ok-if-already-exists keep-time preserve-uid-gid preserve-permissions)
+  (let* ((from (editor-expand-file-name file))
+         (to (editor-rename-target from newname))
+         (op (el-intern "copy-file"))
+         (handler (or (editor-file-handler from op) (editor-file-handler to op))))
+    (if handler
+        (el-funcall handler op from to ok-if-already-exists keep-time preserve-uid-gid preserve-permissions)
+        (let* ((path (editor-file-path from)) (dest (editor-file-path to))
+               (replace (editor-replace-entry-p dest ok-if-already-exists)))
+          (editor-copy-file path dest replace keep-time preserve-uid-gid preserve-permissions)
+          nil))))
+
+(def-el "rename-file" (file newname &optional ok-if-already-exists)
+  (let* ((from (editor-expand-file-name file))
+         (to (editor-rename-target from newname))
+         (op (el-intern "rename-file"))
+         (handler (or (editor-file-handler from op) (editor-file-handler to op))))
+    (if handler
+        (el-funcall handler op from to ok-if-already-exists)
+        (let* ((path (editor-file-path from)) (dest (editor-file-path to))
+               (replace (or (and *editor-windows-root* (string-equal path dest))
+                            (editor-replace-entry-p dest ok-if-already-exists))))
+          (editor-change-entry path dest replace)))))
+
+(defun editor-make-link (from newname ok symbolic)
+  ;; A symbolic link stores its target text relative to the link's
+  ;; directory. Only its new name can select a file name handler.
+  (let* ((to (editor-rename-target from newname))
+         (op (el-intern (if symbolic "make-symbolic-link" "add-name-to-file")))
+         (handler (or (and (not symbolic) (editor-file-handler from op))
+                      (editor-file-handler to op))))
+    (if handler (el-funcall handler op from to ok)
+        (miricl:target-case
+          (:browser (el-signal "file-error" (list "File links are not supported" from to)))
+          (:node
+           (let* ((source (if symbolic (editor-guest-name from) (editor-file-path from)))
+                  (dest (editor-file-path to))
+                  (replace (editor-replace-entry-p dest ok)))
+             (unless (js:can-await-p) (editor-file-error dest "Creating a link requires an asynchronous callback"))
+             (handler-case (js:await (editor-host-link source dest (if symbolic 1 0) (if replace 1 0)))
+               (js:javascript-error (c) (editor-node-file-error c (if symbolic :symlink :link) source dest)))
+             nil))))))
+
+(def-el "add-name-to-file" (file newname &optional ok-if-already-exists)
+  (editor-make-link (editor-expand-file-name file) newname ok-if-already-exists nil))
+
+(def-el "make-symbolic-link" (target linkname &optional ok-if-already-exists)
+  (let ((name (editor-filename-string target)))
+    (when (typep ok-if-already-exists 'fixnum)
+      (cond ((eql (position #\~ name) 0) (setq name (editor-expand-file-name name)))
+            ((and (>= (length name) 2) (string= name "/:" :end1 2)) (setq name (subseq name 2)))))
+    (editor-make-link name linkname ok-if-already-exists t)))
+
+(defun editor-output-string (value)
+  ;; Preserve byte strings which contain UTF-8. Never pass an invalid
+  ;; byte sequence through a host string and silently change its contents.
+  (if (stringp value) value
+      (handler-case (miricl-utf8:decode (el-utf8-encode value t))
+        (error () (el-error "Cannot write non-UTF-8 data to a text file")))))
+
+(defun editor-output-region (start end annotations)
+  (if (null annotations) (editor-output-string (el-buffer-value start end))
+      ;; An annotation is inserted before its position. One at END
+      ;; follows the last character written, including for empty spans.
+      (with-output-to-string (out)
+        (let ((at start))
+          (dolist (entry annotations)
+            (let ((pos (car entry)))
+              (when (<= at pos end)
+                (write-string (editor-output-string (el-buffer-value at pos)) out)
+                (write-string (editor-output-string (cdr entry)) out)
+                (setq at pos))))
+          (write-string (editor-output-string (el-buffer-value at end)) out)))))
+
+(defun editor-write-annotations (start end writer)
+  (let* ((original *el-buffer*) (buffers (list original)) annotations
+         (saved (el-funcall (el-intern "mirimacs--save-restriction"))))
+    (labels ((annotate (fn &optional format count)
+               (let* ((prior *el-buffer*)
+                      (new (progv (list (el-intern "write-region-annotations-so-far")) (list annotations)
+                             (if count (el-funcall fn format start end original count)
+                                 (el-funcall fn start end)))))
+                 (unless (eq prior *el-buffer*)
+                   (push *el-buffer* buffers)
+                   (setq start (el-point-min) end (el-point-max) annotations nil))
+                 ;; The hook has access to both lists. Validate and copy
+                 ;; their spines before traversing or sorting them.
+                 (el-list-length annotations)
+                 (el-list-length new)
+                 (let ((all (append annotations (copy-list new))))
+                   (dolist (entry all)
+                     (unless (consp entry) (el-wrong-type "consp" entry))
+                     (unless (integerp (car entry)) (el-wrong-type "integerp" (car entry)))
+                     (unless (el-string-p (cdr entry)) (el-wrong-type "stringp" (cdr entry))))
+                   (setq annotations (stable-sort all #'< :key #'car))))))
+      (unwind-protect
+           (el-with-thread-buffer (original)
+             (unwind-protect
+                  (progn
+                    (el-clear-labels)
+                    (unless start (el-widen))
+                    (unless (el-string-p start)
+                      (el-run-hook (el-intern "write-region-annotate-functions") nil nil #'annotate)
+                      (let ((formats (editor-variable "buffer-file-format")))
+                        (el-list-length formats)
+                        (loop for fmt in (copy-list formats) for i from 0
+                              do (annotate (el-intern "format-annotate-function") fmt i))))
+                    (funcall writer (if (el-string-p start) (editor-output-string start)
+                                        (editor-output-region (or start (el-point-min))
+                                                              (if start end (el-point-max)) annotations))))
+               (dolist (buffer buffers)
+                 (when (el-buffer-name buffer)
+                   (el-set-buffer buffer)
+                   (let ((post (editor-variable "write-region-post-annotation-function")))
+                     (when post (el-funcall post)))))))
+        (el-funcall (el-intern "mirimacs--restore-restriction") saved)))))
+
+(defun editor-write-at (path previous contents append)
+  (cond ((null append) contents)
+        ((not (realp append)) (concatenate 'string previous contents))
+        (t
+         ;; A numeric APPEND is a byte offset. The text service cannot
+         ;; create sparse files or publish a partial UTF-8 character.
+         (let* ((bytes (miricl-utf8:encode (or previous "")))
+                (replacement (miricl-utf8:encode contents)))
+           (unless (and (integerp append) (<= 0 append (length bytes)))
+             (editor-file-error path "Invalid offset for a UTF-8 text file"))
+           (let ((out (make-array (max (length bytes) (+ append (length replacement)))
+                                  :element-type '(unsigned-byte 8))))
+             (replace out bytes)
+             (replace out replacement :start1 append)
+             (handler-case (miricl-utf8:decode out)
+               (error () (editor-file-error path "Invalid UTF-8 after write"))))))))
+
+(def-el "write-region" (start end filename &optional append visit lockname mustbenew)
+  (let ((visiting (or (eq visit t) (el-string-p visit)))
+        (op (el-intern "write-region")))
+    (when (and visiting (el-buffer-base *el-buffer*))
+      (el-error "Cannot do file visiting in an indirect buffer"))
+    (unless (or (null start) (el-string-p start))
+      (multiple-value-setq (start end) (el-region-bounds start end)))
+    (let* ((path (editor-expand-file-name filename))
+           (target (if (el-string-p visit) (editor-expand-file-name visit) path))
+           (handler (or (editor-file-handler path op)
+                        (and (el-string-p visit) (editor-file-handler visit op)))))
+      (if handler
+          (prog1 (el-funcall handler op start end path append visit (or lockname target) mustbenew)
+            (when visiting
+              (setf (el-buffer-file *el-buffer*) target)
+              (editor-note-saved)))
+          (let* ((file (editor-file-path path))
+                 (previous (unless (eq mustbenew (el-intern "excl")) (editor-read-file file)))
+                 coding contents)
+            (when (and mustbenew previous) (editor-query-overwrite file))
+            (flet ((output (text)
+                     (setq coding (or (editor-variable "coding-system-for-write") (editor-file-coding))
+                           contents (editor-write-at file previous (editor-encode-text text coding) append))
+                     (editor-write-file file contents previous (and append (not (realp append))))))
+              (cond ((or (editor-variable "write-region-post-annotation-function")
+                         (and (not (el-string-p start))
+                              (or (editor-variable "buffer-file-format")
+                                  (editor-variable "write-region-annotate-functions"))))
+                     (editor-write-annotations start end #'output))
+                    ((null start) (output (editor-output-string (el-buffer-string))))
+                    ((el-string-p start) (output (editor-output-string start)))
+                    (t (output (editor-output-string (el-buffer-value start end))))))
+            (editor-set "last-coding-system-used" coding)
+            (when visiting
+              (setf (el-buffer-file *el-buffer*) target
+                    (el-buffer-visited-text *el-buffer*) contents
+                    (el-buffer-visited-date *el-buffer*) (editor-visited-date file))
+              (editor-note-saved))
+            (when (and (or (null visit) visiting) (not (editor-variable "noninteractive")))
+              (el-funcall (el-intern "message") "Wrote %s" target))
+            nil)))))
+
 (defun editor-save (&optional name)
   (let ((buffer (or (el-buffer-base *el-buffer*) *el-buffer*)))
     (el-with-thread-buffer (buffer)
@@ -641,22 +1450,35 @@
     (when (or name (null previous) (el-buffer-modified buffer))
       (el-run-hook (el-intern "before-save-hook") nil)
       (el-set-buffer buffer)
-      (let* ((text (editor-export-text))
-             (date (progn (editor-write-file path text previous) (editor-file-date path))))
+      (let ((true (editor-visit-truename path))
+            (text (editor-export-text)))
+        (editor-write-file path text previous)
         ;; Commit the new file identity only after a successful close.
         (unless same
-          (setf (el-buffer-name buffer)
+          (setf (el-buffer-last-name buffer) (el-buffer-name buffer)
+                (el-buffer-name buffer)
                 (el-unique-buffer-name (editor-basename path) (el-buffer-name buffer))
                 (el-buffer-file buffer) path)
           (editor-set "default-directory" (editor-directory path)))
-        (setf (el-buffer-visited-text buffer) text
-              (el-buffer-visited-date buffer) date
-              (el-buffer-modified buffer) nil)
+        (editor-record-visit path true text)
         (editor-set "last-coding-system-used" (editor-file-coding))
         (el-run-hook (el-intern "after-save-hook") nil)))
     path))
 
-(def-el "get-file-buffer" (filename) (editor-visiting (editor-expand filename)))
+(def-el "get-file-buffer" (filename)
+  (let* ((path (editor-expand-file-name filename))
+         (op (el-intern "get-file-buffer"))
+         (handler (editor-file-handler path op)))
+    (if handler
+        (let ((buffer (el-funcall handler op path)))
+          (when (el-buffer-p buffer) buffer))
+        (editor-visiting (editor-filename-string path)))))
+(def-el "get-truename-buffer" (filename)
+  ;; files.el supplies the abbreviated truename. Comparing it does not
+  ;; invoke filename handlers or perform another filesystem operation.
+  (loop for buf in *el-buffers*
+        for true = (gethash (el-intern "buffer-file-truename") (el-buffer-locals buf))
+        when (and (el-string-p true) (el-string-equal true filename)) return buf))
 (defun editor-enable-file-visits ()
   ;; Install the host visit operation after files.el. Both Lisp callers
   ;; and the display use GNU find-file for buffer selection. The host
@@ -664,8 +1486,16 @@
   (def-el "find-file-noselect" (filename &optional nowarn rawfile wildcards)
     (declare (ignore nowarn wildcards))
     (when rawfile (el-error "Literal file visits are unavailable"))
-    (let ((path (editor-file-path filename t)))
-      (or (editor-visiting path) (editor-file-buffer path (editor-read-file path))))))
+    (let ((file (editor-expand-file-name filename)))
+      (if (editor-directory-p file)
+          (let ((name (if (editor-variable "find-file-visit-truename")
+                          (el-funcall (el-intern "file-truename") file) file)))
+            (or (and (editor-variable "find-file-run-dired")
+                     (el-run-hook (el-intern "find-directory-functions")
+                                  (list (el-funcall (el-intern "abbreviate-file-name") name)) :success))
+                (el-error "~A is a directory" file)))
+          (let ((path (editor-file-path file t)))
+            (or (editor-visiting path) (editor-file-buffer path (editor-read-file path))))))))
 
 (def-el "save-buffer" (&optional arg)
   (declare (ignore arg))

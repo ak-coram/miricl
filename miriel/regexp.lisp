@@ -25,17 +25,6 @@
               (setf (aref out j) (aref string i))
               (incf j)))))))
 
-;; Operate in character offsets, including Emacs codes outside Unicode.
-;; The punctuation scanner needs ASCII only. Never confuse raw bytes
-;; in a unibyte pattern or subject with Latin-1 in a multibyte string.
-(defun el-regexp-code (s i)
-  (let ((c (el-string-code s i)))
-    (if (and (>= c 128) (el-byte-string-p s)) (+ c #x3fff00) c)))
-
-(defun el-regexp-punctuation (s)
-  (if (stringp s) s
-      (map 'string (lambda (x) (code-char (if (< x 128) x 0))) s)))
-
 (defun el-regexp-bracket (source s i)
   ;; Inside an Emacs set, backslash is literal and a leading ] (also
   ;; after negation) is part of the set. Reversed ranges contribute nothing.
@@ -52,10 +41,10 @@
                    (end (pushnew (el-skip-class (subseq s (+ i 2) end) #'el-invalid-regexp) classes)
                         (setq i (+ end 2)))
                    (t
-                    (let* ((lo (el-regexp-code source i))
+                    (let* ((lo (el-multibyte-code source i))
                            (hi (if (and (< (+ i 2) n) (char= (char s (1+ i)) #\-)
                                         (char/= (char s (+ i 2)) #\]))
-                                   (el-regexp-code source (incf i 2)) lo)))
+                                   (el-multibyte-code source (incf i 2)) lo)))
                       (cond ((and (< lo 128) (>= hi #x3fff80))
                              (push (cons lo 127) ranges)
                              (push (cons #x3fff80 hi) ranges))
@@ -114,7 +103,7 @@
   ;; OPEN holds the enclosing alternatives, so the parser's call depth
   ;; is independent of group nesting. Alternatives stay in reverse order
   ;; ready to push onto the backtracking stack.
-  (let* ((source regexp) (s (el-regexp-punctuation source)) (i 0) (n (length s))
+  (let* ((source regexp) (s (el-string-punctuation source)) (i 0) (n (length s))
          (spaces (el-value (el-intern "search-spaces-regexp")))
          (highest 0) open seq branches resume)
     ;; Only syntax is precomputed. Syntax tables, case and captures still
@@ -129,7 +118,7 @@
            (repeatable () (and seq (not (member (car seq) '(:bol :start))))))
       (loop while (or resume (< i n)) do
         (when (= i n)
-          (setq i resume resume nil source regexp s (el-regexp-punctuation regexp) n (length s)))
+          (setq i resume resume nil source regexp s (el-string-punctuation regexp) n (length s)))
         (let ((c (next)))
           (cond
             ((char= c #\[)
@@ -150,7 +139,7 @@
                (if (and (< i n) (or (find (char s i) "+*?")
                                     (and (peek #\\) (< (1+ i) n) (char= (char s (1+ i)) #\{))))
                    (loop repeat (- i from) do (push 32 seq))
-                   (setq resume i source spaces s (el-regexp-punctuation source) i 0 n (length s)))))
+                   (setq resume i source spaces s (el-string-punctuation source) i 0 n (length s)))))
             ((char= c #\\)
              (when (= i n) (el-invalid-regexp "Trailing backslash"))
              (let ((op (next)))
@@ -194,8 +183,8 @@
                  (#\_ (push (case (next)
                               (#\< :symbol-start) (#\> :symbol-end)
                               (otherwise (el-invalid-regexp "Invalid regular expression"))) seq))
-                 (otherwise (push (el-regexp-code source (1- i)) seq)))))
-            (t (push (el-regexp-code source (1- i)) seq))))))
+                 (otherwise (push (el-multibyte-code source (1- i)) seq)))))
+            (t (push (el-multibyte-code source (1- i)) seq))))))
     (when open (el-invalid-regexp "Unmatched ( or \\("))
     (values (if branches (list (list :group nil (cons (nreverse seq) branches))) (nreverse seq))
             (min highest 255))))
@@ -244,8 +233,8 @@
     (:bol (or (zerop i) (= 10 (el-string-code s (1- i)))))
     (:eol (or (= i (length s)) (= 10 (el-string-code s i))))
     (otherwise
-     (let* ((a (and (plusp i) (el-regexp-code s (1- i))))
-            (b (and (< i (length s)) (el-regexp-code s i)))
+     (let* ((a (and (plusp i) (el-multibyte-code s (1- i))))
+            (b (and (< i (length s)) (el-multibyte-code s i)))
             (l (and a (el-regexp-syntax (1- i) a table properties)))
             (r (and b (el-regexp-syntax i b table properties))))
        (case op
@@ -276,7 +265,7 @@
                (otherwise (and (< code #x110000) (el-skip-class-p class code table))))))))
 
 (defun el-regexp-one (item s i fold table properties)
-  (let ((c (el-regexp-code s i)))
+  (let ((c (el-multibyte-code s i)))
     (cond ((integerp item) (or (= c item)
                                (and fold (= (el-case-fold-code c fold) (el-case-fold-code item fold)))))
           ((eq item :any) (/= c 10))
@@ -329,8 +318,8 @@
              (let* ((pair (aref captures (second item))) (size (and pair (- (cdr pair) (car pair)))))
                (if (and size (<= (+ i size) high)
                         (loop for x from (car pair) below (cdr pair) for y from i
-                              always (= (el-case-fold-code (el-regexp-code s x) fold)
-                                        (el-case-fold-code (el-regexp-code s y) fold))))
+                              always (= (el-case-fold-code (el-multibyte-code s x) fold)
+                                        (el-case-fold-code (el-multibyte-code s y) fold))))
                    (incf i size) (setq failed t))))
             ((or (eq op :repeat) (eq op :again))
              (let* ((initial (eq op :repeat)) (rep (if initial item (second item)))
@@ -367,6 +356,22 @@
                     do (setf (aref captures (car entry)) (cdr entry)))
               (if (> i (fifth choice)) (decf (fourth choice)) (pop choices)))))))))
 
+(defun el-regexp-leading-anchor (item)
+  ;; A required group may hide the anchor. Every branch must demand it
+  ;; before consuming anything. Empty alternatives and optional groups
+  ;; keep the general search, as do syntax and category assertions.
+  (let ((anchor :start) pending)
+    (loop
+      (cond ((eq item :bol) (setq anchor :bol))
+            ((eq item :start))
+            ((and (consp item) (eq (car item) :group))
+             (dolist (branch (third item)) (push (car branch) pending)))
+            ((and (consp item) (eq (car item) :repeat) (plusp (third item)))
+             (push (second item) pending))
+            (t (return nil)))
+      (unless pending (return anchor))
+      (setq item (pop pending)))))
+
 (defun el-match-string-indices (regexp string start &optional backward (low start)
                                 (high (length string)) point longest properties)
   (unless (el-string-p regexp) (el-wrong-type "stringp" regexp))
@@ -381,20 +386,34 @@
                                                              (el-intern "syntax-table")))))))
            (captures (make-array (1+ groups) :initial-element nil))
            (limit (if backward low high)) (step (if backward -1 1))
-           ;; Only a literal in the first instruction is unconditional.
-           ;; In particular, never skip syntax or category assertions.
            (code (car program))
            (literal (and (not fold) (/= start limit) (integerp code) (stringp string)
                          (< code char-code-limit) (not (<= #xd800 code #xdfff))
-                         (code-char code))))
+                         (code-char code)))
+           (anchor (and (/= start limit) (not literal) (el-regexp-leading-anchor code)))
+           (newline (and (eq anchor :bol) (if (stringp string) #\Newline 10))))
+      (when (eq anchor :start)
+        (return-from el-match-string-indices
+          (and (zerop (if backward low start))
+               (el-regexp-at program captures string 0 high point fold table properties longest))))
       ;; A reverse search tries the rightmost possible *start* first.
       ;; HIGH limits consumption, but assertions can inspect either side.
       (loop for pos = start then (+ pos step)
-            do (when literal
-                 (setq pos (if backward
-                               (position literal string :start low :end (min high (1+ pos)) :from-end t)
-                               (position literal string :start pos :end high)))
-                 (unless pos (return nil)))
+            do (cond
+                 (literal
+                  (setq pos (if backward
+                                (position literal string :start low :end (min high (1+ pos)) :from-end t)
+                                (position literal string :start pos :end high)))
+                  (unless pos (return nil)))
+                 ((and newline (plusp pos))
+                  ;; The newline immediately before LOW can start a match
+                  ;; at LOW, and a zero-width match can start at HIGH.
+                  (let ((at (if backward
+                                (position newline string :start (max 0 (1- low)) :end pos :from-end t)
+                                (position newline string :start (1- pos) :end high))))
+                    (cond (at (setq pos (1+ at)))
+                          ((and backward (zerop low)) (setq pos 0))
+                          (t (return nil))))))
                (let ((data (el-regexp-at program captures string pos high point fold table properties longest)))
                  (when (or data (= pos limit)) (return data)))
                (when (plusp groups) (fill captures nil))))))

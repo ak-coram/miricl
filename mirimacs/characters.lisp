@@ -32,10 +32,182 @@
 ;; The display keeps no separate shaped glyph cache. Discard its
 ;; viewport so the next update delivers the complete visible text.
 (def-el "clear-composition-cache" () (el-reset-viewport))
+
+(defun el-character-vector-p (value)
+  (and (vectorp value) (not (el-string-p value)) (not (bit-vector-p value))))
+
+(defun el-string-bounds (string start end)
+  (unless (el-string-p string) (el-wrong-type "stringp" string))
+  (when (and start (not (integerp start))) (el-wrong-type "integerp" start))
+  (when (and end (not (integerp end))) (el-wrong-type "integerp" end))
+  (let* ((size (length string))
+         (from (cond ((null start) 0) ((minusp start) (+ size start)) (t start)))
+         (to (cond ((null end) size) ((minusp end) (+ size end)) (t end))))
+    (unless (<= 0 from to size)
+      (el-signal "args-out-of-range" (list string start end)))
+    (values from to)))
+
+(defun el-compose-text (start end components function string)
+  ;; A fresh identity distinguishes adjacent compositions.  Keep the
+  ;; original length so edits to part of a run invalidate its composition.
+  (el-change-properties start end
+                        (list (el-intern "composition") (cons (cons (- end start) components) function))
+                        string :add))
+
+(def-el "compose-string-internal" (string start end &optional components function)
+  (multiple-value-bind (from to) (el-string-bounds string start end)
+    (el-compose-text from to components function string))
+  string)
+
+(def-el "compose-region-internal" (start end &optional components function)
+  (multiple-value-bind (from to) (el-region-bounds start end)
+    (unless (or (listp components) (typep components 'fixnum)
+                (el-string-p components) (el-character-vector-p components))
+      (el-wrong-type "vectorp" components))
+    (el-compose-text from to components function nil))
+  nil)
+
+(defun el-composition-components (from to string components)
+  ;; composite.el decodes rules in place in the returned vector.
+  (cond ((null components)
+         (values (map 'vector #'identity
+                      (el-sequence (if string (subseq string from to) (el-buffer-value from to)))) t))
+        ((typep components 'fixnum) (values (vector components) t))
+        ((el-string-p components) (values (map 'vector #'identity (el-sequence components)) t))
+        (t (let ((vec (map 'vector #'identity (el-sequence components))))
+             (when (and (oddp (length vec)) (every #'integerp vec))
+               (values vec nil))))))
+
+(defun el-static-composition (pos limit string detail)
+  (let* ((low (if string 0 (el-point-min))) (high (if string (length string) (el-point-max)))
+         (key (el-intern "composition")))
+    (unless (<= low pos high) (el-signal "args-out-of-range" (list (or string *el-buffer*) pos)))
+    (unless (and (< pos high) (el-get-text-property pos key string))
+      (unless (and limit (>= limit 0) (/= pos limit)) (return-from el-static-composition nil))
+      (setq limit (min high (max low limit)))
+      (cond ((< pos limit)
+             (setq pos (el-property-change pos string limit nil key))
+             (when (>= pos limit) (return-from el-static-composition nil)))
+            ((> pos limit)
+             (unless (el-get-text-property (1- pos) key string)
+               (setq pos (el-property-change pos string limit t key)))
+             (when (<= pos limit) (return-from el-static-composition nil))
+             (decf pos))
+            (t (return-from el-static-composition nil))))
+    (let* ((prop (el-get-text-property pos key string))
+           (from (el-property-change (1+ pos) string low t key))
+           (to (el-property-change pos string high nil key))
+           (entry (and (consp prop) (car prop)))
+           (components (and (consp entry) (cdr entry)))
+           (valid (and (consp entry) (eql (car entry) (- to from))
+                       (or (listp components) (typep components 'fixnum)
+                           (el-string-p components) (el-character-vector-p components)))))
+      (if (and detail valid)
+          (multiple-value-bind (vec relative) (el-composition-components from to string components)
+            (if vec (list from to vec relative (cdr prop) (editor-composition-width vec relative))
+                (list from to)))
+          (list from to valid)))))
+
+(def-el "find-composition-internal" (pos limit string detail)
+  (when (and string (not (el-string-p string))) (el-wrong-type "stringp" string))
+  (el-static-composition (el-position pos) (when limit (el-position limit)) string detail))
+
 ;; mule.el grows this registry and constructs the forward and reverse
 ;; tables. Slot 1 is the longest sequence translated by a table.
 (el-put (el-intern "translation-table") (el-intern "char-table-extra-slots") 2)
 (el-defvar (el-intern "translation-table-vector") (make-array 16 :initial-element nil))
+
+(defun el-translated-char (code table)
+  (let ((value (el-char-ref table code)))
+    (if (typep value '(integer 0 #x3fffff)) value code)))
+
+(defun el-input-translation (code table)
+  ;; character.c (translate_char) applies nested lists left to right.
+  ;; Stacks retain only the current path so a table can be used again.
+  (unless table (return-from el-input-translation code))
+  (let (pending path)
+    (loop
+      (cond ((el-char-table-p table) (setq code (el-translated-char code table)))
+            ((consp table)
+             (when (member table path :test #'eq) (el-signal "circular-list" (list table)))
+             (el-list-length table)
+             (push table path)
+             (push table pending)))
+      (loop while (and pending (null (car pending))) do (pop pending) (pop path))
+      (unless pending (return code))
+      (setq table (pop (car pending))))))
+
+(defun el-translation (mapping start end)
+  ;; make-translation-table-from-alist preserves input order. Use the
+  ;; first whole match within the region, including for a reverse table.
+  (cond ((el-character-vector-p mapping) (values (el-concat mapping) 1))
+        ((consp mapping)
+         (let ((pair
+                 (car (el-matching-tail
+                       mapping
+                       (lambda (item)
+                         (let ((from (and (consp item) (car item))))
+                           (when (el-character-vector-p from)
+                             (when (zerop (length from)) (el-error "Empty translation source"))
+                             (and (<= (length from) (- end start))
+                                  (loop for code across from for pos from start
+                                        always (eql (el-check-char-code code) (el-char-at pos)))))))))))
+           (when pair
+             (let ((to (cdr pair)))
+               (values (if (el-character-vector-p to) (el-concat to) (el-character-string to))
+                       (length (car pair)))))))))
+
+(def-el "translate-region-internal" (start end table)
+  (multiple-value-bind (a b) (el-region-bounds start end)
+    (let ((chars (el-string-p table)) (changed 0) hooks)
+      (unless (or chars (and (el-char-table-p table)
+                             (eq (el-char-table-purpose table) (el-intern "translation-table"))))
+        (el-error "Not a translation table"))
+      ;; GNU modify_text announces the entire region and marks it as
+      ;; modified even if no character ultimately needs translating.
+      (setq hooks (el-before-change a b))
+      (miricl-threads:without-interrupts
+        (el-region-bounds a b)
+        (el-check-text-change a b)
+        (let ((text (el-current-text)) (undo (el-undo-list)))
+          (unless (or (el-text-modified text) (eq undo t))
+            (push (setf (el-text-clean-entry text) (el-first-change-record)) undo)
+            (el-set (el-intern "buffer-undo-list") undo nil))
+          (setf (el-text-chars-tick text) (incf (el-text-tick text))
+                (el-text-modified text) t)))
+      (loop while (< a b) do
+        (let* ((old (or (el-char-at a) (el-signal "args-out-of-range" (list *el-buffer* a b))))
+               (multi (el-value (el-intern "enable-multibyte-characters")))
+               (value (if chars (and (< old (length table)) (el-string-code table old))
+                          (el-char-ref table old))))
+          (cond ((typep value '(integer 0 #x3fffff))
+                 ;; GNU converts string tables to bytes before lookup in
+                 ;; unibyte buffers. In multibyte buffers it compares the
+                 ;; original byte before promoting a changed raw byte.
+                 (when (and chars (not multi)) (setq value (logand value 255)))
+                 (unless (= value old)
+                   (when (and chars multi) (setq value (el-multibyte-element table value)))
+                   ;; Same-width substitutions keep existing properties,
+                   ;; point and marker positions. Others replace the text.
+                   (if (if multi (= (el-char-bytes value) (el-char-bytes old))
+                           (or chars (< value 128)))
+                       (progn
+                         (miricl-threads:without-interrupts
+                           (el-commit-char-substitution a (1+ a) old value nil))
+                         (el-after-change hooks a (1+ a) 1))
+                       (el-replace-region a (1+ a) (el-character-string value) nil))
+                   (incf changed))
+                 (incf a))
+                (t
+                 (multiple-value-bind (new consumed) (el-translation value a b)
+                   (if (not new) (incf a)
+                       (progn
+                         (el-replace-region a (+ a consumed) new nil)
+                         (incf changed (length new))
+                         (incf b (- (length new) consumed))
+                         (incf a (length new)))))))))
+      changed)))
+
 (dolist (name '("char-code-property-alist" "unicode-category-table" "script-representative-chars"
                 "auto-composition-emoji-eligible-codepoints" "current-iso639-language"))
   (el-defvar (el-intern name) nil))
@@ -58,17 +230,8 @@
                  (= (length slots) 5))
       (el-error "Invalid Unicode property table"))
     slots))
-(defun el-property-values (slots)
-  (let ((values (aref slots 4)))
-    (unless (and (vectorp values) (not (el-string-p values)) (not (bit-vector-p values)))
-      (el-wrong-type "vectorp" values))
-    values))
 (def-el "get-unicode-property-internal" (table char)
-  (let* ((slots (el-unicode-slots table)) (value (el-char-ref table char)))
-    (if (and (eql 0 (aref slots 1)) (typep value '(integer 0 *)))
-        (let ((values (el-property-values slots)))
-          (if (< value (length values)) (aref values value) value))
-        value)))
+  (el-unicode-value (el-unicode-slots table) (el-char-ref table char)))
 (def-el "put-unicode-property-internal" (table char value)
   (let ((slots (el-unicode-slots table)))
     (el-check-char-code char)
@@ -76,15 +239,18 @@
       (0 (unless (or (null value) (typep value '(integer 0 #x3fffff)))
            (el-wrong-type "integerp" value)))
       (1 (setq value (or (position value (el-property-values slots) :test #'el-eq)
-                         (el-signal "wrong-type-argument" (list "Unicode property value" value))))))
+                         (el-signal "wrong-type-argument" (list "Unicode property value" value)))))
+      (2 (unless (typep value 'fixnum) (el-wrong-type "fixnump" value))
+         (let* ((values (el-property-values slots))
+                (index (position value values :test #'el-eq)))
+           (unless index
+             ;; chartab.c's numeric encoder extends the value vector
+             ;; with the newly assigned index for a missing fixnum.
+             (setq index (length values))
+             (setf (aref slots 4) (concatenate 'vector values (vector index))))
+           (setq value index))))
     (el-char-set table char value)
     nil))
-
-(def-el "capitalize" (object)
-  ;; During bootstrap, use alphanumerics for word boundaries.
-  (cond ((integerp object) (char-code (char-upcase (el-character object))))
-        ((el-string-p object) (string-capitalize (el-string object)))
-        (t (el-wrong-type "stringp" object))))
 
 ;;; Keep the property lists constructed by international/mule.el. Aliases
 ;;; share the descriptor. Copy numeric bounds out of the public plist.
@@ -93,8 +259,10 @@
 (defvar *el-charsets* (make-hash-table :test 'eq))
 (defvar *el-charset-order* nil)
 (defvar *el-preferred-charsets* nil)
+(defvar *el-temporary-charset-maps* (make-hash-table :test 'eq))
 (el-defvar (el-intern "charset-list") nil)
 (el-defvar (el-intern "char-unify-table") nil)
+(el-defvar (el-intern "inhibit-load-charset-map") nil)
 
 (defun el-charset (name)
   (or (gethash name *el-charsets*) (el-wrong-type "charsetp" name)))
@@ -216,7 +384,7 @@
 (def-el "set-charset-plist" (name plist) (setf (el-charset-plist (el-charset name)) plist))
 
 ;; Mule registers a symbol over the private range. Resolve the map lazily
-;; when this charset is first used for conversion.
+;; when this charset is first used for decoding.
 (def-el "unify-charset" (name &optional map deunify)
   (let* ((cs (el-charset name)) (offset (el-charset-offset cs))
          (key (el-intern "char-unify-table")) (table (el-value key)))
@@ -229,6 +397,7 @@
       (el-set-char-range table (cons offset (+ offset (- (el-charset-end cs)
                                                          (el-charset-start cs))))
                          (unless deunify name))
+      (remhash cs *el-temporary-charset-maps*)
       (setf (el-charset-unified cs) (not deunify)
             (el-charset-mapping cs) nil)))
   nil)
@@ -250,16 +419,7 @@
                                   (el-intern ":ascii-compatible-p") ascii
                                   (el-intern ":code-offset") offset)))
 
-(defvar *el-category-codings* (make-hash-table :test 'eq))
 (defvar *el-safe-terminal-coding* (el-intern "no-conversion"))
-(defvar *el-category-order*
-  (mapcar (lambda (s) (el-intern (concatenate 'string "coding-category-" s)))
-          '("iso-7" "iso-7-tight" "iso-8-1" "iso-8-2" "iso-7-else" "iso-8-else"
-            "utf-8-auto" "utf-8" "utf-8-sig" "utf-16-auto" "utf-16-be" "utf-16-le"
-            "utf-16-be-nosig" "utf-16-le-nosig" "charset" "sjis" "big5" "ccl"
-            "emacs-mule" "raw-text" "undecided")))
-(el-defvar (el-intern "coding-category-list") (copy-list *el-category-order*))
-(dolist (category *el-category-order*) (el-defvar category (el-intern "no-conversion")))
 (el-defvar (el-intern "latin-extra-code-table") (make-array 256 :initial-element nil))
 (defun el-coding-class (type charsets ascii extra)
   ;; The type-specific parameters come from define-coding-system in mule.el.
@@ -315,9 +475,7 @@
     (let* ((category (el-intern (concatenate 'string "coding-category-" suffix)))
            (attrs (list* (el-intern ":ascii-compatible-p") compatible
                          (el-intern ":category") category plist)))
-      (el-install-coding name category attrs eol)
-      (unless (gethash category *el-category-codings*)
-        (setf (gethash category *el-category-codings*) name))))
+      (el-install-coding name category attrs eol)))
   nil)
 
 (el-primitives
@@ -329,22 +487,6 @@
   (el-coding name)
   (setf *el-safe-terminal-coding* name)
   nil)
-
-(def-el "set-coding-system-priority" (&rest names)
-  (let ((specs (mapcar #'el-coding names)) chosen)
-    (loop for name in names for spec in specs for category = (el-coding-category spec)
-          unless (member category chosen)
-            do (push category chosen)
-               (setf (gethash category *el-category-codings*) (el-coding-base spec))
-               (el-set category name))
-    (let ((tail (remove-if (lambda (c) (member c chosen)) *el-category-order*)))
-      (setf *el-category-order* (nconc (nreverse chosen) tail)))
-    (el-set (el-intern "coding-category-list") (copy-list *el-category-order*)))
-  nil)
-(def-el "coding-system-priority-list" (&optional highest)
-  (let ((names (loop for c in *el-category-order*
-                     for name = (gethash c *el-category-codings*) when name collect name)))
-    (if highest (first names) names)))
 
 ;; The two initial coding systems that mule-conf.el aliases.
 (dolist (raw '(t nil))

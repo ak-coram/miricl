@@ -3,7 +3,6 @@
 (defalias 'string-equal #'string=)
 (defalias 'string-lessp #'string<)
 (defalias 'string-greaterp #'string>)
-(defalias 'format-message #'format)
 (defalias 'any #'member-if)
 (defalias 'int-to-string #'number-to-string)
 (defalias 'sxhash #'sxhash-equal)
@@ -37,7 +36,7 @@
 
 ;; Inserting a new association may replace the whole list.  Expand its
 ;; enclosing place recursively so nested updates preserve the new head.
-(defun miriel--update-map (place updater)
+(defun miriel--update-map (place updater parents)
   (let* ((alist (eq (car place) 'alist-get))
          (container (if alist (caddr place) (cadr place)))
          (key-form (if alist (cadr place) (caddr place)))
@@ -62,19 +61,57 @@
                           ,value))))
                `(let ((,map ,getter) ,@(unless alist (list (list key key-form)))
                       ,@(cl-mapcar #'list vars args))
-                  ,(funcall updater read write)))))))
+                  ,(funcall updater read write))))
+           (cons place parents))))
     (if alist `(let ((,key ,key-form)) ,body) body)))
 
 ;; Expand the place arguments into bindings once.  The updater receives
 ;; a read form and a setter, so side effects need not be duplicated.
-(defun miriel--update-place (place updater)
+(defun miriel--update-place (place updater &optional parents)
+  (when (consp place)
+    (when (memq place parents) (signal 'circular-list (list place)))
+    (let ((op (car place)) (n (length (cdr place))))
+      (unless (cond ((memq op '(caar cadr cdar cddr)) (= n 1))
+                    ((memq op '(nth nthcdr elt)) (= n 2))
+                    ((memq op '(cl-get cl-getf gethash)) (memq n '(2 3)))
+                    ((eq op 'map-elt) (<= 2 n 4))
+                    ((eq op 'alist-get) (<= 2 n 5))
+                    (t t))
+        (signal 'wrong-number-of-arguments (list op n)))))
   (when (eq (car-safe place) 'oref)
     (setq place (list 'slot-value (cadr place) (list 'quote (caddr place)))))
   (when (eq (car-safe place) 'oref-default)
     (setq place (list 'eieio-oref-default (cadr place) (list 'quote (caddr place)))))
   (cond
    ((symbolp place) (funcall updater place (lambda (value) (list 'setq place value))))
-   ((memq (car place) '(alist-get map-elt)) (miriel--update-map place updater))
+   ((memq (car place) '(alist-get map-elt)) (miriel--update-map place updater parents))
+   ((eq (car place) 'nthcdr)
+    ;; Updating the whole tail replaces its enclosing place.
+    (let ((i (make-symbol "index")))
+      `(let ((,i ,(cadr place)))
+         ,(miriel--update-place
+           (caddr place)
+           (lambda (get put)
+             (funcall updater `(nthcdr ,i ,get)
+                      (lambda (v)
+                        `(if (<= ,i 0) ,(funcall put v)
+                           (setcdr (nthcdr (1- ,i) ,get) ,v)))))
+           (cons place parents)))))
+   ((eq (car place) 'cl-getf)
+    ;; Evaluate place arguments once, but read the current plist on write.
+    (let ((key (make-symbol "key")) (default (make-symbol "default"))
+          (value (make-symbol "value")))
+      (miriel--update-place
+       (cadr place)
+       (lambda (get put)
+         `(let ((,key ,(caddr place)) (,default ,(cadddr place)))
+            ,(funcall updater
+                      `(cl-getf ,get ,key ,default)
+                      (lambda (form)
+                        `(let ((,value ,form))
+                           ,(funcall put `(cl--set-getf ,get ,key ,value))
+                           ,value)))))
+       (cons place parents))))
    (t
     (let* ((op (car place))
            (args (cdr place))
@@ -85,6 +122,9 @@
             (cond
              ((eq op 'car) (lambda (v) (list 'setcar (car vars) v)))
              ((eq op 'cdr) (lambda (v) (list 'setcdr (car vars) v)))
+             ((eq op 'caar) (lambda (v) (list 'setcar (list 'car (car vars)) v)))
+             ((eq op 'cadr) (lambda (v) (list 'setcar (list 'cdr (car vars)) v)))
+             ((eq op 'cdar) (lambda (v) (list 'setcdr (list 'car (car vars)) v)))
              ((eq op 'cddr) (lambda (v) (list 'setcdr (list 'cdr (car vars)) v)))
              ((eq op 'nth) (lambda (v) (list 'setcar (cons 'nthcdr vars) v)))
              ((eq op 'aref) (lambda (v) (append (cons 'aset vars) (list v))))
@@ -93,6 +133,8 @@
                 (let ((seq (car vars)) (i (cadr vars)))
                   `(if (listp ,seq) (setcar (nthcdr ,i ,seq) ,v) (aset ,seq ,i ,v)))))
              ((eq op 'get) (lambda (v) (append (cons 'put vars) (list v))))
+             ((eq op 'cl-get) (lambda (v) (list 'put (car vars) (cadr vars) v)))
+             ((eq op 'symbol-plist) (lambda (v) (append (cons 'setplist vars) (list v))))
              ((eq op 'gethash) (lambda (v) (list 'puthash (car vars) v (cadr vars))))
              ((eq op 'symbol-value) (lambda (v) (list 'set (car vars) v)))
              ((eq op 'symbol-function) (lambda (v) (list 'fset (car vars) v)))

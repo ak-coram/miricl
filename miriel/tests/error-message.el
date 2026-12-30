@@ -30,4 +30,18 @@
                  (wrong-type-argument t))
                (equal (error-message-string '(arith-error)) "Arithmetic error"))
     (error "Malformed error descriptor or recovery failed")))
+
+(let ((singular (copy-sequence "école")) (plural (copy-sequence "écoles")))
+  (unless (and (eq (ngettext singular plural 1) singular)
+               (eq (ngettext singular plural 0) plural)
+               (eq (ngettext singular plural -1) plural)
+               (eq (ngettext singular plural (1+ most-positive-fixnum)) plural)
+               (condition-case nil (progn (ngettext nil plural 2) nil)
+                 (wrong-type-argument t))
+               (condition-case nil (progn (ngettext singular nil 1) nil)
+                 (wrong-type-argument t))
+               (condition-case nil (progn (ngettext singular plural 1.0) nil)
+                 (wrong-type-argument t))
+               (eq (ngettext singular plural 2) plural))
+    (error "ngettext")))
 'error-message-ok

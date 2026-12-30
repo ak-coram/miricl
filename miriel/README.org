@@ -253,11 +253,10 @@ Executables have the permissions of the Node user, including access
 beyond the mounted directory. Only run trusted Lisp.
 
 [[file:coding.lisp][Character conversion]] uses the shared UTF-8 codec. Standalone miriel
-supports UTF-8 with optional signatures, ISO-8859-1, ISO-8859-9,
-ISO-8859-15, Unix, DOS and Mac
-line endings and raw bytes. The editor adds the Mule definitions and accepts a buffer as
-an output destination. Registration of a coding system does not imply
-that the converter supports its encoding.
+supports UTF-8, UTF-16 in both byte orders, ISO-8859-1, ISO-8859-9,
+ISO-8859-15, Unix, DOS and Mac line endings and raw bytes. The editor
+adds Mule definitions and accepts a buffer as an output destination.
+Only a subset of registered encodings support detection and conversion.
 
 [[file:char-table.lisp][Character tables]] support ranges, parents and extra slots. The
 [[file:regexp.lisp][string matcher]] uses the active case, syntax and category tables and
@@ -268,14 +267,18 @@ bindings and definitions in its source index.
 
 [[file:time.lisp][Timestamp arithmetic]] preserves integer ticks and clock frequency.
 On JavaScript hosts, calendar conversion uses =Date= and =Intl=
-through the regular interop bridge. A nil zone uses the host's local
-time. Explicit zones include UTC, offsets, fixed POSIX zones and names
-available from the host time zone database. WASI supplies timestamps
-and arithmetic only.
+through the regular interop bridge. Each image starts in the host's
+local time zone. Supported zones include UTC, fixed offsets, names in
+the host time zone database and POSIX daylight saving rules. Localized
+calendar names follow the host's =Intl= conventions. WASI supplies
+timestamps and arithmetic only.
 
 The portable image omits the editor and buffer model. See
 [[file:../mirimacs/README.org][mirimacs]] for the terminal and browser editor. There is no Emacs
 bytecode loader, Eshell or full EIEIO customization system.
+=mapbacktrace= reports recorded Lisp calls. Some primitive calls,
+unevaluated forms and debugger flags are missing.
+
 Variable watchers handle explicit assignments, aliases and unbinding.
 Dynamic binding entry and unwind do not yet notify them.
 Weak tables support key, value and =key-and-value= weakness with

@@ -40,17 +40,26 @@ mirimacs *args:
 serve-mirimacs:
     {{ quote(node) }} mirimacs/serve.mjs {{ quote(mirimacs_site) }}
 
-test-mirimacs:
-    {{ quote(node) }} mirimacs/tests/sources.mjs {{ quote(mirimacs_site) }}
+# CI runs these same checks against a single downloaded build.
+test-mirimacs: _test-mirimacs-editor _test-mirimacs-ert _test-mirimacs-browser (_test-mirimacs-applications "node") (_test-mirimacs-applications "browser")
+
+_test-mirimacs-editor:
     {{ quote(node) }} mirimacs/tests/launcher.mjs {{ quote(mirimacs_site / 'node.mjs') }}
     {{ quote(node) }} mirimacs/tests/run.mjs {{ quote(mirimacs_site) }}
+    {{ quote(node) }} mirimacs/tests/files.mjs {{ quote(mirimacs_site) }}
+
+_test-mirimacs-ert:
     {{ quote(node) }} mirimacs/tests/ert.mjs {{ quote(mirimacs_site / 'mirimacs-node.wasm') }}
     {{ quote(node) }} mirimacs/tests/display.mjs {{ quote(mirimacs_site) }}
     {{ quote(node) }} mirimacs/tests/canvas.mjs
-    {{ quote(node) }} mirimacs/tests/files.mjs {{ quote(mirimacs_site) }}
     {{ quote(node) }} mirimacs/tests/process.mjs {{ quote(mirimacs_site) }}
+
+_test-mirimacs-browser:
+    {{ quote(node) }} mirimacs/tests/sources.mjs {{ quote(mirimacs_site) }}
     {{ quote(node) }} mirimacs/tests/browser.mjs {{ quote(mirimacs_site) }}
-    {{ quote(node) }} mirimacs/tests/applications.mjs {{ quote(mirimacs_site) }}
+
+_test-mirimacs-applications target:
+    {{ quote(node) }} mirimacs/tests/applications.mjs {{ quote(mirimacs_site) }} {{ quote(target) }}
 
 # Use matching miricl images and ASDF, plus the miriel/upstream gitlink.
 # The offline worksheet is built by the public Common Lisp launcher.

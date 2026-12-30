@@ -5,13 +5,33 @@
 (el-make-variable-buffer-local (el-intern "comment-end-can-be-escaped"))
 
 (defun el-parse-property (text)
-  (and (el-text-properties text) (el-value (el-intern "parse-sexp-lookup-properties"))
-       (el-intern "syntax-table")))
+  (when (el-value (el-intern "parse-sexp-lookup-properties"))
+    (let ((key (el-intern "syntax-table"))
+          (done (el-value (el-intern "syntax-propertize--done"))))
+      (unless (integerp done) (el-wrong-type "integerp" done))
+      (cond ((and (< done (el-point-max)) (el-symbol-function (el-intern "internal--syntax-propertize")))
+             (cons key done))
+            ((el-text-properties text) key)))))
+
+(defun el-parse-property-at (property pos)
+  ;; GNU syntax.c advances this boundary lazily, including in buffers
+  ;; where the first syntax-table property has yet to be installed.
+  (when (and (consp property) (>= pos (cdr property)))
+    (let* ((text (el-current-text)) (tick (el-text-chars-tick text)))
+      (el-funcall (el-intern "internal--syntax-propertize") (min (el-point-max) (1+ pos)))
+      (unless (and (eq text (el-current-text)) (= tick (el-text-chars-tick text)))
+        (el-error "internal--syntax-propertize modified the buffer!"))
+      (let ((done (el-value (el-intern "syntax-propertize--done"))))
+        (unless (and (integerp done) (or (> done pos) (>= done (el-point-max))))
+          (el-error "internal--syntax-propertize did not move syntax-propertize--done"))
+        (setf (cdr property) done))))
+  (when (el-text-properties (el-current-text))
+    (el-get-text-property pos (if (consp property) (car property) property))))
 
 (defun el-parse-syntax (table property pos code &optional multibyte-symbol)
   ;; Preserve flags as well as the class. A syntax-table property may
   ;; override either a single descriptor or the whole character table.
-  (let* ((override (and property (el-get-text-property pos property)))
+  (let* ((override (and property (el-parse-property-at property pos)))
          (entry (cond ((consp override) override)
                       ((el-syntax-table-p override) (el-char-ref override code))
                       ((and multibyte-symbol (> code 127)) (return-from el-parse-syntax 3))

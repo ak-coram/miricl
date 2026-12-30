@@ -23,12 +23,15 @@ function quicklispSource(work) {
   execFileSync('git', ['apply', '--whitespace=error-all', path.join(root, 'patches/quicklisp.patch')],
     {cwd: work, stdio: 'inherit'});
   const read = file => fs.readFileSync(file, 'utf8');
-  // Keep the copyright notices in the compact FASL as well as the source.
+  const host = read(path.join(root, 'compatibility/quicklisp-host.lisp'));
+  // Compare the Lisp string with the patched client's notices. Ship the
+  // checked-in source unchanged, including in a source-only build.
   const notices = [read(path.join(client, 'LICENSE.txt')),
     read(path.join(directory, 'deflate.lisp')).split('(cl:in-package')[0]].join('\n');
-  return [read(path.join(directory, 'package.lisp')),
-    read(path.join(root, 'compatibility/quicklisp-host.lisp'))
-      .replace('@CLIENT-NOTICES@', () => notices.replace(/["\\]/g, '\\$&')),
+  const literal = host.match(/\(defparameter\s+\*client-notices\*\s+"((?:[^"\\]|\\.)*)"\s*\)/s);
+  if (literal?.[1].replace(/\\(.)/gs, '$1') !== notices)
+    throw new Error('Update *client-notices* in compatibility/quicklisp-host.lisp to match Quicklisp.');
+  return [read(path.join(directory, 'package.lisp')), host,
     ...files.slice(1).map(file => read(path.join(directory, file + '.lisp'))),
     read(path.join(root, 'compatibility/quicklisp.lisp'))].join('\n');
 }

@@ -6,6 +6,7 @@ import path from 'node:path';
 import {createInterface} from 'node:readline';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {promisify} from 'node:util';
+import {HostLoopback} from '../../../scripts/host-loopback.mjs';
 import {startHost, testPorts, waitFor} from '../../../tests/repl-bridge-fixture.mjs';
 import {connect, readForms} from './wire.mjs';
 import {basic, concurrent, language, malformed, options} from './checks.mjs';
@@ -19,9 +20,23 @@ import {ciderDebug} from './cider-debug.mjs';
 
 export const editorPort = 7888 + testPorts.tcp - 4005;
 const file = 'miriclj-nrepl.wasm';
-const load = '(miriclj/load-library "/' + file + '")';
+const {load, stop} = await readForms('requests.clj');
 const start = '(def editor (nrepl.server/start-server :port ' + editorPort + '))';
-const stop = '(nrepl.server/stop-server editor)';
+
+export async function withEditor(vm, library, check) {
+  vm.mountFile('/' + file, await fs.readFile(library));
+  const sockets = new HostLoopback(vm, [editorPort]);
+  let peer;
+  try {
+    await vm.evaluateClojure(load);
+    const startup = await fs.readFile(new URL('../../nrepl/start.clj', import.meta.url), 'utf8');
+    const {namespace} = await vm.evaluateClojure(startup);
+    assert.equal(await vm.clojureFunction(namespace + '/start-nrepl!')(editorPort), editorPort);
+    peer = await connect(editorPort);
+    await check(peer);
+    await vm.evaluateClojure(stop);
+  } finally {peer?.close(); sockets.close();}
+}
 
 export async function editorDirectory(library, site) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'miriclj-nrepl-'));

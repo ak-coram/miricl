@@ -102,7 +102,7 @@ const site = path.resolve(process.argv[2] ?? 'build/mirimacs');
 const read = file => readFile(new URL(file, import.meta.url), 'utf8');
 const sources = {historySource: await read('history.lisp'), hostSource: await read('host.el'),
   nativeSource: await read('native-entry.lisp') + await read('applications.lisp')};
-for (const target of ['node', 'browser']) {
+for (const target of process.argv[3] ? [process.argv[3]] : ['node', 'browser']) {
   let result;
   if (target === 'node') {
     const directory = await mkdtemp(path.join(tmpdir(), 'mirimacs-apps-'));

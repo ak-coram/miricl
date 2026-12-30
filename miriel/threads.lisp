@@ -192,11 +192,5 @@
   nil)
 (def-el "condition-wait" (cond) (el-condition-change cond t nil))
 (def-el "condition-notify" (cond &optional all) (el-condition-change cond nil all))
-(def-el "sleep-for" (seconds &optional milliseconds)
-  (unless (realp seconds) (el-wrong-type "numberp" seconds))
-  (when (and milliseconds (not (typep milliseconds 'fixnum))) (el-wrong-type "fixnump" milliseconds))
-  (let ((duration (+ seconds (/ (or milliseconds 0) 1000))))
-    (when (plusp duration) (sleep duration)))
-  nil)
 
 (el-provide (el-intern "threads"))

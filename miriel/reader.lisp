@@ -32,8 +32,19 @@
 (defun el-symbol-name (sym)
   (cond ((null sym) "nil") ((eq sym t) "t") (t (symbol-name sym))))
 
+;; Runtime operators keep their identities in the bootstrap package.
+;; Clearing the initial guest obarray gives future guest lookups an
+;; empty table, just as replacing its buckets does in lread.c.
+(defvar *el-cleared-obarray* nil)
+
+(defun el-initial-symbol-p (symbol)
+  (or (null symbol) (eq symbol t)
+      (eq (symbol-package symbol) *el-standard-obarray*)
+      (and *el-cleared-obarray*
+           (eq symbol (gethash (symbol-name symbol) *el-cleared-obarray*)))))
+
 (defun el-keyword-p (x)
-  (and (symbolp x) (eq (symbol-package x) *el-standard-obarray*)
+  (and (symbolp x) (el-initial-symbol-p x)
        (plusp (length (symbol-name x))) (char= (char (symbol-name x) 0) #\:)))
 
 (define-condition elisp-error (error)
@@ -61,16 +72,19 @@
 (defun el-end-of-input (position)
   (error 'incomplete-input :descriptor (list (el-intern "end-of-file") position)))
 
-;; utf-8-emacs permits character codes above Unicode. The decoder records
-;; these at their exact character offsets, leaving genuine U+FFFD intact.
+;; Elisp strings can hold surrogates and codes above Unicode. Keep these
+;; at their exact character offsets, leaving genuine U+FFFD intact.
 ;; A nested read on a different string must never see the outer codes.
 (defvar *el-source-codes* nil)
+
+(defun el-nonscalar-p (code)
+  (or (> code #x10ffff) (<= #xd800 code #xdfff)))
 
 (defun el-source-code (source index)
   (let ((code (char-code (char source index))))
     (if (and (= code #xfffd) (eq source (car *el-source-codes*)))
         (let ((extra (gethash index (cdr *el-source-codes*))))
-          (when (and extra (not (typep extra '(integer #x110000 #x3fffff))))
+          (when (and extra (not (and (typep extra '(integer 0 #x3fffff)) (el-nonscalar-p extra))))
             (el-invalid-read index "Invalid utf-8-emacs character code"))
           (or extra code))
         code)))
@@ -90,8 +104,8 @@
   (loop while (< index end) for ch = (char source index)
         do (cond ((el-space-p ch) (incf index))
                  ((or (char= ch #\;)
-                      (and (zerop index) (> end 1) (char= ch #\#)
-                           (char= (char source 1) #\!)))
+                      (and (char= ch #\#) (< (1+ index) end)
+                           (char= (char source (1+ index)) #\!)))
                   (setf index (or (position #\Newline source :start index :end end) end)))
                  (t (return))))
   index)
@@ -146,7 +160,7 @@
           do (when (char= (char s i) #\\)
                (setf escaped t)
                (when (= (incf i) end) (el-end-of-input i)))
-             (when (and *el-source-codes* (> (el-source-code s i) #x10ffff))
+             (when (and *el-source-codes* (el-nonscalar-p (el-source-code s i)))
                (el-invalid-read i "Non-Unicode character in symbol name"))
              (incf i))
     (let ((name (if escaped
@@ -171,6 +185,23 @@
       (el-invalid-read start "Invalid digits for integer base"))
     (values (parse-integer s :start start :end i :radix base) i)))
 
+(defun el-read-skip (source start end)
+  ;; GNU lread.c uses #@00 as an actual nil datum, even under a quote.
+  ;; For an ordinary #@ count the file byte offset is unusable on a
+  ;; decoded string or buffer. Skip to the terminating unit separator.
+  (let ((i start) (count 0))
+    (loop while (and (< i end) (char<= #\0 (char source i) #\9)) do
+      (setq count (+ (* count 10) (digit-char-p (char source i))))
+      ;; Match the signed file offset checked by GNU skip_lazy_string.
+      (unless (typep count '(signed-byte 64)) (el-invalid-read i "#@"))
+      (incf i)
+      (when (and (= i (+ start 2)) (zerop count))
+        (return-from el-read-skip (values end t))))
+    ;; A positive count includes the separator after the digits.
+    (when (and (plusp count) (< i end)) (incf i))
+    (let ((stop (position (code-char 31) source :start i :end end)))
+      (values (if stop (1+ stop) end) nil))))
+
 (defun el-unicode-escape (s i end)
   (unless (and (< i end) (char= (char s i) #\{))
     (el-invalid-read i "Expected opening brace after \\N"))
@@ -191,7 +222,7 @@
                           (parse-integer name :start 2 :radix 16)))
                        ((and (plusp (length name)) (el-symbol-function (el-intern "char-from-name")))
                         (el-funcall (el-intern "char-from-name") name t)))))
-      (unless (and (typep code '(integer 0 #x10ffff)) (not (<= #xd800 code #xdfff)))
+      (unless (and (integerp code) (>= code 0) (not (el-nonscalar-p code)))
         (el-invalid-read i (format nil "\\N{~A}" name)))
       (values code (1+ close)))))
 
@@ -204,7 +235,11 @@
       (let* ((ch (char s i)) (simple (position ch "abtnvfreds")))
         (incf i)
         (cond
-          ((and stringp (char= ch #\s) (zerop modifiers) (zerop controls)) (setq code 32))
+          ;; These string-only rules apply just after the first backslash.
+          ;; A modifier followed by \SPC instead modifies a literal space.
+          ((and stringp (zerop modifiers) (zerop controls)
+                (member ch '(#\s #\Space #\Newline)))
+           (if (char= ch #\s) (setq code 32) (return-from el-escape (values nil i))))
           ((or (char= ch #\^) (and (find ch "CMSAHs") (< i end) (char= (char s i) #\-)))
            (if (find ch "C^") (incf controls)
                (setq modifiers (logior modifiers (ash 1 (+ 22 (position ch "AsHSCM"))))))
@@ -213,24 +248,35 @@
            (let ((next (char s i)))
              (incf i)
              (unless (char= next #\\) (setf code (el-source-code s (1- i))))))
-          ((and stringp (member ch '(#\Space #\Newline))) (return-from el-escape (values nil i)))
-          ((char= ch #\Newline) (el-invalid-read i "Escaped newline in character"))
+          ((char= ch #\Newline) (el-error "Invalid escape char syntax: \\<newline>"))
           (simple (setf code (aref #(7 8 9 10 11 12 13 27 127 32) simple)))
-          ((or (find ch "uxU") (digit-char-p ch 8))
+          ((or (find ch "uxU") (char<= #\0 ch #\7))
            (let* ((octal (digit-char-p ch 8))
                   (base (if octal 8 16))
                   (width (case ch (#\u 4) (#\U 8)))
                   (start (if octal (decf i) i))
                   (stop (if width (+ i width) (if octal (+ i 3) end))))
-             (loop while (and (< i end) (< i stop) (digit-char-p (char s i) base)) do (incf i))
+             ;; Numeric escapes may name surrogate code units. Only \N
+             ;; requires a Unicode scalar. A hex event can carry all six
+             ;; modifier bits, which must be split off before Control.
+             (setq code 0)
+             (loop while (and (< i end) (< i stop))
+                   for digit = (and (< (char-code (char s i)) 128) (digit-char-p (char s i) base))
+                   while digit do
+                     (setq code (+ (* code base) digit))
+                     (when (> code #xfffffff) (el-error "Character escape out of range at ~D" start))
+                     (incf i))
              (when (or (= i start) (and width (/= i stop)))
-               (el-invalid-read start "Malformed character escape"))
-             (setf code (parse-integer s :start start :end i :radix base))
-             (when (or (> code #x3fffff) (and width (> code #x10ffff))
-                       (<= #xd800 code #xdfff))
-               (el-invalid-read start "Invalid character code"))))
+               (el-error "Malformed character escape at ~D" start))
+             (cond (width
+                    (when (> code #x10ffff) (el-error "Non-Unicode character: 0x~X" code)))
+                   ((and (<= 128 code 255) (or octal (= (- i start) 2)))
+                    (incf code #x3fff00))
+                   ((> code #x3fffff)
+                    (setq modifiers (logior modifiers (logand code #xfc00000))
+                          code (logand code #x3fffff))))))
           ((char= ch #\N) (multiple-value-setq (code i) (el-unicode-escape s i end)))
-          ((find ch "CMSAH") (el-invalid-read (1- i) "Missing hyphen after modifier"))
+          ((find ch "CMSAH") (el-error "Invalid escape char syntax: \\~C not followed by -" ch))
           (t (setf code (el-source-code s (1- i)))))
         (when code (return))))
     (loop repeat controls do
@@ -248,7 +294,7 @@
 
 (defun el-read-character (s i end)
   (when (= i end) (el-end-of-input i))
-  (let ((from (1- i)) (ch (char s i)) code)
+  (let ((ch (char s i)) code)
     (incf i)
     ;; A literal space or tab can also separate the next token, as in
     ;; (? x). Escaped whitespace still requires a delimiter.
@@ -257,12 +303,19 @@
     (if (char= ch #\\)
         (multiple-value-setq (code i) (el-escape s i end nil))
         (setf code (el-source-code s (1- i))))
+    (when (find ch "()[];\"")
+      (let* ((key (el-intern "lread--unescaped-character-literals"))
+             (seen (el-value key)))
+        (el-list-length seen)
+        (unless (member code seen) (el-set key (cons code seen) nil))))
+    ;; The character literal for a raw byte denotes its unibyte code.
+    (when (>= (logand code #x3fffff) #x3fff80) (setq code (logandc2 code #x3fff00)))
     ;; Unlike symbols, characters can be adjacent, including in vectors
     ;; like [?=?c]. The following dot may also start another token.
     (when (< i end)
       (let ((next (char s i)))
         (unless (or (<= (char-code next) 32) (find next "()[];\"'`,#?."))
-          (el-invalid-read from "Invalid character literal"))))
+          (el-invalid-read (1- i) "?"))))
     (values code i)))
 
 (defun el-byte-string-p (object)
@@ -288,17 +341,12 @@
                      (incf i)
                      (case ch
                        (#\" (return))
-                       (#\\ (when (>= i end) (el-end-of-input i))
-                            (let ((escape (char s i)))
-                              (multiple-value-setq (code i) (el-escape s i end t))
-                              (when (and code (<= 128 code 255) (find escape "MC^x01234567"))
-                                (incf code #x3fff00))
-                              (when (find escape "uUN") (setq multibyte t))))
+                       (#\\ (multiple-value-setq (code i) (el-escape s i end t)))
                        (otherwise (setq code (el-source-code s (1- i)))))
                      (when code
-                       (when (> code #x3fffff) (el-invalid-read i "Invalid modifier in string"))
+                       (when (> code #x3fffff) (el-invalid-read (1- i) "Invalid modifier in string"))
                        (when (<= 128 code #x3fff7f) (setq multibyte t))
-                       (if (> code #x10ffff)
+                       (if (el-nonscalar-p code)
                            (progn (push (cons offset code) extra)
                                   (write-char (code-char #xfffd) out))
                            (write-char (code-char code) out))
@@ -377,6 +425,39 @@
 
 (defvar *el-source-ranges* nil)
 
+(defun el-finish-circular-read (replacements)
+  ;; Most backreferences already point to their final cons cell. A
+  ;; vector, record or text property can instead contain a temporary
+  ;; cell standing for a non-cons object. Resolve all such links in one
+  ;; pass after reading the complete datum, including nested cycles.
+  (let ((seen (make-hash-table :test 'eq)) (todo (loop for x being the hash-values of replacements collect x)))
+    (flet ((link (child)
+             (let ((result (gethash child replacements child)))
+               (when (or (consp result) (vectorp result) (el-record-object-p result))
+                 (push result todo))
+               result)))
+      (loop while todo for x = (pop todo) unless (gethash x seen) do
+        (setf (gethash x seen) t)
+        (cond ((consp x)
+               (setf (car x) (link (car x)) (cdr x) (link (cdr x))))
+              ((el-string-p x)
+               (loop for run in (el-string-runs x) do (link (cdr run))))
+              ((bit-vector-p x))
+              (t (let ((slots (if (vectorp x) x (el-record-components x))))
+                   (dotimes (i (length slots))
+                     (setf (aref slots i) (link (aref slots i)))))))))
+    nil))
+
+(defun el-substitute-object-in-subtree (object placeholder completed)
+  ;; COMPLETED hints at possible cycle roots. The reader already keeps
+  ;; a visited set for all containers, including user-constructed cycles.
+  (unless (or (eq completed t) (hash-table-p completed))
+    (el-wrong-type "hash-table-p" completed))
+  (when (or (consp object) (vectorp object) (el-record-object-p object))
+    (let ((replacements (make-hash-table :test 'eq)))
+      (setf (gethash placeholder replacements) object)
+      (el-finish-circular-read replacements))))
+
 (defun read-elisp (source &optional (start 0) (end (length source)))
   "Return the next form, offset immediately after it, and an EOF flag.
 An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
@@ -385,7 +466,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
     (el-signal "args-out-of-range" (list source start end)))
   ;; An explicit stack keeps reading deeply nested data independent of the
   ;; host stack. Frames contain kind, opener, reversed elements and dot state.
-  (let ((i start) (shorthands (el-cell (el-intern "read-symbol-shorthands"))) frames)
+  (let ((i start) (shorthands (el-cell (el-intern "read-symbol-shorthands"))) frames numbers replacements)
     (loop
       (setf i (el-skip-space source i end))
       (when (= i end)
@@ -420,6 +501,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                ((char= prefix #\#) (setf item (el-read-name "")))
                ((char= prefix #\() (push (list #\# from nil nil nil) frames) (setf ready nil))
                ((char= prefix #\&) (multiple-value-setq (item i) (el-read-bool-vector source i end)))
+               ((char= prefix #\@) (multiple-value-setq (i ready) (el-read-skip source i end)))
                ((member prefix '(#\: #\_))
                 (multiple-value-setq (item i) (el-read-word source i end nil prefix)))
                ((char= prefix #\s)
@@ -429,12 +511,30 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                (base (multiple-value-setq (item i)
                        (el-read-radix source i end (aref #(2 8 16) base))))
                ((digit-char-p prefix)
-                (loop while (and (< i end) (digit-char-p (char source i))) do (incf i))
-                (unless (and (< i end) (char-equal (char source i) #\r))
-                  (el-invalid-read from "Unsupported # syntax"))
-                (let ((radix (parse-integer source :start (1+ from) :end i)))
-                  (multiple-value-setq (item i) (el-read-radix source (1+ i) end radix))))
-               (t (el-invalid-read from "Unsupported # syntax")))))
+                (let ((number (digit-char-p prefix)))
+                  (loop while (and (< i end) (digit-char-p (char source i))) do
+                    (setq number (+ (* number 10) (digit-char-p (char source i))))
+                    (unless (typep number 'fixnum) (el-invalid-read from "Invalid # number"))
+                    (incf i))
+                  (when (= i end) (el-invalid-read from "Incomplete # syntax"))
+                  (let ((op (char source i)))
+                    (incf i)
+                    (cond ((char-equal op #\r)
+                           (multiple-value-setq (item i) (el-read-radix source i end number)))
+                          ((not (el-cell (el-intern "read-circle")))
+                           (el-invalid-read from "Circular read syntax disabled"))
+                          ((char= op #\=)
+                           (unless numbers (setq numbers (make-hash-table :test 'eql)))
+                           (let ((cell (cons nil nil)))
+                             (setf (gethash number numbers) cell)
+                             (push (list :numbered from number cell) frames))
+                           (setq ready nil))
+                          ((char= op #\#)
+                           (multiple-value-bind (object present) (when numbers (gethash number numbers))
+                             (unless present (el-invalid-read from "Undefined # reference"))
+                             (setq item object)))
+                          (t (el-invalid-read (1- i) (subseq source from i)))))))
+               (t (el-invalid-read (1- i) (subseq source from i))))))
           (#\" (multiple-value-setq (item i) (el-read-string source i end)))
           (#\? (multiple-value-setq (item i) (el-read-character source i end)))
           (otherwise
@@ -450,21 +550,39 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
               (setf (gethash item *el-source-ranges*) (cons from i)))
             (unless (and frames (symbolp (caar frames))) (return))
             (let ((prefix (pop frames)))
-              (setf from (second prefix)
-                    item (if (eq (first prefix) :record) (el-structure-literal item from)
-                             (list (first prefix) item)))))
+              (setf from (second prefix))
+              (case (first prefix)
+                (:record (setq item (el-structure-literal item from)))
+                (:numbered
+                 (let ((cell (fourth prefix)))
+                   (cond ((eq item cell) (el-invalid-read from "nonsensical self-reference"))
+                         ;; Like GNU lread.c, turn the pending reference
+                         ;; itself into the result when reading a cons.
+                         ((consp item) (setf (car cell) (car item) (cdr cell) (cdr item) item cell))
+                         (t (setf (gethash (third prefix) numbers) item)
+                            (when (or (vectorp item) (el-record-object-p item))
+                              (unless replacements (setq replacements (make-hash-table :test 'eq)))
+                              (setf (gethash cell replacements) item))))))
+                (otherwise (setq item (list (first prefix) item))))))
           (let ((f (car frames)))
-            (unless f (return (values item i nil)))
+            (unless f
+              (when replacements (el-finish-circular-read replacements))
+              (return (values item i nil)))
             (case (fourth f)
               (:pending (setf (fourth f) :done (fifth f) item))
               (:done (el-invalid-read from "More than one dotted tail"))
               (otherwise (push item (third f))))))))))
 
-(defun el-print-symbol (x out noescape)
+(defun el-print-symbol (x out noescape gensyms)
   (let ((name (el-symbol-name x)))
+    (when (and gensyms (not (el-initial-symbol-p x)))
+      (write-string "#:" out)
+      (when (zerop (length name)) (return-from el-print-symbol nil)))
     (cond (noescape (write-string name out))
           ((zerop (length name)) (write-string "##" out))
-          (t (when (or (and (char= (char name 0) #\.) (el-dot-tail-p name 1 (length name)))
+          (t (when (or (and (char= (char name 0) #\.)
+                            (not (and (> (length name) 1) (< (char-code (char name 1)) 128)
+                                      (alpha-char-p (char name 1)))))
                        (char= (char name 0) #\?) (el-decimal name))
                (write-char #\\ out))
              (loop for ch across name
@@ -485,44 +603,48 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
 (defun el-record-object-p (object)
   (and (fboundp 'el-record-p) (el-record-p object)))
 
-(defun el-print-bool-vector (bits out)
-  (format out "#&~D\"" (length bits))
-  (loop for start from 0 below (length bits) by 8
-        for code = (loop for j from start below (min (length bits) (+ start 8))
-                         sum (ash (aref bits j) (- j start)))
-        do (if (> code 127)
-               (format out "\\~3,'0O" code)
-               (let ((ch (code-char code)))
-                 (when (member ch '(#\" #\\)) (write-char #\\ out))
-                 (write-char ch out))))
+;; A unibyte output buffer cannot hold an arbitrary character as text.
+(defvar *el-print-to-unibyte* nil)
+
+(defun el-print-string (string out noescape &optional bits truncated)
+  (when noescape (write-string (el-string string) out) (return-from el-print-string nil))
+  (write-char #\" out)
+  (let ((lines (el-cell (el-intern "print-escape-newlines")))
+        (control (el-cell (el-intern "print-escape-control-characters")))
+        (octal (and (el-byte-string-p string)
+                    (or bits (not *el-print-to-unibyte*) (el-cell (el-intern "print-escape-nonascii")))))
+        (escaped (and (not (el-byte-string-p string))
+                      (or *el-print-to-unibyte* (el-cell (el-intern "print-escape-multibyte"))))))
+    (loop with hex = nil for i below (length string) for c = (el-string-code string i)
+          do (cond ((and lines (or (= c 10) (= c 12)))
+                    (write-string (if (= c 10) "\\n" "\\f") out))
+                   ((or (>= c #x3fff80) (and octal (> c 127))
+                        (and control (or (< c 32) (= c 127))))
+                    ;; Pad short escapes before a following octal digit.
+                    (format out (if (and (< (1+ i) (length string))
+                                         (<= 48 (el-string-code string (1+ i)) 55))
+                                    "\\~3,'0O" "\\~O")
+                            (logand c 255)))
+                   ((or (el-nonscalar-p c) (and escaped (> c 127)))
+                    (write-string (string-downcase (format nil "\\x~4,'0X" c)) out))
+                   (t (let ((ch (code-char c)))
+                        (when (and hex (digit-char-p ch 16)) (write-string "\\ " out))
+                        (when (member ch '(#\" #\\)) (write-char #\\ out))
+                        (write-char ch out))))
+             (setq hex (and (< c #x3fff80) (or (el-nonscalar-p c) (and escaped (> c 127)))))))
+  (when truncated (write-string " ..." out))
   (write-char #\" out))
 
-(defun el-print-string (string out noescape)
-  (unless noescape (write-char #\" out))
-  (let ((escape-lines (and (not noescape) (el-value (el-intern "print-escape-newlines")))))
-    (cond ((el-byte-string-p string)
-         (loop for code across string
-               do (cond (noescape (write-char (code-char code) out))
-                        ((and escape-lines (= code 10)) (write-string "\\n" out))
-                        ((and escape-lines (= code 12)) (write-string "\\f" out))
-                        (t (format out "\\~3,'0O" code)))))
-        (noescape (write-string (el-string string) out))
-        (t
-         (loop with hex = nil for item across string
-               for code = (if (characterp item) (char-code item) item)
-               do (cond ((and escape-lines (or (= code 10) (= code 12)))
-                         (write-string (if (= code 10) "\\n" "\\f") out)
-                         (setq hex nil))
-                        ((> code #x10ffff)
-                         (format out "\\x~X" code)
-                         (setq hex t))
-                        (t
-                         (let ((ch (code-char code)))
-                           (when (and hex (digit-char-p ch 16)) (write-string "\\ " out))
-                           (when (member ch '(#\" #\\)) (write-char #\\ out))
-                           (write-char ch out))
-                         (setq hex nil)))))))
-  (unless noescape (write-char #\" out)))
+(defun el-print-bool-vector (bits out limit)
+  ;; For a bool-vector print-length counts bytes of its string literal.
+  (let* ((size (ceiling (length bits) 8)) (n (if limit (min limit size) size))
+         (bytes (make-array n :element-type '(unsigned-byte 8))))
+    (loop for i below n for start = (* i 8) do
+      (setf (aref bytes i)
+            (loop for j from start below (min (length bits) (+ start 8))
+                  sum (ash (aref bits j) (- j start)))))
+    (format out "#&~D" (length bits))
+    (el-print-string bytes out nil t (< n size))))
 
 (defun el-quote-prefix (form depth)
   (when (and (consp (cdr form)) (null (cddr form)))
@@ -533,79 +655,223 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
             ((and (plusp depth) (eq op (el-intern ","))) (values "," (1- depth)))
             ((and (plusp depth) (eq op (el-intern ",@"))) (values ",@" (1- depth)))))))
 
+(defun el-print-candidate-p (x gensyms)
+  (or (consp x)
+      (and (vectorp x) (plusp (length x)) (not (bit-vector-p x)))
+      (and gensyms (symbolp x) (not (el-initial-symbol-p x)))
+      (hash-table-p x) (el-record-object-p x)))
+
+(defun el-print-numbers (object gensyms &optional preprocess)
+  ;; Allocate labels on the second visit, in traversal order. Negative
+  ;; labels have not yet been printed. cl-print.el supplies its own EQ
+  ;; table and uses the singleton entries to detect subsequent sharing.
+  (let* ((continuous (el-cell (el-intern "print-continuous-numbering")))
+         (slot (el-intern "print-number-table"))
+         (old (when (or continuous preprocess) (el-cell slot)))
+         (table (and (hash-table-p old)
+                     (or (member (hash-table-test old) '(eq eql))
+                         (eq (hash-table-test old) (el-intern "eq")))
+                     (not (el-weak-options old))
+                     old))
+         (count 0) (todo (list object)))
+    (when (and table (not preprocess))
+      (maphash (lambda (x mark)
+                 (when (and (typep mark 'fixnum) (el-print-candidate-p x t))
+                   (setq count (max count (abs mark)))))
+               table))
+    (loop while todo for x = (pop todo) when (el-print-candidate-p x gensyms) do
+      (unless table (setq table (make-hash-table :test 'eq)))
+      (let ((mark (gethash x table)))
+        (cond ((or (eq mark t) (and continuous (symbolp x) (not mark)))
+               (setf (gethash x table) (- (incf count))))
+              ((not mark)
+               (setf (gethash x table) t)
+               (cond ((consp x) (when (cdr x) (push (cdr x) todo)) (push (car x) todo))
+                     ((el-string-p x) (dolist (run (el-string-runs x)) (push (cdr run) todo)))
+                     ((hash-table-p x)
+                      (el-maphash (lambda (k v) (push v todo) (push k todo)) x))
+                     ((not (symbolp x))
+                      (let ((slots (if (vectorp x) x (el-record-components x))))
+                        (loop for i downfrom (1- (length slots)) to 0
+                              do (push (aref slots i) todo)))))))))
+    (when (and table (not preprocess))
+      (maphash (lambda (key mark) (when (eq mark t) (remhash key table))) table))
+    (when (or table (not preprocess)) (el-set slot table nil))
+    table))
+
+(defvar *el-object-printers* (make-hash-table :test 'eq))
+
+(defun el-print-unreadable (x out noescape)
+  (let* ((key (el-intern "print-unreadable-function")) (fn (el-cell key))
+         (text (and fn (el-function-p fn)
+                    ;; print.c passes the escape flag (t for prin1) and
+                    ;; suppresses the callback during a recursive print.
+                    (progv (list key) (list (el-binding-value key nil))
+                      (el-funcall fn x (not noescape))))))
+    (cond (text (when (el-string-p text) (write-string (el-string text) out)))
+          ((or (functionp x) (el-special-form-p x))
+           (let ((name (el-subr-name x)))
+             (if name (format out "#<subr ~A>" name) (write-string "#<function>" out))))
+          ((el-finalizer-p x) (write-string "#<finalizer>" out))
+          (t (let ((printer (gethash (type-of x) *el-object-printers*)))
+               (if printer (funcall printer x out noescape)
+                   (write-string "#<object>" out)))))))
+
+(defun el-print-fields (string)
+  ;; Charset properties survive the default setting if any non-ASCII
+  ;; character has an unexpected charset. Never alter the source plist.
+  (let ((runs (el-string-runs string)))
+    (when runs
+      (let* ((charset (el-intern "charset"))
+             (setting (el-cell (el-intern "print-charset-text-property")))
+             (keep (or (eq setting t)
+                       (and setting
+                            (loop with end = (length string) for (a . plist) in runs
+                                  for tail = (el-plist-member plist charset)
+                                  thereis (and tail
+                                               (loop for i from a below end for c = (el-string-code string i)
+                                                     thereis (and (> c 127)
+                                                                  (or (not (fboundp 'el-char-charset))
+                                                                      (not (eq (cadr tail) (el-char-charset c)))))))
+                                  do (setq end a))))))
+        (loop with end = (length string) and fields
+              for (start . plist) in runs
+              do (when (and (not keep) (el-plist-member plist charset))
+                   (el-check-property-list plist)
+                   (setq plist (loop for (k v) on plist by #'cddr unless (eq k charset) append (list k v))))
+                 (when plist
+                   (if (and fields (= (first fields) end) (el-same-properties-p plist (third fields)))
+                       (setf (first fields) start)
+                       (setq fields (list* start end plist fields))))
+                 (setq end start)
+              finally (return fields))))))
+
+(defun el-print-reference (x numbers out)
+  (let ((n (and numbers (gethash x numbers))))
+    (cond ((integerp n)
+           (if (minusp n)
+               (progn (format out "#~D=" (- n)) (setf (gethash x numbers) (- n)) nil)
+               (progn (format out "#~D#" n) t)))
+          ((el-string-p n) (write-string (el-string n) out) t))))
+
+(defun el-graphic-base-p (n)
+  (cond ((< n 128) (< 32 n 127))
+        ((el-nonscalar-p n) nil)
+        (t
+         (let ((table (el-cell (el-intern "unicode-category-table"))))
+           (if (and (el-char-table-p table) (= 5 (length (el-char-table-extras table))))
+               (let ((category (el-unicode-value (el-char-table-extras table) (el-char-ref table n))))
+                 (and (symbolp category)
+                      (or (eq category (el-intern "Co"))
+                          (let ((name (el-symbol-name category)))
+                            (and (plusp (length name)) (find (char name 0) "LNPS"))))))
+               ;; Standalone Miriel has no editor Unicode database.
+               (graphic-char-p (code-char n)))))))
+
+(defun el-print-integer (number out noescape)
+  (let ((escape (case number (8 #\b) (9 #\t) (10 #\n) (12 #\f) (13 #\r) (32 #\s))))
+    (if (or escape (el-graphic-base-p number))
+        (progn
+          (write-char #\? out)
+          (when (or escape (and (not noescape) (find (code-char number) ";\"'\\(){}[]")))
+            (write-char #\\ out))
+          (write-char (or escape (code-char number)) out))
+        (format out "~D" number))))
+
 (defun print-elisp (value &optional noescape)
   "Render an Elisp value without passing guest symbols to the host printer."
   (with-output-to-string (out)
-    (let ((stack (list (cons :object value))) (active (make-hash-table :test 'eq))
-          (quoted (el-cell (el-intern "print-quoted"))) (depth 0))
-      (loop while stack for task = (pop stack) for x = (cdr task)
-            do
-               (case (car task)
-                 (:exit (remhash x active))
-                 (:depth (setq depth x))
-                 (:delimiter (write-char x out))
-                 (:tail
-                  (cond ((null x))
-                        ((and (consp x) (not (gethash x active)))
-                         (write-char #\Space out)
-                         (setf (gethash x active) t)
-                         (push (cons :exit x) stack)
-                         (push (cons :tail (cdr x)) stack)
-                         (push (cons :object (car x)) stack))
-                        (t (write-string " . " out) (push (cons :object x) stack))))
-                 (:object
-                  (cond
-                    ((symbolp x) (el-print-symbol x out noescape))
-                    ((integerp x) (format out "~D" x))
-                    ((floatp x) (el-print-float x out))
-                    ((bit-vector-p x) (el-print-bool-vector x out))
-                    ((gethash x active) (write-string "#0" out))
-                    ((el-string-p x)
-                     (let ((runs (unless noescape (el-string-runs x))))
-                       (when runs
-                         (write-string "#(" out)
-                         (setf (gethash x active) t)
-                         (push (cons :exit x) stack)
-                         (push (cons :delimiter #\)) stack)
-                         (loop with end = (length x) and data
-                               for (start . plist) in runs
-                               when plist do (setq data (list* start end plist data))
-                               do (setq end start)
-                               finally (push (cons :tail data) stack))))
-                     (el-print-string x out noescape))
-                    ((consp x)
-                     (setf (gethash x active) t)
-                     (push (cons :exit x) stack)
-                     (multiple-value-bind (prefix nested) (and quoted (el-quote-prefix x depth))
-                       (if prefix
-                           (progn
-                             (write-string prefix out)
-                             (when nested
-                               (push (cons :depth depth) stack)
-                               (setq depth nested))
-                             (push (cons :object (cadr x)) stack))
-                           (progn
-                             (write-char #\( out)
-                             (push (cons :delimiter #\)) stack)
-                             (push (cons :tail (cdr x)) stack)
-                             (push (cons :object (car x)) stack)))))
-                    ((vectorp x)
-                     (write-char #\[ out)
-                     (setf (gethash x active) t)
-                     (push (cons :exit x) stack)
-                     (push (cons :delimiter #\]) stack)
-                     (loop for j downfrom (1- (length x)) to 0
-                           do (push (cons :object (aref x j)) stack)
-                              (when (plusp j) (push (cons :delimiter #\Space) stack))))
-                    ((functionp x) (write-string "#<function>" out))
-                    ((el-finalizer-p x) (write-string "#<finalizer>" out))
-                    ((or (el-record-object-p x) (hash-table-p x))
-                     (write-string "#s" out)
-                     (setf (gethash x active) t)
-                     (push (cons :exit x) stack)
-                     (push (cons :object (if (hash-table-p x) (el-hash-description x)
-                                             (coerce (el-record-components x) 'list))) stack))
-                    (t (write-string "#<object>" out)))))))))
+    (let* ((stack (list (cons :object value))) (active (make-hash-table :test 'eq))
+           (gensyms (el-cell (el-intern "print-gensym")))
+           (characters (el-cell (el-intern "print-integers-as-characters")))
+           (numbers (when (el-cell (el-intern "print-circle")) (el-print-numbers value gensyms)))
+           (quoted (el-cell (el-intern "print-quoted"))) (depth 0)
+           (limit (el-cell (el-intern "print-length")))
+           (max-level (el-cell (el-intern "print-level"))) (level 0))
+      (unless (and (typep limit 'fixnum) (>= limit 0)) (setq limit nil))
+      (unless (typep max-level 'fixnum) (setq max-level nil))
+      (flet ((queue (op x) (push (cons op x) stack))
+             (enter (x close)
+               (setf (gethash x active) level)
+               (incf level)
+               (push (cons :close (cons x close)) stack)))
+        (loop while stack for task = (pop stack) for x = (cdr task) do
+          (case (car task)
+            (:exit (remhash x active))
+            (:close (remhash (car x) active) (decf level) (write-string (cdr x) out))
+            (:depth (setq depth x))
+            (:text (write-string x out))
+            (:fields
+             ;; Property positions and hash metadata aren't list elements.
+             (when (cdr x) (queue :fields (cdr x)) (queue :text " "))
+             (queue :object (car x)))
+            (:tail
+             (let ((n (car x)) (tail (cdr x)))
+               (cond ((null tail))
+                     ((or (not (consp tail)) (and numbers (gethash tail numbers)))
+                      (write-string " . " out) (queue :object tail))
+                     ((and limit (>= n limit)) (write-string " ..." out))
+                     ((gethash tail active) (format out " . #~D" (gethash tail active)))
+                     (t (write-char #\Space out)
+                        (setf (gethash tail active) n)
+                        (queue :exit tail)
+                        (queue :tail (cons (1+ n) (cdr tail)))
+                        (queue :object (car tail))))))
+            (:elements
+             (let ((i (car x)) (data (cdr x)))
+               (when (< i (length data))
+                 (when (plusp i) (write-char #\Space out))
+                 (if (and limit (>= i limit))
+                     (write-string "..." out)
+                     (progn (incf (car x)) (queue :elements x)
+                            (queue :object (aref data i)))))))
+            (:object
+             (cond
+               ((and numbers (el-print-candidate-p x gensyms) (el-print-reference x numbers out)))
+               ((symbolp x) (el-print-symbol x out noescape gensyms))
+               ((integerp x) (if characters (el-print-integer x out noescape) (format out "~D" x)))
+               ((floatp x) (el-print-float x out))
+               ((bit-vector-p x) (el-print-bool-vector x out limit))
+               ((gethash x active) (format out "#~D" (gethash x active)))
+               ((el-string-p x)
+                (let ((fields (unless noescape (el-print-fields x))))
+                  (when fields
+                    (write-string "#(" out)
+                    (enter x ")") (queue :fields fields) (queue :text " ")))
+                (el-print-string x out noescape))
+               ;; As in print.c, bracketed elements add to depth but the
+               ;; level check applies when entering a parenthesized list.
+               ((and (consp x) max-level (>= level max-level)) (write-string "..." out))
+               ((consp x)
+                (multiple-value-bind (prefix nested) (and quoted (el-quote-prefix x depth))
+                  (cond (prefix
+                         (write-string prefix out)
+                         (if nested
+                             (progn (enter x "") (queue :depth depth) (setq depth nested))
+                             (progn (setf (gethash x active) level) (queue :exit x)))
+                         (queue :object (cadr x)))
+                        (t
+                         (write-char #\( out)
+                         (enter x ")")
+                         (setf (gethash x active) 0)
+                         (if (eql limit 0)
+                             (write-string "..." out)
+                             (progn (queue :tail (cons 1 (cdr x))) (queue :object (car x))))))))
+               ((or (vectorp x) (el-record-object-p x))
+                (write-string (if (vectorp x) "[" "#s(") out)
+                (enter x (if (vectorp x) "]" ")"))
+                (queue :elements (cons 0 (if (vectorp x) x (el-record-components x)))))
+               ((hash-table-p x)
+                (multiple-value-bind (header items truncated) (el-hash-description x limit)
+                  (write-string "#s(" out)
+                  (enter x ")")
+                  (when (or items truncated)
+                    (queue :text ")")
+                    (when truncated (queue :text (if items " ..." "...")))
+                    (when items (queue :fields items))
+                    (queue :text " data ("))
+                  (queue :fields header)))
+               (t (el-print-unreadable x out noescape))))))))))
 
 (defun el-condition-message (symbol)
   (let ((message (el-get symbol (el-intern "error-message")))
@@ -614,12 +880,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
     (cond ((el-symbol-function substitute)
            (or (handler-case (el-funcall substitute message) (elisp-error () nil))
                message))
-          ((and (stringp message) (or (find #\' message) (find #\` message)))
-           (let ((style (el-funcall (el-intern "text-quoting-style"))))
-             (cond ((eq style (el-intern "straight")) (substitute #\' #\` message))
-                   ((eq style (el-intern "curve"))
-                    (substitute #\’ #\' (substitute #\‘ #\` message)))
-                   (t message))))
+          ((el-string-p message) (el-quote-literal message (el-text-quoting-style)))
           (t message))))
 
 (defun el-error-message-string (descriptor)
@@ -642,4 +903,4 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
               (setq separator ", ")
               nil)
        t)
-      (apply #'el-concat (nreverse parts)))))
+      (el-concat-sequences (nreverse parts)))))

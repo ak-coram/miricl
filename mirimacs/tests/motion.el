@@ -7,13 +7,24 @@
       (char-width-table (copy-sequence char-width-table)))
   (aset char-width-table ?λ 3)
   (mirimacs-motion-check
-   (and (= (string-width "ab\tc\n") 6)
+   (and (= (char-width ?\t) 3)
+        (= (char-width ?λ) 3)
+        (condition-case nil (progn (char-width -1) nil) (wrong-type-argument t))
+        (= (string-width (compose-chars ?a ?b ?c)) 1)
+        (= (string-width "ab\tc\n") 6)
         (= (string-width "\1") 4)
         (= (string-width "aλbc" 1 -1) 4)
         (condition-case nil (string-width "abc" 'bad) (wrong-type-argument t))
         (condition-case nil (string-width "abc" -4) (args-out-of-range t))
         (= (string-width "á界") 3))
    'string-width))
+
+(require 'disp-table)
+(let ((buffer-display-table (make-display-table)))
+  (aset buffer-display-table ?x [?a ?界])
+  (mirimacs-motion-check
+   (and (= (char-width ?x) 3) (= (string-width "axa") 5))
+   'display-table-width))
 
 (with-temp-buffer
   (insert "one_two!")
@@ -23,6 +34,18 @@
     (with-syntax-table table
       (mirimacs-motion-check (and (forward-word) (= (point) 8)) 'local-word))
     (mirimacs-motion-check (and (forward-word -1) (= (point) 5)) 'restored-word)))
+
+(with-temp-buffer
+  (insert "éabc")
+  (goto-char 1)
+  (let ((find-word-boundary-function-table (make-char-table nil #'ignore)))
+    ;; A nil result consumes just the character passed to the handler.
+    (mirimacs-motion-check
+     (and (forward-word 2) (= (point) 3)
+          (backward-word-strictly) (bobp)
+          (forward-word-strictly) (eobp)
+          (backward-word 2) (= (point) 3))
+     'strict-word)))
 
 (with-temp-buffer
   (insert "  one_two café 東京 😀😀!abc界  ")

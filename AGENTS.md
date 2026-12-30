@@ -129,6 +129,12 @@ and support platform adapters, tests and distribution packaging. Reuse existing 
 tooling when it provides substantial, concrete size, performance or maintenance
 benefits. Do not add dependencies without the user's explicit approval, including
 runtime, build, development, test and CI tooling dependencies.
+
+String-replacement template files are permitted only for JavaScript output.
+For Lisp code generation, use macros or construct Lisp forms and write them
+with the Lisp printer. Pass data to ordinary functions when possible. This
+rule applies to build scripts, packaging and tests as well as shipped code.
+
 Preserve the interpreted Wasm compiler stage before
 native self-compilation rather than compiling the whole compiler on the host.
 
@@ -636,6 +642,13 @@ is negligible. Follow the project's Common Lisp WAT integration style
 for direct Wasm implementations.
 
 # Testing
+
+Prefer the project's upstream test suite for each port. Check upstream
+coverage before adding a local test. When an upstream test already covers
+the behavior, run that test in the relevant modes instead of duplicating
+it locally. Keep local tests focused on gaps and project-specific contracts
+such as host integration, image restoration and error recovery. Remove
+redundant local cases when the upstream suite takes over their coverage.
 
 Before declaring changes ready for CI, run `node tests/compiler-report.mjs`
 from the repository root and confirm it passes. Keep the optimization

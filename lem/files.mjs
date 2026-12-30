@@ -104,10 +104,10 @@ const versionEdits = [
   ],
   [
     "(defun get-git-hash ()\n  \"Return lem's git hash.\"\n  ;; Skip git operations during Nix build\n  #-nix-build\n  (let ((path (asdf:system-relative-pathname :lem \".git/\")))\n    (when (uiop:directory-exists-p path)\n      (let ((repo-root (uiop:pathname-directory-pathname path)))\n        (uiop:with-current-directory (repo-root)\n          (handler-case\n              (string-trim\n               (list #\\Newline #\\Space)\n               #+sbcl\n               (with-output-to-string (stream)\n                 (uiop:run-program \"git rev-parse --short HEAD\"\n                                   :output stream\n                                   :ignore-error-status nil))\n               #-sbcl\n               \"\")\n            (error () nil)))))))\n\n",
-    "(defun get-git-hash ()\n  \"Return the pinned browser source revision without running Git.\"\n  \"@REVISION@\")\n\n"
+    await fs.readFile(new URL('./revision.lisp', import.meta.url), 'utf8')
   ]
 ];
-function patchSources(files, revision) {
+function patchSources(files) {
   const read = name => {
     const bytes = files.get(name);
     if (!bytes) fail(`missing overlay source: ${name}`);
@@ -251,9 +251,7 @@ function patchSources(files, revision) {
   let syntax = read('/lem/extensions/lisp-syntax/lem-lisp-syntax.asd');
   syntax = replaceChecked(syntax, '(defsystem "lem-lisp-syntax"', '(defsystem "lem-browser/lisp-syntax"\n  :pathname "extensions/lisp-syntax"', 'Lisp syntax');
   syntax = replaceChecked(syntax, '"lem/core"', '"lem-browser/core"', 'Lisp syntax dependency');
-  let version = read('/lem/src/version.lisp');
-  for (const [before, after] of versionEdits) version = replaceChecked(version, before, after.replace('@REVISION@', revision), 'LEM version');
-  files.set('/lem/src/version.lisp', Buffer.from(version));
+  patch('/lem/src/version.lisp', versionEdits);
   patch('/lem/src/modeline.lisp', [
     ['(asdf:component-version (asdf:find-system :lem))',
      '(asdf:component-version (asdf:find-system :lem-browser))']
@@ -354,7 +352,8 @@ export async function prepareLemSources({workspace = root, inspect = inspectChec
       fail(`local Lisp source size/type limit: ${owned}`);
     files.set(guestName(`/lem-browser-lisp-mode/${guest}`), await fs.readFile(filename));
   }
-  patchSources(files, upstream.revision);
+  files.set('/lem/revision.txt', Buffer.from(upstream.revision));
+  patchSources(files);
   patchLispMode(files, replaceChecked);
   return {files: new Map([...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)), checkouts, blockers: []};
 }

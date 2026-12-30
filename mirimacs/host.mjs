@@ -142,38 +142,55 @@ function noFileService() {throw Error('No file service while building.');}
 
 export function editorImports({
   source,
+  redisplay = () => {},
   save = noFileService,
   makeDirectory = noFileService,
+  deleteFile = noFileService,
+  renameFile = noFileService,
+  copyFile = noFileService,
+  linkFile = noFileService,
+  setFileModes = noFileService,
+  setFileTimes = noFileService,
   defaultFileModes = () => 0o755,
   caseInsensitive = () => false,
   access = name => name === '/',
   regular = () => false,
   symlink = () => null,
   attributes = () => null,
+  fileSystemInfo = () => null,
   accessibleDirectory = name => name === '/',
 } = {}) {
   if (!source) {
     const read = libraryReader();
     source = async name => decodeSource(await read(name), name);
   }
-  return {mirimacs: {source, cells: (text, width) => cells(text, Infinity, width),
-    save, makeDirectory, defaultFileModes, caseInsensitive, access, regular, symlink, attributes, accessibleDirectory}};
+  return {mirimacs: {source, redisplay, cells: (text, width) => cells(text, Infinity, width),
+    save, makeDirectory, deleteFile, renameFile, copyFile, linkFile, setFileModes, setFileTimes, defaultFileModes,
+    caseInsensitive, access, regular, symlink, attributes, fileSystemInfo, accessibleDirectory}};
 }
 
 export async function openEditor({target, image, directory, file = '', columns = 80, rows = 22, onOutput}) {
-  let files, cwd = '/', home = '/';
+  let files, redisplay, cwd = '/', home = '/';
   const vm = await loadMiricl(image, {
     onOutput,
     processDirectory: target === 'node' ? name => files.processDirectory(name) : false,
     imports: editorImports({
+      redisplay: patch => redisplay?.(patch),
       save: (...args) => files.save(...args),
       makeDirectory: (name, modes) => files.makeDirectory(name, modes),
+      deleteFile: (name, directory) => files.deleteFile(name, directory),
+      renameFile: (name, destination, replace) => files.renameFile(name, destination, replace),
+      copyFile: (...args) => files.copyFile(...args),
+      linkFile: (from, to, symbolic, replace) => files.linkFile(from, to, symbolic, replace),
+      setFileModes: (name, mode, nofollow) => files.setFileModes(name, mode, nofollow),
+      setFileTimes: (name, stamp, nofollow) => files.setFileTimes(name, stamp, nofollow),
       defaultFileModes: () => files.defaultFileModes(),
       caseInsensitive: name => files.caseInsensitive(name),
       access: (name, mode) => files.access(name, mode),
       regular: name => files.regular(name),
       symlink: name => files.symlink(name),
-      attributes: name => files.attributes(name),
+      attributes: (name, follow) => files.attributes(name, follow),
+      fileSystemInfo: name => files.fileSystemInfo(name),
       accessibleDirectory: name => files.accessibleDirectory(name),
     }),
   });
@@ -197,7 +214,9 @@ export async function openEditor({target, image, directory, file = '', columns =
         throw RangeError('Expected positive integer viewport dimensions.');
       if (![kind, value, name].every(x => typeof x === 'string'))
         throw TypeError('Expected an editor event and text values.');
-      const {lines: patch, faces: runs, offset, count, ...frame} = await send(kind, value, width, height, name, home);
+      return snapshot(await send(kind, value, width, height, name, home));
+    }
+    function snapshot({lines: patch, faces: runs, offset, count, ...frame}) {
       // Frames handed to a slow display must remain valid while the VM
       // processes further input. Motion alone reuses the whole snapshot.
       const shift = frame.top - top;
@@ -224,8 +243,15 @@ export async function openEditor({target, image, directory, file = '', columns =
       if (faces) frame.faces = faces;
       return frame;
     }
-    const frame = await dispatch('start', cwd, columns, rows, file);
-    return {frame, dispatch, vm, close: () => vm.close()};
+    const editor = {dispatch, vm, close: () => vm.close()};
+    // Lisp can request a frame in the middle of a command. Consume
+    // every patch even when the display hasn't attached yet.
+    redisplay = patch => {
+      const frame = snapshot(patch);
+      editor.onRedisplay?.(frame);
+    };
+    editor.frame = await dispatch('start', cwd, columns, rows, file);
+    return editor;
   } catch (error) {
     vm.close();
     throw error;

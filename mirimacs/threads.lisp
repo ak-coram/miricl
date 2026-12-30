@@ -10,7 +10,7 @@
 (defun el-thread-reselect-buffer ()
   (el-set-buffer (el-thread-context *el-thread*)))
 
-(defun el-threads-before-kill (buffer)
+(defun el-threads-before-kill (buffer &optional check-only)
   ;; Preflight the whole group before killing the first indirect buffer.
   (miricl-threads:without-interrupts
     (flet ((affected (b) (or (eq b buffer) (eq (el-buffer-base b) buffer))))
@@ -21,7 +21,7 @@
         (unless (or (and (not (eq *el-thread* *el-main-thread*))
                          (affected (el-thread-context *el-main-thread*)))
                     (find t others :key #'el-thread-disposition))
-          (when others
+          (when (and others (not check-only))
             (let ((new (or (find-if-not #'affected *el-buffers*)
                            (el-create-buffer (el-unique-buffer-name "*scratch*")))))
               (dolist (thread others)

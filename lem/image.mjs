@@ -6,7 +6,7 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {loadMiricl} from '../scripts/miricl-loader.mjs';
 import {prepareLemSources, imageSources, root} from './files.mjs';
-import {unicodeData, digest, lispString, atomicWrite} from './unicode.mjs';
+import {unicodeData, digest, atomicWrite} from './unicode.mjs';
 import {collectCompilationStatistics, writeCompilationStatistics} from '../scripts/compilation-statistics.mjs';
 
 export async function prepareBuild(runtime, asdf, output, options = {}) {
@@ -21,7 +21,7 @@ export async function prepareBuild(runtime, asdf, output, options = {}) {
   const hash = createHash('sha256').update(JSON.stringify(inputs));
   for (const [name, bytes] of [...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
     hash.update(name + '\0' + bytes.length + '\0').update(bytes);
-  for (const name of ['lem/image.mjs', 'lem/files.mjs', 'lem/lisp-mode-sources.mjs', 'lem/unicode.mjs',
+  for (const name of ['lem/image.mjs', 'lem/configure-asdf.lisp', 'lem/files.mjs', 'lem/lisp-mode-sources.mjs', 'lem/unicode.mjs',
     'scripts/miricl-loader.mjs', 'scripts/compilation-statistics.mjs'])
     hash.update(name).update(await fs.readFile(path.join(root, name)));
   const key = hash.digest('hex');
@@ -76,19 +76,7 @@ export async function buildImage(runtime, asdf, output, options = {}) {
       // Only the ASDF installer is transient. ASDF checks its own /cache/
       // outputs for freshness when loading extensions or recompiling edits.
       await evaluate('(load "/miricl-asdf.wasm") (delete-file "/miricl-asdf.wasm") (setq miricl-compiler:*compile-evaluations* nil) (values)');
-      await evaluate(`(asdf:initialize-source-registry '(:source-registry (:tree "/deps/") (:tree "/lem/")
-        (:tree "/lem-browser-frontend/") (:tree "/lem-browser-lisp-mode/") :ignore-inherited-configuration))
-        (asdf:initialize-output-translations '(:output-translations (t "/cache/") :ignore-inherited-configuration))
-        (values)`);
-      const definitions = ['anaphora/anaphora', 'bt-semaphore/bt-semaphore', 'inquisitor/inquisitor',
-        'micros/micros', 'queues/queues', 'queues/queues.simple-queue', 'queues/queues.simple-cqueue',
-        'split-sequence/split-sequence', 'trivial-types/trivial-types', 'yason/yason',
-        'cl-ppcre/cl-ppcre-unicode', 'closer-mop/closer-mop', 'miricl-environment/miricl-environment',
-        'trivial-cltl2/trivial-cltl2', 'miricl-gray/miricl-gray', 'miricl-ide-mop/miricl-ide-mop',
-        'miricl-ide-services/miricl-ide-services'].map(name => `/deps/${name}.asd`);
-      definitions.push('/lem/lem-browser.asd', '/lem-browser-frontend/lem-browser-frontend.asd',
-        '/lem-browser-lisp-mode/lem-browser-lisp-mode.asd');
-      await evaluate(`(dolist (file '(${definitions.map(lispString).join(' ')})) (asdf:load-asd file)) (values)`);
+      await evaluate(await fs.readFile(new URL('./configure-asdf.lisp', import.meta.url), 'utf8'));
       stage('guest-ASDF-start');
       await collectCompilationStatistics(vm, {workload: 'lem', phase: 'guest ASDF compilation and load',
         workloadScope: 'application', compilationMode: 'mixed'},

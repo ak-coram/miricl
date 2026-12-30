@@ -95,6 +95,13 @@
 
 (el-primitives ("syntax-class-to-char" (syntax) el-syntax-class-to-char))
 (def-el "char-syntax" (character)
+  (el-check-char-code character)
+  ;; In a unibyte buffer, high bytes index the eight-bit charset.
+  ;; Standalone Miriel has no current buffer.
+  (when (<= 128 character 255)
+    (let ((multi (el-intern "enable-multibyte-characters")))
+      (when (and (el-default-boundp multi) (not (el-value multi)))
+        (incf character #x3fff00))))
   (el-syntax-class-to-char (el-syntax-class (el-char-ref (el-syntax-table) character))))
 (def-el "matching-paren" (character)
   (let ((entry (el-char-ref (el-syntax-table) character)))

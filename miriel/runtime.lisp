@@ -9,6 +9,7 @@
 (defvar *el-functions* (make-hash-table :test 'eq))
 (defvar *el-parameters* (make-hash-table :test 'eq))
 (defvar *el-documents* (make-hash-table :test 'eq))
+(defvar *el-documentation-reader* nil)
 (defvar *el-specials* (make-hash-table :test 'eq))
 (defvar *el-constants* nil)
 (defvar *el-plists* (make-hash-table :test 'eq))
@@ -20,6 +21,8 @@
 ;; NIL in a standalone language session. The editor installs the table
 ;; belonging to the current buffer on every switch.
 (defvar *el-locals* nil)
+;; Names owned by the selected terminal in an editor session.
+(defvar *el-terminal-locals* nil)
 (defvar *el-loading* nil)
 (defvar *el-undo-load* nil)
 (defvar *el-lambda-metadata* nil)
@@ -131,8 +134,14 @@
 (defun el-special-p (sym)
   (gethash sym *el-specials*))
 
-(defun el-make-variable-buffer-local (sym)
+(defun el-localizable-variable (sym)
   (let ((target (el-variable-target (el-writable-symbol sym))))
+    (when (member target *el-terminal-locals*)
+      (el-error "Symbol ~A may not be buffer-local" (el-symbol-name target)))
+    target))
+
+(defun el-make-variable-buffer-local (sym)
+  (let ((target (el-localizable-variable sym)))
     (unless (el-toplevel-boundp target) (setf (gethash target *el-globals*) nil))
     (setf (gethash target *el-automatic-locals*) t))
   sym)
@@ -154,18 +163,37 @@
 (defun el-arglist (sym)
   (gethash sym *el-parameters*))
 
-(defun el-documentation (sym &optional raw)
-  (declare (ignore raw))
-  (or (gethash sym *el-documents*)
-      (let ((doc (getf (el-lambda-info (el-indirect sym)) :doc)))
-        (when (el-string-p doc) doc))))
+(defun el-document-text (value raw)
+  (let ((text (cond ((el-string-p value) value)
+                    ((and (integerp value) *el-documentation-reader*)
+                     (funcall *el-documentation-reader* (abs value)))))
+        (substitute (el-intern "substitute-command-keys")))
+    (if (and text (not raw) (el-symbol-function substitute))
+        (el-funcall substitute text)
+        text)))
 
 (defun el-indirect (x &optional forbidden)
   ;; Alias cycles are rejected before committing a new function cell.
-  (loop while (and x (symbolp x))
-        do (when (eq x forbidden) (el-signal "cyclic-function-indirection" (list x)))
-           (setf x (el-symbol-function x)))
-  x)
+  ;; Return the owner too, for callers that need definition metadata.
+  (let (owner)
+    (loop while (and x (symbolp x))
+          do (when (eq x forbidden) (el-signal "cyclic-function-indirection" (list x)))
+             (setq owner x x (el-symbol-function x)))
+    (values x owner)))
+
+(defun el-documentation (function &optional raw)
+  (let ((property (el-intern "function-documentation")))
+    (if (and (symbolp function) (el-get function property))
+        (el-funcall (el-intern "documentation-property") function property raw)
+        (multiple-value-bind (fn owner) (el-indirect function)
+          (unless fn (el-signal "void-function" (list function)))
+          (el-document-text
+           (or (gethash function *el-documents*) (gethash fn *el-documents*)
+               (and owner (gethash owner *el-documents*))
+               (let ((doc (getf (el-lambda-info fn) :doc)))
+                 (when (el-string-p doc) doc))
+               (when (el-symbol-function property) (el-funcall property fn)))
+           raw)))))
 
 (defun el-store-function (sym fn &optional definition doc (args nil supplied))
   (el-check-symbol sym)
@@ -178,16 +206,20 @@
     (el-indirect fn sym)
     ;; Upstream defun in byte-run.el expands to defalias of a lambda.
     ;; Preserve its first installed name for backtraces through aliases.
-    (when *el-lambda-metadata*
+    ;; Primitive registration starts before lower.lisp defines this lookup.
+    (when (fboundp 'el-lambda-info)
       (let ((info (el-lambda-info fn)))
         (when (and info (null (getf info :name))) (setf (getf info :name) sym))))
     (when (and definition *el-undo-load*)
-      (push (list sym (el-symbol-function sym) (el-documentation sym)
+      ;; An absent cell enables a bootstrap macro. An explicit nil from
+      ;; fmakunbound masks it. A failed require must restore either state.
+      (push (list sym (gethash sym *el-functions* *el-void*) (gethash sym *el-documents*)
                   (multiple-value-list (el-arglist sym)))
             (car *el-undo-load*)))
     (if supplied (setf (gethash sym *el-parameters*) args) (remhash sym *el-parameters*))
     (if doc (setf (gethash sym *el-documents*) doc) (remhash sym *el-documents*))
-    (setf (gethash sym *el-functions*) fn)))
+    (if (eq fn *el-void*) (remhash sym *el-functions*)
+        (setf (gethash sym *el-functions*) fn))))
 
 (defun el-fset (sym fn &optional doc (args nil supplied))
   ;; A source definition participates in load history and rollback.
@@ -207,30 +239,47 @@
        (progn (el-list-length fn)
               (or (eq (fifth fn) t) (eq (fifth fn) (el-intern "macro"))))))
 
-(defun el-macro (sym)
+;; Give unevaluated primitives their own function cells. Lisp code can
+;; compare, save, alias and restore them just like ordinary subrs.
+(defstruct el-special-form operator minimum expander)
+(setf (gethash 'el-special-form *el-struct-types*) (el-intern "subr"))
+
+(defun el-register-special (operator minimum &optional expander)
+  (let ((name (el-intern (string-downcase (symbol-name operator))))
+        (object (make-el-special-form :operator operator :minimum minimum :expander expander)))
+    (el-store-function name object)
+    (setf (gethash object *el-primitives*) (list name))))
+
+(defun el-macro (sym lowering)
   (let ((fn (el-indirect sym)))
     (when (el-macro-autoload-p fn)
       (el-load-autoload sym fn)
       (setf fn (el-indirect sym)))
-    (when (and (consp fn) (eq (car fn) (el-intern "macro")))
-      (el-function (cdr fn)))))
+    (cond ((el-special-form-p fn) (and lowering (el-special-form-expander fn)))
+          ((and (consp fn) (eq (car fn) (el-intern "macro")))
+           (el-function (cdr fn))))))
 
 (defvar *el-operators*)
 
-(defun el-operator (sym)
-  (and (symbolp sym) (boundp '*el-operators*) (gethash sym *el-operators*)))
+(defun el-bootstrap-operator (name)
+  ;; Frontend macros supply their own expansion until the library
+  ;; installs them. An explicit fmakunbound still makes a name void.
+  (when (and name (boundp '*el-operators*) (not (nth-value 1 (gethash name *el-functions*))))
+    (gethash name *el-operators*)))
 
-(defun el-macro-operator-p (sym)
-  ;; A few GNU macros are lowered directly by the frontend. They remain
-  ;; distinguishable from ordinary callable functions and special forms.
-  (not (null (member (el-operator sym)
-                     '(:lambda :defun :defmacro :defsubst :prog2 :declare
-                       :eval-and-compile :eval-when-compile :condition-case-unless-debug)))))
+(defun el-fboundp (symbol)
+  (not (null (or (el-symbol-function symbol) (el-bootstrap-operator symbol)))))
+
+(defun el-operator (object)
+  (multiple-value-bind (fn name) (el-indirect object)
+    (cond ((el-special-form-p fn) (el-special-form-operator fn))
+          ((null fn) (el-bootstrap-operator name)))))
 
 (defun el-function (designator)
   (let ((fn (el-indirect designator)))
     (cond ((functionp fn) fn)
-          ((el-operator designator) (el-signal "invalid-function" (list designator)))
+          ((el-special-form-p fn) (el-signal "invalid-function" (list fn)))
+          ((and (not fn) (el-operator designator)) (el-signal "invalid-function" (list designator)))
           ((null fn) (el-signal "void-function" (list designator)))
           ((and (consp fn) (eq (car fn) (el-intern "lambda"))) (eval-form fn nil))
           ((and (consp fn) (eq (car fn) (el-intern "autoload")) (symbolp designator))
@@ -262,10 +311,22 @@
     (when (and fast (not tolerant)) (el-wrong-type "listp" fast))
     n))
 
+;; Sequence constructors can consume the final list directly, even when
+;; it would not fit in the VM's argument vector. Key these entries by the
+;; actual primitive so aliases and redefinitions follow normal dispatch.
+(defvar *el-list-entries* (make-hash-table :test 'eq))
+
 (defun el-apply (fn &rest args)
-  (unless args (el-signal "wrong-number-of-arguments" (list (el-intern "apply") 1)))
-  (el-list-length (car (last args)))
-  (values (apply #'apply (el-function fn) args)))
+  (unless args
+    ;; A single list supplies both the function and its arguments.
+    (unless (listp fn) (el-wrong-type "listp" fn))
+    (setq args (list (cdr fn)) fn (car fn)))
+  (let ((tail (car (last args))))
+    (el-list-length tail)
+    (let* ((function (el-function fn)) (entry (gethash function *el-list-entries*)))
+      (values (cond (entry (funcall entry (if (cdr args) (append (butlast args) tail) tail)))
+                    ((null (cdr args)) (apply function tail))
+                    (t (apply #'apply function args)))))))
 
 (defun el-eq (left right)
   ;; Elisp guarantees identity for equal fixnums, including results of
@@ -345,6 +406,7 @@
                  ("range-error" "Arithmetic range error")
                  ("overflow-error" "Arithmetic overflow error")
                  ("wrong-type-argument" "Wrong type argument")
+                 ("wrong-length-argument" "Wrong length argument")
                  ("args-out-of-range" "Args out of range")
                  ("wrong-number-of-arguments" "Wrong number of arguments")
                  ("void-function" "Symbol's function definition is void")
@@ -399,7 +461,14 @@
              doc (mapcar (lambda (x) (el-intern (string-downcase (symbol-name x)))) args))
     (let ((function (el-symbol-function sym)))
       (setf (gethash function *el-primitives*) (cons sym (el-arglist sym)))
+      (when doc (setf (gethash function *el-documents*) doc))
       function)))
+
+(defun el-register-list (name parameter entry)
+  (let ((fn (el-register name (list '&rest parameter)
+                         (lambda (&rest args) (funcall entry args)))))
+    (setf (gethash fn *el-list-entries*) entry)
+    fn))
 
 (defun el-closure-p (object)
   (and (functionp object) (not (gethash object *el-primitives*))))
@@ -420,15 +489,64 @@
       (and (consp object) (el-string-p (car object)) (typep (cdr object) 'fixnum))))
 
 (def-el "subrp" (object) (not (null (gethash object *el-primitives*))))
+(def-el "internal-subr-documentation" (function)
+  (if (gethash function *el-primitives*) (or (gethash function *el-documents*) 0) t))
+(defun el-subr-name (object)
+  (let ((entry (gethash object *el-primitives*)))
+    (when entry (el-symbol-name (car entry)))))
+
 (def-el "subr-name" (object)
-  (el-symbol-name (car (or (gethash object *el-primitives*) (el-wrong-type "subrp" object)))))
+  (or (el-subr-name object) (el-wrong-type "subrp" object)))
+
+(defun el-argument-arity (function args)
+  ;; Lambda expressions passed directly to func-arity need not have gone
+  ;; through the frontend. Check their spine and support both the Elisp
+  ;; argument markers and those in the native closure's signature.
+  (let ((count 0) optional)
+    (loop repeat (el-list-length args t) for arg = (pop args) do
+      (cond ((not (symbolp arg)) (el-signal "invalid-function" (list function)))
+            ((or (eq arg '&rest) (eq arg (el-intern "&rest")))
+             (return-from el-argument-arity (cons (or optional count) (el-intern "many"))))
+            ((or (eq arg '&optional) (eq arg (el-intern "&optional")))
+             (unless optional (setq optional count)))
+            (t (incf count))))
+    (when args (el-signal "invalid-function" (list function)))
+    (cons (or optional count) count)))
+
+(defun el-special-arity (object)
+  (cons (el-special-form-minimum object) (el-intern "unevalled")))
+
 (def-el "subr-arity" (object)
-  (let* ((spec (or (gethash object *el-primitives*) (el-wrong-type "subrp" object)))
-         (args (cdr spec))
-         (optional (position (el-intern "&optional") args))
-         (rest (position (el-intern "&rest") args)))
-    (cons (or optional rest (length args))
-          (if rest (el-intern "many") (- (length args) (if optional 1 0))))))
+  (if (el-special-form-p object) (el-special-arity object)
+      (el-argument-arity object (cdr (or (gethash object *el-primitives*) (el-wrong-type "subrp" object))))))
+
+(defun el-function-arity (function)
+  (loop
+    (multiple-value-bind (fn name) (el-indirect function)
+      ;; A macro cons can acquire a different expander without fset.
+      (when (and name (functionp fn))
+        (multiple-value-bind (parameters present) (el-arglist name)
+          (when present
+            (return (el-argument-arity name parameters)))))
+      (when (el-guest-form-p fn "macro") (setq fn (cdr fn)))
+      (cond ((el-special-form-p fn) (return (el-special-arity fn)))
+            ((null fn)
+             (let ((op (el-bootstrap-operator name)))
+               (unless op (el-signal "void-function" (list function)))
+               (return (cons (case op
+                               ((:prog2 :defun :defmacro :defsubst :condition-case-unless-debug) 2)
+                               (t 0))
+                             (el-intern "many")))))
+            ((functionp fn) (return (el-argument-arity fn (el-function-parameters fn))))
+            ((el-guest-form-p fn "lambda")
+             (unless (consp (cdr fn)) (el-signal "invalid-function" (list fn)))
+             (return (el-argument-arity fn (second fn))))
+            ((and (el-autoload-p fn) (eq fn (el-indirect function)))
+             (el-load-autoload (el-check-symbol function) fn))
+            (t (el-signal "invalid-function" (list function)))))))
+
+(def-el "func-arity" (function) (el-function-arity function))
+
 ;; Emacs uses this predicate for .eln functions. Wasm code is independent
 ;; of the native-comp facility and never loads native dynamic libraries.
 (def-el "native-comp-function-p" (object) (declare (ignore object)) nil)
@@ -450,6 +568,7 @@
  ("eq" (obj1 obj2) el-eq) ("eql" (obj1 obj2) eql)
  ("symbol-value" (symbol) el-value) ("set" (symbol newval) el-set)
  ("boundp" (symbol) el-default-boundp)
+ ("fboundp" (symbol) el-fboundp)
  ("special-variable-p" (symbol) el-special-p)
  ("defvar-1" (symbol initvalue &optional docstring) el-defvar)
  ("symbol-function" (symbol) el-symbol-function) ("fset" (symbol definition) el-store-function)
@@ -460,32 +579,29 @@
  ("plist-put" (plist prop val &optional predicate) el-plist-put)
  ("documentation" (function &optional raw) el-documentation)
  ("funcall" (function &rest arguments) el-funcall "Call FUNCTION with ARGUMENTS.")
- ("apply" (function &rest arguments) el-apply "Call FUNCTION, spreading the final list argument.")
+ ("apply" (function &rest arguments) el-apply "Call FUNCTION, spreading the final list argument. A sole list also supplies the function.")
  ("cons" (car cdr) cons "Return a new cons cell with the given CAR and CDR.")
  ("car" (list) car "Return the first element of LIST, or nil if LIST is empty.")
  ("cdr" (list) cdr "Return the tail of LIST, or nil if LIST is empty.")
- ("list" (&rest objects) list) ("vector" (&rest objects) vector)
  ("abs" (number) abs) ("lognot" (integer) lognot)
  ("logcount" (integer) logcount) ("ash" (integer count) ash)
  ("number-to-string" (number) print-elisp))
 
+(el-register-list "list" 'objects #'copy-list)
+(el-register-list "vector" 'objects (lambda (objects) (coerce objects 'vector)))
 (def-el "eval" (form &optional lexical) (eval-form form lexical))
 (def-el "documentation-property" (symbol property &optional raw)
   (let* ((value (or (el-get symbol property)
                     (and (eq property (el-intern "variable-documentation"))
                          (el-get (el-variable-target symbol) property))))
-         ;; A source image has no separate DOC or byte-code file.
-         (doc (cond ((or (null value) (integerp value)
-                         (and (consp value) (integerp (cdr value)))) nil)
-                    ((el-string-p value) value)
-                    (t (eval-form value))))
-         (substitute (el-intern "substitute-command-keys")))
-    (if (and (not raw) (el-string-p doc) (el-symbol-function substitute))
-        (el-funcall substitute doc)
-        doc)))
+         (external (integerp value))
+         (doc (cond ((or (null value) external (el-string-p value)) value)
+                    ((and (consp value) (integerp (cdr value))) nil)
+                    (t (eval-form value)))))
+    (if (or external (el-string-p doc)) (el-document-text doc raw) doc)))
 (def-el "make-symbol" (name)
-  (unless (stringp name) (el-wrong-type "stringp" name))
-  (make-symbol (copy-seq name)))
+  (unless (el-string-p name) (el-wrong-type "stringp" name))
+  (make-symbol (copy-seq (el-string name))))
 (def-el "symbol-name" (symbol)
   ;; Aset must never be able to mutate CL's package index.
   (copy-seq (el-symbol-name (el-check-symbol symbol))))
@@ -516,9 +632,22 @@
   (let ((sym (el-variable-target symbol)))
     (and *el-watchers* (not (member sym *el-notifying*)) (values (gethash sym *el-watchers*)))))
 
+(defun el-detach-variable-alias (symbol)
+  (remhash symbol *el-aliases*)
+  (remhash symbol *el-globals*))
+
+(def-el "internal-delete-indirect-variable" (symbol)
+  (el-check-symbol symbol)
+  (miricl-threads:without-interrupts
+    (unless (gethash symbol *el-aliases*)
+      (el-signal "error" (list "Cannot undeclare a variable that is not an alias" symbol)))
+    (el-put symbol (el-intern "variable-documentation") nil)
+    (el-detach-variable-alias symbol))
+  symbol)
+
 (def-el "makunbound" (symbol)
   (let ((sym (el-variable-target (el-writable-symbol symbol))))
-    (cond ((gethash symbol *el-aliases*) (remhash symbol *el-aliases*) (remhash symbol *el-globals*))
+    (cond ((gethash symbol *el-aliases*) (el-detach-variable-alias symbol))
           ((or (boundp sym) (el-local-p sym) (and *el-locals* (gethash sym *el-automatic-locals*)))
            (el-set sym *el-void*))
           (t (el-notify-variable sym nil "makunbound") (remhash sym *el-globals*))))
@@ -544,9 +673,16 @@
         (el-mark-special base-variable)
         (el-put new-alias (el-intern "variable-documentation")
                 (or docstring (el-get base (el-intern "variable-documentation"))))
-        (setf (gethash new-alias *el-aliases*) base-variable)))))
+        (setf (gethash new-alias *el-aliases*) base-variable))))
+  (el-note-load new-alias)
+  base-variable)
 (def-el "indirect-variable" (object)
   (if (symbolp object) (el-variable-target object) object))
+(def-el "variable-binding-locus" (variable)
+  (let ((target (el-variable-target variable)))
+    (cond ((el-local-p target) (el-funcall (el-intern "current-buffer")))
+          ((and (member target *el-terminal-locals*) (el-default-boundp target))
+           (el-funcall (el-intern "frame-terminal"))))))
 (def-el "default-value" (symbol) (let ((*el-locals* nil)) (el-value symbol)))
 (def-el "default-boundp" (symbol) (let ((*el-locals* nil)) (el-default-boundp symbol)))
 (def-el "set-default" (symbol value) (let ((*el-locals* nil)) (el-set symbol value)))
@@ -557,11 +693,12 @@
       symbol (gethash symbol *el-globals*)))
 (def-el "set-default-toplevel-value" (symbol value)
   (setf (gethash (el-variable-target (el-writable-symbol symbol)) *el-globals*) value))
-(def-el "fboundp" (symbol)
-  (not (null (or (el-symbol-function symbol) (el-operator symbol)))))
-(def-el "special-form-p" (object)
-  (and (el-operator object) (not (el-macro-operator-p object))))
-(def-el "macrop" (object) (or (el-macro-operator-p object) (not (null (el-macro object)))))
+(def-el "special-form-p" (object) (el-special-form-p (el-indirect object)))
+(def-el "macrop" (object)
+  (multiple-value-bind (fn name) (el-indirect object)
+    (cond ((null fn) (not (null (el-bootstrap-operator name))))
+          ((el-macro-autoload-p fn) t)
+          (t (el-guest-form-p fn "macro")))))
 (def-el "fmakunbound" (symbol) (el-store-function symbol nil) symbol)
 (def-el "indirect-function" (object &optional noerror) (declare (ignore noerror)) (el-indirect object))
 (def-el "defalias" (symbol definition &optional docstring)
@@ -575,16 +712,58 @@
 (def-el "arrayp" (object) (or (vectorp object) (el-char-table-p object)))
 (def-el "sequencep" (object)
   (or (vectorp object) (listp object) (el-char-table-p object)))
-(def-el "vectorp" (object)
+(defun el-vector-p (object)
   (and (vectorp object) (not (el-string-p object)) (not (bit-vector-p object))))
+(el-primitives ("vectorp" (object) el-vector-p))
 (def-el "bool-vector-p" (object) (bit-vector-p object))
 (def-el "make-bool-vector" (length initial)
   (unless (typep length '(integer 0 *)) (el-wrong-type "wholenump" length))
   (make-array length :element-type 'bit :initial-element (if initial 1 0)))
-(def-el "bool-vector" (&rest objects)
-  (map 'bit-vector (lambda (item) (if item 1 0)) objects))
+(el-register-list "bool-vector" 'objects
+                  (lambda (objects) (map 'bit-vector (lambda (item) (if item 1 0)) objects)))
+
+(defun el-bool-vector-length (v)
+  (if (bit-vector-p v) (length v) (el-wrong-type "bool-vector-p" v)))
+
+(defun el-check-bool-vectors (a b &optional dest)
+  (let ((n (el-bool-vector-length a)) (m (el-bool-vector-length b))
+        (d (and dest (el-bool-vector-length dest))))
+    (unless (and (= n m) (or (not d) (= n d)))
+      (el-signal "wrong-length-argument" (if d (list n m d) (list n m))))
+    n))
+
+(defun el-bool-set (function op a b dest)
+  ;; GNU data.c returns nil if an existing destination already holds
+  ;; the result. Check before writing, since DEST may be an operand.
+  (let ((n (el-check-bool-vectors a b dest)))
+    (when (or (null dest)
+              (loop for i below n
+                    thereis (/= (aref dest i) (boole op (aref a i) (aref b i)))))
+      (funcall function a b dest))))
+
+(def-el "bool-vector-exclusive-or" (a b &optional c) (el-bool-set #'bit-xor boole-xor a b c))
+(def-el "bool-vector-intersection" (a b &optional c) (el-bool-set #'bit-and boole-and a b c))
+(def-el "bool-vector-union" (a b &optional c) (el-bool-set #'bit-ior boole-ior a b c))
+(def-el "bool-vector-set-difference" (a b &optional c) (el-bool-set #'bit-andc2 boole-andc2 a b c))
+(def-el "bool-vector-subsetp" (a b)
+  ;; data.c also reports B as the destination on a length mismatch.
+  (loop for i below (el-check-bool-vectors a b b) always (<= (aref a i) (aref b i))))
+(def-el "bool-vector-not" (a &optional b)
+  (el-check-bool-vectors a (or b a))
+  (bit-not a b))
+(def-el "bool-vector-count-population" (a)
+  (el-bool-vector-length a)
+  (count 1 a))
+(def-el "bool-vector-count-consecutive" (a b i)
+  (let ((n (el-bool-vector-length a)))
+    (unless (and (typep i 'fixnum) (>= i 0)) (el-wrong-type "wholenump" i))
+    (when (> i n) (el-signal "args-out-of-range" (list a i)))
+    (- (or (position (if b 0 1) a :start i) n) i)))
+(defun el-character-p (object) (typep object '(integer 0 #x3fffff)))
 (def-el "characterp" (object &optional ignore)
-  (declare (ignore ignore)) (and (integerp object) (<= 0 object #x3fffff)))
+  (declare (ignore ignore)) (el-character-p object))
+(def-el "char-or-string-p" (object)
+  (or (el-string-p object) (el-character-p object)))
 (defun el-type-of (object)
   (cond ((el-record-object-p object) (el-record-type object))
         ((el-obarray-p object) (el-intern "obarray"))
@@ -602,6 +781,7 @@
         ((eq object t) (el-intern "boolean"))
         ((integerp object)
          (el-intern (if (<= most-negative-fixnum object most-positive-fixnum) "fixnum" "bignum")))
+        ((el-special-form-p object) (el-intern "special-form"))
         ((and (functionp object) (not (el-closure-p object))) (el-intern "primitive-function"))
         (t (let ((type (el-type-of object)))
              (if (and (el-record-object-p type) (> (el-record-length type) 1))
@@ -613,13 +793,39 @@
 (def-el "setcdr" (cell newcdr) (setf (cdr cell) newcdr))
 (def-el "make-list" (length init) (make-list length :initial-element init))
 (def-el "make-vector" (length init) (make-array length :initial-element init))
-(def-el "nth" (n list) (nth (max 0 n) list))
-(def-el "nthcdr" (n list) (nthcdr (max 0 n) list))
+
+(defun el-nthcdr (n list)
+  (unless (integerp n) (el-wrong-type "integerp" n))
+  (let ((tail list) (slow list))
+    ;; Floyd's two cursors also handle non-cyclic prefixes. At a meeting
+    ;; after 2k links, k is a multiple of the period, so even a bignum
+    ;; index needs at most k-1 further links.
+    (loop for i from 1 to n do
+      (unless (consp tail)
+        (when tail (el-wrong-type "listp" list))
+        (return))
+      (setq tail (cdr tail))
+      (when (evenp i)
+        (setq slow (cdr slow))
+        (when (eq slow tail)
+          (loop repeat (mod n (ash i -1)) do (setq tail (cdr tail)))
+          (return))))
+    tail))
+
+(def-el "nth" (n list) (car (el-nthcdr n list)))
+(def-el "nthcdr" (n list) (el-nthcdr n list))
 (def-el "take" (n list)
   (unless (integerp n) (el-wrong-type "integerp" n))
+  (loop repeat n while list
+        do (unless (consp list) (el-wrong-type "listp" list))
+        collect (pop list)))
+(def-el "ntake" (n list)
+  (unless (integerp n) (el-wrong-type "integerp" n))
   (when (plusp n)
-    (unless (listp list) (el-wrong-type "listp" list))
-    (loop repeat n while (consp list) collect (pop list))))
+    (let ((tail (el-nthcdr (1- n) list)))
+      (cond ((consp tail) (setf (cdr tail) nil))
+            (tail (el-wrong-type "listp" list))))
+    list))
 (def-el "safe-length" (list) (el-list-length list t))
 (def-el "proper-list-p" (object)
   (handler-case (el-list-length object) (elisp-error () nil)))
@@ -669,10 +875,46 @@
           (t (dolist (x divisors value) (setq value (truncate value (el-number-or-marker x))))))))
 (def-el "float" (number) (float number 1d0))
 (def-el "%" (x y) (rem (el-integer-or-marker x) (el-integer-or-marker y)))
-(def-el "mod" (x y) (mod (el-number-or-marker x) (el-number-or-marker y)))
+(defun el-float-mod (x y)
+  ;; GNU fmod_float takes the truncating remainder and then adjusts
+  ;; its sign. An exact quotient avoids rounding before the remainder.
+  (let ((a (float x 1d0)) (b (float y 1d0)))
+    (cond ((el-nan-p a) a)
+          ((el-nan-p b) b)
+          ((or (el-infinite-p a) (zerop b)) (el-nan))
+          (t (let ((r (if (el-infinite-p b) a
+                          (float (rem (rational a) (rational b)) 1d0))))
+               (cond ((zerop r) (float-sign a 0d0))
+                     ((if (minusp b) (plusp r) (minusp r)) (+ r b))
+                     (t r)))))))
+
+(def-el "mod" (x y)
+  (let ((a (el-number-or-marker x)) (b (el-number-or-marker y)))
+    (if (or (floatp a) (floatp b)) (el-float-mod a b)
+        (mod a b))))
+
+;; A string seed selects a repeatable, Emacs-local stream. With no
+;; explicit seed keep using the runtime's host-initialized stream.
+(defvar *el-random-state* nil)
+
+(defun el-seeded-state (string)
+  ;; Fold internal octets as GNU Emacs does in sysdep.c:seed_random.
+  ;; The runtime accepts its own four-word random-state reader syntax.
+  ;; Only the unsigned seed, never user text, is interpolated.
+  (let ((bytes (if (el-byte-string-p string) string (el-utf8-encode string :internal)))
+        (seed 0) (*read-eval* nil) (*read-base* 10))
+    (loop for byte across bytes for i from 0 do
+      (setq seed (logxor seed (ash byte (* 8 (mod i 4))))))
+    (read-from-string (format nil "#S(CL:RANDOM-STATE 1 ~D 2 3)" seed))))
+
 (def-el "random" (&optional limit)
-  (if (and (integerp limit) (plusp limit)) (random limit)
-      (+ most-negative-fixnum (random (- (1+ most-positive-fixnum) most-negative-fixnum)))))
+  (cond ((eq limit t) (setq *el-random-state* (make-random-state t)))
+        ((el-string-p limit) (setq *el-random-state* (el-seeded-state limit)))
+        ((and (integerp limit) (not (plusp limit)))
+         (el-signal "args-out-of-range" (list limit))))
+  (let ((state (or *el-random-state* *random-state*)))
+    (if (integerp limit) (random limit state)
+        (+ most-negative-fixnum (random (- (1+ most-positive-fixnum) most-negative-fixnum) state)))))
 
 (defun el-extremum (number numbers maximum)
   (let ((value (el-number-or-marker number)))
@@ -699,13 +941,23 @@
                            (progn (setf number other) t)))))))
 (el-comparisons = < > <= >=)
 
-(defun el-character-code (n)
-  (unless (and (typep n '(integer 0 #x3fffff)) (not (<= #xd800 n #xdfff)))
-    (el-wrong-type "characterp" n))
-  n)
+(defun el-resolve-modifiers (character)
+  (unless (typep character 'fixnum) (el-wrong-type "fixnump" character))
+  ;; Only ASCII can absorb Shift and Control. Keep the remaining
+  ;; modifiers in their ordinary event positions, including Meta.
+  (let ((code (logandc2 character #x0fc00000)) (bits (logand character #x0fc00000)))
+    (when (<= 0 code 127)
+      (when (and (logbitp 25 bits) (or (<= code 32) (<= 65 code 90) (<= 97 code 122)))
+        (when (<= 97 code 122) (decf code 32))
+        (setq bits (logandc2 bits (ash 1 25))))
+      (when (and (logbitp 26 bits) (or (= code 32) (<= 63 code 95) (<= 97 code 122)))
+        (setq code (if (= code 63) 127 (logand code 31))
+              bits (logandc2 bits (ash 1 26)))))
+    (logior code bits)))
+(el-primitives ("char-resolve-modifiers" (char) el-resolve-modifiers))
 
 (defun el-character (n)
-  (when (>= (el-character-code n) char-code-limit)
+  (when (el-nonscalar-p (el-check-char-code n))
     (el-error "Emacs character #x~X cannot be represented in Unicode text" n))
   (code-char n))
 
@@ -718,9 +970,32 @@
         ((el-wide-string-p x) (map 'string #'el-character x))
         (t (el-string-name x))))
 
+(defun el-display-code (code)
+  ;; The host needs one scalar per character, even for an Emacs code
+  ;; that has no Unicode mapping. Only the displayed copy is lossy.
+  (if (el-nonscalar-p code) #xfffd code))
+
+(defun el-display-string (text)
+  (if (el-wide-string-p text)
+      (map 'string (lambda (c) (code-char (el-display-code c))) text)
+      (el-string text)))
+
 (defun el-string-code (text i &optional fold)
   (let ((n (if (stringp text) (char-code (char text i)) (aref text i))))
-    (if (and fold (< n #x110000)) (char-code (char-upcase (code-char n))) n)))
+    (if (and fold (not (el-nonscalar-p n))) (char-code (char-upcase (code-char n))) n)))
+
+;; Read as multibyte text, preserving raw unibyte characters as distinct
+;; from Latin-1.  Punctuation scanners only need the ASCII part.
+(defun el-multibyte-element (string element)
+  (cond ((characterp element) (char-code element))
+        ((and (>= element 128) (el-byte-string-p string)) (+ #x3fff00 element))
+        (t element)))
+
+(defun el-multibyte-code (s i) (el-multibyte-element s (aref s i)))
+
+(defun el-string-punctuation (s)
+  (if (stringp s) s
+      (map 'string (lambda (x) (code-char (if (< x 128) x 0))) s)))
 
 (defun el-string-equal (a b &optional fold)
   (if (or (el-wide-string-p a) (el-wide-string-p b))
@@ -744,25 +1019,57 @@
               finally (return (< (length left) (length right)))))
       (not (null (string< (el-string a) (el-string b))))))
 
-(defun el-equal (x y)
+;; Exposed property lists can have been mutated since they were stored.
+(defun el-check-property-list (plist)
+  (when (oddp (el-list-length plist)) (el-error "Odd length text property list")))
+
+(defun el-same-properties-p (a b &optional compare-values)
+  (or (eq a b)
+      (and a b (= (el-list-length a) (el-list-length b))
+           (loop for (key value) on a by #'cddr
+                 for entry = (el-plist-member b key)
+                 always (and entry (if compare-values (el-equal value (cadr entry))
+                                       (el-eq value (cadr entry))))))))
+
+(defun el-equal-string-properties (x y)
+  ;; Walk both sets of boundaries from the end. Adjacent runs can
+  ;; contain equal property values without having the same extent.
+  (let ((left (el-string-runs x)) (right (el-string-runs y)))
+    (loop while (or left right) do
+      (unless (el-same-properties-p (cdar left) (cdar right) t) (return nil))
+      (let ((a (or (caar left) 0)) (b (or (caar right) 0)))
+        (when (>= a b) (pop left))
+        (when (>= b a) (pop right)))
+      finally (return t))))
+
+;; Object kinds outside the core expose just their comparable components.
+;; Keep them in the same traversal so cycles through their contents terminate.
+(defvar *el-equal-components* (make-hash-table :test 'eq))
+
+(defun el-equal (x y &optional properties)
   ;; General vectors compare by contents too. Remember pairs already
   ;; traversed so shared subtrees and cyclic structures terminate.
   (let ((todo (list (cons x y))) seen)
     (loop while todo for task = (pop todo) for a = (car task) for b = (cdr task)
+          for components = nil
           unless (eql a b)
             do (cond ((or (el-string-p a) (el-string-p b))
-                      (unless (and (el-string-p a) (el-string-p b) (el-string-equal a b))
+                      (unless (and (el-string-p a) (el-string-p b) (el-string-equal a b)
+                                   (or (not properties) (el-equal-string-properties a b)))
                         (return-from el-equal nil)))
                      ((or (bit-vector-p a) (bit-vector-p b))
                       (unless (equal a b) (return-from el-equal nil)))
                      ((or (and (consp a) (consp b))
-                          (and (el-record-object-p a) (el-record-object-p b))
-                          (and (vectorp a) (vectorp b) (not (stringp b)) (= (length a) (length b))))
+                          (and (el-record-object-p a) (el-record-object-p b)
+                               (setq components #'el-record-components))
+                          (and (vectorp a) (vectorp b) (not (stringp b)) (= (length a) (length b)))
+                          (and (eq (type-of a) (type-of b))
+                               (setq components (gethash (type-of a) *el-equal-components*))))
                       (unless seen (setf seen (make-hash-table :test 'eq)))
                       (unless (member b (gethash a seen) :test #'eq)
                         (push b (gethash a seen))
-                        (cond ((el-record-object-p a)
-                               (push (cons (el-record-components a) (el-record-components b)) todo))
+                        (cond (components
+                               (push (cons (funcall components a) (funcall components b)) todo))
                               ((consp a)
                                (push (cons (cdr a) (cdr b)) todo)
                                (push (cons (car a) (car b)) todo))
@@ -771,8 +1078,8 @@
                      (t (return-from el-equal nil))))
     t))
 
-(el-primitives ("equal" (obj1 obj2) el-equal)
-               ("equal-including-properties" (obj1 obj2) el-equal))
+(el-primitives ("equal" (obj1 obj2) el-equal))
+(def-el "equal-including-properties" (obj1 obj2) (el-equal obj1 obj2 t))
 
 ;;; Guest hash tables use the miricl implementation.  Elisp EQUAL descends
 ;;; vectors and EQ compares fixnums by value, so register both predicates
@@ -785,7 +1092,7 @@
 
 (defun el-hash-part (key)
   ;; A slice of a wide string can compare equal to plain Unicode text.
-  (cond ((and (el-wide-string-p key) (some (lambda (c) (> c #x10ffff)) key))
+  (cond ((and (el-wide-string-p key) (some #'el-nonscalar-p key))
          (loop with h = (sxhash (length key)) for c across key
                do (setf h (logxor (ash h -1) c))
                finally (return h)))
@@ -963,13 +1270,18 @@
     (:key (el-intern "key")) (:value (el-intern "value"))
     (:key-and-value (el-intern "key-and-value"))))
 
-(defun el-hash-description (table)
-  (let ((test (el-hash-test table)) (weakness (el-hash-weakness table)) data)
-    (el-maphash (lambda (k v) (push k data) (push v data)) table)
-    (append (list (el-intern "hash-table"))
-            (unless (eq test (el-intern "eql")) (list (el-intern "test") test))
-            (when weakness (list (el-intern "weakness") weakness))
-            (when data (list (el-intern "data") (nreverse data))))))
+(defun el-hash-description (table limit)
+  ;; print-length counts key/value pairs, excluding metadata.
+  (let ((test (el-hash-test table)) (weakness (el-hash-weakness table)) (count 0) data)
+    (el-maphash (lambda (k v)
+                  (when (or (not limit) (< count limit))
+                    (push k data) (push v data))
+                  (incf count))
+                table)
+    (values (append (list (el-intern "hash-table"))
+                    (unless (eq test (el-intern "eql")) (list (el-intern "test") test))
+                    (when weakness (list (el-intern "weakness") weakness)))
+            (nreverse data) (and limit (< limit count)))))
 
 (defun el-structure-literal (items position)
   (unless (and (consp items) (handler-case (el-list-length items) (elisp-error () nil)))
@@ -1014,46 +1326,76 @@
     (el-maphash (lambda (k v) (el-puthash k v copy)) table)
     copy))
 
+(el-defvar (el-intern "read-circle") t)
+(el-defvar (el-intern "lread--unescaped-character-literals") nil)
+(defun el-reader-source (text)
+  ;; As for an archived utf-8-emacs library, retain one scalar per source
+  ;; offset and keep exceptional characters separate from real U+FFFD.
+  (unless (el-string-p text) (el-wrong-type "stringp" text))
+  (if (stringp text) (values text *el-source-codes*)
+      (let ((source (make-string (length text))) codes)
+        (dotimes (i (length text))
+          (let ((c (el-multibyte-code text i)))
+            (when (el-nonscalar-p c)
+              (unless codes (setq codes (make-hash-table :test 'eql)))
+              (setf (gethash i codes) c c #xfffd))
+            (setf (char source i) (code-char c))))
+        (values source (when codes (cons source codes))))))
+
 (defun el-read-from-string (string &optional start end)
-  (unless (stringp string) (el-wrong-type "stringp" string))
-  (let ((*el-reading-obarray* (el-obarray nil)))
-    (multiple-value-bind (form offset eof) (read-elisp string (or start 0) (or end (length string)))
-      (when eof (el-end-of-input offset))
-      (cons form offset))))
-(el-primitives ("read-from-string" (string &optional start end) el-read-from-string))
+  (multiple-value-bind (source *el-source-codes*) (el-reader-source string)
+    (let ((*el-reading-obarray* (el-obarray nil)))
+      (multiple-value-bind (form offset eof) (read-elisp source (or start 0) (or end (length source)))
+        (when eof (el-end-of-input offset))
+        (cons form offset)))))
+(el-primitives
+ ("read-from-string" (string &optional start end) el-read-from-string)
+ ("lread--substitute-object-in-subtree" (object placeholder completed) el-substitute-object-in-subtree))
 (el-defvar (el-intern "standard-input") t)
 (defvar *el-read-stream* nil)
 (def-el "read" (&optional stream)
   (let ((input (or stream (el-value (el-intern "standard-input")))))
-    (if (or (stringp input) (null *el-read-stream*))
+    (if (or (el-string-p input) (null *el-read-stream*))
         (car (el-read-from-string input))
         (funcall *el-read-stream* input))))
-(el-defvar (el-intern "print-escape-newlines") nil)
-;; Expose the standard printer bindings used by cl-print.el. It performs
-;; its own traversal, including truncation and circularity checks.
-(dolist (name '("print-circle" "print-length" "print-level" "print-gensym"
-                "print-continuous-numbering" "print-number-table" "print-escape-control-characters"
-                "print-escape-nonascii" "print-escape-multibyte"))
-  (el-defvar (el-intern name) nil))
-(el-defvar (el-intern "print-quoted") t)
-(defun el-print-with-overrides (object noescape overrides)
-  (unless overrides (return-from el-print-with-overrides (print-elisp object noescape)))
-  (let* ((settings (if (eq overrides t) (list t) overrides))
-         (quote-var (el-intern "print-quoted"))
-         (lines-var (el-intern "print-escape-newlines"))
-         (quoted (el-cell quote-var)) (lines (el-cell lines-var)))
-    (el-list-length settings)
-    ;; Apply overrides in order, just for the settings this printer uses.
-    (dolist (setting settings)
-      (cond ((eq setting t) (setq quoted t lines nil))
-            ((not (consp setting)) (el-wrong-type "consp" setting))
-            ((eq (car setting) (el-intern "quoted")) (setq quoted (cdr setting)))
-            ((eq (car setting) (el-intern "escape-newlines")) (setq lines (cdr setting)))))
-    (progv (list quote-var lines-var)
-        (list (el-binding-value quote-var quoted) (el-binding-value lines-var lines))
-      (print-elisp object noescape))))
+(defvar *el-unibyte-output* nil)
+(defvar *el-print-keys*
+  (mapcar #'el-intern
+          '("quoted" "length" "level" "circle" "escape-newlines" "escape-control-characters"
+            "escape-nonascii" "escape-multibyte" "charset-text-property" "unreadable-function"
+            "gensym" "continuous-numbering" "number-table" "integers-as-characters")))
+(defvar *el-print-variables*
+  (mapcar (lambda (k) (el-intern (concatenate 'string "print-" (el-symbol-name k)))) *el-print-keys*))
+
+(defun el-print-defaults ()
+  ;; print.c:print_bind_all_defaults sets only print-quoted to t.
+  (cons t (make-list (1- (length *el-print-variables*)))))
+
+(loop for var in *el-print-variables* for init in (el-print-defaults) do
+  (el-defvar var (if (eq var (el-intern "print-charset-text-property")) (el-intern "default") init)))
+
+(defun el-print-with-overrides (object noescape overrides &optional stream)
+  (let ((*el-print-to-unibyte* (and stream *el-unibyte-output* (funcall *el-unibyte-output* stream))))
+    (unless overrides (return-from el-print-with-overrides (print-elisp object noescape)))
+    (let ((settings (if (eq overrides t) (list t) overrides))
+          (values (mapcar #'el-cell *el-print-variables*)))
+      (unless (consp settings) (el-wrong-type "consp" overrides))
+      (el-list-length settings)
+      (dolist (setting settings)
+        (cond ((eq setting t) (setq values (el-print-defaults)))
+              ((not (consp setting)) (el-wrong-type "consp" setting))
+              (t (let ((index (position (car setting) *el-print-keys*)))
+                   (unless index (el-wrong-type "symbolp" nil))
+                   (setf (nth index values) (cdr setting))))))
+      (progv *el-print-variables* (mapcar #'el-binding-value *el-print-variables* values)
+        (print-elisp object noescape)))))
 (def-el "prin1-to-string" (object &optional noescape overrides)
   (el-print-with-overrides object noescape overrides))
+
+(def-el "print--preprocess" (object)
+  (when (el-cell (el-intern "print-circle"))
+    (el-print-numbers object (el-cell (el-intern "print-gensym")) t))
+  nil)
 
 ;;; Obarrays
 (defstruct el-obarray-map table)
@@ -1068,6 +1410,7 @@
   (setf *el-constants* (mapcar #'el-intern '("most-positive-fixnum" "most-negative-fixnum"))))
 (el-defvar (el-intern "emacs-major-version") 31)
 (el-defvar (el-intern "emacs-minor-version") 1)
+(el-defvar (el-intern "emacs-version") "31.1")
 (el-defvar (el-intern "gensym-counter") 0)
 
 (defun el-obarray-p (object)
@@ -1075,7 +1418,7 @@
 
 (defun el-obarray (table)
   (let ((ob (or table (el-value (el-intern "obarray")))))
-    (cond ((eq ob *el-standard-obarray*) ob)
+    (cond ((eq ob *el-standard-obarray*) (or *el-cleared-obarray* ob))
           ((el-obarray-map-p ob) (el-obarray-map-table ob))
           (t (el-wrong-type "obarrayp" ob)))))
 
@@ -1091,18 +1434,18 @@
         (t (setf (gethash name table) (make-symbol name)))))
 
 (def-el "intern" (name &optional obarray)
-  (unless (stringp name) (el-wrong-type "stringp" name))
-  (el-intern-in (el-longhand (copy-seq name) (el-cell (el-intern "read-symbol-shorthands")))
+  (unless (el-string-p name) (el-wrong-type "stringp" name))
+  (el-intern-in (el-longhand (copy-seq (el-string name)) (el-cell (el-intern "read-symbol-shorthands")))
                 (el-obarray obarray)))
 
 (defun el-lookup-symbol (name table)
-  (unless (or (symbolp name) (stringp name)) (el-wrong-type "stringp" name))
+  (unless (or (symbolp name) (el-string-p name)) (el-wrong-type "stringp" name))
   ;; A symbol argument denotes that exact object, even when its print
   ;; name would expand to another symbol in the current file.
   (let* ((key (if (symbolp name) (el-symbol-name name)
-                  (el-longhand name (el-cell (el-intern "read-symbol-shorthands")))))
+                  (el-longhand (el-string name) (el-cell (el-intern "read-symbol-shorthands")))))
          (result (el-find-symbol key table)))
-    (and (or (stringp name) (eq name result)) result)))
+    (and (or (el-string-p name) (eq name result)) result)))
 
 (def-el "intern-soft" (name &optional obarray)
   (el-lookup-symbol name (el-obarray obarray)))
@@ -1119,6 +1462,13 @@
 (def-el "obarray-make" (&optional size)
   (unless (or (null size) (and (integerp size) (>= size 0))) (el-wrong-type "wholenump" size))
   (make-el-obarray-map :table (make-hash-table :test 'equal :size (or size 0))))
+(def-el "obarray-clear" (obarray)
+  (unless (el-obarray-p obarray) (el-wrong-type "obarrayp" obarray))
+  (let ((empty (make-hash-table :test 'equal)))
+    (if (eq obarray *el-standard-obarray*)
+        (setq *el-cleared-obarray* empty)
+        (setf (el-obarray-map-table obarray) empty)))
+  nil)
 (defun el-map-obarray (function obarray)
   (let ((table (el-obarray obarray)))
     (if (eq table *el-standard-obarray*)
@@ -1178,7 +1528,7 @@
 
 (defun el-array-element (array value)
   (cond ((stringp array) (el-character value))
-        ((el-wide-string-p array) (el-character-code value))
+        ((el-wide-string-p array) (el-check-char-code value))
         ((bit-vector-p array) (if value 1 0))
         (t value)))
 
@@ -1186,37 +1536,95 @@
   (cond ((el-record-object-p array) (el-record-aset array index value))
         ((el-char-table-p array) (el-char-set array index value))
         (t (el-array-check array index)
-           (when (and (el-wide-string-p array)
-                      (or (>= (el-character-code value) 128) (>= (aref array index) 128)))
-             (el-error "Cannot store non-ASCII character in multibyte string"))
+           (when (el-string-p array)
+             (let ((code (el-check-char-code value)))
+               (cond ((el-byte-string-p array)
+                      (when (> code 255) (el-error "Attempt to store non-byte value into unibyte string")))
+                     ((>= (el-string-code array index) 128)
+                      (el-error "Attempt to replace non-ASCII char in multibyte string"))
+                     ((and (>= code 128) (el-multibyte-string-p array))
+                      (el-error "Attempt to store non-ASCII char into multibyte string"))
+                     ((> code 255) (el-error "Attempt to store non-byte value into unibyte string")))))
            (setf (aref array index) (el-array-element array value))))
   value)
 
-(defun el-subseq (seq &optional start end)
+(def-el "propertize" (string &rest properties)
+  (when (oddp (length properties))
+    (el-signal "wrong-number-of-arguments"
+               (list (el-intern "propertize") (1+ (length properties)))))
+  (unless (el-string-p string) (el-wrong-type "stringp" string))
+  (let ((result (copy-seq string)) (pairs (reverse properties)))
+    (if (zerop (length string)) result
+        (el-store-string-runs
+         result
+         (loop for (start . plist) in (or (el-string-runs string) '((0)))
+               ;; text-properties-at exposes the plist, so check it before copying.
+               do (unless (evenp (el-list-length plist)) (el-wrong-type "plistp" plist))
+                  (setq plist (copy-list plist))
+                  ;; Install pairs from right to left. The first occurrence wins.
+                  (loop for (value key) on pairs by #'cddr
+                        for entry = (el-plist-member plist key)
+                        do (if entry (setf (cadr entry) value)
+                               (setq plist (list* key value plist))))
+               collect (cons start plist))))))
+
+(defun el-copy-property-value (key value adjacent)
+  ;; Adjacent compositions need distinct identities. Only the outer
+  ;; cons is copied, as in composite.c's make_composition_value_copy.
+  (if (and adjacent (consp value) (eq key (el-intern "composition")))
+      (cons (car value) (cdr value)) value))
+
+(defun el-copy-string-runs (entries start end &optional (offset 0) previous adjacent)
+  ;; Substring and concat add the property pairs in order. Each new pair
+  ;; goes at the front of the destination plist.
+  (loop for (at . plist) in entries
+        when (and (< at end) (or plist (> at start) (null previous) (cdar previous)))
+          collect (let (copy)
+                    (el-check-property-list plist)
+                    (loop for (key value) on plist by #'cddr
+                          do (setq copy (list* key (el-copy-property-value key value adjacent) copy)))
+                    (cons (+ offset (max 0 (- at start))) copy)) into added
+        until (<= at start)
+        finally (return (nconc added previous))))
+
+(defun el-subseq (seq &optional start end no-properties)
+  (dolist (index (list start end))
+    (when (and index (not (typep index 'fixnum))) (el-wrong-type "integerp" index)))
   (let* ((len (el-length seq))
          (a (if start (if (minusp start) (+ len start) start) 0))
          (b (if end (if (minusp end) (+ len end) end) len)))
-    (unless (and (integerp a) (integerp b) (<= 0 a b len))
+    (unless (<= 0 a b len)
       (el-signal "args-out-of-range" (list seq start end)))
-    (subseq seq a b)))
+    (let ((copy (subseq seq a b))
+          (runs (and (not no-properties) (< a b) (el-string-p seq) (el-string-runs seq))))
+      (if runs (el-store-string-runs copy (el-copy-string-runs runs a b)) copy))))
 
-(defun el-append (&rest sequences)
+(defun el-append (sequences)
   (let ((tail nil))
     (loop for (seq . more) on sequences
           if more do (map nil (lambda (x) (push x tail)) (el-sequence seq))
           else return (nreconc tail seq))))
 
-(defun el-concat (&rest sequences)
-  ;; Preserve the high bit of unibyte Meta events. When mixed with
-  ;; multibyte text those same bytes become Emacs raw-byte characters.
-  (let* ((bytes (some #'el-byte-string-p sequences))
-         (wide (some (lambda (seq)
-                       (cond ((stringp seq) (and bytes (some (lambda (c) (> (char-code c) 127)) seq)))
-                             ((el-byte-string-p seq) nil)
-                             ((el-wide-string-p seq) t)
-                             (t (some (lambda (n) (> (el-character-code n) (if bytes 127 #x10ffff)))
-                                      (el-sequence seq)))))
-                     sequences)))
+(defun el-concat-characters (sequences &optional string)
+  ;; For concat, raw-byte character codes in a list or vector behave
+  ;; like unibyte text. The string constructor keeps the codes as given.
+  (let (bytes wide non-ascii)
+    (dolist (seq sequences)
+      (cond ((stringp seq))
+            ((el-byte-string-p seq) (setq bytes t))
+            ((el-wide-string-p seq) (setq wide t))
+            ((bit-vector-p seq) (el-wrong-type "sequencep" seq))
+            (t (map nil (lambda (n)
+                          (el-check-char-code n)
+                          (cond ((and (not string) (>= n #x3fff80)) (setq bytes t))
+                                ((el-nonscalar-p n) (setq wide t))
+                                ((>= n 128) (setq non-ascii t))))
+                    (el-sequence seq)))))
+    (when (and bytes (or non-ascii
+                         (some (lambda (seq)
+                                 (and (stringp seq) (some (lambda (c) (> (char-code c) 127)) seq)))
+                               sequences)))
+      (setq wide t))
     (if (or wide bytes)
         (let ((result (make-array (reduce #'+ sequences :key #'el-length)
                                   :element-type (if wide '(unsigned-byte 32) '(unsigned-byte 8))))
@@ -1224,14 +1632,33 @@
           (dolist (seq sequences result)
             (let ((promote (and wide (el-byte-string-p seq))))
               (map nil (lambda (n)
-                         (setf (aref result i) (if (and promote (>= n 128)) (+ n #x3fff00)
-                                                  (el-character-code n)))
+                         (setf (aref result i) (cond ((not wide) (logand n 255))
+                                                     ((and promote (>= n 128)) (+ n #x3fff00))
+                                                     (t n)))
                          (incf i))
                    (el-sequence seq)))))
         (with-output-to-string (out)
           (dolist (seq sequences)
             (if (stringp seq) (write-string seq out)
                 (map nil (lambda (n) (write-char (el-character n) out)) (el-sequence seq))))))))
+
+(defun el-concat-sequences (sequences)
+  (let ((result (el-concat-characters sequences)))
+    (if (and *el-string-properties* (some #'el-string-runs sequences))
+        (let ((offset 0) runs previous)
+          (dolist (seq sequences)
+            (let ((size (length seq)) (entries (el-string-runs seq)))
+              (when (plusp size)
+                (cond (entries
+                       (when (and (null runs) (plusp offset)) (push (list 0) runs))
+                       (setq runs (el-copy-string-runs entries 0 size offset runs previous)))
+                      ((cdar runs) (push (list offset) runs)))
+                (setq previous entries)
+                (incf offset size))))
+          (el-store-string-runs result runs))
+        result)))
+
+(defun el-concat (&rest sequences) (el-concat-sequences sequences))
 
 (defun el-map (type fn seq &rest more)
   (apply #'map type (lambda (&rest args) (apply #'el-funcall fn args))
@@ -1254,58 +1681,120 @@
                                 (and (consp item)
                                      (el-funcall test (if inverse (cdr item) (car item)) key))))))
 
+;; Named objects owned by the process and editor layers supply their
+;; ordering keys. Unregistered types compare as unordered with their peers.
+(defvar *el-order-keys* (make-hash-table :test 'eq))
+
+(defun el-order-kind (object)
+  (cond ((realp object) :number)
+        ((symbolp object) :symbol)
+        ((consp object) :cons)
+        ((el-string-p object) :string)
+        ((bit-vector-p object) :bits)
+        ((vectorp object) :vector)
+        ((el-record-object-p object) :record)
+        (t (el-type-of object))))
+
 (defun el-value-less (left right)
-  ;; Lexicographic comparison, including dotted pairs. A vector length
-  ;; breaks ties only after comparing every element of the common prefix.
+  ;; Compare elements until the first strict ordering. In particular,
+  ;; distinct symbols with the same name, unordered types and 0 vs 0.0
+  ;; are ties, so a later element may still decide the result.
   (let ((todo (list (cons left right))) seen)
-    (loop while todo for pair = (pop todo) for a = (car pair) for b = (cdr pair)
-          unless (eql a b)
-            do (cond
-                 ((and (numberp a) (numberp b)) (return (< a b)))
-                 ((and (symbolp a) (symbolp b))
-                  (return (not (null (string< (el-symbol-name a) (el-symbol-name b))))))
-                 ((and (el-string-p a) (el-string-p b))
-                  (unless (el-string-equal a b) (return (el-string-less a b))))
-                 ((and (null a) (consp b)) (return t))
-                 ((and (consp a) (null b)) (return nil))
-                 ((or (and (consp a) (consp b))
-                      (and (el-record-object-p a) (el-record-object-p b))
-                      (and (vectorp a) (vectorp b) (not (stringp a)) (not (stringp b))))
-                  (unless seen (setf seen (make-hash-table :test 'eq)))
-                  (unless (member b (gethash a seen))
-                    (push b (gethash a seen))
-                    (when (el-record-object-p a)
-                      (setf a (el-record-components a) b (el-record-components b)))
-                    (if (consp a)
-                        (progn (push (cons (cdr a) (cdr b)) todo)
-                               (push (cons (car a) (car b)) todo))
-                        (progn (push (cons (length a) (length b)) todo)
-                               (loop for i downfrom (1- (min (length a) (length b))) to 0
-                                     do (push (cons (aref a i) (aref b i)) todo))))))
-                 ((eq (type-of a) (type-of b)) (return nil))
-                 (t (el-signal "type-mismatch" (list a b)))))))
+    (loop while todo for task = (pop todo) do
+      (if (vectorp task)
+          ;; Complete a pair after its children, visiting vectors lazily
+          ;; so a differing first element needs no work for the tail.
+          (let ((state (aref task 0)) (a (aref task 1)) (b (aref task 2)) (i (aref task 3)))
+            (cond ((and a (< i (length a)) (< i (length b)))
+                   (incf (aref task 3))
+                   (push task todo)
+                   (push (cons (aref a i) (aref b i)) todo))
+                  ((/= (length a) (length b)) (return (< (length a) (length b))))
+                  (t (setf (cdr state) t))))
+          (let ((a (car task)) (b (cdr task)))
+            (unless (eql a b)
+              (let ((kind (el-order-kind a)))
+                (cond
+                  ((and (null a) (consp b)) (return t))
+                  ((and (consp a) (null b)) (return nil))
+                  ((not (eq kind (el-order-kind b))) (el-signal "type-mismatch" (list a b)))
+                  ((eq kind :number)
+                   (cond ((< a b) (return t)) ((> a b) (return nil))))
+                  ((or (eq kind :symbol) (eq kind :string))
+                   (cond ((el-string-less a b) (return t)) ((el-string-less b a) (return nil))))
+                  ((eq kind :bits)
+                   (let ((i (mismatch a b)))
+                     (when i
+                       (return (or (= i (length a))
+                                   (and (< i (length b)) (zerop (aref a i))))))))
+                  ((member kind '(:cons :vector :record))
+                   ;; Re-entering an unfinished pair means a cycle. A
+                   ;; shared subtree already compared is just a tie.
+                   (unless seen (setq seen (make-hash-table :test 'eq)))
+                   (let ((state (assoc b (gethash a seen) :test #'eq)))
+                     (cond ((not state)
+                            (setq state (cons b nil))
+                            (push state (gethash a seen))
+                            (if (consp a)
+                                (progn
+                                  (push (vector state nil nil 0) todo)
+                                  (push (cons (cdr a) (cdr b)) todo)
+                                  (push (cons (car a) (car b)) todo))
+                                (progn
+                                  (when (eq kind :record)
+                                    (setq a (el-record-components a) b (el-record-components b)))
+                                  (push (vector state a b 0) todo))))
+                           ((not (cdr state))
+                            (if (consp a) (el-signal "circular-list" (list b))
+                                (el-error "Circular structure in comparison"))))))
+                  (t (let ((key (gethash (type-of a) *el-order-keys*)))
+                       (when key
+                         (push (cons (funcall key a) (funcall key b)) todo))))))))))))
 
 (def-el "value<" (a b) (el-value-less a b))
+
+(defun el-sort-vector (values less key reverse)
+  ;; As in sort.c, evaluate each key once. Reversing both before and
+  ;; after the stable sort keeps ties in their original relative order.
+  (let ((less (if less (el-function less) #'el-value-less))
+        (key (and key (el-function key))))
+    (when reverse (setq values (nreverse values)))
+    (let ((sorted
+            (if key
+                (let* ((pairs (map 'vector (lambda (item) (cons (funcall key item) item)) values))
+                       (ordered (stable-sort pairs less :key #'car)))
+                  (map-into values #'cdr ordered))
+                (stable-sort values less))))
+      (if reverse (nreverse sorted) sorted))))
+
 (def-el "sort" (sequence &rest keyword-args)
   "Sort a list or vector stably, returning a copy unless :in-place is non-nil."
-  (when (el-string-p sequence) (el-wrong-type "list-or-vector-p" sequence))
-  (el-length sequence)
-  (when (= (length keyword-args) 1)
-    (setf keyword-args (list (el-intern ":lessp") (car keyword-args) (el-intern ":in-place") t)))
-  (el-options keyword-args '(":key" ":lessp" ":in-place" ":reverse"))
-  (let* ((key (el-option keyword-args ":key"))
-         (order (el-option keyword-args ":lessp"))
-         (reverse (el-option keyword-args ":reverse"))
-         (in-place (el-option keyword-args ":in-place"))
-         (less (if order (el-function order) #'el-value-less))
-         (vector (cond ((listp sequence) (coerce sequence 'vector))
-                       (in-place sequence)
-                       (t (copy-seq sequence))))
-         (result (stable-sort vector (if reverse (lambda (x y) (funcall less y x)) less)
-                              :key (and key (el-function key)))))
-    (cond ((vectorp sequence) result)
-          (in-place (replace sequence result))
-          (t (coerce result 'list)))))
+  (let (key less reverse in-place)
+    (cond ((and keyword-args (not (cdr keyword-args)))
+           (setq less (car keyword-args) in-place t))
+          ((oddp (length keyword-args)) (el-error "Invalid argument list"))
+          (t (loop for (option value) on keyword-args by #'cddr do
+               (cond ((eq option (el-intern ":key")) (setq key value))
+                     ((eq option (el-intern ":lessp")) (setq less value))
+                     ((eq option (el-intern ":reverse")) (setq reverse value))
+                     ((eq option (el-intern ":in-place")) (setq in-place value))
+                     (t (el-signal "error" (list "Invalid keyword argument" option)))))))
+    (unless (or (listp sequence) (el-vector-p sequence))
+      (el-wrong-type "list-or-vector-p" sequence))
+    (let ((n (el-length sequence)))
+      (if (< n 2)
+          (if in-place sequence (copy-seq sequence))
+          (let* ((input (cond ((listp sequence) (coerce sequence 'vector))
+                              (in-place sequence)
+                              (t (copy-seq sequence))))
+                 (result (el-sort-vector input less key reverse)))
+            (cond ((vectorp sequence) result)
+                  (in-place
+                   ;; A Lisp callback can have changed the list spine.
+                   (unless (= n (el-list-length sequence))
+                     (el-error "List changed during sorting"))
+                   (replace sequence result))
+                  (t (coerce result 'list))))))))
 
 (def-el "length" (sequence)
   (cond ((el-record-object-p sequence) (el-record-length sequence))
@@ -1313,45 +1802,66 @@
         (t (el-length sequence))))
 (el-primitives
  ("aref" (array index) el-aref) ("aset" (array index value) el-aset)
- ("append" (&rest sequences) el-append)
- ("concat" (&rest sequences) el-concat)
  ("cl-subseq" (sequence start &optional end) el-subseq))
+(el-register-list "append" 'sequences #'el-append)
+(el-register-list "concat" 'sequences #'el-concat-sequences)
 
 (def-el "substring" (string &optional start end)
-  (unless (vectorp string) (el-wrong-type "arrayp" string))
+  (unless (and (vectorp string) (not (bit-vector-p string))) (el-wrong-type "arrayp" string))
   (el-subseq string start end))
 (def-el "substring-no-properties" (string &optional start end)
   (unless (el-string-p string) (el-wrong-type "stringp" string))
-  (el-subseq string start end))
+  (el-subseq string start end t))
 
 (def-el "length<" (sequence length) (< (el-length sequence) length))
 (def-el "length>" (sequence length) (> (el-length sequence) length))
 (def-el "length=" (sequence length) (= (el-length sequence) length))
 (def-el "elt" (sequence index)
   (when (el-record-object-p sequence) (el-wrong-type "sequencep" sequence))
-  (if (listp sequence) (nth (max 0 index) sequence) (el-aref sequence index)))
+  (if (listp sequence) (car (el-nthcdr index sequence)) (el-aref sequence index)))
 (def-el "fillarray" (array item)
-  (let ((value (el-array-element array item)))
-    (when (and (el-wide-string-p array)
-               (/= (* (length array) (el-char-bytes value)) (el-string-bytes array)))
-      (el-error "Cannot change the byte length of a string"))
-    (fill array value)))
-(def-el "vconcat" (&rest sequences) (apply #'concatenate 'vector (mapcar #'el-sequence sequences)))
+  (cond ((el-char-table-p array)
+         ;; A full keymap uses a char-table. Fill all character slots
+         ;; and the default, retaining its parent and extra slots.
+         (el-set-char-range array t item)
+         (el-set-char-range array nil item)
+         array)
+        ((el-string-p array)
+         (let ((code (el-check-char-code item)) (bytes (el-string-bytes array)))
+           (cond ((and (= bytes (length array)) (not (el-wide-string-p array)))
+                  (setq code (logand code 255)))
+                 ((/= (* (length array) (el-char-bytes code)) bytes)
+                  (el-error "Attempt to change byte length of a string")))
+           (fill array (el-array-element array code))))
+        ((vectorp array) (fill array (el-array-element array item)))
+        (t (el-wrong-type "arrayp" array))))
+(defun el-vconcat (sequences)
+  (let* ((parts (mapcar #'el-sequence sequences))
+         (result (make-array (loop for part in parts sum (length part))))
+         (start 0))
+    (dolist (part parts result)
+      (replace result part :start1 start)
+      (incf start (length part)))))
+(el-register-list "vconcat" 'sequences #'el-vconcat)
 (def-el "nconc" (&rest lists)
   (loop for (head . more) on lists while more do (el-list-length head))
   (apply #'nconc lists))
 (def-el "copy-sequence" (seq)
   (cond ((el-record-object-p seq) (el-record-copy seq))
         ((el-char-table-p seq) (el-copy-char-table seq))
+        ((and (el-string-p seq) (el-string-runs seq))
+         (el-store-string-runs
+          (copy-seq seq)
+          (loop for (at . plist) in (el-string-runs seq)
+                do (el-check-property-list plist)
+                collect (cons at (copy-list plist)))))
         (t (el-length seq) (copy-seq seq))))
+
 (def-el "copy-alist" (alist)
   (el-list-length alist)
   (mapcar (lambda (item) (if (consp item) (cons (car item) (cdr item)) item)) alist))
 (def-el "reverse" (seq) (el-length seq) (reverse seq))
 (def-el "nreverse" (seq) (el-length seq) (if (el-string-p seq) (reverse seq) (nreverse seq)))
-(def-el "last" (list &optional n) (el-list-length list) (last list (or n 1)))
-(def-el "butlast" (list &optional n) (el-list-length list) (butlast list (or n 1)))
-(def-el "nbutlast" (list &optional n) (el-list-length list) (nbutlast list (or n 1)))
 (def-el "member" (elt list) (el-matching-tail list (lambda (x) (el-equal elt x))))
 (def-el "memq" (elt list) (el-matching-tail list (lambda (x) (el-eq elt x))))
 (def-el "memql" (elt list) (el-matching-tail list (lambda (x) (eql elt x))))
@@ -1384,27 +1894,23 @@
     (dolist (list results) (el-list-length list))
     (apply #'nconc results)))
 (def-el "mapconcat" (function sequence &optional separator)
-  (with-output-to-string (out)
-    (let ((first t) (sep (el-string (el-concat separator))))
-      (map nil (lambda (x)
-                 (unless first (write-string sep out))
-                 (setq first nil)
-                 (write-string (el-string (el-concat (el-funcall function x))) out))
-           (el-sequence sequence)))))
-(def-el "number-sequence" (from &optional to separation)
-  (let ((step (or separation 1)))
-    (cond ((or (null to) (= to from)) (list from))
-          ((zerop step) (el-error "The separation must be nonzero"))
-          (t (loop for i from 0 to (floor (- to from) step) collect (+ from (* i step)))))))
+  (let (parts)
+    (map nil (lambda (x)
+               (when (and parts separator) (push separator parts))
+               (push (el-funcall function x) parts))
+         (el-sequence sequence))
+    (el-concat-sequences (nreverse parts))))
 
 ;;; Strings and output
-(def-el "unibyte-string" (&rest bytes)
+(defun el-unibyte-string (bytes)
   (dolist (byte bytes)
     (unless (typep byte '(unsigned-byte 8)) (el-signal "args-out-of-range" (list byte))))
   (coerce bytes '(vector (unsigned-byte 8))))
-(def-el "multibyte-string-p" (string)
+(el-register-list "unibyte-string" 'bytes #'el-unibyte-string)
+(defun el-multibyte-string-p (string)
   (or (el-wide-string-p string)
       (and (stringp string) (some (lambda (ch) (> (char-code ch) 127)) string))))
+(el-primitives ("multibyte-string-p" (string) el-multibyte-string-p))
 (defun el-char-bytes (c)
   ;; Emacs stores eight-bit raw characters in two bytes.
   (cond ((< c 128) 1) ((or (< c 2048) (>= c #x3fff80)) 2)
@@ -1415,24 +1921,43 @@
         ((el-wide-string-p string) (loop for c across string sum (el-char-bytes c)))
         (t (el-wrong-type "stringp" string))))
 (el-primitives ("string-bytes" (string) el-string-bytes))
-(def-el "string" (&rest characters) (el-concat characters))
-(def-el "string-to-vector" (string)
-  (if (el-wide-string-p string) (map 'vector #'identity string)
-      (map 'vector #'char-code (el-string string))))
-(def-el "string-to-list" (string)
-  (if (el-wide-string-p string) (coerce string 'list) (map 'list #'char-code (el-string string))))
+(el-register-list "string" 'characters
+                  (lambda (characters) (el-concat-characters (list characters) t)))
 (def-el "string-to-char" (string) (if (zerop (length string)) 0 (el-aref string 0)))
-(def-el "char-to-string" (character)
-  (if (> (el-character-code character) #x10ffff)
-      (make-array 1 :element-type '(unsigned-byte 32) :initial-element character)
-      (string (code-char character))))
-(def-el "make-string" (length init &optional multibyte)
-  (declare (ignore multibyte))
-  (if (> (el-character-code init) #x10ffff)
+(defun el-repeated-character (length init)
+  (if (el-nonscalar-p (el-check-char-code init))
       (make-array length :element-type '(unsigned-byte 32) :initial-element init)
       (make-string length :initial-element (code-char init))))
+(defun el-character-string (character) (el-repeated-character 1 character))
+(el-primitives ("char-to-string" (character) el-character-string))
+(def-el "text-char-description" (character)
+  (el-check-char-code character)
+  (cond ((or (< character 32) (= character 127))
+         (coerce (list #\^ (code-char (logxor character 64))) 'string))
+        (t (el-character-string character))))
+(def-el "make-string" (length init &optional multibyte)
+  (unless (and (typep length 'fixnum) (>= length 0)) (el-wrong-type "wholenump" length))
+  (let ((code (el-check-char-code init)))
+    ;; ASCII may be either representation. Preserve the choice when
+    ;; the caller later writes a byte with aset, including after a copy.
+    (cond ((and (< code 128) (not multibyte))
+           (make-array length :element-type '(unsigned-byte 8) :initial-element code))
+          ((or (< code 128) (zerop length))
+           (make-array length :element-type '(unsigned-byte 32) :initial-element code))
+          (t (el-repeated-character length code)))))
 (def-el "string=" (s1 s2) (el-string-equal s1 s2))
 (def-el "string<" (s1 s2) (el-string-less s1 s2))
+(defun el-compare-ranges (str1 a b str2 x y ignore-case)
+  (loop with cases = (and ignore-case (el-current-cases))
+        for i from a for j from x for n from 1
+        do (cond ((= i b) (return (if (= j y) t (- n))))
+                 ((= j y) (return n))
+                 (t (let ((c (el-multibyte-code str1 i))
+                          (d (el-multibyte-code str2 j)))
+                      (when (and cases (/= c d))
+                        (setq c (el-simple-case c nil cases) d (el-simple-case d nil cases)))
+                      (unless (= c d) (return (if (< c d) (- n) n))))))))
+
 (def-el "compare-strings" (str1 start1 end1 str2 start2 end2 &optional ignore-case)
   ;; Compare indexed characters directly. Completion tables often pass
   ;; an end index beyond the shorter string to test a common prefix.
@@ -1448,63 +1973,307 @@
              (values a b))))
     (multiple-value-bind (a b) (bounds str1 start1 end1)
       (multiple-value-bind (x y) (bounds str2 start2 end2)
-        (loop for i from a for j from x for n from 1
-              do (cond ((= i b) (return (if (= j y) t (- n))))
-                       ((= j y) (return n))
-                       (t (let ((c (el-string-code str1 i ignore-case))
-                                (d (el-string-code str2 j ignore-case)))
-                            (unless (= c d) (return (if (< c d) (- n) n)))))))))))
+        (el-compare-ranges str1 a b str2 x y ignore-case)))))
 (def-el "string>" (s1 s2) (el-string-less s2 s1))
+
+(miricl:target-case
+  (:wasi
+   ;; Like Emacs without a collation library, use ordinary case-sensitive comparisons.
+   (def-el "string-collate-lessp" (s1 s2 &optional locale ignore-case)
+     (declare (ignore locale ignore-case)) (el-string-less s1 s2))
+   (def-el "string-collate-equalp" (s1 s2 &optional locale ignore-case)
+     (declare (ignore locale ignore-case)) (el-string-equal s1 s2)))
+  (t
+   (defun el-collate-c (a b rules fold)
+     ;; wcscoll compares codepoints up to the first NUL. The C locale's
+     ;; towlower folds ASCII while C.UTF-8 also folds other letters.
+     (flet ((code (text i)
+              (if (= i (length text)) 0
+                  (let ((c (el-string-code text i)))
+                    (cond ((not fold) c)
+                          ((<= 65 c 90) (+ c 32))
+                          ((and (eq rules :unicode) (<= 128 c #x10ffff) (not (<= #xd800 c #xdfff)))
+                           (char-code (char-downcase (code-char c))))
+                          (t c))))))
+       (loop for i from 0 for x = (code a i) for y = (code b i)
+             when (or (/= x y) (zerop x)) return (- x y))))
+
+   (defun el-collate-language (a b locale fold)
+     (handler-case
+         (let* ((tag (js:to-js locale))
+                (ctor (js:property (js:global "Intl") "Collator"))
+                (methods (js:property (js:global "String") "prototype")))
+           (when (zerop (js:from-js (js:property (js:invoke ctor "supportedLocalesOf" tag) "length")))
+             (el-error "Invalid locale ~A" locale))
+           (flet ((input (string)
+                    (let* ((s (el-string string)) (nul (position (code-char 0) s))
+                           (text (js:to-js (if nul (subseq s 0 nul) s))))
+                      (if fold (js:call-with-this (js:property methods "toLocaleLowerCase") text tag)
+                          text))))
+             (js:from-js (js:call-with-this (js:property methods "localeCompare")
+                                            (input a) (input b) tag))))
+       (js:javascript-error () (el-error "Invalid locale ~A" locale))))
+
+   (defun el-collate (s1 s2 locale fold)
+     (let ((a (el-string-name s1)) (b (el-string-name s2)))
+       (unless (or (null locale) (el-string-p locale)) (el-wrong-type "stringp" locale))
+       (multiple-value-bind (tag rules)
+           (el-locale-name "LC_COLLATE" (when locale (el-string locale)))
+         (if tag (el-collate-language a b tag fold)
+             (el-collate-c a b rules fold)))))
+
+   (def-el "string-collate-lessp" (s1 s2 &optional locale ignore-case)
+     (minusp (el-collate s1 s2 locale ignore-case)))
+   (def-el "string-collate-equalp" (s1 s2 &optional locale ignore-case)
+     (zerop (el-collate s1 s2 locale ignore-case)))))
+
+;; The internal byte representation retains raw-byte escapes, including
+;; on strings that also contain ordinary multibyte characters.
+(defun el-internal-bytes (text)
+  (if (el-multibyte-string-p text) (el-utf8-encode text :internal) text))
+
+(def-el "string-distance" (string1 string2 &optional bytecompare)
+  (unless (el-string-p string1) (el-wrong-type "stringp" string1))
+  (unless (el-string-p string2) (el-wrong-type "stringp" string2))
+  (let ((a (if bytecompare (el-internal-bytes string1) string1))
+        (b (if bytecompare (el-internal-bytes string2) string2)))
+    ;; Trim shared affixes before computing Levenshtein distance. Keep
+    ;; just one row for the shorter part and the previous diagonal cell.
+    (when (> (length a) (length b)) (rotatef a b))
+    (let ((start 0) (n (length a)) (m (length b)))
+      (loop while (and (< start n) (= (el-string-code a start) (el-string-code b start)))
+            do (incf start))
+      (loop while (and (< start n) (= (el-string-code a (1- n)) (el-string-code b (1- m))))
+            do (decf n) (decf m))
+      (decf n start)
+      (decf m start)
+      (if (zerop n) m
+          (let ((row (make-array (1+ n))))
+            (dotimes (j (1+ n)) (setf (aref row j) j))
+            (loop for i from 1 to m
+                  for code = (el-string-code b (+ start (1- i)))
+                  for diagonal = (1- i) do
+              (setf (aref row 0) i)
+              (loop for j from 1 to n for old = (aref row j) do
+                (setf (aref row j)
+                      (if (= code (el-string-code a (+ start (1- j)))) diagonal
+                          (1+ (min diagonal old (aref row (1- j)))))
+                      diagonal old)))
+            (aref row n))))))
+
+;; fns.c uses gnulib's file version order on the internal bytes, even
+;; for strings with embedded NUL or a mixture of raw bytes and text.
+(defun el-version-group (s)
+  (cond ((zerop (length s)) 0)
+        ((/= (el-string-code s 0) 46) 4)
+        ((= (length s) 1) 1)
+        ((and (= (length s) 2) (= (el-string-code s 1) 46)) 2)
+        (t 3)))
+
+(defun el-version-letter-p (c) (or (<= 65 c 90) (<= 97 c 122)))
+
+(defun el-version-prefix (s)
+  ;; Ignore a trailing chain of extensions for the first comparison.
+  ;; Each starts with a dot followed by an ASCII letter or tilde.
+  (let ((start nil) (n (length s)))
+    (loop for i from 1 below n for c = (el-string-code s i)
+          do (cond ((and (= c 46) (< (1+ i) n)
+                         (let ((next (el-string-code s (1+ i))))
+                           (or (el-version-letter-p next) (= next 126))))
+                    (unless start (setq start i)))
+                   ((not (or (el-version-letter-p c) (= c 126) (<= 48 c 57)))
+                    (setq start nil))))
+    (or start n)))
+
+(defun el-version-order (s i end)
+  (if (= i end) -1
+      (let ((c (el-string-code s i)))
+        (cond ((= c 126) -2) ((<= 48 c 57) 0)
+              ((el-version-letter-p c) c) (t (+ c 256))))))
+
+(defun el-version-compare (a n b m)
+  (let ((i 0) (j 0))
+    (loop while (or (< i n) (< j m)) do
+      (let ((x (el-version-order a i n)) (y (el-version-order b j m)))
+        (cond ((and (<= -1 x 0) (<= -1 y 0))
+               ;; Compare digit runs without constructing an integer.
+               ;; Equal runs of different widths remain equal.
+               (loop while (and (< i n) (= (el-string-code a i) 48)) do (incf i))
+               (loop while (and (< j m) (= (el-string-code b j) 48)) do (incf j))
+               (let ((difference 0))
+                 (loop while (and (< i n) (< j m) (<= 48 (el-string-code a i) 57)
+                                  (<= 48 (el-string-code b j) 57))
+                       do (when (zerop difference)
+                            (setq difference (- (el-string-code a i) (el-string-code b j))))
+                          (incf i) (incf j))
+                 (cond ((and (< i n) (<= 48 (el-string-code a i) 57)) (return 1))
+                       ((and (< j m) (<= 48 (el-string-code b j) 57)) (return -1))
+                       ((/= difference 0) (return difference)))))
+              ((/= x y) (return (- x y)))
+              (t (incf i) (incf j))))
+      finally (return 0))))
+
+(def-el "string-version-lessp" (string1 string2)
+  (let* ((a (el-internal-bytes (el-string-name string1)))
+         (b (el-internal-bytes (el-string-name string2)))
+         (ga (el-version-group a)) (gb (el-version-group b)))
+    (if (/= ga gb) (< ga gb)
+        (let* ((n (el-version-prefix a)) (m (el-version-prefix b))
+               (difference (el-version-compare a n b m)))
+          (if (and (zerop difference) (or (< n (length a)) (< m (length b))))
+              (minusp (el-version-compare a (length a) b (length b)))
+              (minusp difference))))))
+
 (el-defvar (el-intern "case-fold-search") t)
 (defun el-search-code (code fold)
   (cond ((not fold) code)
         ((<= 65 code 90) (+ code 32))
-        ((or (< code 128) (> code #x10ffff)) code)
+        ((or (< code 128) (el-nonscalar-p code)) code)
         (t (char-code (char-downcase (code-char code))))))
 (def-el "char-equal" (character1 character2)
   (let ((fold (el-value (el-intern "case-fold-search"))))
-    (= (el-search-code (el-character-code character1) fold)
-       (el-search-code (el-character-code character2) fold))))
-(def-el "upcase" (string-or-char)
-  (if (integerp string-or-char) (char-code (char-upcase (el-character string-or-char)))
-      (string-upcase string-or-char)))
-(def-el "downcase" (string-or-char)
-  (if (integerp string-or-char) (char-code (char-downcase (el-character string-or-char)))
-      (string-downcase string-or-char)))
-(def-el "string-prefix-p" (prefix string &optional ignore-case)
-  (and (<= (length prefix) (length string))
-       (funcall (if ignore-case #'string-equal #'string=) prefix string :end2 (length prefix))))
-(def-el "string-suffix-p" (suffix string &optional ignore-case)
-  (and (<= (length suffix) (length string))
-       (funcall (if ignore-case #'string-equal #'string=) suffix string
-                :start2 (- (length string) (length suffix)))))
-(def-el "string-search" (needle haystack &optional start)
-  (search needle haystack :start2 (or start 0)))
+    (= (el-search-code (el-check-char-code character1) fold)
+       (el-search-code (el-check-char-code character2) fold))))
+(def-el "string-search" (needle haystack &optional start-pos)
+  (unless (el-string-p needle) (el-wrong-type "stringp" needle))
+  (unless (el-string-p haystack) (el-wrong-type "stringp" haystack))
+  (let ((start (or start-pos 0)))
+    (unless (typep start 'fixnum) (el-wrong-type "fixnump" start))
+    (unless (<= 0 start (length haystack)) (el-signal "args-out-of-range" (list start)))
+    (if (or (and (stringp needle) (stringp haystack))
+            (and (el-byte-string-p needle) (el-byte-string-p haystack))
+            (and (el-wide-string-p needle) (el-wide-string-p haystack)))
+        (search needle haystack :start2 start)
+        ;; Different storage kinds use the multibyte character code, as
+        ;; in compare-strings. Avoid converting the whole haystack.
+        (search needle haystack :start2 start
+                :test (lambda (a b) (= (el-multibyte-element needle a)
+                                        (el-multibyte-element haystack b)))))))
+
 (def-el "string-to-number" (string &optional base)
-  (let ((s (string-left-trim '(#\Space #\Tab) string)) (radix (or base 10)))
+  (unless (el-string-p string) (el-wrong-type "stringp" string))
+  (let ((s (string-left-trim '(#\Space #\Tab) (el-string-punctuation string)))
+        (radix (or base 10)))
     (unless (and (integerp radix) (<= 2 radix 36)) (el-signal "args-out-of-range" (list base)))
     (or (and (= radix 10) (el-decimal s))
         (parse-integer s :radix radix :junk-allowed t) 0)))
 
-(defun el-format-field (op value digits)
+(defun el-format-fixed (magnitude digits sharp)
+  ;; Unlike CL ~F, printf rounds ties to even. A reduced binary rational
+  ;; with denominator 2^k has at most k decimal places.
+  (let* ((exact (rational magnitude))
+         (places (min digits (1- (integer-length (denominator exact)))))
+         (text (format nil "~D" (round (* exact (expt 10 places)))))
+         (point (- (length text) places)))
+    (if (zerop digits) (if sharp (concatenate 'string text ".") text)
+        (concatenate 'string (if (plusp point) (subseq text 0 point) "0")
+                     "." (make-string (max 0 (- point)) :initial-element #\0)
+                     (subseq text (max 0 point))
+                     (make-string (- digits places) :initial-element #\0)))))
+
+(defun el-format-number (op value digits sign sharp zero-width)
+  (unless (realp value) (el-error "Format specifier doesn't match argument type"))
+  (when (and digits (>= digits array-total-size-limit)) (el-error "String overflow"))
+  (let* ((integer (find op "diobBxX"))
+         (x (if (char= op #\f) (el-double value) value))
+         (nonfinite (or (el-nan-p x) (el-infinite-p x)))
+         ;; Integer conversions discard the sign of a truncated zero.
+         (number (if (and integer (not nonfinite)) (truncate x) x))
+         (sign (if (minusp (if (floatp number) (float-sign number) number)) "-" (or sign "")))
+         (n (unless nonfinite (abs number)))
+         (text (cond (nonfinite
+                      (when (find op "obBxX") (el-signal "overflow-error"))
+                      (if (el-nan-p x) "nan" "inf"))
+                     ;; At precision zero, integer zero has no digits except
+                     ;; for %#o and the decimal conversion of a float.
+                     ((and integer (eql digits 0) (zerop n)
+                           (not (and sharp (char= op #\o)))
+                           (not (and (floatp value) (find op "di")))) "")
+                     (t (case op
+                          ((#\d #\i) (format nil "~D" n))
+                          (#\o (format nil "~O" n))
+                          ((#\b #\B) (format nil "~B" n))
+                          (#\x (string-downcase (format nil "~X" n)))
+                          (#\X (format nil "~X" n))
+                          (#\f (el-format-fixed n (or digits 6) sharp))
+                          (#\e (format nil "~,vE" (or digits 6) n))
+                          (#\g (string-trim " " (format nil "~,vG" (or digits 6) n)))))))
+         (prefix (if (and sharp (find op "bBxX") (not (zerop n)))
+                     (concatenate 'string "0" (string op)) ""))
+         (size (+ (length sign) (length prefix) (length text)))
+         ;; Explicit integer precision disables width-based zero padding.
+         ;; GNU styled_format counts a negative bignum's '-' in precision.
+         (zeros (max (if (and sharp (char= op #\o) (not (zerop n))) 1 0)
+                     (cond ((and integer digits)
+                            (- digits (length text)
+                               (if (and (integerp value) (< value most-negative-fixnum)) 1 0)))
+                           (nonfinite 0)
+                           (t (- zero-width size))))))
+    (when (>= (+ size zeros) array-total-size-limit) (el-error "String overflow"))
+    (if (= (+ size zeros) (length text)) text
+        (concatenate 'string sign prefix (make-string zeros :initial-element #\0) text))))
+
+(defun el-format-field (op value digits sign sharp zero-width)
   (case op
-    (#\s (print-elisp value t))
+    (#\s (if (el-string-p value) value (print-elisp value t)))
     (#\S (print-elisp value))
-    (#\c (string (el-character value)))
-    ((#\d #\i) (format nil "~D" (truncate value)))
-    (#\o (format nil "~O" (truncate value)))
-    ((#\b #\B) (format nil "~B" (truncate value)))
-    (#\x (string-downcase (format nil "~X" (truncate value))))
-    (#\X (format nil "~X" (truncate value)))
-    (#\f (format nil "~,vF" (or digits 6) value))
-    (#\e (format nil "~,vE" (or digits 6) value))
-    (#\g (string-trim " " (format nil "~,vG" (or digits 6) value)))
+    (#\c (el-character-string value))
+    ((#\d #\i #\o #\b #\B #\x #\X #\f #\e #\g)
+     (el-format-number op value digits sign sharp zero-width))
     (otherwise (el-error "Invalid format operation %~A" op))))
 
-(defun el-format (string &rest objects)
-  (unless (stringp string) (el-wrong-type "stringp" string))
-  (let ((i 0) (end (length string)) (remaining objects) indexed (next 1))
-    (flet ((digits ()
+(defun el-quote-literal (text style)
+  ;; Only the literal parts of a message use text-quoting-style. Keep
+  ;; non-Unicode characters and unibyte text in their original strings.
+  (let ((straight (eq style (el-intern "straight"))) (begin 0) parts)
+    (unless (eq style (el-intern "grave"))
+      (dotimes (i (length text))
+        (let ((quote (case (el-string-code text i)
+                       (96 (if straight "'" "‘"))
+                       (39 (unless straight "’")))))
+          (when quote
+            (when (< begin i) (push (subseq text begin i) parts))
+            (push quote parts)
+            (setq begin (1+ i))))))
+    (if parts
+        (progn
+          (when (< begin (length text)) (push (subseq text begin) parts))
+          (el-concat-sequences (nreverse parts)))
+        text)))
+
+(defun el-format-run (runs at template &optional argument copy-composition)
+  ;; Merge into a fresh plist. An explicit nil in the argument also
+  ;; overrides the template, and neither input plist may be modified.
+  (let (properties)
+    (flet ((add (plist copy)
+             (el-check-property-list plist)
+             (loop for (key value) on plist by #'cddr
+                   for entry = (el-plist-member properties key)
+                   for new = (el-copy-property-value key value copy)
+                   do (if entry (setf (cadr entry) new)
+                          (setq properties (list* key new properties))))))
+      (add template nil)
+      (add argument copy-composition))
+    (unless (el-same-properties-p properties (cdar runs))
+      (when (and (null runs) (plusp at)) (push (list 0) runs))
+      (push (cons at properties) runs))
+    runs))
+
+(defun el-format-string (source objects style)
+  (unless (el-string-p source) (el-wrong-type "stringp" source))
+  (let* ((string (el-string-punctuation source))
+         (template (el-string-runs source)) (ranges (reverse template)) inherited runs
+         (offset 0) (substitutions 0) (previous-end 0)
+         (i 0) (end (length source)) (remaining objects) indexed (next 1) parts)
+    ;; A bare %s needs no property merge. Preserve even repeated keys
+    ;; in the argument's original intervals, as in styled_format.
+    (when (and (null template) (string= string "%s") (el-string-p (car objects)))
+      (return-from el-format-string (car objects)))
+    (flet ((properties-at (at)
+             (loop while (and ranges (<= (caar ranges) at))
+                   do (setq inherited (cdr (pop ranges))))
+             inherited)
+           (digits ()
              (let ((start i))
                (loop while (and (< i end) (digit-char-p (char string i))) do (incf i))
                (and (< start i) (parse-integer string :start start :end i))))
@@ -1515,49 +2284,95 @@
                     (prog1 (aref indexed next) (incf next)))
                    (remaining (pop remaining))
                    (t (el-error "Not enough arguments for format string")))))
-      (with-output-to-string (out)
-        (loop while (< i end) for ch = (char string i)
-              do (incf i)
-                 (cond
-                   ((char/= ch #\%) (write-char ch out))
-                   ((and (< i end) (char= (char string i) #\%)) (incf i) (write-char #\% out))
-                   (t
-                    (let ((left nil) (pad #\Space) (start i))
-                      ;; In Emacs 31.1 a numbered field resets the cursor
-                      ;; for following unnumbered fields. Only build an
-                      ;; index when the format actually uses one.
-                      (let ((field (digits)))
-                        (if (and field (< i end) (char= (char string i) #\$))
-                            (progn
-                              (unless indexed (setq indexed (coerce (cons string objects) 'vector)))
-                              (setq next field)
-                              (incf i))
-                            (setq i start)))
-                      (loop while (and (< i end) (find (char string i) "-0"))
-                            do (if (char= (char string i) #\-) (setf left t) (setf pad #\0))
-                               (incf i))
-                      (let* ((width (or (digits) 0))
-                             (precision (when (and (< i end) (char= (char string i) #\.))
-                                          (incf i) (or (digits) 0))))
-                        (when (= i end) (el-error "Format string ends in middle of format specifier"))
-                        (let* ((op (char string i))
-                               (text (if (char= op #\%) "%" (el-format-field op (argument) precision)))
-                               (len (if (and precision (find op "sS"))
-                                        (min (length text) precision) (length text))))
-                          (incf i)
-                          (when (find op "sSc") (setq pad #\Space))
-                          (when (>= width array-total-size-limit) (el-error "String overflow"))
-                          (unless left (dotimes (j (- width len)) (write-char pad out)))
-                          (write-string text out :end len)
-                          (when left (dotimes (j (- width len)) (write-char #\Space out)))))))))))))
+      ;; Scan ASCII format directives, then concatenate the original
+      ;; literals and fields without converting Emacs characters to CL.
+      (loop while (< i end) for mark = (position #\% string :start i)
+            do (unless (eql mark i)
+                 (let ((text (subseq source i mark)) (stop (or mark end)))
+                   (push (if style (el-quote-literal text style) text) parts)
+                   ;; Requoting preserves character offsets even when the
+                   ;; encoded length changes.
+                   (when (or template (cdar runs))
+                     (loop for at = i then (caar ranges)
+                           do (setq runs (el-format-run runs (+ offset (- at i)) (properties-at at)))
+                           while (and ranges (< (caar ranges) stop))))
+                   (incf offset (- stop i))))
+               (unless mark (return))
+               (setq i (1+ mark))
+               (let (left zero sharp sign (start i))
+                 ;; A numbered field resets the cursor for following
+                 ;; unnumbered fields. Only build the index on demand.
+                 (let ((field (digits)))
+                   (if (and field (< i end) (char= (char string i) #\$))
+                       (progn
+                         (unless indexed (setq indexed (coerce (cons source objects) 'vector)))
+                         (setq next field)
+                         (incf i))
+                       (setq i start)))
+                 (loop while (and (< i end) (find (char string i) "-0+# "))
+                       do (case (char string i)
+                            (#\- (setq left t))
+                            (#\0 (setq zero t))
+                            (#\+ (setq sign "+"))
+                            (#\Space (unless sign (setq sign " ")))
+                            (#\# (setq sharp t)))
+                          (incf i))
+                 (let* ((width (or (digits) 0))
+                        (precision (when (and (< i end) (char= (char string i) #\.))
+                                     (incf i) (or (digits) 0))))
+                   (when (>= width array-total-size-limit) (el-error "String overflow"))
+                   (when (= i end) (el-error "Format string ends in middle of format specifier"))
+                   (let* ((op (char string i))
+                          (percent (char= op #\%))
+                          (text (if percent "%"
+                                    (el-format-field op (argument) precision sign sharp
+                                                     (if (and zero (not left)) width 0))))
+                          (len (if (and precision (find op "sS"))
+                                   (min (length text) precision) (length text)))
+                          (padding (if percent 0 (max 0 (- width len))))
+                          (stop (+ offset len padding))
+                          (argument-runs (and (char= op #\s) (el-string-runs text))))
+                     (when (and (< offset stop) (or template argument-runs (cdar runs)))
+                       ;; The initial % supplies the field properties. For
+                       ;; %% the second % is the literal that survives.
+                       (let* ((base (properties-at (if percent i mark)))
+                              ;; styled_format includes left padding in the
+                              ;; argument range only for a styled template.
+                              (start (if (or left template) offset (+ offset padding)))
+                              ;; Count substitutions, not intervening literals
+                              ;; or face changes within the same composition.
+                              (copy (and (> substitutions 1) (plusp previous-end))))
+                         (when (or (> start offset) (null argument-runs))
+                           (setq runs (el-format-run runs offset base)))
+                         (loop for (at . plist) in (reverse argument-runs)
+                               while (< (+ start at) stop)
+                               do (setq runs (el-format-run runs (+ start at) base plist copy)))))
+                     (incf i)
+                     (setq offset stop)
+                     (unless percent (incf substitutions) (setq previous-end stop))
+                     (when (and (plusp padding) (not left))
+                       (push (make-string padding :initial-element #\Space) parts))
+                     (push (if (< len (length text)) (subseq text 0 len) text) parts)
+                     (when (and (plusp padding) left)
+                       (push (make-string padding :initial-element #\Space) parts))))))
+      (let ((result (el-concat-characters (nreverse parts))))
+        (if runs (el-store-string-runs result runs) result)))))
 
 ;; Print functions pass a complete string to buffer and marker streams.
 ;; Only a function stream receives individual character codes.
 (defvar *el-output-receiver* nil)
+(defvar *el-stdout-newline* nil)
 
 (defun el-output (text &optional stream ensure)
   (let ((target (or stream (el-value (el-intern "standard-output")) t)))
-    (cond ((eq target t) (if ensure (fresh-line) (progn (write-string text) t)))
+    (cond ((eq target t)
+           ;; Batch Emacs tracks the last character actually sent to
+           ;; stdout. A host stream can be fresh before any such output.
+           (unless (and ensure *el-stdout-newline*)
+             (write-string text)
+             (when (plusp (length text))
+               (setq *el-stdout-newline* (char= (char text (1- (length text))) #\Newline)))
+             t))
           ((or (symbolp target) (el-function-p target))
            (when ensure (el-error "Unsupported function argument"))
            (loop for ch across text do (el-funcall target (char-code ch)))
@@ -1565,19 +2380,38 @@
           (*el-output-receiver* (funcall *el-output-receiver* target text ensure))
           (t (el-signal "invalid-function" (list target))))))
 
-(el-primitives ("format" (string &rest objects) el-format))
 (el-defvar (el-intern "text-quoting-style") nil)
-(def-el "text-quoting-style" ()
+(defun el-text-quoting-style ()
   ;; Both interactive hosts support Unicode quotation marks.
   (let ((style (el-value (el-intern "text-quoting-style"))))
     (if (or (eq style (el-intern "grave")) (eq style (el-intern "straight")))
         style (el-intern "curve"))))
+(defun el-format (source &rest objects) (el-format-string source objects nil))
+(defun el-format-message (source &rest objects)
+  (el-format-string source objects (el-text-quoting-style)))
+(el-primitives
+ ("format" (string &rest objects) el-format)
+ ("format-message" (string &rest objects) el-format-message)
+ ("text-quoting-style" () el-text-quoting-style))
+;; Like GNU Emacs's editfns.c, select the untranslated form by count.
+(def-el "ngettext" (msgid msgid-plural n)
+  (unless (el-string-p msgid) (el-wrong-type "stringp" msgid))
+  (unless (el-string-p msgid-plural) (el-wrong-type "stringp" msgid-plural))
+  (unless (integerp n) (el-wrong-type "integerp" n))
+  (if (= n 1) msgid msgid-plural))
 (def-el "message" (string &rest objects)
-  (when string (let ((text (apply #'el-format string objects))) (write-line text) text)))
-(def-el "prin1" (object &optional stream overrides)
-  (el-output (el-print-with-overrides object nil overrides) stream) object)
+  (when string
+    (let ((text (apply #'el-format-message string objects)))
+      (write-line (el-display-string text))
+      text)))
+(defun el-print-output (object stream overrides lines)
+  (let* ((target (or stream (el-value (el-intern "standard-output")) t))
+         (text (el-print-with-overrides object nil overrides target)))
+    (el-output (if lines (format nil "~%~A~%" text) text) target))
+  object)
+(def-el "prin1" (object &optional stream overrides) (el-print-output object stream overrides nil))
 (def-el "princ" (object &optional stream) (el-output (print-elisp object t) stream) object)
-(def-el "print" (object &optional stream) (el-output (format nil "~%~A~%" (print-elisp object)) stream) object)
+(def-el "print" (object &optional stream) (el-print-output object stream nil t))
 (def-el "terpri" (&optional stream ensure)
   (el-output (string #\Newline) stream ensure))
 (def-el "write-char" (character &optional stream)

@@ -8,9 +8,7 @@ import path from 'node:path';
 import {parseArgs, promisify} from 'node:util';
 import {openBrowser} from './editor-browser.mjs';
 import {loadMiricl} from '../scripts/miricl-loader.mjs';
-import {HostLoopback} from '../scripts/host-loopback.mjs';
-import {connect, readForms} from '../miriclj/tests/nrepl/wire.mjs';
-import {editorPort} from '../miriclj/tests/nrepl/application.mjs';
+import {withEditor} from '../miriclj/tests/nrepl/application.mjs';
 
 const {positionals: [shell = 'sh'], values: {'prepare-only': prepareOnly, language}} = parseArgs({
   allowPositionals: true, options: {'prepare-only': {type: 'boolean'}, language: {type: 'string'}}
@@ -55,21 +53,14 @@ async function prepare(language) {
 
 async function editors(vm, clj) {
   if (clj) {
-    const forms = await readForms('../js-modules.clj');
-    vm.mountFile('/nrepl.wasm', await fs.readFile('miriclj-nrepl.wasm'));
-    const sockets = new HostLoopback(vm, [editorPort]);
-    let peer;
-    try {
-      await vm.evaluateClojure(forms.start.replace('@PORT@', String(editorPort)));
-      peer = await connect(editorPort);
+    await withEditor(vm, 'miriclj-nrepl.wasm', async peer => {
       const query = async (op, params) => (await peer.request({op, ns: 'counter', ...params})).at(-1);
       const {completions} = await query('cider/complete', {prefix: 'r/use'});
       assert.ok(completions.some(row => row.candidate === 'r/useState'));
       const info = await query('cider/info', {sym: 'r/useState'});
       assert.equal(info.ns, 'react');
       assert.equal(info.name, 'useState');
-      await vm.evaluateClojure(forms.stop);
-    } finally {peer?.close(); sockets.close();}
+    });
   } else {
     for (const server of ['swank', 'slynk']) {
       const file = 'miricl-' + server + '.wasm';

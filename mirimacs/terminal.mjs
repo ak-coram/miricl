@@ -1,6 +1,6 @@
 import {constants} from 'node:os';
 import {emitKeypressEvents} from 'node:readline';
-import {faceColor, layout, previousRow, startDrag} from './display.mjs';
+import {faceColor, layout, mouseTarget, namedKey, previousRow, displayTimers, startDrag} from './display.mjs';
 
 // Request SGR coordinates and motion only while a button is held.
 const enter = '\x1b[?1049h\x1b[?2004h\x1b[?1006h\x1b[?1002h\x1b[?7l';
@@ -43,7 +43,6 @@ function decode(send, mouse) {
           fields.push(sequence === '\ufffd' ? NaN : sequence.charCodeAt(0) - 32);
           if (fields.length < 3) return;
           release = fields[0] === 3;
-          if (release) fields[0] = 0;
         }
       } else if (/^\d$/u.test(sequence)) {
         fields[fields.length - 1] = (fields.at(-1) ?? 0) * 10 + Number(sequence);
@@ -63,6 +62,8 @@ function decode(send, mouse) {
     if (name === 'paste-end' || name === 'undefined') return;
     if (name === 'escape') {send('key', 'escape'); return;}
     let value = names.get(name) ?? (code ? name : sequence.slice(meta ? 1 : 0));
+    const named = namedKey(value, ctrl, meta, key.shift);
+    if (named) {send('key', named); return;}
     const control = value?.charCodeAt(0);
     if (control < 32)
       value = 'C-' + (control === 0 ? 'SPC' : String.fromCharCode(control ^ 64).toLowerCase());
@@ -83,7 +84,12 @@ function colored(line, faces, start, end) {
   for (let i = 0; i < faces.length && faces[i] < end; i += 3) {
     const a = Math.max(start, faces[i]), b = Math.min(end, faces[i + 1]);
     if (a >= b) continue;
-    text += line.slice(start, a) + '\x1b[' + faceColor(faces[i + 2]) + 'm' + line.slice(a, b) + '\x1b[0m';
+    const style = faces[i + 2];
+    const [fg, bg] = Array.isArray(style) ? style : [style];
+    const code = faceColor(fg), fill = Number.isInteger(bg) ? 40 + bg : undefined;
+    if (code === undefined && fill === undefined) continue;
+    const sgr = code === undefined ? fill : fill === undefined ? code : code + ';' + fill;
+    text += line.slice(start, a) + '\x1b[' + sgr + 'm' + line.slice(a, b) + '\x1b[0m';
     start = b;
   }
   return text + line.slice(start, end);
@@ -113,8 +119,13 @@ function draw(output, frame, previous, columns, rows) {
     } else changes += faces ? colored(line, faces, 0, line.length) : line;
     if (i === rows && !view.windows) changes += '\x1b[0m';
   }
-  if (changes || row !== previous?.row || column !== previous?.column)
-    output.write(changes ? '\x1b[?25l' + changes + move(row, column) + '\x1b[?25h' : move(row, column));
+  view.cursorHidden = !!frame.cursorHidden;
+  if (changes || row !== previous?.row || column !== previous?.column ||
+      view.cursorHidden !== previous?.cursorHidden) {
+    const hide = changes || view.cursorHidden ? '\x1b[?25l' : '';
+    const show = !view.cursorHidden && (changes || previous?.cursorHidden) ? '\x1b[?25h' : '';
+    output.write(hide + changes + move(row, column) + show);
+  }
   return view;
 }
 
@@ -149,25 +160,39 @@ export async function terminal(editor, input = process.stdin, output = process.s
     const {columns, rows} = geometry(output);
     pending = pending.then(async () => {
       if (stopped) return;
+      editor.onRedisplay = frame => {
+        latest = {frame, columns, rows};
+        clearImmediate(scheduled);
+        if (!draining) flush();
+      };
       const frame = await editor.dispatch(kind, value, columns, rows);
       if (stopped) return;
       if (frame.quit) return stop();
+      schedule(frame);
       latest = {frame, columns, rows};
       if (kind === 'resize') previous = undefined;
       if (!draining) scheduled ??= setImmediate(flush);
     }).catch(stop);
   };
-  let drag;
-  const resize = () => {drag = undefined; send('resize', '');};
+  const schedule = displayTimers(send);
+  let drag, right;
+  const resize = () => {drag = right = undefined; send('resize', '');};
   const end = () => pending.then(() => stop());
   const keypress = decode(send, (button, column, row, release) => {
     if (release) {
-      if (button === 0) drag?.(column, row, true);
-      drag = undefined;
+      // Basic reports identify a release with 3, SGR retains the button.
+      if (button === 0 || button === 3) drag?.(column, row, true);
+      if ((button === 2 || button === 3) && right && mouseTarget(previous, column, row)?.anchor === right)
+        send('mouse-3', right);
+      drag = right = undefined;
     } else if (button === 0) {
+      right = undefined;
       if (previous && row === previous.screen.length - 1 && row !== previous.row && column < previous.columns)
         drag = (x, y, up) => {if (up && column === x && row === y) send('echo-area', '');};
-      else drag = startDrag(previous, send, column, row);
+      else drag = startDrag(mouseTarget(previous, column, row), send);
+    } else if (button === 2) {
+      drag = undefined;
+      right = mouseTarget(previous, column, row)?.anchor;
     } else if (button === 32) drag?.(column, row);
     else if (button === 64 || button === 65) send('wheel', button === 64 ? '-1' : '1');
   });
@@ -186,6 +211,7 @@ export async function terminal(editor, input = process.stdin, output = process.s
     output.write(enter);
     const {columns, rows} = geometry(output);
     previous = draw(output, editor.frame, null, columns, rows);
+    schedule(editor.frame);
     emitKeypressEvents(input);
     input.on('keypress', keypress);
     input.resume();
@@ -194,6 +220,8 @@ export async function terminal(editor, input = process.stdin, output = process.s
     for (const name of interrupts) signals.off(name, signal);
     signals.off('exit', restore);
     clearImmediate(scheduled);
+    editor.onRedisplay = undefined;
+    schedule();
     input.off('keypress', keypress).off('error', stop).off('end', end);
     output.off('error', stop).off('resize', resize).off('drain', flush);
     restore();

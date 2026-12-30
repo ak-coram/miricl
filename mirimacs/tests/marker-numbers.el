@@ -37,4 +37,27 @@
           (condition-case nil (progn (floor b) nil) (wrong-type-argument t))
           (= (set-marker empty 2) 2) (= (+ empty a) 5)) 'errors-and-recovery)))
 
+(let ((marker (make-marker)))
+  (with-temp-buffer
+    (insert "one")
+    (set-marker marker 3)
+    (mirimacs-marker-number-check (= (marker-last-position marker) 3) 'live-position)
+    (set-marker marker nil)
+    (mirimacs-marker-number-check (= (marker-last-position marker) 3) 'detached-position)
+    (set-marker marker 4)
+    (goto-char 1)
+    (insert "界"))
+  (mirimacs-marker-number-check
+   (and (null (marker-buffer marker)) (null (marker-position marker))
+        (= (marker-last-position marker) 5))
+   'last-position))
+
+(with-temp-buffer
+  (insert "xy")
+  (let ((m (copy-marker 2)) (n (point-marker)) (empty (make-marker)))
+    (unless (and (value< empty m) (value< m n)
+                 (not (value< n m)) (not (value< empty (make-marker)))
+                 (equal (sort (list n m empty)) (list empty m n)))
+      (error "Marker ordering lost buffer or position information"))))
+
 'marker-numbers-ok

@@ -55,5 +55,5 @@ if (import.meta.main) {
   const url = 'http://127.0.0.1:' + server.address().port + '/';
   console.log('mirimacs is ready at', url);
   console.log('For Emacs shortcuts in Chrome, run google-chrome --app=' + url);
-  console.log('In Firefox, rebind conflicts in about:keyboard. In any tab, F2 acts as Ctrl for one key.');
+  console.log('In Firefox, rebind conflicts in about:keyboard. In any tab, <f2> applies C- to the next key.');
 }

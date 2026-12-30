@@ -10,8 +10,251 @@
       (equal (char-to-name #x202D) "LEFT-TO-RIGHT OVERRIDE")
       (= (char-from-name "GREEK SMALL LETTER LAMBDA") ?λ)
       (= (char-from-name "CJK IDEOGRAPH-4E00") #x4E00)
+      (= (char-from-name "VARIATION SELECTOR-17") #xe0100)
+      (= (char-from-name "TANGUT IDEOGRAPH-17000") #x17000)
+      (equal (char-to-name #xd800) "HIGH SURROGATE-D800")
+      (equal (char-to-name #xdfff) "LOW SURROGATE-DFFF")
+      (condition-case nil (progn (read "?\\N{HIGH SURROGATE-D800}") nil)
+        (invalid-read-syntax t))
+      (null (char-to-name #xe000))
+      (equal (get-char-code-property 10 'old-name) "LINE FEED (LF)")
+      (char-table-p (unicode-property-table-internal 'iso-10646-comment))
+      (null (get-char-code-property ?A 'iso-10646-comment))
       (= (char-from-name "HANGUL SYLLABLE GA") #xAC00))
  'unicode-names)
+
+(with-temp-buffer
+  (mirimacs-character-check
+   (and (eq (lookup-key (current-global-map) (kbd "C-x 8 RET")) 'insert-char)
+        (commandp 'insert-char)
+        (let ((completing-read-function (lambda (&rest _) "invalid name")))
+          (condition-case err (progn (call-interactively 'insert-char) nil)
+            (error (equal err '(error "Invalid character"))))))
+   'insert-char-command)
+  (dolist (entry '(("03bb" 2) ("greek small letter lamda" 1) ("#o101" 3) ("#10r9731" 1) ("BED" 1)))
+    (let ((current-prefix-arg (cadr entry))
+          (completing-read-function (lambda (&rest _) (car entry))))
+      (call-interactively 'insert-char)))
+  (mirimacs-character-check (equal (buffer-string) "λλλAAA☃🛏") 'insert-char))
+
+(let* ((table (unicode-property-table-internal 'general-category))
+       (upper (catch 'found
+                (map-char-table (lambda (key value) (when (eq value 'Lu) (throw 'found key))) table))))
+  (mirimacs-character-check
+   (and (eq unicode-category-table table)
+        (= (aref table ?A) 1) (= (char-table-range table ?A) 1)
+        (equal upper '(65 . 90))
+        (equal (mapcar (lambda (c) (get-char-code-property c 'general-category))
+                       '(?a ?Æ ?ǅ ?ק ?③ ?٣ ?Ⅻ ?👉 ?漢 #xd800 #xe000 #x378 #x10fffe #x110000 #x3fff80))
+               '(Ll Lu Lt Lo No Nd Nl So Lo Cs Co Cn Cn Cn Cn))
+        (eq (char-syntax ?𐐀) ?w) (eq (char-syntax ?Ⅰ) ?w)
+        (not (aref printable-chars #x378)))
+   'general-category))
+
+(mirimacs-character-check
+ (and (equal (mapcar (lambda (c) (get-char-code-property c 'bidi-class))
+                     '(?א ?ع ?٢ ?A ?1 ?\( #x0590 #x07b2 #x20cf #x110000))
+             '(R AL AN L EN ON R AL ET L))
+      (eq (get-char-code-property ?\( 'mirrored) 'Y)
+      (= (get-char-code-property ?< 'mirroring) ?>)
+      (null (get-char-code-property ?< 'paired-bracket))
+      (= (get-char-code-property ?\( 'paired-bracket) ?\))
+      (eq (get-char-code-property ?\) 'bracket-type) 'c)
+      (aref (char-category-set ?א) ?R) (aref (char-category-set ?ع) ?R)
+      (aref (char-category-set ?Λ) ?L) (not (aref (char-category-set ?٢) ?R))
+      (equal (string-match "\\cR+" "À1אع") 2))
+ 'bidi)
+
+(let ((f #'bidi-find-overridden-directionality))
+  (mirimacs-character-check
+   (and (eq (funcall f nil nil "X\u202eabc") 2)
+        (eq (funcall f 3 -1 "X\u202eabc") 3)
+        (null (funcall f 0 nil "\u2068!א\u2069A"))
+        (eq (funcall f 0 2 "\u2068!A\u2069") 1)
+        (eq (funcall f 0 nil "\u2067\u202c\u202bא\u2069A") 3)
+        (eq (funcall f 0 nil "\u202e\u2066\u202c\u2069A") 4)
+        (null (funcall f 0 nil "\u202e\u2029A"))
+        (null (funcall f 'x 'y (unibyte-string 255)))
+        (condition-case nil (progn (funcall f 'x 1 "é") nil) (wrong-type-argument t))
+        (condition-case nil (progn (funcall f 0 1 1) nil) (wrong-type-argument t)))
+   'bidi-overrides)
+  (dolist (pair '((#x202b . #x202c) (#x2067 . #x2069)))
+    (let ((s (concat (make-string 128 (car pair)) (make-string 127 (cdr pair))
+                     "A" (string (cdr pair)) "B")))
+      (mirimacs-character-check (and (eq (funcall f nil nil s) 255) (null (funcall f 256 nil s)))
+                                'bidi-overflow)))
+  (with-temp-buffer
+    (insert "א\n\u202eab\n\u202da\n")
+    (goto-char 4)
+    (mirimacs-character-check
+     (and (eq (funcall f (point-max) (point-min) nil) 4)
+          (save-restriction (narrow-to-region 4 6) (null (funcall f 4 6 nil))))
+     'bidi-region)
+    (overlay-put (make-overlay 3 4) 'display "x")
+    (mirimacs-character-check (eq (funcall f 1 (point-max) nil) 8) 'bidi-overlay)))
+
+(with-temp-buffer
+  (insert "\u2066A\u2069א\nB\n\n1\n\nC")
+  (goto-char 6)
+  (mirimacs-character-check
+   (and (eq (current-bidi-paragraph-direction) 'right-to-left)
+        (let ((bidi-paragraph-start-re "^") (bidi-paragraph-separate-re "^"))
+          (eq (current-bidi-paragraph-direction) 'left-to-right))
+        (eq (point) 6)
+        (progn (goto-char 9) (eq (current-bidi-paragraph-direction) 'right-to-left))
+        (progn (goto-char (point-max)) (eq (current-bidi-paragraph-direction) 'left-to-right))
+        (let ((bidi-paragraph-direction 'right-to-left))
+          (and (eq (current-bidi-paragraph-direction (current-buffer)) 'right-to-left)
+               (let ((bidi-display-reordering nil))
+                 (eq (current-bidi-paragraph-direction) 'left-to-right))))
+        (condition-case nil (progn (current-bidi-paragraph-direction "name") nil)
+          (wrong-type-argument t)))
+   'bidi-paragraph))
+
+(with-temp-buffer
+  (insert "ordinary \u202eabc\u202c done")
+  (goto-char 1)
+  (let ((inhibit-message t)) (highlight-confusing-reorderings (point-min) (point-max)))
+  (mirimacs-character-check
+   (and (eq (point) 1) (null (get-char-property 9 'face))
+        (eq (get-char-property 10 'face) 'confusingly-reordered)
+        (eq (get-char-property 11 'face) 'confusingly-reordered)
+        (null (get-char-property 14 'face)))
+   'highlight-confusing-reorderings))
+
+(mirimacs-character-check
+ (and (equal (get-char-code-property ?a 'decomposition) '(97))
+      (equal (get-char-code-property ?ﬁ 'decomposition) '(compat ?f ?i))
+      (= (get-char-code-property #x301 'canonical-combining-class) 230)
+      (= (get-char-code-property ?٣ 'decimal-digit-value) 3)
+      (= (get-char-code-property ?₄ 'digit-value) 4)
+      (= (get-char-code-property ?⅕ 'numeric-value) 0.2)
+      (= (get-char-code-property ?Ⅳ 'numeric-value) 4)
+      (= (get-char-code-property ?Σ 'lowercase) ?σ)
+      (= (get-char-code-property ?ǆ 'titlecase) ?ǅ)
+      (= (get-char-code-property ?σ 'uppercase) ?Σ)
+      (equal (get-char-code-property ?ß 'special-uppercase) "SS")
+      (equal (get-char-code-property ?İ 'special-lowercase) "i\u0307")
+      (equal (get-char-code-property ?ﬁ 'special-titlecase) "Fi"))
+ 'unicode-values)
+
+(unless (and (equal (find-coding-systems-string "ascii") '(undecided))
+             (equal (find-coding-systems-string (unibyte-string 224)) '(undecided))
+             (let ((standard-translation-table-for-encode (make-translation-table-from-alist '((?å . ?A)))))
+               (and (null (check-coding-systems-region "å" nil '(us-ascii)))
+                    (let ((enable-character-translation nil))
+                      (equal (check-coding-systems-region "å" nil '(us-ascii)) '((us-ascii 0)))))))
+  (error "Character encodability mismatch"))
+(with-temp-buffer
+  (insert "aåγc")
+  (goto-char 3) (insert "b")
+  (let ((end (point-max-marker)))
+    (narrow-to-region 2 4)
+    (unless (and (condition-case nil (progn (check-coding-systems-region 4 2 '(utf-8)) nil)
+                   (args-out-of-range t))
+                 (equal (check-coding-systems-region 1 end '(utf-8 iso-latin-1 us-ascii))
+                        '((iso-latin-1 4) (us-ascii 2 4))))
+      (error "Buffer encoding positions"))))
+(let ((choices (find-coding-systems-string "åaΛ")))
+  (unless (and (memq 'utf-8 choices) (memq 'utf-16 choices)
+               (not (memq 'us-ascii choices)) (not (memq 'iso-latin-1 choices))
+               (not (memq 'utf-8 (find-coding-systems-region-internal "å" nil '(utf-8))))
+               (eq (car (find-coding-systems-string "א")) 'utf-8)
+               (equal (find-coding-systems-string (string #x3fff80)) '(raw-text no-conversion)))
+    (error "Invalid encoding selection")))
+(with-temp-buffer
+  (insert "א")
+  (goto-char 1)
+  (let ((buffer-file-coding-system 'utf-8-unix)
+        (what-cursor-show-names nil))
+    (unless (string-match-p "א\u200e (1488, #o2720, #x5d0, file " (what-cursor-position))
+      (error "C-x = output missing direction or encoding"))))
+(with-temp-buffer
+  (insert "aåγc")
+  (goto-char 3) (insert "b")
+  (narrow-to-region 2 5)
+  (unless (and (condition-case nil (progn (unencodable-char-position 1 5 'utf-8) nil)
+                 (args-out-of-range t))
+               (= 2 (unencodable-char-position (point-max-marker) 2 'us-ascii))
+               (equal '(2 4) (unencodable-char-position 2 5 'us-ascii 10))
+               (null (unencodable-char-position 2 5 'utf-8)))
+    (error "Unencodable buffer positions")))
+
+(with-temp-buffer
+  (insert (propertize "qabαc" 'face 'underline))
+  (goto-char 2)
+  (let ((table (make-translation-table-from-alist
+                '(([?a ?b] . [65 66]) (?q . ?A) (?α . [?b ?c]) (?c . []))))
+        (here (point-marker)))
+    (mirimacs-character-check
+     (and (= (translate-region (point-max-marker) 1 table) 5)
+          (equal (buffer-string) "AABbc")
+          (= (marker-position here) 2)
+          (eq (get-text-property 1 'face) 'underline)
+          (not (get-text-property 2 'face)))
+     'translation)))
+
+(with-temp-buffer
+  (insert "xabα")
+  (let ((table (make-translation-table-from-alist
+                '((?x . #x110000) ([?a ?b] . #x120000) (?α . #x3fff88)))))
+    (mirimacs-character-check
+     (and (= (translate-region (point-min) (point-max) table) 3)
+          (equal (buffer-string) (string #x110000 #x120000 #x3fff88)))
+     'wide-translation)))
+
+(with-temp-buffer
+  (set-buffer-multibyte nil)
+  (insert (unibyte-string #xe9 #xe9))
+  (put-text-property 1 3 'face 'underline)
+  (mirimacs-character-check
+   (and (= (translate-region 1 2 (make-translation-table-from-alist '((#xe9 . ?α)))) 1)
+        (= (translate-region 2 3 (make-string (1+ #xe9) ?α)) 1)
+        (equal (buffer-string) (unibyte-string #xb1 #xb1))
+        (not (get-text-property 1 'face))
+        (eq (get-text-property 2 'face) 'underline))
+   'unibyte-translation))
+
+(with-temp-buffer
+  (insert "éèa")
+  (let ((table (apply #'unibyte-string (make-list (1+ ?é) #xe9))))
+    (mirimacs-character-check
+     (and (= (translate-region 1 4 table) 2)
+          (equal (buffer-string) (string ?é #x3fffe9 #x3fffe9)))
+     'raw-byte-translation)))
+
+(let ((text (copy-sequence "xabcX")))
+  (mirimacs-character-check
+   (and (eq text (compose-string text -4 -1 [?a (Br . Bl) ?b] 'adjust))
+        (equal (find-composition 1 nil text t) '(1 4 [97 (Br . Bl) 98] nil adjust 2))
+        (= (string-width text) 4)
+        (eq text (decompose-string text))
+        (not (find-composition 1 nil text)) (= (string-width text) 5))
+   'compose-string))
+
+(let ((text (compose-string (copy-sequence "ab"))))
+  ;; A change of face inside a single argument must not split its composition.
+  (put-text-property 0 1 'face 'bold text)
+  (mirimacs-character-check
+   (and (equal (find-composition 1 nil (format "-%s" text)) '(1 3 t))
+        (equal (find-composition 1 nil (format-message "-%s" text)) '(1 3 t)))
+   'format-composition))
+
+(with-temp-buffer
+  (insert "xabYZ")
+  (set-buffer-modified-p nil)
+  (compose-region 4 2)
+  (mirimacs-character-check
+   (and (not (buffer-modified-p))
+        (equal (find-composition 1 4 nil t) '(2 4 [97 98] t nil 1))
+        (equal (find-composition 5 1) '(2 4 t)))
+   'compose-region)
+  (goto-char 3)
+  (insert "X")
+  (mirimacs-character-check
+   (and (equal (find-composition 2) '(2 3 nil))
+        (equal (find-composition 4) '(4 5 nil)))
+   'composition-edit))
 
 (mirimacs-character-check
  (and (equal (mapcar #'unibyte-char-to-multibyte '(0 127 128 255)) '(0 127 #x3fff80 #x3fffff))
@@ -57,6 +300,11 @@
           (goto-char 2)
           (mirimacs-character-check
            (and (equal (mapcar #'charset-after '(0 1 nil 3 4 5)) '(nil ascii unicode unicode nil nil))
+                (equal (split-char ?a) '(ascii 97))
+                (equal (split-char ?😀) '(unicode 1 246 0))
+                (equal (split-char #x3fff87) '(eight-bit 135))
+                (condition-case nil (progn (split-char -1) nil) (wrong-type-argument t))
+                (= (apply #'make-char (split-char ?界)) ?界)
                 (eq (char-charset #x3fffff) 'eight-bit)
                 (eq (char-charset ?a 'utf-8) 'unicode)
                 (eq (char-charset ?é '(iso-8859-1 unicode)) 'iso-8859-1)
@@ -66,6 +314,7 @@
         (mirimacs-character-check
          (and (eq (charset-priority-list t) 'iso-8859-1)
               (eq (char-charset ?é) 'iso-8859-1)
+              (equal (split-char ?é) '(iso-8859-1 233))
               (eq (nth 1 (charset-priority-list)) 'unicode)
               (= (length priority) (length (charset-priority-list)))
               (condition-case nil

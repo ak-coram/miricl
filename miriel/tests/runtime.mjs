@@ -3,6 +3,8 @@ import {readFile} from 'node:fs/promises';
 
 export async function testRuntime(vm) {
   const cases = await readFile(new URL('runtime.el', import.meta.url), 'utf8');
+  const arity = await readFile(new URL('arity.el', import.meta.url), 'utf8');
+  const lists = await readFile(new URL('lists.el', import.meta.url), 'utf8');
   const collections = await readFile(new URL('collections.el', import.meta.url), 'utf8');
   const numbers = await readFile(new URL('numbers.el', import.meta.url), 'utf8');
   const weak = await readFile(new URL('weak-equal.el', import.meta.url), 'utf8');
@@ -42,8 +44,10 @@ export async function testRuntime(vm) {
       assert.equal(await run(watchers, {file: 'watchers.el', lexical}), 'watchers-ok');
     for (const lexical of [false, true])
       assert.equal(await run(hooks, {file: 'hooks.el', lexical}), 'hooks-ok');
-    assert.equal(await run(boolVector, {file: 'bool-vector.el'}), '#&8"a"');
     for (const lexical of [false, true]) {
+      assert.equal(await run(boolVector, {file: 'bool-vector.el', lexical}), '#&8"a"');
+      assert.equal(await run(lists, {file: 'lists.el', lexical}), 'lists-ok');
+      assert.equal(await run(arity, {file: 'arity.el', lexical}), 'arity-ok');
       assert.equal(await run(regexp, {file: 'regexp.el', lexical}),
         '(0 (0 4 3 4) 0 (0 4 0 4) 4 (4 7 4 7) 1 (1 2 1 2) 0 (0 3 0 3) nil 2 (2 5) 0 (t (0 1 nil nil 0 1)) 1 (0 1 nil nil 0 1) nil (2 3 nil nil) 1 invalid-regexp args-out-of-range 0)');
       assert.equal(await run(completion, {file: 'completion.el', lexical}), 'completion-ok');

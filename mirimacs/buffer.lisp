@@ -61,8 +61,7 @@
                  ((< (- offset start) (- end offset))
                   (loop repeat (- offset start)
                         for lead = (aref data (+ low skip))
-                        do (incf low (cond ((< lead #x80) 1) ((< lead #xe0) 2)
-                                          ((< lead #xf0) 3) (t 4))))
+                        do (incf low (el-multibyte-width lead)))
                   low)
                  (t
                   (loop repeat (- end offset)
@@ -87,14 +86,19 @@
                    do (incf offset))
            offset))))
 
-(defun el-text-slice (text start end)
+(defun el-decode-gap-part (data start end guest)
+  (let ((part (el-decode-emacs-utf8 data start end t)))
+    (if (or guest (stringp part)) part (el-display-string part))))
+
+(defun el-text-slice (text start end &optional guest)
   (let ((data (el-text-data text)) (gap (el-text-byte-gap text))
         (skip (el-space-at-gap text)))
-    (cond ((<= end gap) (miricl-utf8:decode data :start start :end end))
-          ((>= start gap) (miricl-utf8:decode data :start (+ start skip) :end (+ end skip)))
-          (t (concatenate 'string
-                          (miricl-utf8:decode data :start start :end gap)
-                          (miricl-utf8:decode data :start (+ gap skip) :end (+ end skip)))))))
+    (cond ((<= end gap) (el-decode-gap-part data start end guest))
+          ((>= start gap) (el-decode-gap-part data (+ start skip) (+ end skip) guest))
+          (t (let ((left (el-decode-gap-part data start gap guest))
+                   (right (el-decode-gap-part data (+ gap skip) (+ end skip) guest)))
+               (if (and (stringp left) (stringp right)) (concatenate 'string left right)
+                   (el-concat left right)))))))
 
 (defun el-flip-line (text entry)
   (setf (car entry) (- (el-text-size text) (car entry))
@@ -127,12 +131,13 @@
     (setf (el-text-gap text) offset (el-text-byte-gap text) byte)))
 
 (defun el-text-insert (text offset string)
-  (let* ((bytes (miricl-utf8:encode string))
+  (let* ((bytes (if (stringp string) (miricl-utf8:encode string)
+                    (el-utf8-encode string :internal)))
          (byte (el-byte-offset text offset)))
     (el-move-gap text offset byte (length bytes))
     (replace (el-text-data text) bytes :start1 byte)
     (loop with b = 0 and c = 0
-          for nl = (position #\Newline string :start c)
+          for nl = (position (if (stringp string) #\Newline 10) string :start c)
           while nl do
             (setf c (1+ nl) b (1+ (position 10 bytes :start b)))
             (vector-push-extend (cons (+ offset c) (+ byte b)) (el-text-left text)))
@@ -143,7 +148,7 @@
 
 (defun el-text-delete (text start end)
   (let* ((from (el-byte-offset text start)) (to (el-byte-offset text end))
-         (old (el-text-slice text from to))
+         (old (el-text-slice text from to t))
          (right (el-text-right text)))
     (el-move-gap text start from 0)
     (decf (el-text-size text) (- end start))
@@ -154,22 +159,37 @@
     old))
 
 ;;; Buffers and buffer-local state
-(defstruct el-marker buffer position advance owner)
+(defstruct el-marker buffer position advance owner (detached 0))
 (defstruct el-buffer
-  name base (text (make-el-text)) (point 1) restriction (top 0) goal visited-text visited-date
+  name last-name inhibit-hooks base (text (make-el-text)) (point 1) restriction labeled-restrictions
+  (top 0) goal visited-text visited-date
   (cases (el-default-cases))
   (locals (make-hash-table :test 'eq)) (mark (make-el-marker)) pending-undo)
 
 (defvar *el-buffers* nil)
 (defvar *el-buffer* nil)
+(defvar *el-undo-buffer* nil)
+(defvar *el-undo-point* nil)
+
+;; GNU Emacs's DEFVAR_KBOARD bindings belong to the terminal even when
+;; a temporary buffer is current. This editor has one terminal per VM.
+(setq *el-terminal-locals*
+      (mapcar #'el-intern '("defining-kbd-macro" "last-kbd-macro" "prefix-arg" "last-prefix-arg"
+                            "default-minibuffer-frame" "last-command" "real-last-command"
+                            "last-repeatable-command" "keyboard-translate-table" "system-key-alist"
+                            "overriding-terminal-local-map" "local-function-key-map"
+                            "input-decode-map" "window-system")))
 
 (defvar *el-built-in-locals*
   (mapcar #'el-intern '("buffer-undo-list" "buffer-read-only" "buffer-file-name" "mark-active"
                         "buffer-file-truename" "buffer-auto-save-file-name" "buffer-file-format"
-                        "buffer-display-table"
-                        "default-directory" "major-mode" "mode-name" "enable-multibyte-characters"
-                        "buffer-invisibility-spec")))
+                        "buffer-backed-up" "buffer-saved-size" "point-before-scroll"
+                        "buffer-display-table" "buffer-display-time" "buffer-display-count"
+                        "default-directory" "major-mode" "mode-name" "local-minor-modes"
+                        "enable-multibyte-characters" "buffer-invisibility-spec")))
 (el-defvar (el-intern "major-mode") (el-intern "fundamental-mode"))
+(el-defvar (el-intern "buffer-display-count") 0)
+(el-defvar (el-intern "buffer-saved-size") 0)
 (el-defvar (el-intern "enable-multibyte-characters") t)
 (el-defvar (el-intern "buffer-invisibility-spec") t)
 (el-defvar (el-intern "fill-column") 70)
@@ -181,22 +201,28 @@
 (el-defvar (el-intern "tab-width") 8)
 (el-make-variable-buffer-local (el-intern "tab-width"))
 (el-defvar (el-intern "indent-tabs-mode") t)
-(dolist (name '("abbrev-mode" "local-abbrev-table" "truncate-lines"))
+(dolist (name '("abbrev-mode" "local-abbrev-table" "auto-fill-function"
+                "overwrite-mode" "truncate-lines" "display-line-numbers"))
   (el-defvar (el-intern name) nil)
   (el-make-variable-buffer-local (el-intern name)))
 (el-defvar (el-intern "change-major-mode-hook") nil)
+(el-defvar (el-intern "clone-indirect-buffer-hook") nil)
+(el-defvar (el-intern "kill-buffer-query-functions") nil)
 (el-defvar (el-intern "kill-buffer-hook") nil)
 (el-put (el-intern "kill-buffer-hook") (el-intern "permanent-local") t)
 (el-defvar (el-intern "transient-mark-mode") t)
+(el-defvar (el-intern "mark-even-if-inactive") t)
+(el-defvar (el-intern "region-extract-function") nil)
 (el-defvar (el-intern "deactivate-mark") nil)
 (el-make-variable-buffer-local (el-intern "deactivate-mark"))
 (el-defvar (el-intern "deactivate-mark-hook") nil)
 (dolist (symbol *el-built-in-locals*)
   (el-defvar symbol nil)
   (el-make-variable-buffer-local symbol))
+(pushnew (el-intern "enable-multibyte-characters") *el-constants*)
 (dolist (name '("last-command-event" "last-command" "inhibit-read-only" "inhibit-field-text-motion"
                 "inhibit-modification-hooks" "before-change-functions" "after-change-functions"
-                "post-self-insert-hook" "kill-ring" "undo-in-progress"))
+                "post-self-insert-hook" "kill-ring" "undo-in-progress" "undo-inhibit-record-point"))
   (el-defvar (el-intern name) nil))
 (dolist (name '("beginning-of-buffer" "end-of-buffer" "buffer-read-only"))
   (let ((sym (el-intern name)))
@@ -227,7 +253,7 @@
 
 (el-primitives ("make-variable-buffer-local" (variable) el-make-variable-buffer-local))
 (def-el "make-local-variable" (variable)
-  (let ((sym (el-variable-target (el-writable-symbol variable))))
+  (let ((sym (el-localizable-variable variable)))
     (unless (el-local-p sym) (setf (gethash sym *el-locals*) (el-cell sym))))
   variable)
 (def-el "local-variable-p" (variable &optional buffer)
@@ -254,8 +280,9 @@
   (setf (gethash (el-variable-target (el-writable-symbol symbol)) (el-local-table buffer)) value))
 
 (defun el-get-buffer (name)
-  (if (stringp name) (find name *el-buffers* :key #'el-buffer-name :test #'equal)
-      (el-check-buffer name)))
+  (cond ((el-buffer-p name) name)
+        ((el-string-p name) (find name *el-buffers* :key #'el-buffer-name :test #'el-string-equal))
+        (t (el-wrong-type "stringp" name))))
 
 (defun el-live-buffer (name)
   (let ((buffer (el-get-buffer name)))
@@ -263,26 +290,35 @@
     buffer))
 
 (defun el-unique-buffer-name (name &optional ignore)
-  (unless (stringp name) (el-wrong-type "stringp" name))
+  (unless (el-string-p name) (el-wrong-type "stringp" name))
   (loop for n from 1
-        for candidate = (if (= n 1) name (format nil "~A<~D>" name n))
-        when (or (equal candidate ignore) (not (el-get-buffer candidate))) return candidate))
+        for candidate = (if (= n 1) name (el-concat name (format nil "<~D>" n)))
+        when (or (and ignore (el-string-equal candidate ignore)) (not (el-get-buffer candidate))) return candidate))
+
+(defun el-notify-buffer-list (buffer)
+  (unless (el-buffer-inhibit-hooks buffer)
+    (el-run-hook (el-intern "buffer-list-update-hook") nil))
+  buffer)
+
+(defun el-new-buffer (name inhibit-buffer-hooks)
+  ;; The caller runs the list hook once the buffer is fully initialized,
+  ;; including any shared text, cloned locals and clone hooks.
+  (when (zerop (length name)) (el-error "Empty buffer name"))
+  (let* ((buffer (make-el-buffer :name (copy-seq name) :inhibit-hooks inhibit-buffer-hooks))
+         (table (el-buffer-locals buffer)))
+    (dolist (sym *el-built-in-locals*)
+      (setf (gethash sym table) (gethash sym *el-globals*)))
+    (setf (gethash (el-intern "buffer-undo-list") table) (= (el-string-code name 0) 32)
+          (gethash (el-intern "mode-name") table) "Fundamental"
+          (gethash (el-intern "default-directory") table)
+          (or (el-value (el-intern "default-directory")) "/"))
+    (push buffer (el-text-buffers (el-buffer-text buffer)))
+    (setf *el-buffers* (nconc *el-buffers* (list buffer)))
+    buffer))
 
 (defun el-create-buffer (name &optional inhibit-buffer-hooks)
-  (declare (ignore inhibit-buffer-hooks))
   (or (el-get-buffer name)
-      (progn
-        (when (zerop (length name)) (el-error "Empty buffer name"))
-        (let* ((buffer (make-el-buffer :name (copy-seq name))) (table (el-buffer-locals buffer)))
-          (dolist (sym *el-built-in-locals*)
-            (setf (gethash sym table) (gethash sym *el-globals*)))
-          (setf (gethash (el-intern "buffer-undo-list") table) (char= (char name 0) #\Space)
-                (gethash (el-intern "mode-name") table) "Fundamental"
-                (gethash (el-intern "default-directory") table)
-                (or (el-value (el-intern "default-directory")) "/"))
-          (push buffer (el-text-buffers (el-buffer-text buffer)))
-          (setf *el-buffers* (nconc *el-buffers* (list buffer)))
-          buffer))))
+      (el-notify-buffer-list (el-new-buffer name inhibit-buffer-hooks))))
 
 (defun el-set-buffer (name)
   (let ((buffer (el-live-buffer name)))
@@ -348,7 +384,9 @@
 
 (defun el-select-buffer (name &optional norecord)
   (let ((buffer (el-set-buffer (el-create-buffer name))))
-    (unless norecord (setf *el-buffers* (cons buffer (delete buffer *el-buffers*))))
+    (unless norecord
+      (setf *el-buffers* (cons buffer (delete buffer *el-buffers*)))
+      (el-notify-buffer-list buffer))
     buffer))
 
 (unless *el-buffer* (el-select-buffer "*scratch*"))
@@ -357,7 +395,7 @@
   (declare (ignore visible-ok frame))
   (or (find-if (lambda (item)
                  (and (not (eq item (or buffer *el-buffer*)))
-                      (char/= #\Space (char (el-buffer-name item) 0))))
+                      (/= 32 (el-string-code (el-buffer-name item) 0))))
                *el-buffers*)
       (el-create-buffer "*scratch*")))
 
@@ -366,37 +404,71 @@
          (base (or (el-buffer-base source) source))
          (text (el-buffer-text base)))
     (when (el-get-buffer name) (el-error "Buffer name already in use"))
-    (let ((buffer (el-create-buffer name inhibit-buffer-hooks)))
+    (let ((buffer (el-new-buffer name inhibit-buffer-hooks)))
       ;; Point and narrowing start at the base's positions even without
       ;; CLONE. Subsequent motion and narrowing are independent.
       (setf (el-buffer-base buffer) base (el-buffer-text buffer) text
             (el-buffer-point buffer) (el-buffer-point base)
             (el-buffer-restriction buffer) (copy-list (el-buffer-restriction base)))
+      (let ((key (el-intern "enable-multibyte-characters")))
+        (setf (gethash key (el-buffer-locals buffer)) (gethash key (el-buffer-locals base))))
       (push buffer (el-text-buffers text))
       (when clone
         (setf (el-buffer-cases buffer) (el-buffer-cases base))
         (maphash (lambda (key value) (setf (gethash key (el-buffer-locals buffer)) value))
                  (el-buffer-locals base))
-        (setf (el-buffer-file buffer) nil))
-      buffer)))
+        (setf (el-buffer-file buffer) nil)
+        ;; Built-in markers and overlays belong to the clone. Mode
+        ;; hooks handle any deeper copies of Lisp-level local values.
+        (let ((mark (el-buffer-mark base)))
+          (when (eq (el-marker-buffer mark) base)
+            (el-set-marker (el-buffer-mark buffer) mark buffer)
+            (setf (el-marker-advance (el-buffer-mark buffer)) (el-marker-advance mark))))
+        (el-clone-overlays base buffer)
+        (el-with-thread-buffer (buffer)
+          (el-run-hook (el-intern "clone-indirect-buffer-hook") nil)))
+      (el-notify-buffer-list buffer))))
 
 (defun el-kill-buffer (&optional name)
   (let ((buffer (if name (el-get-buffer name) *el-buffer*)))
     (when (and buffer (el-buffer-name buffer)
-               (or (not *el-children*) (el-threads-before-kill buffer)))
+               (or (not *el-children*) (el-threads-before-kill buffer t)))
+      (unless (el-buffer-inhibit-hooks buffer)
+        ;; Like save-excursion, restore point even if a query vetoes the
+        ;; kill or a hook signals an error.
+        (let ((point (el-copy-marker (el-point))))
+          (unwind-protect
+               (progn
+                 (el-set-buffer buffer)
+                 (unless (el-run-hook (el-intern "kill-buffer-query-functions") nil :failure)
+                   (return-from el-kill-buffer nil))
+                 (when (el-buffer-name buffer) (el-run-hook (el-intern "kill-buffer-hook") nil)))
+            (el-funcall (el-intern "mirimacs--restore-excursion") point)))
+        (unless (el-buffer-name buffer) (return-from el-kill-buffer t)))
       (let ((text (el-buffer-text buffer)))
         (unless (el-buffer-base buffer)
           (dolist (item (copy-list (el-text-buffers text)))
-            (unless (eq item buffer) (el-kill-buffer item))))
+            (unless (eq item buffer)
+              (el-kill-buffer item)
+              (when (el-buffer-name item)
+                (el-error "Cannot kill an indirect buffer: ~A" (el-display-string (el-buffer-name item))))))
+          (unless (el-buffer-name buffer) (return-from el-kill-buffer t)))
+        ;; A hook can veto a kill or change the set of affected threads.
+        (when (and *el-children* (not (el-threads-before-kill buffer)))
+          (return-from el-kill-buffer nil))
         (editor-delete-buffer-processes buffer)
+        (unless (el-buffer-name buffer) (return-from el-kill-buffer t))
         (dolist (m (copy-list (el-text-markers text)))
           (when (eq buffer (el-marker-buffer m)) (el-set-marker m nil)))
+        (when (eq *el-undo-buffer* buffer) (setq *el-undo-buffer* nil))
         (setf *el-buffers* (delete buffer *el-buffers*)
               (el-text-buffers text) (delete buffer (el-text-buffers text))
+              (el-buffer-last-name buffer) (el-buffer-name buffer)
               (el-buffer-name buffer) nil
               (el-buffer-file buffer) nil)
         (when (eq *el-buffer* buffer) (el-set-buffer (el-other-buffer)))
         (editor-forget-buffer buffer)
+        (el-notify-buffer-list buffer)
         t))))
 
 (el-primitives
@@ -414,11 +486,35 @@
 (def-el "current-buffer" () *el-buffer*)
 (def-el "buffer-live-p" (object) (and (el-buffer-p object) (not (null (el-buffer-name object)))))
 (def-el "buffer-name" (&optional buffer) (el-buffer-name (el-check-buffer (or buffer *el-buffer*))))
+(def-el "buffer-last-name" (&optional buffer)
+  (let ((buf (el-check-buffer (or buffer *el-buffer*))))
+    (or (el-buffer-last-name buf) (el-buffer-name buf))))
+(def-el "rename-buffer" (newname &optional unique)
+  "Rename the current buffer, choosing an unused name if UNIQUE is non-nil."
+  (unless (el-string-p newname) (el-wrong-type "stringp" newname))
+  (when (zerop (length newname)) (el-error "Empty string is invalid as a buffer name"))
+  (let ((old (el-buffer-name *el-buffer*)) (name newname))
+    (unless (and (not unique) (el-string-equal name old))
+      (when (el-get-buffer name)
+        (if unique (setq name (el-unique-buffer-name name old))
+            (el-error "~A" (el-format-message "Buffer name `%s' is in use" name))))
+      (setf (el-buffer-last-name *el-buffer*) old
+            (el-buffer-name *el-buffer*) name)
+      (when (and (not (el-buffer-file *el-buffer*)) (el-value (el-intern "buffer-auto-save-file-name")))
+        (el-funcall (el-intern "rename-auto-save-file")))
+      (el-notify-buffer-list *el-buffer*)
+      (let ((advice (el-intern "uniquify--rename-buffer-advice")))
+        (when (el-symbol-function advice) (el-funcall advice newname unique))))
+    (el-buffer-name *el-buffer*)))
+(def-el "find-buffer" (variable value)
+  (loop for buf in *el-buffers*
+        when (let ((*el-locals* (el-buffer-locals buf))) (el-equal value (el-value variable)))
+          return buf))
 (def-el "buffer-list" (&optional frame) (declare (ignore frame)) (copy-list *el-buffers*))
 (def-el "bury-buffer-internal" (buffer)
   (el-live-buffer (el-check-buffer buffer))
   (setq *el-buffers* (nconc (delete buffer *el-buffers*) (list buffer)))
-  (el-run-hook (el-intern "buffer-list-update-hook") nil)
+  (el-notify-buffer-list buffer)
   nil)
 (def-el "buffer-base-buffer" (&optional buffer) (el-buffer-base (el-check-buffer (or buffer *el-buffer*))))
 (def-el "buffer-file-name" (&optional buffer) (el-buffer-file (el-check-buffer (or buffer *el-buffer*))))
@@ -436,9 +532,20 @@
 ;;; Markers and movement
 (setf (gethash 'el-buffer *el-struct-types*) (el-intern "buffer")
       (gethash 'el-marker *el-struct-types*) (el-intern "marker"))
+(setf (gethash 'el-marker *el-equal-components*)
+      (lambda (m) (cons (el-marker-buffer m) (el-marker-position m))))
+
 
 (defun el-check-marker (object)
   (if (el-marker-p object) object (el-wrong-type "markerp" object)))
+
+;; A missing name or buffer sorts before a present one. nil is the
+;; empty list, so an unattached marker precedes any (NAME . POSITION).
+(setf (gethash 'el-buffer *el-order-keys*)
+      (lambda (b) (when (el-buffer-name b) (list (el-buffer-name b))))
+      (gethash 'el-marker *el-order-keys*)
+      (lambda (m) (when (el-marker-buffer m)
+                    (cons (el-buffer-name (el-marker-buffer m)) (el-marker-position m)))))
 
 (defun el-position (value)
   (cond ((integerp value) value)
@@ -456,18 +563,33 @@
          (value (when next (max 1 (min (el-position pos) (1+ (el-text-size (el-buffer-text next))))))))
     (unless (eq old next)
       (when old
+        (unless next (setf (el-marker-detached marker) (el-marker-position marker)))
         (let ((text (el-buffer-text old)))
           (setf (el-text-markers text) (delete marker (el-text-markers text)))))
       (when next (push marker (el-text-markers (el-buffer-text next)))))
     (setf (el-marker-buffer marker) next (el-marker-position marker) value)
     marker))
 
+(defun el-marker-last-position (marker)
+  (el-check-marker marker)
+  (or (el-marker-position marker) (el-marker-detached marker)))
+
 (defun el-copy-marker (&optional position insertion-type)
   (el-set-marker (make-el-marker :advance (not (null insertion-type))) position
                  (and (el-marker-p position) (el-marker-buffer position))))
 
+(defun el-mark (&optional force)
+  (when (and (not force) (el-value (el-intern "transient-mark-mode"))
+             (not (el-value (el-intern "mark-active")))
+             (not (el-value (el-intern "mark-even-if-inactive"))))
+    (el-signal "mark-inactive"))
+  (el-marker-position (el-buffer-mark *el-buffer*)))
+
 (defun el-mark-position ()
-  (or (el-marker-position (el-buffer-mark *el-buffer*)) (el-error "The mark is not set now")))
+  (or (el-mark) (el-error "The mark is not set now")))
+
+(defun el-region-mark ()
+  (el-clip-position (or (el-mark) (el-error "The mark is not set now, so there is no region"))))
 
 (defun el-set-mark (position)
   (el-set-marker (el-buffer-mark *el-buffer*) position)
@@ -481,9 +603,16 @@
     (el-run-hook (el-intern "deactivate-mark-hook") nil))
   nil)
 
+;; As in set_point_both and modify_region, explicit point motion and
+;; in-place changes end a scroll series. Ordinary insertion and deletion
+;; can shift point without ending it.
+(defun el-end-scroll ()
+  (el-set (el-intern "point-before-scroll") nil nil))
+
 (defun el-goto (position)
   (setf (el-buffer-point *el-buffer*) (el-clip-position (el-position position))
         (el-buffer-goal *el-buffer*) nil)
+  (el-end-scroll)
   position)
 
 (defun el-move-char (count)
@@ -495,8 +624,7 @@
 (defun el-char-at (position)
   (let ((text (el-current-text)))
     (when (and (<= (el-point-min) position) (< position (el-point-max)))
-      (char-code (char (el-text-slice text (el-byte-offset text (1- position))
-                                      (el-byte-offset text position)) 0)))))
+      (values (el-scan-code text (el-byte-offset text (1- position)) nil)))))
 
 (defun el-current-line ()
   (el-line-index (el-current-text) (1- (el-point))))
@@ -539,13 +667,14 @@
   (let* ((current (el-current-line))
          (goal (or (el-buffer-goal *el-buffer*) (- (el-point) (el-line-bound current nil))))
          (line (max (el-first-accessible-line) (min (+ current count) (el-last-accessible-line)))))
+    (el-end-scroll)
     (setf (el-buffer-point *el-buffer*) (min (+ goal (el-line-bound line nil)) (el-line-bound line t))
           (el-buffer-goal *el-buffer*) goal))
   nil)
 
 ;; The host retains the selected window's displayed strings. Keep just
 ;; the geometry and damage in the VM. Text is shared by indirect buffers.
-(defstruct el-view text buffer top left columns count first-dirty last-dirty)
+(defstruct el-view text buffer top left columns count clips remapping filters first-dirty last-dirty)
 (defvar *el-view* nil)
 (defun el-reset-viewport () (setq *el-view* nil))
 (def-el "set-buffer-redisplay" (symbol newval op where)
@@ -594,23 +723,67 @@
                 last (max last (min bottom (1+ (el-view-last-dirty old))))))
         (values (min first last) last))))
 
-(defun el-viewport (height &optional columns prepare)
+(defun el-scroll-margin (height)
+  (let ((margin (el-value (el-intern "scroll-margin"))))
+    (if (and (integerp margin) (plusp margin))
+        (let ((ratio (el-value (el-intern "maximum-scroll-margin"))))
+          (min margin (floor (1- height) 2)
+               (floor (* height (if (and (floatp ratio) (<= 0 ratio 0.5d0)) ratio 0.25d0)))))
+        0)))
+
+(defun el-viewport-top (line height last)
+  (let* ((first (el-first-accessible-line)) (margin (el-scroll-margin height))
+         (top (max first (el-buffer-top *el-buffer*)))
+         (upper (- line margin)) (lower (- (+ line margin 1) height)))
+    ;; An explicit scroll may place the final line at the top of the window.
+    (if (<= lower top upper) top
+        (let* ((step (el-value (el-intern "scroll-step")))
+               (limit (el-value (el-intern "scroll-conservatively")))
+               (nearest (max lower (min top upper)))
+               (center (- line (floor height 2)))
+               (next (cond ((and (integerp limit) (plusp limit))
+                            (if (or (> limit 100) (<= (abs (- top nearest)) limit)) nearest center))
+                           ((and (zerop margin) (integerp step) (plusp step))
+                            (let ((moved (+ top (if (< line top) (- step) step))))
+                              (if (<= lower moved upper) moved center)))
+                           (t nearest))))
+          (max first (- (1+ line) height) (min next (- (1+ last) height)))))))
+
+(defun el-line-clip (line left)
+  ;; The host needs the original column of the first supplied character
+  ;; to expand tabs and clip partial glyphs. Lisp offsets count characters.
+  (when (plusp left)
+    (let ((start (el-line-bound line nil)))
+      (multiple-value-bind (column pos tab before) (el-scan-column (el-line-bound line t) left line)
+        (declare (ignore tab))
+        (if (> column left)
+            (list (- pos start 1) before left)
+            (list (- pos start) column left))))))
+
+(defun el-clip-offset (clips row)
+  (or (and clips (<= 0 row) (< row (length clips)) (first (aref clips row))) 0))
+
+(defun el-viewport (height &optional columns prepare horizontal other)
   ;; With COLUMNS, return a contiguous patch, its screen offset and
   ;; the new visible count. Without it return complete logical lines.
   (unless (and (integerp height) (plusp height)) (el-error "Invalid viewport height ~A" height))
   (unless (or (null columns) (and (integerp columns) (plusp columns)))
     (el-error "Invalid viewport width ~A" columns))
   (let* ((text (el-current-text)) (line (el-current-line)) (last (el-last-accessible-line))
-         (top (max (el-first-accessible-line) (- (1+ line) height)
-                   (min line (el-buffer-top *el-buffer*) (- (1+ last) height))))
+         (top (el-viewport-top line height last))
          (column (- (el-point) (el-line-bound line nil)))
+         (remapping (el-value (el-intern "face-remapping-alist")))
+         (filters (el-value (el-intern "face-filters-always-match")))
          (old (and columns *el-view* (= columns (el-view-columns *el-view*))
                    (eq *el-buffer* (el-view-buffer *el-view*))
+                   (eq remapping (el-view-remapping *el-view*))
+                   (eq filters (el-view-filters *el-view*))
                    (eq text (el-view-text *el-view*)) *el-view*))
          (origin (if old (el-view-left old) 0))
-         (left (if (and columns (not (<= origin column (1- (+ origin columns)))))
-                   (max 0 (- column (floor columns 2))) origin))
-         (count (min height (- (1+ last) top))))
+         (left (or horizontal (if (and columns (not (<= origin column (1- (+ origin columns)))))
+                                  (max 0 (- column (floor columns 2))) origin)))
+         (count (min height (- (1+ last) top)))
+         (clips (and horizontal (or (plusp left) other) (make-array count :initial-element nil))))
     (setf (el-buffer-top *el-buffer*) top)
     ;; Fontification can change properties beyond the edited line. Include
     ;; all of that damage in this patch, even when the characters match.
@@ -618,17 +791,28 @@
                            (/= top (el-view-top old)) (/= count (el-view-count old))))
       (funcall prepare (el-line-bound top nil) (el-line-bound (+ top count) nil))
       (unless (eq old *el-view*) (setq old nil)))
+    (when clips
+      (dotimes (i count)
+        (let ((n (+ top i)))
+          (setf (aref clips i) (el-line-clip n (if (and other (/= line n)) other left))))))
     (multiple-value-bind (first end)
-        (el-repaint-interval (and (= left origin) old) top (+ top count))
+        (el-repaint-interval (and old (= left (el-view-left old))
+                                  (or (not (or clips (el-view-clips old)))
+                                      (and (= top (el-view-top old)) (equalp clips (el-view-clips old))))
+                                  old) top (+ top count))
       (let ((patch (make-array (- end first))))
         (loop for n from first below end
-              do (setf (aref patch (- n first)) (el-visible-line text n left columns)))
+              for start = (if clips (el-clip-offset clips (- n top)) left)
+              do (setf (aref patch (- n first)) (el-visible-line text n start columns)))
         (setq *el-view* (and columns (make-el-view :text text :buffer *el-buffer* :top top :left left
-                                                  :columns columns :count count)))
-        (values patch (- line top) (- column left) (1+ line) left top (- first top) count)))))
+                                                  :remapping remapping :filters filters
+                                                  :columns columns :count count :clips clips)))
+        (let* ((row (- line top)) (start (if clips (el-clip-offset clips row) left)))
+          (values patch row (- column start) (1+ line) start top (- first top) count clips))))))
 
 (el-primitives
  ("markerp" (object) el-marker-p)
+ ("marker-last-position" (marker) el-marker-last-position)
  ("make-marker" () make-el-marker)
  ("copy-marker" (&optional marker-or-integer insertion-type) el-copy-marker)
  ("set-marker" (marker position &optional buffer) el-set-marker)
@@ -654,18 +838,20 @@
 (def-el "set-marker-insertion-type" (marker type)
   (setf (el-marker-advance (el-check-marker marker)) (not (null type))) type)
 (def-el "mark-marker" () (el-buffer-mark *el-buffer*))
-(def-el "mark" (&optional force)
-  (declare (ignore force)) (el-marker-position (el-buffer-mark *el-buffer*)))
+(def-el "mark" (&optional force) (el-mark force))
 (def-el "set-mark-command" (arg) (declare (ignore arg)) (el-set-mark (el-point)))
-(def-el "region-beginning" () (min (el-mark-position) (el-point)))
-(def-el "region-end" () (max (el-mark-position) (el-point)))
+(def-el "region-beginning" () (min (el-region-mark) (el-point)))
+(def-el "region-end" () (max (el-region-mark) (el-point)))
 (def-el "position-bytes" (position)
   (let ((pos (el-position position)))
     (when (<= 1 pos (1+ (el-text-size (el-current-text))))
-      (1+ (el-byte-offset (el-current-text) (1- pos))))))
+      (if (el-value (el-intern "enable-multibyte-characters"))
+          (1+ (el-byte-offset (el-current-text) (1- pos))) pos))))
 (def-el "byte-to-position" (byte-position)
-  (when (<= 1 byte-position (1+ (el-text-bytes (el-current-text))))
-    (1+ (el-char-offset (el-current-text) (1- byte-position)))))
+  (let* ((text (el-current-text))
+         (multi (el-value (el-intern "enable-multibyte-characters"))))
+    (when (<= 1 byte-position (1+ (if multi (el-text-bytes text) (el-text-size text))))
+      (if multi (1+ (el-char-offset text (1- byte-position))) byte-position))))
 (def-el "char-after" (&optional position) (el-char-at (el-position (or position (el-point)))))
 (def-el "char-before" (&optional position) (el-char-at (1- (el-position (or position (el-point))))))
 (def-el "following-char" () (or (el-char-at (el-point)) 0))
@@ -690,8 +876,29 @@
 (def-el "end-of-buffer" (&optional n)
   (el-set-mark (el-point))
   (el-goto (- (el-point-max) (floor (* (or n 0) (- (el-point-max) (el-point-min))) 10))) nil)
+(def-el "buffer-line-statistics" (&optional buffer)
+  ;; fns.c counts bytes of whole lines irrespective of narrowing. Walk
+  ;; the line index across the gap, excluding the terminating LF. A
+  ;; unibyte buffer has one logical byte per character.
+  (let* ((b (cond ((null buffer) *el-buffer*)
+                  ((el-buffer-p buffer) (el-live-buffer buffer))
+                  ((el-string-p buffer) (or (el-get-buffer buffer)
+                                            (el-error "No buffer named ~A" (el-string buffer))))
+                  (t (el-wrong-type "stringp" buffer))))
+         (text (el-buffer-text b))
+         (multi (gethash (el-intern "enable-multibyte-characters") (el-buffer-locals b)))
+         (size (if multi (el-text-bytes text) (el-text-size text)))
+         (last (el-last-line text)) (previous 0) (longest 0))
+    (loop for i from 1 to last for next = (el-line-offset text i multi) do
+      (setq longest (max longest (1- (- next previous))) previous next))
+    (let ((lines (if (< previous size) (1+ last) last)))
+      (list lines (max longest (- size previous))
+            (if (zerop lines) 0d0 (/ (float (- size last) 1d0) lines))))))
+
 (def-el "line-number-at-pos" (&optional pos absolute)
-  (let ((pos (el-position (or pos (el-point)))))
+  (unless (or (null pos) (el-marker-p pos) (typep pos 'fixnum)) (el-wrong-type "fixnump" pos))
+  (let* ((pos (el-position (or pos (el-point)))) (end (1+ (el-text-size (el-current-text)))))
+    (unless (<= 1 pos end) (el-signal "args-out-of-range" (list pos 1 end)))
     (if absolute (1+ (el-line-index (el-current-text) (1- pos)))
         (- (1+ (el-line-index (el-current-text) (1- (el-clip-position pos))))
            (el-first-accessible-line)))))
@@ -708,47 +915,95 @@
     (el-reset-viewport))
   nil)
 
-(defun el-widen (&optional (buffer *el-buffer*))
-  (when (el-buffer-restriction buffer)
-    (el-set-restriction buffer 1 (1+ (el-text-size (el-buffer-text buffer))))))
+;; Labeled limits belong to this buffer, independently of indirect
+;; buffers sharing its text.  The bottom entry holds the user narrowing.
+;; Both markers stay before text inserted at their position (editfns.c).
+(defun el-label-bounds (label start end)
+  (list label (el-copy-marker start) (el-copy-marker end)))
 
-(el-primitives ("widen" () el-widen))
-(def-el "narrow-to-region" (start end)
-  ;; A new restriction can extend beyond the current one.
+(defun el-label-limits (entry)
+  ;; A transposition can reverse the order of two markers.
+  (let ((a (el-position (second entry))) (b (el-position (third entry))))
+    (values (min a b) (max a b))))
+
+(defun el-pop-label (buffer)
+  (let ((entry (pop (el-buffer-labeled-restrictions buffer))))
+    (el-set-marker (second entry) nil)
+    (el-set-marker (third entry) nil)))
+
+(defun el-clear-labels (&optional (buffer *el-buffer*))
+  (loop while (el-buffer-labeled-restrictions buffer) do (el-pop-label buffer)))
+
+(defun el-widen (&optional (buffer *el-buffer*))
+  (let ((entry (car (el-buffer-labeled-restrictions buffer))))
+    (if entry
+        (multiple-value-bind (low high) (el-label-limits entry)
+          (el-set-restriction buffer low high)
+          (unless (first entry) (el-pop-label buffer)))
+        (el-set-restriction buffer 1 (1+ (el-text-size (el-buffer-text buffer))))))
+  nil)
+
+(defun el-narrow-to-region (start end)
+  ;; Check absolute bounds before clipping to the innermost label.
   (let ((a (el-position start)) (b (el-position end)))
     (when (> a b) (rotatef a b))
     (unless (<= 1 a b (1+ (el-text-size (el-current-text))))
       (el-signal "args-out-of-range" (list start end)))
+    (let ((entry (car (el-buffer-labeled-restrictions *el-buffer*))))
+      (when entry
+        (multiple-value-bind (low high) (el-label-limits entry)
+          (setq a (max low (min high a)) b (max low (min high b))))))
     (el-set-restriction *el-buffer* a b)))
-(def-el "buffer-narrowed-p" () (not (null (el-buffer-restriction *el-buffer*))))
-(def-el "set-buffer-multibyte" (multibyte)
-  ;; load-with-code-conversion requests multibyte input in a new buffer.
-  ;; Changing representation in place is lossless for ASCII text.
-  (when (el-buffer-restriction *el-buffer*) (el-error "Buffer is narrowed"))
-  (let ((key (el-intern "enable-multibyte-characters")))
-    (unless (eq (not multibyte) (not (el-value key)))
-      (unless (every (lambda (c) (< (char-code c) 128)) (el-buffer-string))
-        (el-error "Cannot reinterpret non-ASCII buffer bytes"))
-      (el-set key (not (null multibyte)))))
-  multibyte)
 
-;; Only a narrowed buffer needs temporary markers. The end advances
-;; over insertions exactly at the boundary, as in GNU Emacs editfns.c.
+(el-primitives ("widen" () el-widen)
+               ("narrow-to-region" (start end) el-narrow-to-region))
+
+(def-el "internal--labeled-narrow-to-region" (start end label)
+  (let ((low (el-point-min)) (high (el-point-max)))
+    (el-narrow-to-region start end)
+    (when label
+      (unless (el-buffer-labeled-restrictions *el-buffer*)
+        (push (el-label-bounds nil low high) (el-buffer-labeled-restrictions *el-buffer*)))
+      (push (el-label-bounds label (el-point-min) (el-point-max))
+            (el-buffer-labeled-restrictions *el-buffer*))))
+  nil)
+
+(def-el "internal--labeled-widen" (label)
+  (when (and label (el-eq label (caar (el-buffer-labeled-restrictions *el-buffer*))))
+    (el-pop-label *el-buffer*))
+  (el-widen))
+
+(def-el "buffer-narrowed-p" () (not (null (el-buffer-restriction *el-buffer*))))
+
+;; Save independent markers so that popping a label can detach its
+;; markers while the saved bounds still track edits.  Only the ordinary
+;; narrowing advances over insertions at its end.
+(defstruct el-saved-restriction buffer bounds labels)
 (def-el "mirimacs--save-restriction" ()
-  (if (el-buffer-restriction *el-buffer*)
-      (cons (el-copy-marker (el-point-min)) (el-copy-marker (el-point-max) t))
-      *el-buffer*))
+  (let ((stack (el-buffer-labeled-restrictions *el-buffer*))
+        (bounds (el-buffer-restriction *el-buffer*)))
+    (if (or stack bounds)
+        (make-el-saved-restriction
+         :buffer *el-buffer*
+         :bounds (when bounds (cons (el-copy-marker (car bounds)) (el-copy-marker (cdr bounds) t)))
+         :labels (loop for (label start end) in stack collect (el-label-bounds label start end)))
+        *el-buffer*)))
 
 (def-el "mirimacs--restore-restriction" (saved)
-  (if (consp saved)
-      (let* ((a (el-check-marker (car saved))) (b (el-check-marker (cdr saved)))
-             (buffer (el-marker-buffer a)))
-        (when (and buffer (eq buffer (el-marker-buffer b)))
-          (el-set-restriction buffer (min (el-position a) (el-position b))
-                              (max (el-position a) (el-position b)))
-          (el-set-marker a nil)
-          (el-set-marker b nil)))
-      (el-widen (el-check-buffer saved))))
+  (let* ((snapshot (and (el-saved-restriction-p saved) saved))
+         (buffer (if snapshot (el-saved-restriction-buffer snapshot) (el-check-buffer saved)))
+         (bounds (when snapshot (el-saved-restriction-bounds snapshot)))
+         (stack (when snapshot (el-saved-restriction-labels snapshot))))
+    (when (el-buffer-name buffer)
+      (el-clear-labels buffer)
+      (if bounds
+          (let ((a (el-position (car bounds))) (b (el-position (cdr bounds))))
+            (el-set-restriction buffer (min a b) (max a b))
+            (el-set-marker (car bounds) nil)
+            (el-set-marker (cdr bounds) nil))
+          (el-widen buffer))
+      (setf (el-buffer-labeled-restrictions buffer) stack)))
+  nil)
 
 ;; Share the same LET and UNWIND-PROTECT expansion for all three forms.
 (defun el-excursion-expansion (body save &optional (restore "mirimacs--restore-excursion"))
@@ -763,19 +1018,25 @@
     (when (and buffer (el-buffer-name buffer))
       (el-set-buffer buffer)
       (when (el-marker-p saved) (el-goto saved) (el-set-marker saved nil)))))
-(el-defmacro (el-intern "save-current-buffer")
-             (lambda (&rest body) (el-excursion-expansion body "current-buffer")))
-(el-defmacro (el-intern "save-excursion")
-             (lambda (&rest body) (el-excursion-expansion body "point-marker")))
-(el-defmacro (el-intern "save-restriction")
-             (lambda (&rest body)
-               (el-excursion-expansion body "mirimacs--save-restriction" "mirimacs--restore-restriction")))
+
+;; The editor implements these unevaluated primitives by expansion.
+(el-register-special :save-current-buffer 0
+                     (lambda (&rest body) (el-excursion-expansion body "current-buffer")))
+(el-register-special :save-excursion 0
+                     (lambda (&rest body) (el-excursion-expansion body "point-marker")))
+(el-register-special :save-restriction 0
+                     (lambda (&rest body)
+                       (el-excursion-expansion body "mirimacs--save-restriction"
+                                               "mirimacs--restore-restriction")))
 
 ;;; Text modification
 (defun el-buffer-reset (string &optional file)
   ;; For a fresh visit, start with a clean buffer and no undo records.
-  (let* ((old (el-current-text)) (tick (1+ (el-text-tick old)))
-         (text (make-el-text :tick tick :chars-tick tick)))
+  ;; Visiting an empty file in a new buffer changes no characters.
+  (let* ((old (el-current-text))
+         (changed (or (plusp (el-text-size old)) (plusp (length string))))
+         (tick (+ (el-text-tick old) (if changed 1 0)))
+         (text (make-el-text :tick tick :chars-tick (if changed tick (el-text-chars-tick old)))))
     (el-text-insert text 0 string)
     (setf (el-text-buffers text) (el-text-buffers old)
           (el-text-markers text) (el-text-markers old))
@@ -792,24 +1053,27 @@
 
 (defun el-buffer-string ()
   ;; File export always uses the complete text, even when narrowed.
-  (let ((text (el-current-text))) (el-text-slice text 0 (el-text-bytes text))))
+  (let ((text (el-current-text)))
+    (el-buffer-output (el-text-slice text 0 (el-text-bytes text) t) *el-buffer*)))
 
-;; A fontification pass can search the same text hundreds of times.
-;; Share a private slice until the next character edit. LOW and HIGH
-;; bound consumption in zero-based characters. Assertions can inspect
-;; one neighbor on either side, including at a zero-width match.
-(defvar *el-search-cache* nil)
+;; Share the last decoded slice across searches. In particular, a Lisp
+;; loop using looking-at on each line should not copy the remaining
+;; text once per line. A weak key lets the buffer go away between calls.
+;; LOW and HIGH bound consumption in zero-based characters. Assertions
+;; can inspect one neighbor on either side, even at a zero-width match.
+(defvar *el-search-cache* (js:make-weak-hash-table :test 'eq :weakness :key :size 1))
 (defun el-search-buffer-string (low high)
   (let* ((text (el-current-text)) (tick (el-text-chars-tick text))
          (first (1- (el-point-min))) (last (1- (el-point-max)))
          (base (max first (1- low))) (end (min last (1+ high)))
-         (slice (third *el-search-cache*)))
-    (if (and slice (eq text (first *el-search-cache*)) (eql tick (second *el-search-cache*))
-             (<= first (car slice) base) (<= end (+ (car slice) (length (cdr slice))) last))
-        (values (cdr slice) (car slice))
-        (let ((string (el-text-slice text (el-byte-offset text base) (el-byte-offset text end))))
-          (when *el-search-cache*
-            (setq *el-search-cache* (list text tick (cons base string))))
+         (slice (gethash text *el-search-cache*)))
+    (if (and slice (eql tick (first slice))
+             (<= first (second slice) base) (<= end (+ (second slice) (length (third slice))) last))
+        (values (third slice) (second slice))
+        (let* ((body (el-text-slice text (el-byte-offset text base) (el-byte-offset text end) t))
+               (string (el-buffer-output body *el-buffer*)))
+          (unless slice (clrhash *el-search-cache*))
+          (setf (gethash text *el-search-cache*) (list tick base string))
           (values string base)))))
 
 (defun el-region-bounds (start end &optional (buffer *el-buffer*))
@@ -819,17 +1083,71 @@
       (el-signal "args-out-of-range" (list buffer start end)))
     (values a b)))
 
-(defun el-buffer-substring (start end &optional (buffer *el-buffer*))
+(defun el-buffer-substring (start end &optional (buffer *el-buffer*) guest)
   (multiple-value-bind (a b) (el-region-bounds start end buffer)
     (let ((text (el-buffer-text buffer)))
-      (el-text-slice text (el-byte-offset text (1- a)) (el-byte-offset text (1- b))))))
+      (el-text-slice text (el-byte-offset text (1- a)) (el-byte-offset text (1- b)) guest))))
+
+(defun el-buffer-input (string)
+  (unless (el-string-p string) (el-wrong-type "stringp" string))
+  (cond ((not (el-value (el-intern "enable-multibyte-characters")))
+         ;; insdel.c:copy_text keeps the low byte of each character.
+         (map 'string (lambda (c) (code-char (logand (if (characterp c) (char-code c) c) 255)))
+              string))
+        ((el-byte-string-p string) (el-to-multibyte string))
+        (t string)))
+
+(defun el-buffer-output (string buffer)
+  (if (gethash (el-intern "enable-multibyte-characters") (el-buffer-locals buffer))
+      string
+      (map '(vector (unsigned-byte 8))
+           (lambda (c) (logand (if (characterp c) (char-code c) c) 255))
+           string)))
+
+(defun el-buffer-value (start end &optional (buffer *el-buffer*))
+  (el-buffer-output (el-buffer-substring start end buffer t) buffer))
+
+(defun el-comparison-span (name start end)
+  (let ((buffer (cond ((null name) *el-buffer*)
+                      ((el-buffer-p name) name)
+                      ((el-string-p name)
+                       (or (el-get-buffer name) (el-error "No buffer named ~A" (el-display-string name))))
+                      (t (el-wrong-type "stringp" name)))))
+    (unless (el-buffer-name buffer) (el-error "Selecting deleted buffer"))
+    ;; A nil position means the accessible limit. A bounds error carries
+    ;; just the two original position arguments.
+    (let ((a (if start (el-position start) (el-point-min buffer)))
+          (b (if end (el-position end) (el-point-max buffer)))
+          (text (el-buffer-text buffer)))
+      (when (> a b) (rotatef a b))
+      (unless (<= (el-point-min buffer) a b (el-point-max buffer))
+        (el-signal "args-out-of-range" (list start end)))
+      (values text (el-byte-offset text (1- a)) (- b a)
+              (not (gethash (el-intern "enable-multibyte-characters") (el-buffer-locals buffer)))))))
+
+(def-el "compare-buffer-substrings" (buffer1 start1 end1 buffer2 start2 end2)
+  ;; Sort keys can span the gap. Walk both stores directly, reporting
+  ;; the mismatch in characters and folding with the caller's table.
+  (multiple-value-bind (left i m raw1) (el-comparison-span buffer1 start1 end1)
+    (multiple-value-bind (right j n raw2) (el-comparison-span buffer2 start2 end2)
+      (let ((cases (and (el-value (el-intern "case-fold-search")) (el-current-cases))))
+        (flet ((canonical (code raw)
+                 (when raw (setq code (logand code 255)))
+                 (el-case-fold-code (if (and raw (>= code 128)) (+ code #x3fff00) code) cases)))
+          (loop for index from 1 to (min m n) do
+            (multiple-value-bind (c next-i) (el-scan-code left i nil)
+              (multiple-value-bind (d next-j) (el-scan-code right j nil)
+                (let ((a (canonical c raw1)) (b (canonical d raw2)))
+                  (unless (= a b) (return (if (< a b) (- index) index))))
+                (setq i next-i j next-j)))
+            finally (return (cond ((= m n) 0) ((< m n) (- (1+ m))) (t (1+ n))))))))))
 
 (defun el-copy-buffer-substring (start end &optional (buffer *el-buffer*))
   (let ((text (el-buffer-text buffer)))
     (if (el-text-properties text)
         (multiple-value-bind (a b) (el-region-bounds start end buffer)
-          (el-copy-buffer-properties text a b (el-buffer-substring a b buffer)))
-        (el-buffer-substring start end buffer))))
+          (el-copy-buffer-properties text a b (el-buffer-value a b buffer)))
+        (el-buffer-value start end buffer))))
 
 (defun el-check-writable (&optional position)
   (when (and (el-value (el-intern "buffer-read-only"))
@@ -874,22 +1192,72 @@
                (check plist)
                (unless (= a start) (el-check-writable a)))))))))
 
-(defun el-change-hook (name start end &optional old)
-  (let ((sym (el-intern name)) (inhibit (el-intern "inhibit-modification-hooks")))
-    (when (and (el-value sym) (not (el-value inhibit)))
+(defun el-undo-list () (el-value (el-intern "buffer-undo-list")))
+
+(defun el-need-change-probe-p ()
+  ;; Substitutions and property edits can be no-ops. In that case
+  ;; avoid notifying hooks or scheduling a new undo boundary.
+  (or (not (eq (el-undo-list) t))
+      (and (not (el-value (el-intern "inhibit-modification-hooks")))
+           (or (el-value (el-intern "before-change-functions"))
+               (some #'el-marker-owner (el-text-markers (el-current-text)))))))
+
+(defun el-before-change (start end &optional preserve)
+  ;; simple.el tracks changed buffers and schedules the boundary timer
+  ;; even when modification hooks are inhibited. Don't start a timer
+  ;; during loadup, which installs simple.el before timer.el.
+  (unless (or (eq (el-undo-list) t) (el-value (el-intern "dump-mode")))
+    (let ((changed (el-intern "undo-auto--undoable-change")))
+      (when (el-fboundp changed)
+        (el-check-writable start)
+        (el-funcall changed))))
+  (let* ((inhibit (el-intern "inhibit-modification-hooks"))
+         (sym (el-intern "before-change-functions")) (normal (el-value sym))
+         (size (- end start)) hooks)
+    (when (and (not (el-value inhibit))
+               (or normal (setq hooks (el-overlay-change-hooks start end))))
       ;; Check before calling user code, then check the live text at commit.
-      (unless old (el-check-text-change start end))
-      (let ((buffer *el-buffer*) (anchor (unless old (el-copy-marker start))))
+      (el-check-text-change start end)
+      ;; Like signal_before_change in insdel.c, keep the caller's
+      ;; deletion anchor separate from the bounds reported to hooks.
+      ;; A nested deletion can put all three markers in the undo list.
+      (let ((buffer *el-buffer*) anchor left right)
         (unwind-protect
              (progv (list inhibit) (list (el-binding-value inhibit t))
-               (if old
-                   (el-funcall (el-intern "run-hook-with-args") sym start end old)
-                   (el-funcall (el-intern "run-hook-with-args") sym start end))
+               (when preserve (setq anchor (el-copy-marker start)))
+               (when normal
+                 (setq left (el-copy-marker start) right (el-copy-marker end))
+                 (el-funcall (el-intern "run-hook-with-args") sym start end)
+                 (unless (el-buffer-name buffer) (el-error "Change hook killed its buffer"))
+                 (unless (eq buffer *el-buffer*) (el-set-buffer buffer))
+                 ;; A normal hook can change both the region and the
+                 ;; overlays covering it before overlay hooks run.
+                 (setq start (el-position left) end (el-position right)
+                       hooks (el-overlay-change-hooks start end)))
+               (when hooks (el-run-overlay-change-hooks hooks start end))
                (unless (el-buffer-name buffer) (el-error "Change hook killed its buffer"))
-               (when anchor (setq start (el-marker-position anchor))))
+               (when anchor (setq start (el-position anchor))))
+          (when right (el-set-marker right nil))
+          (when left (el-set-marker left nil))
           (when anchor (el-set-marker anchor nil))
-          (when (el-buffer-name buffer) (el-set-buffer buffer))))))
-  start)
+          (when (el-buffer-name buffer) (el-set-buffer buffer)))))
+    ;; Pass the snapshot with this edit, so recursive edits and changes
+    ;; in other buffers cannot replace its after-change callbacks.
+    (values hooks start (min (el-point-max) (+ start size)))))
+
+(defun el-after-change (hooks start end old)
+  (let ((inhibit (el-intern "inhibit-modification-hooks"))
+        (sym (el-intern "after-change-functions")) (buffer *el-buffer*))
+    (when (and (or hooks (el-value sym)) (not (el-value inhibit)))
+      (unwind-protect
+           (progv (list inhibit) (list (el-binding-value inhibit t))
+             (when (el-value sym)
+               (el-funcall (el-intern "run-hook-with-args") sym start end old))
+             (when hooks
+               (unless (eq buffer *el-buffer*) (el-set-buffer buffer))
+               (el-run-overlay-change-hooks hooks start end old))
+             (unless (el-buffer-name buffer) (el-error "Change hook killed its buffer")))
+        (when (el-buffer-name buffer) (el-set-buffer buffer))))))
 
 (defun el-relocated-position (pos start end added advance)
   (cond ((< pos start) pos)
@@ -897,16 +1265,103 @@
         (advance (+ start added))
         (t start)))
 
-(defun el-undo-list () (el-value (el-intern "buffer-undo-list")))
+(defun el-representation-offsets (text characters decode)
+  ;; Record only positions that must survive this conversion. Advance
+  ;; past a split byte sequence as in buffer.c:advance_to_char_boundary.
+  (let ((positions (make-hash-table :test 'eql))
+        (runs (el-text-properties text)))
+    (dolist (m (el-text-markers text))
+      (setf (gethash (el-marker-position m) positions) t))
+    (dolist (b (el-text-buffers text))
+      (setf (gethash (el-buffer-point b) positions) t)
+      (let ((bounds (el-buffer-restriction b)))
+        (when bounds (setf (gethash (car bounds) positions) t
+                           (gethash (cdr bounds) positions) t))))
+    (dotimes (i (el-run-count runs))
+      (setf (gethash (el-run-info runs i) positions) t))
+    (setf (gethash (1+ (el-text-size text)) positions) t)
+    (loop with pos = 1 and byte = 1
+          for p in (sort (loop for k being the hash-keys of positions collect k) #'<) do
+            (loop while (< (if decode byte pos) p) do
+              (let ((code (el-string-code characters (1- pos))))
+                ;; Each eight-bit character becomes a single byte.
+                (incf byte (if (>= code #x3fff80) 1 (el-char-bytes code))))
+              (incf pos))
+            (setf (gethash p positions) (if decode pos byte)))
+    positions))
+
+(defun el-reinterpret-buffer (old flag)
+  (let* ((input (el-buffer-string))
+         (output (cond ((null flag) (el-as-unibyte input))
+                       ((eq flag t) (el-as-multibyte input))
+                       (t (el-to-multibyte input))))
+         (offsets (el-representation-offsets old (if flag output input) flag))
+         (new (make-el-text :markers (el-text-markers old) :buffers (el-text-buffers old)
+                            :modified (el-text-modified old) :clean-entry (el-text-clean-entry old))))
+    ;; Prepare a new gap and property index before publishing any changes.
+    (el-text-insert new 0 (if flag output (el-string output)))
+    (flet ((relocate (pos) (gethash pos offsets)))
+      (when (el-text-properties old)
+        (let ((runs (make-el-runs)))
+          (el-map-property-runs
+           (el-text-properties old) 1 (1+ (el-text-size old))
+           (lambda (a b plist)
+             (el-check-property-list plist)
+             (when (< (relocate a) (relocate b))
+               (el-append-run (el-runs-left runs) (cons (relocate a) plist)))))
+          (when (plusp (el-run-count runs)) (setf (el-text-properties new) runs))))
+      ;; Only insertion/removal of the escapes for raw bytes changes the
+      ;; underlying bytes, and hence the modification counters.
+      (let* ((raw (if flag (- (el-text-bytes new) (el-text-size old))
+                      (- (el-text-bytes old) (el-text-size new))))
+             (tick (+ (el-text-tick old) raw)))
+        (setf (el-text-tick new) tick
+              (el-text-chars-tick new) (if (zerop raw) (el-text-chars-tick old) tick)))
+      (dolist (m (el-text-markers old))
+        (setf (el-marker-position m) (relocate (el-marker-position m))))
+      (dolist (b (el-text-buffers old))
+        (let ((bounds (el-buffer-restriction b)))
+          (when bounds
+            (setf (car bounds) (relocate (car bounds))
+                  (cdr bounds) (relocate (cdr bounds)))))
+        (setf (el-buffer-text b) new
+              (el-buffer-point b) (relocate (el-buffer-point b))
+              (el-buffer-goal b) nil)))))
+
+(def-el "set-buffer-multibyte" (flag)
+  (when (el-buffer-base *el-buffer*)
+    (el-error "Cannot do ‘set-buffer-multibyte’ on an indirect buffer"))
+  (miricl-threads:without-interrupts
+    (let ((key (el-intern "enable-multibyte-characters")) (old (el-current-text)))
+      (unless (eq (not flag) (not (el-value key)))
+        (when (el-buffer-restriction *el-buffer*)
+          (el-error "Changing multibyteness in a narrowed buffer"))
+        (unless (= (el-text-size old) (el-text-bytes old))
+          (el-reinterpret-buffer old flag))
+        (dolist (b (el-text-buffers old))
+          (setf (gethash key (el-buffer-locals b)) (not (null flag))))
+        (remhash old *el-search-cache*)
+        (el-reset-viewport)
+        (let ((undo (el-undo-list)))
+          (unless (eq undo t)
+            (el-set (el-intern "buffer-undo-list")
+                    (cons (list (el-intern "apply") (el-intern "set-buffer-multibyte") (not flag)) undo)
+                    nil))))))
+  flag)
 
 (defun el-first-change-record ()
   ;; An indirect buffer edits its base's text without visiting the file itself.
   (cons t (el-visited-file-modtime (or (el-buffer-base *el-buffer*) *el-buffer*))))
 
+(defun el-remember-undo-point ()
+  (setq *el-undo-buffer* *el-buffer* *el-undo-point* (el-point)))
+
 (defun el-undo-boundary ()
   (let ((list (el-undo-list)))
-    (when (and (consp list) (car list))
-      (el-set (el-intern "buffer-undo-list") (cons nil list))))
+    (unless (eq list t)
+      (when (and (consp list) (car list))
+        (el-set (el-intern "buffer-undo-list") (cons nil list)))
+      (el-remember-undo-point)))
   nil)
 
 (defun el-edit (from to string &optional before-markers inherit)
@@ -916,15 +1371,16 @@
   (when (and (= from to) (zerop (length string))) (return-from el-edit ""))
   ;; A thread signal may unwind this operation. Commit all text, index,
   ;; marker and undo changes together, keeping user callbacks outside.
-  (let* ((start (el-change-hook "before-change-functions" from to))
-         (end (min (el-point-max) (+ start (- to from))))
-         (deleted (miricl-threads:without-interrupts
-                    (unless (<= (el-point-min) start end)
-                      (el-signal "args-out-of-range" (list *el-buffer* from to)))
-                    (el-check-text-change start end)
-                    (el-commit-edit start end string before-markers inherit))))
-    (el-change-hook "after-change-functions" start (+ start (length string)) (- end start))
-    deleted))
+  (multiple-value-bind (hooks start end) (el-before-change from to (not string))
+    ;; An insertion follows point if a hook moved it.
+    (when string (setq start (el-point) end start))
+    (let ((deleted (miricl-threads:without-interrupts
+                     (unless (<= (el-point-min) start end)
+                       (el-signal "args-out-of-range" (list *el-buffer* from to)))
+                     (el-check-text-change start end)
+                     (el-commit-edit start end string before-markers inherit))))
+      (el-after-change hooks start (+ start (length string)) (- end start))
+      deleted)))
 
 (defun el-commit-edit (start end string before-markers inherit &optional (left start))
   (let* ((added (length string))
@@ -933,6 +1389,7 @@
          (last (el-last-line text))
          (point (el-point))
          (undo (el-undo-list))
+         (record-point (and (not (eq undo t)) (not (el-value (el-intern "undo-inhibit-record-point")))))
          affected-overlays
          (properties (or (el-text-properties text) (and string (el-string-runs string))))
          ;; A before-change hook can replace either neighbor. Compute
@@ -941,7 +1398,7 @@
                       (el-check-property-edit text start end string)
                       (when inherit (el-inherited-properties left start))))
          (deleted (if string (el-text-insert text (1- start) string)
-                      (el-text-delete text (1- start) (1- end)))))
+                      (el-buffer-output (el-text-delete text (1- start) (1- end)) *el-buffer*))))
     (el-damage text line last)
     (when properties
       (unless string (el-copy-buffer-properties text start end deleted))
@@ -949,10 +1406,14 @@
     ;; Internal changes must not call Lisp watchers while point, markers
     ;; and the undo list still describe different versions of the text.
     (el-set (el-intern "deactivate-mark") t nil)
-    (unless (eq undo t)
-      (unless (el-text-modified text)
-        (push (setf (el-text-clean-entry text) (el-first-change-record)) undo))
-      (unless (or string (= point start) (= point end)) (push point undo)))
+    ;; undo.c:record_point uses the command's original point, once per
+    ;; change group. Test for a boundary before adding the timestamp.
+    (when record-point
+      (let ((boundary (or (not (consp undo)) (null (car undo)))))
+        (unless (el-text-modified text)
+          (push (setf (el-text-clean-entry text) (el-first-change-record)) undo))
+        (when (and boundary (eq *el-buffer* *el-undo-buffer*) (/= start *el-undo-point*))
+          (push *el-undo-point* undo))))
     (dolist (m (el-text-markers text))
       (let ((p (el-marker-position m)) (advance (el-marker-advance m)))
         (when (<= start p end)
@@ -980,39 +1441,123 @@
                                    (or before-markers (eq buffer *el-buffer*)))
             (el-buffer-goal buffer) nil))
     (unless (eq undo t)
-      (push (if string (cons start (+ start added)) (cons deleted (if (= point end) (- start) start)))
-            undo)
+      ;; Only an immediately preceding insertion can be extended.
+      ;; An intervening boundary, point or first-change entry stops it.
+      (let ((last (and (consp undo) (car undo))))
+        (cond ((not string) (push (cons deleted (if (= point end) (- start) start)) undo))
+              ((and (consp last) (typep (car last) 'fixnum) (eql (cdr last) start))
+               (setf (cdr last) (+ start added)))
+              (t (push (cons start (+ start added)) undo))))
       (el-set (el-intern "buffer-undo-list") undo nil))
     (setf (el-text-chars-tick text) (incf (el-text-tick text))
           (el-text-modified text) t)
     (unless string deleted)))
 
 (defun el-insert (string &optional before-markers inherit)
-  (when (or (el-byte-string-p string) (el-wide-string-p string))
-    (setq string (el-store-string-runs (el-string string) (el-string-runs string))))
-  (unless (stringp string) (el-wrong-type "stringp" string))
-  (el-edit (el-point) (el-point) string before-markers inherit)
+  (let ((text (el-buffer-input string)))
+    (unless (eq string text) (el-store-string-runs text (el-string-runs string)))
+    (el-edit (el-point) (el-point) text before-markers inherit))
   nil)
 
 (defun el-insert-args (args before-markers &optional inherit)
   (dolist (item args)
-    (el-insert (if (el-string-p item) item (string (el-character item))) before-markers inherit)))
+    (el-insert (if (el-string-p item) item (el-character-string item)) before-markers inherit)))
 
 (defun el-insert-char (character &optional count inherit)
-  (let ((char (el-character character)) (n (or count 1)))
+  (let ((code (el-check-char-code character)) (n (or count 1)))
     (unless (typep n 'fixnum) (el-wrong-type "fixnump" n))
-    (when (plusp n) (el-insert (make-string n :initial-element char) nil inherit))))
+    (when (plusp n) (el-insert (el-repeated-character n code) nil inherit))))
+
+(defun el-overwrite-span (code count mode)
+  ;; Return how many characters to replace and how many columns of
+  ;; padding to leave. Textual overwrite preserves the next tab when
+  ;; the new text ends inside it, and never overwrites a newline.
+  (when (and mode (plusp count) (< (el-point) (el-point-max)))
+    (when (eq mode (el-intern "overwrite-mode-binary"))
+      (return-from el-overwrite-span (values count 0)))
+    (unless (or (= code 10) (eql (el-char-at (el-point)) 10))
+      (let ((width (editor-char-width code)))
+        (when (plusp width)
+          (let ((target (+ (editor-current-column) (* count width))))
+            (multiple-value-bind (column end tab) (el-scan-column (el-point-max) target)
+              (let ((removed (- (or tab end) (el-point))))
+                (when (plusp removed)
+                  (values removed (if tab 0 (max 0 (- column target)))))))))))))
+
+(defun el-expand-before-insert (code)
+  (when (and (el-value (el-intern "abbrev-mode"))
+             (> (el-point) (el-point-min)) (not (el-value (el-intern "buffer-read-only"))))
+    (let ((table (el-syntax-table)))
+      (when (and (not (el-word-class code table))
+                 (el-word-class (el-char-at (1- (el-point))) table))
+        (let* ((sym (el-funcall (el-intern "expand-abbrev")))
+               (hook (and sym (symbolp sym) (el-symbol-function sym))))
+          (and hook (symbolp hook) (el-get hook (el-intern "no-self-insert"))))))))
+
+(defun el-auto-fill (code)
+  (when (el-value (el-intern "auto-fill-function"))
+    (let ((chars (el-value (el-intern "auto-fill-chars"))))
+      (when (if (el-char-table-p chars) (el-char-ref chars code) (member code '(10 32)))
+        ;; The newline is already in the buffer when we fill the
+        ;; previous line. The user's callback can also move point.
+        (when (= code 10) (el-goto (1- (el-point))))
+        (el-funcall (el-intern "internal-auto-fill"))
+        (when (and (= code 10) (< (el-point) (el-point-max))) (el-goto (1+ (el-point))))))))
 
 (defun el-self-insert (count &optional character)
+  (unless (typep count 'fixnum) (el-wrong-type "fixnump" count))
+  (if character (el-set (el-intern "last-command-event") character)
+      (setq character (el-value (el-intern "last-command-event"))))
   (when (minusp count) (el-error "Negative repetition argument ~D" count))
-  (when character (el-set (el-intern "last-command-event") character))
-  (el-insert-char (el-value (el-intern "last-command-event")) count t)
+  (unless (typep character '(integer 0 #x3fffff))
+    (el-funcall (el-intern "ding"))
+    (return-from el-self-insert nil))
+  (let ((code (el-input-translation character
+                                    (el-value (el-intern "translation-table-for-input")))))
+    (multiple-value-bind (removed padding)
+        (el-overwrite-span code count (el-value (el-intern "overwrite-mode")))
+      (when (>= (+ count (or padding 0)) array-total-size-limit) (el-error "String overflow"))
+      (when (el-expand-before-insert code) (return-from el-self-insert nil))
+      (if removed
+          (let ((text (el-repeated-character (+ count padding) code)))
+            (when (plusp padding) (fill text (el-array-element text 32) :start count))
+            (el-replace-region (el-point) (min (+ (el-point) removed) (el-point-max)) text t)
+            (el-move-char count))
+          (el-insert-char code count t)))
+    (el-auto-fill code))
   (when (el-value (el-intern "post-self-insert-hook"))
     (el-funcall (el-intern "run-hooks") (el-intern "post-self-insert-hook")))
   nil)
 
 (defun el-delete-region (start end)
   (multiple-value-bind (a b) (el-region-bounds start end) (el-edit a b nil)))
+
+(defun el-base64-region (beg end decode url option)
+  (multiple-value-bind (a b) (el-region-bounds beg end)
+    (let* ((old-point (el-point))
+           (input (el-buffer-value a b))
+           ;; Conversion must succeed before the first buffer change.
+           (result (if decode (el-base64-decode input url option)
+                       (el-base64-encode input url option)))
+           (size (length result)))
+      (unless (= a b)
+        ;; Like fns.c, insert first. Markers in the original text
+        ;; collapse at the end of the new text when the old text goes.
+        (el-check-text-change a b)
+        (el-goto a)
+        (el-insert result)
+        (el-delete-region (+ a size) (+ b size))
+        (el-goto (cond ((>= old-point b) (+ old-point size (- a b)))
+                       ((> old-point a) a)
+                       (t old-point))))
+      size)))
+
+(def-el "base64-encode-region" (beg end &optional no-line-break)
+  (el-base64-region beg end nil nil no-line-break))
+(def-el "base64url-encode-region" (beg end &optional no-pad)
+  (el-base64-region beg end nil t no-pad))
+(def-el "base64-decode-region" (beg end &optional base64url ignore-invalid)
+  (el-base64-region beg end t base64url ignore-invalid))
 
 ;;; replace-region-contents
 (defun el-replacement-source (source start end)
@@ -1055,7 +1600,7 @@
       (loop for d from fh downto fl by 2
             for x = (max (1+ (aref forward (1- d))) (aref forward (1+ d)))
             for y = (- (+ x bias) d)
-            do (loop while (and (< x x1) (< y y1) (char= (char old x) (char new y)))
+            do (loop while (and (< x x1) (< y y1) (= (el-string-code old x) (el-string-code new y)))
                      do (incf x) (incf y))
                (setf (aref forward d) x)
                (when (and odd (<= bl d bh) (<= (aref backward d) x))
@@ -1065,7 +1610,7 @@
       (loop for d from bh downto bl by 2
             for x = (min (aref backward (1- d)) (1- (aref backward (1+ d))))
             for y = (- (+ x bias) d)
-            do (loop while (and (> x x0) (> y y0) (char= (char old (1- x)) (char new (1- y))))
+            do (loop while (and (> x x0) (> y y0) (= (el-string-code old (1- x)) (el-string-code new (1- y))))
                      do (decf x) (decf y))
                (setf (aref backward d) x)
                (when (and (not odd) (<= fl d fh) (<= x (aref forward d)))
@@ -1079,16 +1624,20 @@
                 when (> (+ x y) (+ best-x best-y)) do (setq best-x x best-y y))
           (return (values best-x best-y)))))))
 
+(defun el-trim-replacement (old new a b c d)
+  (loop while (and (< a b) (< c d) (= (el-string-code old a) (el-string-code new c)))
+        do (incf a) (incf c))
+  (loop while (and (< a b) (< c d) (= (el-string-code old (1- b)) (el-string-code new (1- d))))
+        do (decf b) (decf d))
+  (values a b c d))
+
 (defun el-replacement-edits (old new limit deadline)
   ;; Trim equal ends before allocating the diagonal vectors. Completion
   ;; usually inserts just a suffix. Visit subranges in order, coalesce
   ;; adjacent edits and return them in descending buffer order.
   (let ((todo (list (list 0 (length old) 0 (length new)))) forward backward edits)
     (loop while todo for (a b c d) = (pop todo) do
-      (loop while (and (< a b) (< c d) (char= (char old a) (char new c)))
-            do (incf a) (incf c))
-      (loop while (and (< a b) (< c d) (char= (char old (1- b)) (char new (1- d))))
-            do (decf b) (decf d))
+      (multiple-value-setq (a b c d) (el-trim-replacement old new a b c d))
       (cond ((and (< a b) (< c d))
              (unless forward
                (let ((size (+ 3 (- b a) (- d c))))
@@ -1118,31 +1667,31 @@
       (when (< start point end)
         (setf (el-buffer-point *el-buffer*) (+ start (length string)))))))
 
-(defun el-replace-region (from to input inherit &optional limit deadline)
+(defun el-replace-region (from to input inherit &optional limit deadline on-commit)
   ;; Announce one change. Compare the live text after the before-change
   ;; hook and commit only if it is still the version that was compared.
   (when limit (el-undo-boundary))
-  (let* ((start (el-change-hook "before-change-functions" from to))
-         (end (min (el-point-max) (+ start (- to from))))
-         (text (el-current-text)) (tick (el-text-tick text))
-         (new (el-string input)) (runs (el-object-runs input)))
-    (multiple-value-bind (edits success)
-        (if limit (el-replacement-edits (el-buffer-substring start end) new limit deadline)
-            (values nil t))
-      (when (or (null limit) (not success))
-        (setq edits (list (list 0 (- end start) 0 (length new)))))
-      (miricl-threads:without-interrupts
-        (unless (and (eq text (el-current-text)) (= tick (el-text-tick text)))
-          (el-error "Buffer modified during comparison"))
-        (el-region-bounds start end)
-        (el-check-text-change start end)
-        (el-check-property-edit text start end input)
-        (loop for (a b c d) in edits
-              for string = (subseq new c d)
-              do (when runs (el-properties-to-string runs c d string))
-                 (el-commit-replacement (+ start a) (+ start b) string inherit)))
-      (el-change-hook "after-change-functions" start (+ start (length new)) (- end start))
-      success)))
+  (multiple-value-bind (hooks start end) (el-before-change from to t)
+    (let* ((text (el-current-text)) (tick (el-text-tick text))
+           (new (el-buffer-input input)) (runs (el-object-runs input)))
+      (multiple-value-bind (edits success)
+          (if limit (el-replacement-edits (el-buffer-value start end) new limit deadline)
+              (values nil t))
+        (when (or (null limit) (not success))
+          (setq edits (list (list 0 (- end start) 0 (length new)))))
+        (miricl-threads:without-interrupts
+          (unless (and (eq text (el-current-text)) (= tick (el-text-tick text)))
+            (el-error "Buffer modified during comparison"))
+          (el-region-bounds start end)
+          (el-check-text-change start end)
+          (el-check-property-edit text start end input)
+          (loop for (a b c d) in edits
+                for string = (subseq new c d)
+                do (when runs (el-properties-to-string runs c d string))
+                   (el-commit-replacement (+ start a) (+ start b) string inherit)))
+        (when on-commit (funcall on-commit start end (+ start (length new))))
+        (el-after-change hooks start (+ start (length new)) (- end start))
+        success))))
 
 (def-el "replace-region-contents" (beg end source &optional max-secs max-costs inherit)
   "Replace BEG through END from SOURCE, preserving unchanged text and markers."
@@ -1156,58 +1705,212 @@
             (t (el-replace-region from to input inherit (or max-costs 1000000)
                                   (and max-secs (el-time-arithmetic #'+ nil max-secs))))))))
 
+(defun el-substitute-text (text start end replacement)
+  ;; Change just the gap and its line index. Substitution and case
+  ;; conversion preserve marker and overlay character positions.
+  (let ((line (el-line-index text (1- start))) (last (el-last-line text))
+        (replacement (el-buffer-input replacement)))
+    (el-text-delete text (1- start) (1- end))
+    (el-text-insert text (1- start) replacement)
+    (el-damage text line last)
+    (when (= last (el-last-line text))
+      (el-damage text (el-line-index text (+ (1- start) (length replacement))) last))))
+
+(defun el-undo-for-replacement (undo start end old &optional (limit end))
+  ;; record_change in undo.c records a deletion followed by an insertion.
+  (list* (cons start limit) (cons old (if (= (el-point) end) (- start) start)) undo))
+
+(defun el-commit-transposition (start first-end second-start end leave-markers)
+  (el-region-bounds start end)
+  (el-check-text-change start end)
+  (el-check-property-edit (el-current-text) start end nil)
+  (let* ((text (el-current-text))
+         (first (el-copy-buffer-substring start first-end))
+         (second (el-copy-buffer-substring second-start end))
+         (delta (- (length second) (length first)))
+         (undo (el-undo-list)))
+    (unless (or (eq undo t) (el-text-modified text))
+      (push (setf (el-text-clean-entry text) (el-first-change-record)) undo))
+    (flet ((exchange (a b old new)
+             (unless (eq undo t) (setq undo (el-undo-for-replacement undo a b old)))
+             (el-substitute-text text a b new)
+             (when (or (el-text-properties text) (el-string-runs new))
+               (el-relocate-properties text a b (length new) new))))
+      ;; Equal-length regions separated by other text can be moved
+      ;; independently, without copying or recording the middle span.
+      (if (and (zerop delta) (< first-end second-start))
+          (progn (exchange start first-end first second)
+                 (exchange second-start end second first))
+          (let ((middle (el-copy-buffer-substring first-end second-start)))
+            (exchange start end (unless (eq undo t) (el-copy-buffer-substring start end))
+                      (el-concat second middle first)))))
+    (unless leave-markers
+      ;; GNU's intervals for overlays stay at the same positions. Our
+      ;; implementation uses a pair of owned markers for those endpoints.
+      (flet ((move (pos)
+               (cond ((or (< pos start) (>= pos end)) pos)
+                     ((< pos first-end) (+ pos (- end first-end)))
+                     ((< pos second-start) (+ pos delta))
+                     (t (- pos (- second-start start))))))
+        (setf (el-buffer-point *el-buffer*) (move (el-point)))
+        (dolist (m (el-text-markers text))
+          (unless (el-marker-owner m)
+            (setf (el-marker-position m) (move (el-marker-position m)))))))
+    (unless (eq undo t) (el-set (el-intern "buffer-undo-list") undo nil))
+    (setf (el-text-chars-tick text) (incf (el-text-tick text))
+          (el-text-modified text) t)
+    (el-end-scroll)
+    (el-set (el-intern "deactivate-mark") t nil)))
+
+(def-el "transpose-regions" (startr1 endr1 startr2 endr2 &optional leave-markers)
+  (multiple-value-bind (a b) (el-region-bounds startr1 endr1)
+    (multiple-value-bind (c d) (el-region-bounds startr2 endr2)
+      (when (< c b) (rotatef a c) (rotatef b d))
+      (when (< c b) (el-error "Transposed regions overlap"))
+      (unless (and (= b c) (or (= a b) (= c d)))
+        ;; A hook can move the gap, or relocate the start of the edit.
+        (multiple-value-bind (hooks start) (el-before-change a d t)
+          (let* ((shift (- start a)) (end (+ d shift)))
+            (miricl-threads:without-interrupts
+              (el-commit-transposition start (+ b shift) (+ c shift) end leave-markers))
+            (el-after-change hooks start end (- d a)))))))
+  nil)
+
+(defun el-case-offset (offset shifts)
+  ;; SHIFTS records cumulative growth in descending source order, just
+  ;; like string property runs. Return the tail for the next earlier run.
+  (loop while (and shifts (>= (caar shifts) offset)) do (pop shifts))
+  (values (+ offset (or (cdar shifts) 0)) shifts))
+
+(defun el-commit-case (text start end old new shifts changed)
+  (let* ((undo (el-undo-list)) (limit (+ start (length new))))
+    (el-check-text-change start end)
+    (when shifts
+      (let ((tail shifts))
+        (el-store-string-runs
+         new
+         (loop for (offset . props) in (el-string-runs old)
+               collect (multiple-value-bind (pos next) (el-case-offset offset tail)
+                         (setq tail next)
+                         (cons pos props)))))
+      (el-check-property-edit text start end new))
+    (unless (eq undo t)
+      (unless (el-text-modified text)
+        (push (setf (el-text-clean-entry text) (el-first-change-record)) undo))
+      (setq undo (el-undo-for-replacement undo start end old limit)))
+    (when changed (el-substitute-text text start end new))
+    (when shifts
+      (when (el-text-properties text)
+        (el-relocate-properties text start end (length new) new))
+      (flet ((shift (pos) (+ start (el-case-offset (- pos start) shifts))))
+        (dolist (buffer (el-text-buffers text))
+          (let ((bounds (el-buffer-restriction buffer)))
+            (when bounds
+              (setf (car bounds) (shift (car bounds)) (cdr bounds) (shift (cdr bounds)))))
+          (setf (el-buffer-point buffer) (shift (el-buffer-point buffer)))))
+      ;; A user-supplied empty mapping can shorten the text.
+      (when (< limit end)
+        (dolist (m (el-text-markers text))
+          (setf (el-marker-position m) (min (el-marker-position m) (1+ (el-text-size text)))))))
+    (unless (eq undo t) (el-set (el-intern "buffer-undo-list") undo nil))
+    (setf (el-text-chars-tick text) (incf (el-text-tick text))
+          (el-text-modified text) t)
+    (el-end-scroll)
+    (el-set (el-intern "deactivate-mark") t nil)))
+
+(defun el-case-span (from to action)
+  (multiple-value-bind (a b) (el-region-bounds from to)
+    (when (= a b) (return-from el-case-span b))
+    (multiple-value-bind (hooks start end) (el-before-change a b t)
+      (let* ((text (el-current-text)) (tick (el-text-tick text))
+             (old (el-copy-buffer-substring start end)))
+        (multiple-value-bind (new shifts) (el-convert-case old action t)
+          (let ((first (mismatch old new)) (limit (+ start (length new))))
+            (miricl-threads:without-interrupts
+              (unless (and (eq text (el-current-text)) (= tick (el-text-tick text)))
+                (el-error "Buffer modified during case conversion"))
+              (el-region-bounds start end)
+              (el-commit-case text start end old new shifts first))
+            ;; Like casefiddle.c, record the whole operation for undo but
+            ;; signal only the changed span to after-change-functions.
+            (when first
+              (let ((last (mismatch old new :from-end t)))
+                (when shifts
+                  (setq first (min first (caar (last shifts))) last (max last (1+ (caar shifts)))))
+                (el-after-change hooks (+ start first) (+ start last (- limit end)) (- last first))))
+            limit))))))
+
+(defun el-case-region (beg end noncontiguous action)
+  (if noncontiguous
+      (let ((bounds (el-funcall (el-value (el-intern "region-extract-function")) (el-intern "bounds"))))
+        (el-list-length bounds)
+        (dolist (span (copy-list bounds))
+          (unless (consp span) (el-wrong-type "consp" span))
+          (el-case-span (car span) (cdr span) action)))
+      (el-case-span beg end action))
+  nil)
+
+(def-el "upcase-region" (beg end &optional region-noncontiguous-p)
+  (el-case-region beg end region-noncontiguous-p :up))
+(def-el "downcase-region" (beg end &optional region-noncontiguous-p)
+  (el-case-region beg end region-noncontiguous-p :down))
+(def-el "capitalize-region" (beg end &optional region-noncontiguous-p)
+  (el-case-region beg end region-noncontiguous-p :capitalize))
+(def-el "upcase-initials-region" (beg end &optional region-noncontiguous-p)
+  (el-case-region beg end region-noncontiguous-p :initials))
+
+(defun el-substitution-input (start end from to)
+  (let ((text (el-buffer-value start end)))
+    (if (and (stringp text) (or (> from #x10ffff) (> to #x10ffff)))
+        (map '(vector (unsigned-byte 32)) #'char-code text) text)))
+
 (defun el-commit-char-substitution (start end from to noundo)
   ;; A before-change hook can edit the region. Read the live text again
   ;; at the original numeric bounds and record only the matching sites.
-  (let* ((text (el-current-text)) (region (el-buffer-substring start end))
-         (first (position from region))
+  (let* ((text (el-current-text)) (region (el-substitution-input start end from to))
+         (match (if (stringp region) (el-character from) from))
+         (first (position match region))
          (undo (if noundo t (el-undo-list))) clean)
     (when first
       (el-check-text-change (+ start first) end)
-      (let* ((a (+ start first)) (b (+ start 1 (position from region :from-end t)))
-             (line (el-line-index text (1- a))) (last (el-last-line text))
+      (let* ((a (+ start first)) (b (+ start 1 (position match region :from-end t)))
              (replacement (subseq region first (- b start))))
         (unless (or (eq undo t) (el-text-modified text))
           (push (setq clean (el-first-change-record)) undo))
         (loop for i below (length replacement) for pos from a
-              when (char= from (char replacement i)) do
+              when (eql match (aref replacement i)) do
                 (unless (eq undo t)
-                  (let ((old (el-copy-buffer-properties text pos (1+ pos) (string from))))
-                    (push (cons old (if (= (el-point) (1+ pos)) (- pos) pos)) undo)
-                    (push (cons pos (1+ pos)) undo)))
-                (setf (char replacement i) to))
-        ;; Splice only the text store, whose line index tracks newlines.
-        ;; Point, markers, overlays and property runs keep their positions.
-        (el-text-delete text (1- a) (1- b))
-        (el-text-insert text (1- a) replacement)
-        (el-damage text line last)
-        (when (= last (el-last-line text))
-          (el-damage text (el-line-index text (- b 2)) last))
+                  (let ((old (el-copy-buffer-properties text pos (1+ pos)
+                                                        (el-buffer-output (el-character-string from) *el-buffer*))))
+                    (setq undo (el-undo-for-replacement undo pos (1+ pos) old))))
+                (setf (aref replacement i) (if (stringp region) (el-character to) to)))
+        (el-substitute-text text a b replacement)
         (when clean (setf (el-text-clean-entry text) clean))
         (unless (eq undo t) (el-set (el-intern "buffer-undo-list") undo nil))
         (unless noundo (setf (el-text-modified text) t))
         (setf (el-text-chars-tick text) (incf (el-text-tick text)))
+        (el-end-scroll)
         (el-set (el-intern "deactivate-mark") t nil)
         (values a b)))))
 
 (def-el "subst-char-in-region" (start end fromchar tochar &optional noundo)
   (multiple-value-bind (a b) (el-region-bounds start end)
-    (el-character-code fromchar)
-    (el-character-code tochar)
+    (el-check-char-code fromchar)
+    (el-check-char-code tochar)
     (if (el-value (el-intern "enable-multibyte-characters"))
         (unless (= (el-char-bytes fromchar) (el-char-bytes tochar))
           (el-error "Characters in 'subst-char-in-region' have different byte-lengths"))
         (setq fromchar (logand fromchar 255) tochar (logand tochar 255)))
-    (let ((from (el-character fromchar)) (to (el-character tochar)))
-      (when (and (el-value (el-intern "before-change-functions"))
-                 (not (el-value (el-intern "inhibit-modification-hooks"))))
-        (let ((first (position from (el-buffer-substring a b))))
+    (let ((from fromchar) (to tochar) hooks)
+      (when (el-need-change-probe-p)
+        (let* ((region (el-substitution-input a b from to))
+               (first (position (if (stringp region) (el-character from) from) region)))
           (when first
-            (el-change-hook "before-change-functions" (+ a first) b))))
+            (setq hooks (el-before-change (+ a first) b)))))
       (multiple-value-bind (low high)
           (miricl-threads:without-interrupts
             (el-commit-char-substitution a b from to noundo))
-        (when low (el-change-hook "after-change-functions" low high (- high low))))))
+        (when low (el-after-change hooks low high (- high low))))))
   nil)
 
 (defun el-delete-char (count &optional killp)
@@ -1220,7 +1923,7 @@
 
 (el-primitives
  ("buffer-substring" (start end) el-copy-buffer-substring)
- ("buffer-substring-no-properties" (start end) el-buffer-substring)
+ ("buffer-substring-no-properties" (start end) el-buffer-value)
  ("barf-if-buffer-read-only" (&optional position) el-check-writable)
  ("insert-char" (character &optional count inherit) el-insert-char)
  ("self-insert-command" (count &optional char) el-self-insert)
@@ -1237,7 +1940,13 @@
     (el-insert (el-copy-buffer-substring (or start (el-point-min buffer))
                                          (or end (el-point-max buffer)) buffer))))
 (def-el "delete-region" (start end) (el-delete-region start end) nil)
-(def-el "erase-buffer" () (el-check-writable) (el-widen) (el-delete-region 1 (el-point-max)) nil)
+(def-el "erase-buffer" ()
+  (el-check-writable)
+  (el-clear-labels)
+  (el-widen)
+  (el-delete-region 1 (el-point-max))
+  (el-set (el-intern "buffer-saved-size") 0)
+  nil)
 (def-el "delete-backward-char" (count &optional killp) (el-delete-char (- count) killp))
 (def-el "backward-delete-char-untabify" (arg &optional killp) (el-delete-char (- arg) killp))
 (def-el "newline" (&optional number-of-newlines interactive)
@@ -1267,7 +1976,7 @@
              ((and (integerp (car item)) (integerp (cdr item)))
               (el-goto (car item))
               (el-delete-region (car item) (cdr item)))
-             ((and (stringp (car item)) (integerp (cdr item)))
+             ((and (el-string-p (car item)) (integerp (cdr item)))
               (let ((pos (abs (cdr item))) (adjustments nil))
                 (unless (<= (el-point-min) pos (el-point-max)) (el-error "Invalid undo position"))
                 (loop while (and (consp (car records)) (el-marker-p (caar records))
@@ -1305,9 +2014,9 @@
          (previous (el-value (el-intern "last-command"))))
     (if (and (consp ring) (member previous (mapcar #'el-intern '("kill-line" "kill-region"))))
         (let ((old (car ring)))
-          (unless (stringp old) (el-wrong-type "stringp" old))
+          (unless (el-string-p old) (el-wrong-type "stringp" old))
           (setf (car ring) (if (< (el-position end) (el-position start))
-                               (concatenate 'string string old) (concatenate 'string old string))))
+                               (el-concat string old) (el-concat old string))))
         (el-set (el-intern "kill-ring") (cons string ring))))
   (el-set (el-intern "deactivate-mark") t)
   nil)

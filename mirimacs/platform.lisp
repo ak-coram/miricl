@@ -12,22 +12,87 @@
 (defun editor-variable (name) (el-value (el-intern name)))
 (defun editor-set (name value) (el-set (el-intern name) value))
 
+;; These are the Lisp-visible settings for the text frame. Host-managed
+;; facilities (collection, cursor shapes, alerts) can ignore display hints.
+(defun editor-initialize-options ()
+  (dolist (name '("garbage-collection-messages" "word-wrap-by-category"
+                  "kill-buffer-delete-auto-save-files"
+                  "inverse-video" "visible-bell" "no-redraw-on-reenter"
+                  "mouse-prefer-closest-glyph" "debug-on-quit" "debug-on-signal"
+                  "debugger-stack-frame-as-list" "auto-save-visited-file-name"
+                  "use-file-dialog" "focus-follows-mouse" "resize-mini-frames"
+                  "menu-bar-mode" "frame-resize-pixelwise" "alter-fullscreen-frames"
+                  "tooltip-reuse-hidden-frame" "auto-save-no-message"
+                  "multiple-terminals-merge-keyboards" "minibuffer-auto-raise"
+                  "words-include-escapes" "temp-buffer-show-function"
+                  "fast-but-imprecise-scrolling" "mode-line-compact"
+                  "line-number-display-limit" "unibyte-display-via-language-environment"
+                  "blink-cursor-alist" "mouse-autoselect-window" "display-raw-bytes-as-hex"
+                  "composition-break-at-point" "scalable-fonts-allowed"))
+    (el-defvar (el-intern name) nil))
+  (dolist (name '("delete-auto-save-files" "mouse-highlight" "make-pointer-invisible"
+                  "use-system-tooltips" "menu-prompting" "minibuffer-follows-selected-frame"
+                  "open-paren-in-column-0-is-defun-start"
+                  "visible-cursor" "make-cursor-line-fully-visible"
+                  "mode-line-in-non-selected-windows" "auto-hscroll-mode"
+                  "display-hourglass" "display-line-numbers-current-absolute"))
+    (el-defvar (el-intern name) t))
+  (dolist (name '("word-wrap" "indicate-empty-lines" "indicate-buffer-boundaries"
+                  "scroll-up-aggressively" "scroll-down-aggressively" "line-spacing"
+                  "display-line-numbers-width" "display-line-numbers-widen"
+                  "display-fill-column-indicator" "display-fill-column-indicator-character"))
+    (el-defvar (el-intern name) nil)
+    (el-make-variable-buffer-local (el-intern name)))
+  (dolist (name '("cursor-type" "selective-display-ellipses" "cursor-in-non-selected-windows"
+                  "display-fill-column-indicator-column"))
+    (el-defvar (el-intern name) t)
+    (el-make-variable-buffer-local (el-intern name)))
+  (el-defvar (el-intern "charset-map-path")
+             (list (concatenate 'string (editor-variable "data-directory") "charsets")))
+  (el-defvar (el-intern "report-emacs-bug-address") "bug-gnu-emacs@gnu.org")
+  (el-defvar (el-intern "max-mini-window-height") 0.25d0)
+  (el-defvar (el-intern "frame-inhibit-implied-resize") (list (el-intern "tab-bar-lines")))
+  (el-defvar (el-intern "iconify-child-frame") (el-intern "iconify-top-level"))
+  (el-defvar (el-intern "delete-frame-choose-selected") (el-intern "mru"))
+  (el-defvar (el-intern "auto-save-interval") 0)
+  (el-defvar (el-intern "polling-period") 2d0)
+  (el-defvar (el-intern "double-click-time") 500)
+  (el-defvar (el-intern "double-click-fuzz") 3)
+  (el-defvar (el-intern "debug-on-event") (el-intern "sigusr2"))
+  (el-defvar (el-intern "undo-limit") 160000)
+  (el-defvar (el-intern "undo-strong-limit") 240000)
+  (el-defvar (el-intern "undo-outer-limit") 24000000)
+  (el-defvar (el-intern "recenter-redisplay") (el-intern "tty"))
+  (el-defvar (el-intern "hscroll-margin") 5)
+  (el-defvar (el-intern "hscroll-step") 0)
+  (el-defvar (el-intern "line-number-display-limit-width") 200)
+  (el-defvar (el-intern "overline-margin") 2)
+  (el-defvar (el-intern "underline-minimum-offset") 1)
+  (el-defvar (el-intern "void-text-area-pointer") (el-intern "arrow"))
+  (el-defvar (el-intern "hourglass-delay") 1)
+  (el-defvar (el-intern "display-line-numbers-major-tick") 0)
+  (el-defvar (el-intern "display-line-numbers-minor-tick") 0))
+
 (defun editor-initialize ()
   (install-host-queries)
   (install-interop)
   (dolist (name '("load-prefer-newer" "after-load-functions"
                   "disabled-command-function" "prefix-arg" "current-prefix-arg"
-                  "this-command" "this-original-command" "last-input-event" "overwrite-mode"
+                  "this-command" "this-original-command" "real-this-command" "real-last-command"
+                  "last-input-event" "use-dialog-box" "tab-bar-mode"
                   "history-delete-duplicates" "pre-command-hook" "post-command-hook" "command-history"
                   "delayed-warnings-list" "memory-full"
-                  "system-configuration-options" "system-configuration-features"
                   "window-system" "initial-window-system" "standard-display-table"
-                  "source-directory" "before-init-time" "after-init-time"
-                  "after-load-alist" "executing-kbd-macro" "timer-list" "timer-idle-list"
+                  "source-directory" "installation-directory" "before-init-time" "after-init-time"
+                  "after-load-alist" "executing-kbd-macro"
                   ;; A text frame with integral rows and explicit paste.
                   "auto-window-vscroll" "highlight-nonselected-windows"
                   "select-active-regions" "interprogram-cut-function" "interprogram-paste-function"))
     (el-defvar (el-intern name) nil))
+  ;; Mirimacs has no GNU configure arguments or HAVE_* feature list.
+  ;; Libraries use these strings for searches even in text mode.
+  (el-defvar (el-intern "system-configuration-options") "")
+  (el-defvar (el-intern "system-configuration-features") "")
   (el-defvar (el-intern "inhibit-point-motion-hooks") t)
   (el-defvar (el-intern "command-line-args") (list "mirimacs" "-Q" "--batch"))
   (el-defvar (el-intern "invocation-name") "mirimacs")
@@ -36,6 +101,8 @@
   (el-defvar (el-intern "temporary-file-directory") "/tmp/")
   (el-defvar (el-intern "small-temporary-file-directory") nil)
   (el-defvar (el-intern "data-directory") "/.mirimacs/31.1/etc/")
+  (editor-initialize-options)
+  (el-defvar (el-intern "configure-info-directory") "/.mirimacs/31.1/info")
   (el-defvar (el-intern "doc-directory") (editor-variable "data-directory"))
   ;; GNU's 32-bit interactive defaults. Libraries can bind and restore
   ;; these hints, but the host controls collection of WasmGC objects.
@@ -54,39 +121,45 @@
   (el-defvar (el-intern "dump-mode") "pbootstrap")
   (el-defvar (el-intern "max-lisp-eval-depth") 1600)
   (el-defvar (el-intern "noninteractive") t)
+  ;; Neither display adapter exposes a serial port speed. Use the same
+  ;; estimate as GNU Emacs's text console in term.c.
+  (el-defvar (el-intern "baud-rate") 19200)
   (el-defvar (el-intern "purify-flag") nil)
   (el-defvar (el-intern "mirimacs--batch-output") nil)
-  (el-defvar (el-intern "system-type") (el-intern "mirimacs"))
-  (el-defvar (el-intern "system-configuration") (concatenate 'string "wasm-miricl-" *editor-target*))
-  (el-defvar (el-intern "emacs-version") "31.1")
+  (editor-set "system-type" (el-intern "mirimacs"))
   (el-defvar (el-intern "history-length") 100)
   (editor-set "default-directory" "/")
   (editor-set "load-path" (list *editor-root*))
   (setq *el-library-root* "/.mirimacs/"
         *el-library-files* (make-hash-table :test 'equal))
   (dolist (pair '(("string-equal" . "string=") ("string-lessp" . "string<")
-                  ("string-greaterp" . "string>") ("format-message" . "format")))
+                  ("string-greaterp" . "string>")))
     (el-fset (el-intern (car pair)) (el-indirect (el-intern (cdr pair)))))
   (values))
 
 (defun editor-slashes (name)
-  (setq name (editor-filename-string name))
+  ;; The file name component functions operate on strings. Validation
+  ;; for filesystem access happens when expanding a guest path.
+  (unless (el-string-p name) (el-wrong-type "stringp" name))
+  (setq name (el-string name))
   (if (and *editor-windows-root* (find #\\ name)) (substitute #\/ #\\ name) name))
 
-(defun editor-drive-p (path)
-  (and *editor-windows-root* (>= (length path) 2) (char= (char path 1) #\:)
-       (char<= #\A (char-upcase (char path 0)) #\Z)))
+(defun editor-drive-p (path &optional (start 0))
+  (and *editor-windows-root* (>= (length path) (+ start 2)) (char= (char path (1+ start)) #\:)
+       (char<= #\A (char-upcase (char path start)) #\Z)))
 
-(defun editor-guest-name (name)
+(defun editor-guest-name (name &optional probe)
   ;; The standalone launcher mounts the current volume at /. Never
-  ;; redirect a path on another drive or share into this one.
-  (let ((path (editor-slashes name)))
+  ;; redirect a path on another drive or share into this one. File
+  ;; predicates and path searches can skip inaccessible volumes.
+  (let ((path (editor-slashes (editor-filename-string name))))
     (if (and *editor-windows-root*
              (or (editor-drive-p path) (and (>= (length path) 2) (string= path "//" :end1 2))))
         (let ((end (1- (length *editor-windows-root*))))
           (unless (and (>= (length path) end)
                        (string-equal path *editor-windows-root* :end1 end :end2 end)
                        (or (editor-drive-p path) (= end (length path)) (char= #\/ (char path end))))
+            (when probe (return-from editor-guest-name nil))
             (el-signal "file-error" (list "Path outside the mounted Windows volume" name)))
           (if (and (= end (length path)) (not (editor-drive-p path))) "/" (subseq path end)))
         path)))
@@ -100,8 +173,13 @@
   (setq name (editor-slashes name))
   (subseq name (1+ (or (position #\/ name :from-end t) -1))))
 
+(defun editor-directory-spelling (name)
+  (let ((path (editor-slashes name)))
+    (if (and (editor-drive-p path) (upper-case-p (char path 0)))
+        (string-downcase path :end 1) path)))
+
 (defun editor-as-directory (name)
-  (setq name (editor-slashes name))
+  (setq name (editor-directory-spelling name))
   (cond ((equal name "") "./")
         ((char= (char name (1- (length name))) #\/) name)
         (t (concatenate 'string name "/"))))
@@ -111,15 +189,37 @@
   (or (eql (position #\/ name) 0)
       (and (editor-drive-p name) (> (length name) 2) (char= #\/ (char name 2)))))
 
-(defun editor-expand (name &optional directory)
-  (unless (stringp name) (el-wrong-type "stringp" name))
-  (when (find (code-char 0) name) (el-error "File name contains NUL"))
-  (setq name (editor-guest-name name))
-  (let* ((dir (editor-guest-name (or directory (editor-variable "default-directory") "/")))
-         (path (cond ((editor-absolute-p name) name)
-                     ((equal name "~") *editor-home*)
-                     ((and (>= (length name) 2) (string= name "~/" :end1 2))
-                      (concatenate 'string (editor-as-directory *editor-home*) (subseq name 2)))
+(defun editor-home-prefix (name)
+  ;; There is one account in the mounted environment. An unrecognized
+  ;; ~name is a relative file name, not a reference to the current user.
+  (when (and (plusp (length name)) (char= #\~ (char name 0)))
+    (let ((end (or (position #\/ name) (length name)))
+          (login (editor-variable "user-login-name")))
+      (when (or (= end 1)
+                (and (el-string-p login) (string= name (el-string login) :start1 1 :end1 end)))
+        end))))
+
+(defun editor-expand-home (prefix)
+  ;; A bare ~ follows process-environment. A named account uses its
+  ;; mounted home even while HOME has a different dynamic binding.
+  (let* ((value (when (= prefix 1)
+                  (el-environment-entry "HOME" (editor-variable "process-environment"))))
+         (home (if (el-string-p value) (editor-guest-name value) *editor-home*)))
+    (unless (editor-absolute-p home)
+      (let ((cwd (el-cell (el-intern "command-line-default-directory"))))
+        (setq home (concatenate 'string (if (el-string-p cwd) (editor-as-directory (editor-guest-name cwd)) "/")
+                                home))))
+    (editor-directory-file home)))
+
+(defun editor-expand (name &optional directory probe)
+  (let* ((name (editor-guest-name name probe))
+         (dir (editor-guest-name (or directory (editor-variable "default-directory") "/") probe))
+         (home (and name (editor-home-prefix name)))
+         (path (cond ((not (and name dir)) (return-from editor-expand nil))
+                     ((editor-absolute-p name) name)
+                     (home (let ((dir (editor-expand-home home)))
+                             (if (= home (length name)) dir
+                                 (concatenate 'string (editor-as-directory dir) (subseq name (1+ home))))))
                      (t (concatenate 'string (editor-as-directory dir) name))))
          (parts nil))
     (loop for a = 0 then (1+ b)
@@ -155,38 +255,37 @@
   (when doc (el-put symbol (el-intern "variable-documentation") doc))
   symbol)
 
-(el-primitives
- ("file-name-as-directory" (name) editor-as-directory)
- ("file-name-directory" (name) editor-directory)
- ("file-name-nondirectory" (name) editor-basename))
+(defun editor-name-operation (filename operation local &optional allow-nil)
+  ;; File name handlers receive the name exactly as supplied. A local
+  ;; path enters the component functions without prior expansion.
+  (let* ((op (el-intern operation)) (handler (editor-file-handler filename op)))
+    (if handler
+        (let ((value (el-funcall handler op filename)))
+          (cond ((el-string-p value) value)
+                (allow-nil nil)
+                (t (el-error "Invalid handler in `file-name-handler-alist'"))))
+        (funcall local filename))))
 
-(def-el "file-exists-p" (name)
-  (let ((path (editor-expand name)))
-    (if (editor-private-path-p path)
-        (or (editor-directory-p path) (not (null (gethash path *el-library-files*))))
-        (not (null (probe-file path))))))
-(def-el "file-readable-p" (name)
-  (let ((path (editor-expand name)))
-    (if (editor-private-path-p path)
-        (or (not (null (gethash path *el-library-files*))) (editor-directory-p path))
-        (handler-case
-            (or (editor-directory-p path)
-                (with-open-file (in path :element-type '(unsigned-byte 8) :if-does-not-exist nil)
-                  (not (null in))))
-          (file-error () nil)))))
+(def-el "file-name-as-directory" (name)
+  (editor-name-operation name "file-name-as-directory" #'editor-as-directory))
+(def-el "file-name-directory" (name)
+  (editor-name-operation name "file-name-directory" #'editor-directory t))
+(def-el "file-name-nondirectory" (name)
+  (editor-name-operation name "file-name-nondirectory" #'editor-basename))
 
 (def-el "locate-file-internal" (filename path &optional suffixes predicate)
-  (unless (stringp filename) (el-wrong-type "stringp" filename))
+  (setq filename (editor-filename-string filename))
   (el-list-length path)
   (el-list-length suffixes)
   (let ((dirs (if (editor-absolute-p filename) (list nil) (copy-list path)))
-        (tails (or (copy-list suffixes) (list "")))
+        (tails (or (mapcar #'editor-filename-string suffixes) (list "")))
         (check (or predicate (el-intern "file-readable-p"))))
     (block found
-      (dolist (dir dirs)
-        (let ((base (editor-expand filename (and dir (editor-expand dir)))))
+      (loop for dir in dirs
+            for root = (and dir (editor-expand dir nil t))
+            for base = (and (or (not dir) root) (editor-expand filename root t))
+            when base do
           (dolist (suffix tails)
-            (unless (stringp suffix) (el-wrong-type "stringp" suffix))
             (let* ((file (concatenate 'string base suffix))
                    ;; Access masks bypass file name handlers, unlike a
                    ;; caller-supplied predicate, which may accept a directory.
@@ -194,16 +293,22 @@
                                (editor-file-access-p file check)
                                (el-funcall check file))))
               (when (and result (or (eq result (el-intern "dir-ok")) (not (editor-directory-p file))))
-                (return-from found file)))))))))
-(def-el "file-name-absolute-p" (name) (or (editor-absolute-p name) (eql (position #\~ name) 0)))
+                (return-from found file))))))))
+(def-el "file-name-absolute-p" (name)
+  (or (editor-absolute-p name) (not (null (editor-home-prefix (editor-slashes name))))))
 (def-el "directory-name-p" (name)
   (let ((path (editor-slashes name)))
     (and (plusp (length path)) (char= (char path (1- (length path))) #\/))))
+(defun editor-directory-file (name)
+  (let* ((path (editor-directory-spelling name))
+         (end (length path))
+         (root (if (editor-drive-p path) 3 1)))
+    ;; Preserve / and //, collapse longer runs of root slashes to /.
+    (unless (equal path "//")
+      (loop while (and (> end root) (char= #\/ (char path (1- end)))) do (decf end)))
+    (subseq path 0 end)))
 (def-el "directory-file-name" (name)
-  (setq name (editor-slashes name))
-  (if (equal name "/") name (string-right-trim "/" name)))
-(def-el "system-name" () *editor-target*)
-(def-el "daemonp" () nil)
+  (editor-name-operation name "directory-file-name" #'editor-directory-file))
 (def-el "invocation-name" () (editor-variable "invocation-name"))
 (def-el "invocation-directory" () (editor-variable "invocation-directory"))
 (def-el "mirimacs--runtime-version" () (or (lisp-implementation-version) "development"))
@@ -280,7 +385,7 @@
 (defun editor-digest-buffer (object start end)
   (unless (el-buffer-p object) (el-wrong-type "string-or-buffer-p" object))
   (el-with-thread-buffer (object)
-    (values (el-buffer-substring (or start (el-point-min)) (or end (el-point-max)))
+    (values (el-buffer-value (or start (el-point-min)) (or end (el-point-max)))
             (or (editor-variable "coding-system-for-write") (editor-file-coding)))))
 
 (setq *el-digest-buffer* #'editor-digest-buffer)

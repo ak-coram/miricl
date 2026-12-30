@@ -13,13 +13,14 @@ const next = (changes, previous) => layout({...frame, ...changes}, columns, rows
 
 // Capture the text, region and redraw area without requiring a browser.
 function paint(view, previous, scale = 2) {
-  const dirty = new Set(), text = [], copies = [], regions = [];
+  const dirty = new Set(), text = [], copies = [], regions = [], fills = [];
   const grid = {cell, scale, background: 'bg', text: 'text',
     face: name => name, region: 'region', selected: 'selected'};
   const ctx = {
     canvas: {width: columns * cell.width * scale, height: rows * cell.height * scale},
     save() {}, restore() {}, beginPath() {}, rect() {}, clip() {},
     fillRect(x, y, width, height) {
+      if (this.fillStyle?.startsWith('#')) fills.push([x, y, width, this.fillStyle]);
       if (this.fillStyle === grid.region) regions.push([x, y, width]);
       else if (height <= cell.height + 1) dirty.add(Math.round(y / cell.height));
     },
@@ -32,7 +33,15 @@ function paint(view, previous, scale = 2) {
     },
   };
   paintCanvas(ctx, grid, view, previous);
-  return {dirty: [...dirty], text, copies, regions};
+  return {dirty: [...dirty], text, copies, regions, fills};
+}
+
+{
+  const highlighted = paint(next({faces: [[0, 2, [keyword, '#40e0d0'], 3, 5, [false, '#eeeeee']]]}));
+  assert.deepEqual(highlighted.fills, [[0, 0, cell.width * 2, '#40e0d0'],
+    [cell.width * 3, 0, cell.width * 2, '#eeeeee']]);
+  assert.equal(highlighted.text[0][2], keyword);
+  assert.equal(highlighted.text.find(([s]) => s === 'st' || s === 's')?.[2], 'text');
 }
 
 const original = next({});

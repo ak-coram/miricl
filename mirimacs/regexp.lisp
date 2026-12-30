@@ -2,8 +2,11 @@
 (in-package #:miriel)
 
 (defun el-buffer-syntax-properties (base)
-  (when (el-text-properties (el-current-text))
-    (lambda (i) (el-get-text-property (+ i 1 base) (el-intern "syntax-table")))))
+  ;; Only syntax and word assertions call this accessor. Plain text
+  ;; searches must not force syntax-propertize or disturb match data.
+  (let ((property (el-parse-property (el-current-text))))
+    (when property
+      (lambda (i) (el-parse-property-at property (+ i 1 base))))))
 
 (defun el-buffer-match (data &optional (base 0))
   (when (and data (not (el-value (el-intern "inhibit-changing-match-data"))))
@@ -36,6 +39,17 @@
     (when (zerop n)
       (el-buffer-match (list point point))
       (return-from el-regexp-search (1+ point)))
+    ;; search.c uses literal byte conversion for a trivial regexp on
+    ;; unibyte text. looking-at and genuine regexp operators instead
+    ;; match the eight-bit charset, distinct from Latin-1.
+    (unless (or (el-value (el-intern "enable-multibyte-characters"))
+                (el-value (el-intern "search-spaces-regexp")))
+      (let ((program (el-regexp-parse regexp)))
+        (when (every #'integerp program)
+          (return-from el-regexp-search
+            (el-literal-search (if (= (length program) (length regexp)) regexp
+                                   (el-concat-characters (list program) t))
+                               bound noerror count direction)))))
     ;; Point remains at its original position for \= through all COUNT
     ;; iterations. Only the search cursor and the match registers advance.
     (multiple-value-bind (string base) (el-search-buffer-string (min point limit) (max point limit))
@@ -99,56 +113,74 @@
       (values start end))))
 
 (defun el-replacement-slice (source start end)
-  (if source (subseq source start end) (el-buffer-substring start end)))
+  (if source (el-subseq source start end) (el-buffer-value start end)))
 
-(defun el-expand-replacement (text source sub)
-  (with-output-to-string (out)
-    (flet ((invalid () (el-error "Invalid backslash in replacement text")))
-      (loop for i from 0 below (length text) for c = (char text i) do
-        (if (char/= c #\\) (write-char c out)
-            (progn
-              (when (= (incf i) (length text)) (invalid))
-              (let ((escape (char text i)))
-                (cond ((char= escape #\\) (write-char escape out))
-                      ((char= escape #\?) (write-string "\\?" out))
-                      ((or (char= escape #\&) (char<= #\1 escape #\9))
-                       (multiple-value-bind (a b)
-                           (el-replacement-bounds
-                            (if (char= escape #\&) sub (digit-char-p escape)) source)
-                         (when a (write-string (el-replacement-slice source a b) out))))
-                      (t (invalid))))))))))
+(defun el-expand-replacement (input source sub)
+  ;; Accumulate slices in their original representation. A backreference
+  ;; can include an eight-bit character or an Emacs-specific code.
+  (let* ((unibyte (and (not source) (not (el-value (el-intern "enable-multibyte-characters")))))
+         (text (if unibyte (el-buffer-input input) input))
+         (slash (el-array-element text (char-code #\\)))
+         (from 0) pieces)
+    (flet ((invalid () (el-error "Invalid backslash in replacement text"))
+           (emit (start end)
+             (when (< start end)
+               (let ((part (el-subseq text start end (not source))))
+                 ;; In a unibyte buffer, search.c emits each literal via
+                 ;; CHAR_STRING but copies matched bytes unchanged.
+                 (push (if unibyte (miricl-utf8:encode part) part) pieces)))))
+      (loop for index = (position slash text :start from) while index do
+        (when (= (1+ index) (length text)) (invalid))
+        (let* ((code (el-string-code text (1+ index)))
+               (escape (if (< code 128) (code-char code) (invalid))))
+          (emit from index)
+          (setq from (+ index 2))
+          (cond ((char= escape #\\) (emit index (1+ index)))
+                ((and source (char= escape #\?)) (emit index from))
+                ((or (char= escape #\&) (char<= #\1 escape #\9))
+                 (let ((reg (if (char= escape #\&) sub (digit-char-p escape))))
+                   ;; Only the string path accepts an out-of-range group.
+                   (unless (or source (nthcdr (* 2 reg) *el-match-data*)) (invalid))
+                   (multiple-value-bind (a b) (el-replacement-bounds reg source)
+                     (when a (push (el-replacement-slice source a b) pieces)))))
+                (t (invalid)))))
+      (if (zerop from) input
+          (progn (emit from (length text)) (el-concat-sequences (nreverse pieces)))))))
 
-(defun el-replacement-case (old new)
-  ;; Preserve the interior case of capitalized words in the replacement.
-  (let ((initial t) (capitals t) upper lower multiple)
-    (loop for c across old do
-      (when (and initial (not (upper-case-p c))) (setq capitals nil))
-      (when (and (not initial) (both-case-p c)) (setq multiple t))
-      (when (upper-case-p c) (setq upper t))
-      (when (lower-case-p c) (setq lower t))
-      (setq initial (not (el-word-class (char-code c)))))
-    (cond ((and (not lower) (or multiple (and capitals upper))) (string-upcase new))
-          ((and capitals multiple)
-           (setq initial t)
-           (map 'string (lambda (c)
-                          (prog1 (if initial (char-upcase c) c)
-                            (setq initial (not (el-word-class (char-code c))))))
-                new))
-          (t new))))
+(defun el-replacement-case (old)
+  ;; Follow search.c's case action with the selected syntax and case
+  ;; tables, including case-symbols-as-words for symbol constituents.
+  (let ((syntax (el-syntax-table)) (symbols (el-value (el-intern "case-symbols-as-words")))
+        (initial t) (capitals t) upper lower multiple)
+    (loop for i below (length old) for code = (el-multibyte-code old i)
+          for kind = (el-case-class code)
+          for class = (el-syntax-class (el-char-ref syntax code)) do
+      (when (and initial (not (eq kind :upper))) (setq capitals nil))
+      (when (and (not initial) kind) (setq multiple t))
+      (case kind (:upper (setq upper t)) (:lower (setq lower t)))
+      (setq initial (not (or (= class 2) (and symbols (= class 3))))))
+    (cond ((and (not lower) (or multiple (and capitals upper))) :up)
+          ((and capitals multiple) :initials))))
 
-(defun el-replace-buffer-match (start end text)
-  (let ((data *el-match-data*) (buffer *el-match-buffer*) (delta (- (length text) (- end start))))
-    (el-check-writable)
-    (el-goto start)
-    (when (< start end) (el-delete-region start end))
-    (when (plusp (length text)) (el-insert text))
-    ;; Start positions stay before an insertion, end positions move after it.
+(defun el-adjust-search-registers (data start end new-end)
+  ;; Start positions stay before an insertion, end positions move after it.
+  (let ((delta (- new-end end)))
     (loop for pair on data by #'cddr for a = (first pair) for b = (second pair)
           when a do
             (when (> a start) (setf (first pair) (if (>= a end) (+ a delta) start)))
             (cond ((>= b end) (setf (second pair) (+ b delta)))
-                  ((> b start) (setf (second pair) start))))
-    (setq *el-match-data* data *el-match-buffer* buffer))
+                  ((> b start) (setf (second pair) start))))))
+
+(defun el-replace-buffer-match (start end text action)
+  (let ((data *el-match-data*) (buffer *el-match-buffer*) newpoint)
+    ;; Update registers before after-change-functions observe the
+    ;; replacement. As in search.c, case conversion is a separate edit.
+    (el-replace-region start end text nil nil nil
+      (lambda (a b new)
+        (el-adjust-search-registers data a b new)
+        (setq *el-match-data* data *el-match-buffer* buffer start a newpoint new)))
+    (when action (el-case-span start newpoint action))
+    (el-goto newpoint))
   nil)
 
 (def-el "replace-match" (replacement &optional fixedcase literal string subexp)
@@ -161,21 +193,10 @@
       (el-signal "args-out-of-range" (list sub 0 (1- (truncate (length *el-match-data*) 2)))))
     (multiple-value-bind (start end) (el-replacement-bounds sub string)
       (unless start (el-signal "error" (list "replace-match subexpression does not exist" sub)))
-      (if (and string literal fixedcase (or (el-wide-string-p string) (el-wide-string-p replacement)))
-          (el-concat (subseq string 0 start) replacement (subseq string end))
-          (el-replace-text string replacement sub start end fixedcase literal)))))
-
-(defun el-replace-text (string replacement sub start end fixedcase literal)
-  (let ((source (and string (el-string string))) (text (el-string replacement)))
-    (unless (or literal (not (find #\\ text)))
-      (setq text (el-expand-replacement text source sub)))
-    (unless fixedcase
-      (setq text (el-replacement-case (el-replacement-slice source start end) text)))
-    (if source
-        (let ((result (concatenate 'string (subseq source 0 start) text (subseq source end))))
-          (if (and (or (el-byte-string-p string) (el-byte-string-p replacement))
-                   (or (el-byte-string-p string) (every (lambda (c) (< (char-code c) 128)) source))
-                   (or (el-byte-string-p replacement) (every (lambda (c) (< (char-code c) 128)) replacement)))
-              (map '(vector (unsigned-byte 8)) #'char-code result)
-              result))
-        (el-replace-buffer-match start end text))))
+      (let* ((action (unless fixedcase (el-replacement-case (el-replacement-slice string start end))))
+             (text (if literal replacement (el-expand-replacement replacement string sub))))
+        (if string
+            (el-concat (el-subseq string 0 start)
+                       (if action (el-convert-case text action) text)
+                       (el-subseq string end))
+            (el-replace-buffer-match start end text action))))))

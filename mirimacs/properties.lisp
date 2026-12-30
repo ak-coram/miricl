@@ -6,26 +6,6 @@
                            '("composition" "syntax-table" "display")))
   (el-make-variable-buffer-local symbol))
 
-(def-el "propertize" (string &rest properties)
-  (when (oddp (length properties))
-    (el-signal "wrong-number-of-arguments"
-               (list (el-intern "propertize") (1+ (length properties)))))
-  (unless (el-string-p string) (el-wrong-type "stringp" string))
-  (let ((result (copy-seq string)) (pairs (reverse properties)))
-    (if (zerop (length string)) result
-        (el-store-string-runs
-         result
-         (loop for (start . plist) in (or (el-string-runs string) '((0)))
-               ;; text-properties-at exposes the plist, so check it before copying.
-               do (unless (evenp (el-list-length plist)) (el-wrong-type "plistp" plist))
-                  (setq plist (copy-list plist))
-                  ;; Install pairs from right to left. The first occurrence wins.
-                  (loop for (value key) on pairs by #'cddr
-                        for entry = (el-plist-member plist key)
-                        do (if entry (setf (cadr entry) value)
-                               (setq plist (list* key value plist))))
-               collect (cons start plist))))))
-
 ;; Sparse (start . plist) boundaries. Like the line index, two stacks
 ;; let sequential writes and edits move just the boundaries they cross.
 ;; The split follows the last property write, independently of point and
@@ -72,6 +52,23 @@
             (dolist (entry entries runs)
               (vector-push-extend (cons (car entry) (cdr entry)) (el-runs-right runs))))))))
 
+(def-el "object-intervals" (object)
+  (let* ((buffer (el-buffer-p object))
+         (base (if buffer 1 0))
+         (size (cond (buffer (when (el-buffer-name object)
+                               (el-text-size (el-buffer-text object))))
+                     ((el-string-p object) (length object))
+                     (t (el-wrong-type "buffer-or-string-p" object))))
+         (runs (and size (el-object-runs object)))
+         intervals)
+    ;; fns.c:collect_interval uses zero-based offsets for the complete
+    ;; text and shares the property list, as text-properties-at does.
+    (when runs
+      (el-map-property-runs runs base (+ base size)
+                            (lambda (a b plist)
+                              (push (list (- a base) (- b base) plist) intervals))))
+    (nreverse intervals)))
+
 (defun el-property-bounds (object from to &optional pointp)
   (let* ((buffer (el-buffer-p object))
          (limit (cond (buffer (1+ (el-text-size (el-buffer-text (el-live-buffer object)))))
@@ -95,6 +92,18 @@
 
 (defun el-get-text-property (position prop &optional object)
   (el-lookup-char-property (el-text-properties-at position object) prop))
+
+(def-el "get-display-property" (position spec &optional object properties)
+  (if properties
+      (unless (listp properties) (el-wrong-type "listp" properties))
+      (setq properties (el-get-text-property position (el-intern "display") object)))
+  (flet ((match (item)
+           (and (consp item) (consp (cdr item)) (el-eq (car item) spec))))
+    (let ((item (cond ((el-character-vector-p properties) (find-if #'match properties))
+                      ((and (consp properties) (consp (car properties)))
+                       (car (el-matching-tail properties #'match t)))
+                      ((match properties) properties))))
+      (if (cddr item) (cdr item) (second item)))))
 
 (defun el-overlay-priorities (overlay)
   (let* ((priority (el-lookup-char-property (el-overlay-plist overlay) (el-intern "priority") nil))
@@ -229,22 +238,43 @@
 
 (el-primitives ("invisible-p" (pos-or-prop) el-invisible-p))
 
-(defun el-map-face-runs (text start end function)
-  (let ((runs (el-text-properties text)))
-    (when (and runs (< start end))
-      (let ((key (el-intern "face")))
-        (el-map-property-runs
-         runs start end
-         (lambda (a b plist)
-           (let ((face (el-lookup-char-property plist key)))
-             (when face (funcall function a b face)))))))))
+(defun el-overlay-face-runs (start end window)
+  ;; Sweep the endpoints once for this patch. Unlike get-char-property,
+  ;; redisplay merges each attribute with lower-priority faces.
+  (let ((key (el-intern "face")) events active result (from start))
+    (dolist (overlay (el-overlapping-overlays start end nil window))
+      (when (el-lookup-char-property (el-overlay-plist overlay) key nil)
+        (push (cons (el-marker-position (el-overlay-front overlay)) overlay) events)
+        (push (cons (el-marker-position (el-overlay-rear overlay)) overlay) events)))
+    (loop for (at . overlay) in (stable-sort events #'< :key #'car)
+          when (and active (< from at)) do
+            (push (list from at
+                        (loop for item in active
+                              collect (el-lookup-char-property (el-overlay-plist item) key nil)))
+                  result)
+          do (setq from at
+                   active (if (= at (el-marker-position (el-overlay-rear overlay)))
+                              (delete overlay active :test #'eq)
+                              (merge 'list active (list overlay) #'el-overlay-precedes-p))))
+    (nreverse result)))
 
-(defun el-same-properties-p (a b)
-  (or (eq a b)
-      (and a b (= (el-list-length a) (el-list-length b))
-           (loop for (key value) on a by #'cddr
-                 for entry = (el-plist-member b key)
-                 always (and entry (el-eq value (cadr entry)))))))
+(defun el-map-face-runs (text start end layers function)
+  ;; Rows are visited in order. Discard finished overlay runs, keeping
+  ;; those that extend across a newline for the next row.
+  (let ((key (el-intern "face")))
+    (el-map-property-runs
+     (el-text-properties text) start end
+     (lambda (a b plist)
+       (let ((base (el-lookup-char-property plist key)))
+         (loop while (< a b) do
+           (loop while (and layers (<= (second (car layers)) a)) do (pop layers))
+           (let* ((run (car layers))
+                  (active (and run (<= (first run) a)))
+                  (next (if run (min b (if active (second run) (first run))) b))
+                  (face (if active (append (third run) (and base (list base))) base)))
+             (when face (funcall function a next face))
+             (setq a next)))))))
+  layers)
 
 (defun el-find-text-property (start end prop value object match)
   (unless object (setq object *el-buffer*))
@@ -293,8 +323,10 @@
 (def-el "previous-property-change" (position &optional object limit)
   (el-property-change position object limit t))
 
-(defun el-char-property-change (position limit backward &optional (prop nil single))
-  (let ((pos (el-position position)) (bound (if backward 1 (el-point-max))))
+(defun el-overlay-change (pos backward &optional limit)
+  ;; Both markers count, including coincident endpoints on an empty
+  ;; overlay. Indirect buffers share their text but not their overlays.
+  (let ((bound (if backward (el-point-min) (el-point-max))))
     (when limit
       (setq limit (el-position limit)
             bound (if backward (max bound limit) (min bound limit))))
@@ -303,6 +335,10 @@
         (let ((edge (el-marker-position marker)))
           (when (if backward (< bound edge pos) (< pos edge bound))
             (setq bound edge)))))
+    bound))
+
+(defun el-char-property-change (position limit backward &optional (prop nil single))
+  (let* ((pos (el-position position)) (bound (el-overlay-change pos backward limit)))
     (if single (el-property-change pos nil bound backward prop)
         (el-property-change pos nil bound backward))))
 
@@ -319,7 +355,7 @@
            (el-single-char-change position prop nil limit backward)))
         (t
          (let* ((pos (el-position position))
-                (bound (if backward (max 1 (if limit (el-position limit) 1))
+                (bound (if backward (max (el-point-min) (if limit (el-position limit) (el-point-min)))
                            (min (el-point-max) (if limit (el-position limit) (el-point-max))))))
            (el-region-bounds pos pos)
            (when (if backward (<= pos bound) (>= pos bound)) (return-from el-single-char-change bound))
@@ -361,7 +397,7 @@
 (def-el "field-string" (&optional pos)
   (el-copy-buffer-substring (el-field-edge pos t) (el-field-edge pos nil)))
 (def-el "field-string-no-properties" (&optional pos)
-  (el-buffer-substring (el-field-edge pos t) (el-field-edge pos nil)))
+  (el-buffer-value (el-field-edge pos t) (el-field-edge pos nil)))
 (def-el "delete-field" (&optional pos)
   (let ((start (el-field-edge pos t)) (end (el-field-edge pos nil)))
     (unless (= start end) (el-delete-region start end)))
@@ -390,11 +426,6 @@
 (el-primitives
  ("constrain-to-field" (new-pos old-pos &optional escape-from-edge only-in-line inhibit-capture-property)
   el-constrain-to-field))
-
-;; text-properties-at exposes the list spine. Validate it before copying
-;; or traversing it during a commit, including the two surviving neighbors.
-(defun el-check-property-list (plist)
-  (when (oddp (el-list-length plist)) (el-error "Odd length text property list")))
 
 (defun el-check-run-lists (runs start end)
   (when runs
@@ -529,6 +560,7 @@
           (progn
             (setf (el-text-properties text) runs (el-text-modified text) t)
             (incf (el-text-tick text))
+            (el-end-scroll)
             (when clean (setf (el-text-clean-entry text) clean))
             (unless (eq undo t) (el-set (el-intern "buffer-undo-list") undo nil))
             (when (and *el-view* (eq text (el-view-text *el-view*)))
@@ -554,17 +586,17 @@
       (when (= a b) (return-from el-change-properties nil))
       ;; Defer the real update until after a possible callback. It can
       ;; replace the text, edit the range or change the property list.
-      (when (and buffer (el-value (el-intern "before-change-functions"))
-                 (not (el-value (el-intern "inhibit-modification-hooks"))))
-        (unless (el-commit-properties object a b properties operation t)
-          (return-from el-change-properties nil))
-        (el-change-hook "before-change-functions" a b))
-      (when (miricl-threads:without-interrupts
-              (el-property-bounds object a b)
-              (if (eq operation :remove) (el-list-length properties) (el-check-property-list properties))
-              (el-commit-properties object a b properties operation))
-        (when buffer (el-change-hook "after-change-functions" a b (- b a)))
-        t))))
+      (let (hooks)
+        (when (and buffer (el-need-change-probe-p))
+          (unless (el-commit-properties object a b properties operation t)
+            (return-from el-change-properties nil))
+          (setq hooks (el-before-change a b)))
+        (when (miricl-threads:without-interrupts
+                (el-property-bounds object a b)
+                (if (eq operation :remove) (el-list-length properties) (el-check-property-list properties))
+                (el-commit-properties object a b properties operation))
+          (when buffer (el-after-change hooks a b (- b a)))
+          t)))))
 
 (defun el-undo-property-change (record)
   (unless (and (consp (cdr record)) (consp (cddr record)) (consp (cdddr record))
