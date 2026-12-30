@@ -298,11 +298,23 @@
 (defun el-plist-get (plist key &optional predicate)
   (cadr (el-scan-plist plist key predicate :get)))
 
-(defun el-lookup-char-property (plist prop)
+(el-defvar (el-intern "char-property-alias-alist") nil)
+(el-defvar (el-intern "default-text-properties") nil)
+(defun el-lookup-char-property (plist prop &optional (textp t))
+  ;; A direct nil shadows both the category and aliases.  Like GNU
+  ;; intervals.c, look up aliases only in the original property list.
   (let ((entry (el-plist-member plist prop)))
     (if entry (cadr entry)
-        (let ((category (el-plist-get plist (el-intern "category"))))
-          (and category (symbolp category) (el-get category prop))))))
+        (or (let ((category (el-plist-get plist (el-intern "category"))))
+              (and category (symbolp category) (el-get category prop)))
+            (let ((aliases (el-value (el-intern "char-property-alias-alist"))))
+              (when aliases
+                (el-list-length aliases)
+                (let ((keys (cdr (find-if (lambda (item) (and (consp item) (eq (car item) prop)))
+                                          aliases))))
+                  (el-list-length keys)
+                  (loop for key in keys thereis (el-plist-get plist key)))))
+            (and textp (el-plist-get (el-value (el-intern "default-text-properties")) prop))))))
 
 (defun el-string-properties-at (index object)
   (loop for (start . plist) in (el-string-runs object)

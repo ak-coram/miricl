@@ -103,8 +103,9 @@
             (when takes-value (push value actions))))))
     (unless (or batch kill tty) (error "mirimacs requires a terminal or --batch"))
     (when directory
-      (js-invoke (js-global "process") "chdir" directory)
-      (setq default-directory (file-name-as-directory (expand-file-name directory))))
+      (let ((expanded (file-name-as-directory (expand-file-name directory))))
+        (js-invoke (js-global "process") "chdir" directory)
+        (setq default-directory expanded)))
     (when init-dir
       (setq user-emacs-directory (file-name-as-directory (expand-file-name init-dir)))
       (mirimacs--initialize-paths))
@@ -114,20 +115,9 @@
           command-line-processed t
           inhibit-startup-screen t
           command-line-args (cons "mirimacs" (append script (nreverse actions) (when kill '("--kill")))))
-    ;; startup.el displays the most recent visit first and then asks
-    ;; for a second window for earlier visits. Keep them in the buffer
-    ;; list and return focus to the last file on this one-window frame.
-    (let* ((initial-scratch-message nil)
-           (inhibit-startup-buffer-menu t)
-           (focus nil)
-           (display-buffer-overriding-action
-            (list (list (lambda (buffer alist)
-                          (when (cdr (assq 'inhibit-same-window alist))
-                            (setq focus (window-buffer))
-                            (set-window-buffer (selected-window) buffer)
-                            (selected-window)))))))
-      (command-line-1 (cdr command-line-args))
-      (when (buffer-live-p focus) (switch-to-buffer focus)))
+    (let ((initial-scratch-message nil)
+          (inhibit-startup-buffer-menu t))
+      (command-line-1 (cdr command-line-args)))
     (when batch (kill-emacs 0))))
 
 (defun mirimacs--launch (arguments tty)

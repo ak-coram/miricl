@@ -3,6 +3,18 @@
 (defun mirimacs-motion-check (ok name)
   (if (not ok) (error "Motion test failed: %s" name)))
 
+(let ((tab-width 3) (ctl-arrow nil)
+      (char-width-table (copy-sequence char-width-table)))
+  (aset char-width-table ?λ 3)
+  (mirimacs-motion-check
+   (and (= (string-width "ab\tc\n") 6)
+        (= (string-width "\1") 4)
+        (= (string-width "aλbc" 1 -1) 4)
+        (condition-case nil (string-width "abc" 'bad) (wrong-type-argument t))
+        (condition-case nil (string-width "abc" -4) (args-out-of-range t))
+        (= (string-width "á界") 3))
+   'string-width))
+
 (with-temp-buffer
   (insert "one_two!")
   (goto-char 1)

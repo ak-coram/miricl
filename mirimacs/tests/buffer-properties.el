@@ -108,4 +108,20 @@
                (eq 'recovered (get-text-property 1 'face)))
     (error "Property error recovery failed")))
 
+(with-temp-buffer
+  (let ((char-property-alias-alist '((primary alternate)))
+        (default-text-properties '(primary fallback))
+        (category (make-symbol "category")))
+    (put category 'primary 'inherited)
+    (insert "abcd")
+    (put-text-property 2 5 'alternate 'via-alias)
+    (put-text-property 3 5 'category category)
+    (put-text-property 4 5 'primary nil)
+    (let ((text (buffer-string)))
+      (dotimes (i 4)
+        (let ((expected (nth i '(fallback via-alias inherited nil))))
+          (unless (and (eq (get-text-property i 'primary text) expected)
+                       (eq (get-char-property (1+ i) 'primary) expected))
+            (error "Incorrect property precedence at %d" i)))))))
+
 'buffer-properties-ok

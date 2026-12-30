@@ -16,7 +16,7 @@ assert.equal(notice, await readFile(new URL('../editor/NOTICE', import.meta.url)
 // the worker to load Lisp libraries after the initial image restore.
 const editor = name => pathToFileURL(file('mirimacs/' + name));
 for (const name of ['index.html', 'style.css', 'browser.mjs', 'worker.mjs', 'canvas.mjs',
-  'lisp/ielm.el', 'lisp/play/dunnet.el', 'lisp/eshell/esh-module-loaddefs.el',
+  'lisp.tar',
   'LICENSE', 'DEPENDENCY-LICENSES.txt']) assert.ok((await stat(editor(name))).size, name);
 const {openEditor} = await import(editor('host.mjs'));
 const app = await openEditor({target: 'browser', image: editor('mirimacs-browser.wasm')});

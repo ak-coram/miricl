@@ -4,6 +4,16 @@
   (if (not ok) (error "Character test failed: %s" name)))
 
 (mirimacs-character-check
+ (and (= (read "?\\N{left-to-right override}") #x202D)
+      (= (read "?\\N{FIRST  STRONG\n\tISOLATE}") #x2068)
+      (equal (read "\"\\N{LATIN SMALL LETTER A WITH GRAVE}\\N{GRINNING FACE}\"") "à😀")
+      (equal (char-to-name #x202D) "LEFT-TO-RIGHT OVERRIDE")
+      (= (char-from-name "GREEK SMALL LETTER LAMBDA") ?λ)
+      (= (char-from-name "CJK IDEOGRAPH-4E00") #x4E00)
+      (= (char-from-name "HANGUL SYLLABLE GA") #xAC00))
+ 'unicode-names)
+
+(mirimacs-character-check
  (and (equal (mapcar #'unibyte-char-to-multibyte '(0 127 128 255)) '(0 127 #x3fff80 #x3fffff))
       (equal (mapcar #'multibyte-char-to-unibyte '(127 128 255 256 #x3fff7f #x3fff80 #x3fffff))
              '(127 128 255 -1 -1 128 255))

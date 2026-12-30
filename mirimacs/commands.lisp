@@ -1,4 +1,4 @@
-;;;; One logical window and a resumable single-line prompt. Both hosts
+;;;; One text frame and a resumable single-line prompt. Both hosts
 ;;;; deliver the same event stream. No terminal reads in the command loop.
 (in-package #:miriel)
 
@@ -16,19 +16,63 @@
 
 (def-el "minibuffer-depth" () (if *editor-prompt* 1 0))
 
-(def-el "mirimacs--invalidate" () (el-reset-viewport))
-(def-el "mirimacs--load-highlighting" ()
-  ;; Use complete keyword compiler and matcher definitions from the pin.
-  ;; Loading every major mode is independent of highlighting our viewport.
-  (unless (el-feature-p (el-intern "font-lock"))
-    (el-library-definitions
-     (editor-expand "font-lock.el" *editor-root*)
-     '("font-lock-keywords" "font-lock-keywords-case-fold-search"
-       "font-lock-multiline" "font-lock-set-defaults" "font-lock-compile-keyword"
-       "font-lock-compile-keywords" "font-lock--filter-keywords"
-       "font-lock-apply-highlight" "font-lock-fontify-anchored-keywords"
-       "font-lock-fontify-keywords-region")
-     '("defvar-local"))))
+;; The host waits for input outside Lisp. Lisp commands run with the
+;; idle clock stopped. We don't dispatch idle timers yet.
+(def-el "current-idle-time" () nil)
+
+;; keyboard.c records real input and the command each sequence invoked
+;; in a single history. Grow with input even if the limit was raised.
+(defvar *editor-recent-keys* nil)
+(defvar *editor-recent-tail* nil)
+(defvar *editor-recent-count* 0)
+(defvar *editor-lossage-size* 300)
+(el-defvar (el-intern "inhibit--record-char") nil)
+(el-defvar (el-intern "record-all-keys") nil)
+
+(defun editor-trim-keys ()
+  (loop while (> *editor-recent-count* *editor-lossage-size*)
+        do (pop *editor-recent-keys*) (decf *editor-recent-count*)))
+
+(defun editor-record-key (event)
+  (unless (or (editor-variable "executing-kbd-macro")
+              (and (editor-variable "inhibit--record-char")
+                   (not (editor-variable "record-all-keys"))))
+    (let ((cell (list event)))
+      (if *editor-recent-tail*
+          (setf (cdr *editor-recent-tail*) cell)
+          (setq *editor-recent-keys* cell))
+      (setq *editor-recent-tail* cell)
+      (incf *editor-recent-count*)
+      (editor-trim-keys))))
+
+(def-el "recent-keys" (&optional include-cmds)
+  (coerce (if include-cmds *editor-recent-keys*
+              (loop for key in *editor-recent-keys*
+                    unless (and (consp key) (null (car key))) collect key))
+          'vector))
+
+(def-el "clear-this-command-keys" (&optional keep-record)
+  (setq *editor-keys* #())
+  (unless keep-record
+    (setq *editor-recent-keys* nil *editor-recent-tail* nil *editor-recent-count* 0))
+  nil)
+
+(def-el "lossage-size" (&optional arg)
+  (when arg
+    ;; MIN_NUM_RECENT_KEYS and MAX_NUM_RECENT_KEYS in GNU Emacs 31.1.
+    (unless (typep arg '(integer 0 *)) (el-signal "user-error" (list "Value must be a positive integer")))
+    (when (< arg 100) (el-signal "user-error" (list "Value must be >= 100")))
+    (when (> arg (floor #x7fffffff 64))
+      (el-signal "user-error" (list "Value must be <= 33554431")))
+    (setq *editor-lossage-size* arg)
+    (editor-trim-keys))
+  *editor-lossage-size*)
+
+;; The bindings in minibuffer.el must be dynamic even when completing
+;; directly in a buffer, outside a minibuffer prompt.
+(dolist (name '("minibuffer-completion-table" "minibuffer-completion-predicate"
+                "minibuffer-completing-file-name" "minibuffer-allow-text-properties"))
+  (el-defvar (el-intern name) nil))
 
 ;; The interactive image only preloads selected simple.el commands.
 ;; Load the rest of the selection support if a mode actually needs it.
@@ -51,23 +95,29 @@
   (declare (ignore caller))
   (el-list-length data)
   (let ((label (el-symbol-name (el-check-symbol (car data)))))
-    (setq *editor-echo*
-          (concatenate 'string (or context "")
-                       (if (and (member label '("error" "user-error") :test #'equal)
-                                (stringp (second data)))
-                           (second data)
-                           (format nil "~A~@[ ~A~]" label (when (cdr data) (print-elisp (cdr data))))))))
+    (el-funcall
+     (el-intern "message") "%s"
+     (concatenate 'string (or context "")
+                  (if (and (member label '("error" "user-error") :test #'equal)
+                           (stringp (second data)))
+                      (second data)
+                      (format nil "~A~@[ ~A~]" label (when (cdr data) (print-elisp (cdr data))))))))
   nil)
 
 (defstruct editor-prompt label callback complete (input "") (cursor 0)
   search-start search-origin forward failed)
 
-(defun editor-prompt (label callback)
+(defun editor-prompt (label callback &optional complete)
   (unless (stringp label) (el-wrong-type "stringp" label))
-  (setq *editor-prompt* (make-editor-prompt :label label :callback callback))
+  (setq *editor-prompt* (make-editor-prompt :label label :callback callback :complete complete))
   nil)
 
+(defun editor-hide-completions ()
+  (when (and *editor-prompt* (editor-variable "mirimacs--completion-window"))
+    (el-funcall (el-intern "mirimacs--hide-completions"))))
+
 (defun editor-cancel ()
+  (editor-hide-completions)
   (when (and *editor-prompt* (editor-prompt-search-start *editor-prompt*))
     (el-goto (editor-prompt-search-start *editor-prompt*)))
   (setq *editor-prompt* nil *editor-keys* #() *editor-prefix* "")
@@ -80,16 +130,21 @@
           (funcall callback)
           (setq *editor-echo* "Canceled")))))
 
+(defun editor-unsaved-p (buffer)
+  ;; Appending to the read-only message log marks it modified.
+  (and (el-buffer-modified buffer)
+       (or (el-buffer-file buffer)
+           (not (eq (gethash (el-intern "major-mode") (el-buffer-locals buffer))
+                    (el-intern "messages-buffer-mode"))))))
+
 (def-el "mirimacs--quit" ()
-  (if (some #'el-buffer-modified *el-buffers*)
+  (if (some #'editor-unsaved-p *el-buffers*)
       (editor-confirm "Discard unsaved changes and quit? (yes or no) "
                       (lambda () (setq *editor-quit* t)))
       (setq *editor-quit* t)))
 
 (def-el "mirimacs--prompt" (label callback &optional complete)
-  (editor-prompt label (el-function callback))
-  (setf (editor-prompt-complete *editor-prompt*) complete)
-  nil)
+  (editor-prompt label (el-function callback) complete))
 
 (def-el "mirimacs--search" (forward)
   (editor-prompt "" nil)
@@ -109,6 +164,7 @@
             t))))
 
 (defun editor-prompt-key (prompt key &optional paste)
+  (editor-hide-completions)
   (let* ((input (editor-prompt-input prompt)) (cursor (editor-prompt-cursor prompt))
          (searching (editor-prompt-search-start prompt)))
     (flet ((replace-text (a b text)
@@ -117,9 +173,10 @@
                    (editor-prompt-cursor prompt) (+ a (length text)))
              (when searching (editor-search prompt))))
       (cond ((or paste (= 1 (length key))) (replace-text cursor cursor key))
-            ((and (equal key "TAB") (editor-prompt-complete prompt))
-             (let ((result (el-funcall (editor-prompt-complete prompt) input)))
-               (when (stringp result) (replace-text 0 (length input) result))))
+            ((and (editor-prompt-complete prompt)
+                  (member key '("TAB" "M-TAB" "C-M-i") :test #'equal))
+             (let ((result (el-funcall (editor-prompt-complete prompt) (subseq input 0 cursor))))
+               (when (stringp result) (replace-text 0 cursor result))))
             ((equal key "RET")
              (setq *editor-prompt* nil)
              (when (editor-prompt-callback prompt)
@@ -189,7 +246,8 @@
          (primitive (gethash fn *editor-commands*))
          ;; A resumable file prompt supplies the argument to the upstream
          ;; find-file command. Its usual reader waits in a recursive edit.
-         (spec (second (or primitive form))) (arg (editor-variable "current-prefix-arg")))
+         (spec (second (or primitive form))) (arg (editor-variable "current-prefix-arg"))
+         (event-index 0))
     (labels ((invoke (args)
                (el-list-length args)
                (when record
@@ -200,45 +258,60 @@
                  (prog1 (apply #'el-funcall (el-intern "funcall-interactively") fn args)
                    (when (and primitive (member command (mapcar #'el-intern '("save-buffer" "write-file"))))
                      (el-funcall (el-intern "mirimacs--save-message"))))))
-             (accept (type text)
+             (accept (type text next)
                (setq record t)
                (cond ((char= type #\x)
                       (multiple-value-bind (datum pos eof) (read-elisp text)
                         (when (or eof (/= (el-skip-space text pos (length text)) (length text)))
                           (el-error "Expected one expression"))
-                        (invoke (list datum))))
+                        (funcall next datum)))
                      ((char= type #\b)
                       (let ((buffer (el-live-buffer (if (equal text "") *el-buffer* text))))
-                        (if (and (eq command (el-intern "kill-buffer")) (el-buffer-modified buffer))
+                        (if (and (eq command (el-intern "kill-buffer")) (editor-unsaved-p buffer))
                             (editor-confirm "Discard unsaved changes? (yes or no) "
-                                            (lambda () (invoke (list buffer))))
-                            (invoke (list (el-buffer-name buffer))))))
-                     ((and (char= type #\B) (equal text "")) (invoke (list (el-buffer-name (el-other-buffer)))))
+                                            (lambda () (funcall next buffer)))
+                            (funcall next (el-buffer-name buffer)))))
+                     ((and (char= type #\B) (equal text "")) (funcall next (el-buffer-name (el-other-buffer))))
                      ((and (char= type #\F) (equal text "")) (el-error "File name required"))
-                     (t (invoke (list text))))))
+                     (t (funcall next text))))
+             (arguments (start args)
+               (if (>= start (length spec)) (invoke (nreverse args))
+                   (let ((kind (char spec start))
+                         (end (or (position #\Newline spec :start start) (length spec))))
+                     (flet ((more (value) (arguments (1+ end) (cons value args))))
+                       (case kind
+                         (#\i (more nil))
+                         (#\e
+                          (let* ((events (or keys *editor-keys*))
+                                 (index (position-if #'consp events :start event-index)))
+                            (unless index (el-error "Command requires a non-keyboard event"))
+                            (setq event-index (1+ index))
+                            (more (aref events index))))
+                         (#\p (more (editor-prefix-number arg)))
+                         (#\P (more arg))
+                         (#\d (more (el-point)))
+                         (#\m (more (el-mark-position)))
+                         (#\r (arguments (1+ end)
+                                         (list* (max (el-mark-position) (el-point))
+                                                (min (el-mark-position) (el-point)) args)))
+                         ((#\F #\B #\b #\s #\x)
+                          (editor-prompt (subseq spec (1+ start) end)
+                                         (lambda (text) (accept kind text #'more))
+                                         (case kind
+                                           (#\F (el-intern "mirimacs--complete-file"))
+                                           ((#\B #\b) (el-intern "mirimacs--complete-buffer"))
+                                           (#\x (el-intern "mirimacs--complete-expression")))))
+                         (otherwise (el-error "Unsupported interactive spec ~A" spec))))))))
       (cond ((and primitive (eq command (el-intern "save-buffer")) (not (el-buffer-file *el-buffer*)))
              (editor-prompt "File to save in: "
                             (lambda (path)
                               (editor-save path)
-                              (el-funcall (el-intern "mirimacs--save-message")))))
+                              (el-funcall (el-intern "mirimacs--save-message")))
+                            (el-intern "mirimacs--complete-file")))
             ((not (stringp spec)) (invoke (and spec (eval-form spec t))))
-            (t
-             (when (find #\* spec :end (or (position-if-not (lambda (x) (find x "*^@")) spec)
-                                            (length spec)))
-               (el-check-writable))
-             (let* ((string (string-left-trim "*^@" spec))
-                    (kind (when (plusp (length string)) (char string 0))))
-               (case kind
-                 ((nil) (invoke nil))
-                 (#\p (invoke (list (editor-prefix-number arg))))
-                 (#\P (invoke (list arg)))
-                 (#\d (invoke (list (el-point))))
-                 (#\m (invoke (list (el-mark-position))))
-                 (#\r (invoke (list (min (el-mark-position) (el-point))
-                                    (max (el-mark-position) (el-point)))))
-                 ((#\F #\B #\b #\s #\x)
-                  (editor-prompt (subseq string 1) (lambda (text) (accept kind text))))
-                 (otherwise (el-error "Unsupported interactive spec ~A" spec)))))))))
+            (t (let ((start (or (position-if-not (lambda (x) (find x "*^@")) spec) (length spec))))
+                 (when (find #\* spec :end start) (el-check-writable))
+                 (arguments start nil)))))))
 
 (el-primitives
  ("interactive-form" (command) editor-interactive-form)
@@ -260,10 +333,16 @@
 (def-el "this-command-keys-vector" () (copy-seq *editor-keys*))
 (def-el "current-bidi-paragraph-direction" () (el-intern "left-to-right"))
 (el-defvar (el-intern "inhibit-message") nil)
+(el-defvar (el-intern "message-log-max") 1000)
+(el-defvar (el-intern "messages-buffer-name") "*Messages*")
 (def-el "current-message" ()
   (when (plusp (length *editor-echo*)) *editor-echo*))
 (def-el "message" (string &rest args)
   (let ((message (when string (apply #'el-format string args))))
+    ;; Start the log with the editor session, after building the image.
+    (when (and (plusp (length message)) (editor-variable "message-log-max")
+               (editor-variable "before-init-time"))
+      (el-funcall (el-intern "mirimacs--log-message") message))
     (unless (editor-variable "inhibit-message")
       (setq *editor-echo* (or message ""))
       (miricl:target-case
@@ -274,7 +353,7 @@
     message))
 
 (defun editor-scroll (arg direction)
-  (let* ((amount (if arg (editor-prefix-number arg) (max 1 (- *editor-rows* 2))))
+  (let* ((amount (if arg (editor-prefix-number arg) (max 1 (- (editor-body-height (editor-window)) 2))))
          (n (* direction amount)))
     (setf (el-buffer-top *el-buffer*) (max 0 (+ (el-buffer-top *el-buffer*) n)))
     (el-vertical-motion n)))
@@ -284,9 +363,10 @@
 (defun editor-wheel (amount)
   ;; Preserve point until it would leave the window.
   (let* ((last (el-last-line (el-current-text)))
-         (top (max 0 (min (+ (el-buffer-top *el-buffer*) amount) (- (1+ last) *editor-rows*))))
+         (height (editor-body-height (editor-window)))
+         (top (max 0 (min (+ (el-buffer-top *el-buffer*) amount) (- (1+ last) height))))
          (line (el-current-line))
-         (target (max top (min line (+ top *editor-rows* -1)))))
+         (target (max top (min line (+ top height -1)))))
     (setf (el-buffer-top *el-buffer*) top)
     (unless (= target line) (el-vertical-motion (- target line)))))
 
@@ -311,6 +391,8 @@
     (el-run-hook (el-intern "delayed-warnings-hook") nil nil (el-intern "mirimacs--warning-hook"))))
 
 (defun editor-command (command original event)
+  (when (consp event) (editor-record-key event))
+  (editor-record-key (cons nil command))
   (editor-set "this-original-command" original)
   (editor-set "this-command" command)
   (editor-set "last-command-event" event)
@@ -336,11 +418,15 @@
 
 (defun editor-key (key)
   (setq *editor-echo* "")
+  (let ((event (editor-event key)))
+    (editor-record-key event)
+    (editor-handle-key event key)))
+
+(defun editor-handle-key (event key)
   (when (equal key "C-g") (editor-cancel))
   (if *editor-prompt*
       (editor-prompt-key *editor-prompt* key)
-      (let* ((event (editor-event key))
-             (map (editor-variable "key-translation-map"))
+      (let* ((map (editor-variable "key-translation-map"))
              (translation (and map (not (and (consp map) (null (cdr map))))
                                (el-lookup-events map (list event)))))
         ;; Translate a single input event once. A replacement can itself
@@ -355,17 +441,55 @@
                     (editor-command-key item name))))
             (editor-command-key event key)))))
 
-(defun editor-place-point (coordinates)
+(defun editor-mouse-position (coordinates)
   (let* ((separator (or (position #\, coordinates) (el-error "Missing column")))
+         (edge (position #\, coordinates :start (1+ separator)))
          (row (parse-integer coordinates :end separator))
-         (column (parse-integer coordinates :start (1+ separator)))
-         (line (+ (el-buffer-top *el-buffer*) row)))
-    (unless (and *el-view* (<= 0 row) (< row (el-view-count *el-view*)) (<= 0 column))
+         (column (parse-integer coordinates :start (1+ separator) :end edge))
+         (x (if edge (parse-integer coordinates :start (1+ edge)) 0))
+         (win (find-if (lambda (w) (and (= x (el-window-x w))
+                                         (<= 0 (- row (el-window-y w)) (1- (editor-body-height w)))))
+                       (editor-leaves))))
+    (unless (and win (<= 0 column))
       (el-error "Outside the viewport"))
+    (el-with-thread-buffer ((editor-window-buffer win))
+      (let* ((y (- row (el-window-y win)))
+             (top (el-line-index (el-current-text) (1- (editor-window-start win))))
+             (line (+ top y))
+             (pos (min (el-line-bound line t)
+                       (+ (el-line-bound line nil) (el-window-left win) column)))
+             (xy (cons column y)))
+        (list win pos xy (get-internal-real-time) nil pos xy nil '(0 . 0) '(1 . 1))))))
+
+(defun editor-mouse (kind coordinates)
+  ;; The browser supplies character offsets in the displayed logical
+  ;; lines. Resolve buffer positions here, including an inactive window's
+  ;; own start. Only the completed gesture runs a mouse command.
+  (let* ((split (position #\; coordinates))
+         (start (editor-mouse-position (subseq coordinates 0 split)))
+         (end (when split (editor-mouse-position (subseq coordinates (1+ split)))))
+         (win (car start)))
+    (unless (if (equal kind "point") (null end) (eq win (car end)))
+      (el-error "Invalid mouse gesture"))
     (editor-cancel)
-    (el-goto (min (el-line-bound line t)
-                  (+ (el-line-bound line nil) (el-view-left *el-view*) column)))
-    (editor-set "last-command" nil)))
+    ;; Dismissing a prompt may also have removed its completions window.
+    (unless (editor-live-window-p win) (return-from editor-mouse nil))
+    (setq *editor-echo* "")
+    (if (equal kind "mouse-movement")
+        (progn
+          (unless (eq win (editor-window)) (editor-select-window win))
+          (el-set-mark (second start))
+          (el-goto (second end)))
+        (let* ((type (el-intern (if end "drag-mouse-1" "mouse-1")))
+               (event (list type start (or end 1))))
+          (multiple-value-bind (command original)
+              (el-with-thread-buffer ((editor-window-buffer win))
+                (el-key-binding (vector type)))
+            (unless command (el-error "Unbound mouse event ~A" (el-symbol-name type)))
+            (el-funcall (el-intern "deactivate-mark"))
+            (editor-set "last-input-event" event)
+            (setq *editor-keys* (vector event))
+            (editor-command command original event))))))
 
 (defun editor-accept (kind value name home)
   (cond ((equal kind "key") (editor-key value))
@@ -382,7 +506,20 @@
                (el-insert value)
                (editor-post-command)
                (editor-set "last-command" (el-intern "yank")))))
-        ((equal kind "point") (editor-place-point value))
+        ((member kind '("point" "mouse-movement" "drag-mouse-1") :test #'equal)
+         (editor-mouse kind value))
+        ((equal kind "echo-area")
+         (unless *editor-prompt*
+           (let* ((type (el-intern "mouse-1"))
+                  (binding (el-lookup-events (editor-variable "minibuffer-inactive-mode-map")
+                                             (list type)))
+                  (event (list type (list (el-frame-minibuffer *editor-frame*) 1
+                                          '(0 . 0) (get-internal-real-time)) 1)))
+             (when binding
+               (editor-cancel)
+               (setq *editor-keys* (vector event) *editor-echo* "")
+               (editor-set "last-input-event" event)
+               (editor-command binding binding event)))))
         ((equal kind "wheel") (unless *editor-prompt* (editor-wheel (parse-integer value))))
         ((equal kind "import")
          (editor-cancel)
@@ -398,6 +535,9 @@
          (editor-set "default-directory" (editor-as-directory value))
          (editor-set "user-emacs-directory" (editor-expand "~/.emacs.d/"))
          (el-funcall (el-intern "mirimacs--initialize-paths"))
+         (el-funcall (el-intern "global-font-lock-mode") 1)
+         (when (equal (el-buffer-name *el-buffer*) "*scratch*")
+           (el-funcall (editor-variable "initial-major-mode")))
          (editor-set "after-init-time" (el-time-convert nil nil))
          (when (plusp (length name)) (editor-visit name)))
         ((not (member kind '("export" "resize") :test #'equal))
@@ -416,7 +556,7 @@
             (el-js-object "fromRow" y "from" x "toRow" row "to" col)
             (el-js-object "fromRow" row "from" col "toRow" y "to" x))))))
 
-;; The single visible mode line is always recomputed by editor-frame
+;; Each visible mode line is always recomputed by editor-frame
 ;; on the next redisplay, so no additional invalidation is necessary.
 (def-el "force-mode-line-update" (&optional all) all)
 
@@ -446,57 +586,73 @@
   (let ((from (editor-current-column)))
     (editor-indent-from from (max column from (+ from (or minimum 0))))))
 
+(defun editor-foreground (face cache)
+  ;; Resolve each distinct face at most once per patch, in priority order.
+  (when (consp face) (el-list-length face))
+  (loop for name in (if (consp face) face (list face))
+        thereis (and name (symbolp name)
+                     (multiple-value-bind (color known) (gethash name cache)
+                       (if known color
+                           (setf (gethash name cache)
+                                 (el-funcall (el-intern "mirimacs--display-foreground") name)))))))
+
 (defun editor-face-patch (lines first left)
   (let ((text (el-current-text)))
     (when (plusp (length lines))
-      (when (gethash (el-intern "mirimacs-highlight-mode") (el-buffer-locals *el-buffer*))
-        ;; The keyword pass changes the properties of precisely the lines
-        ;; being sent. Avoid queuing the same patch for a second paint.
-        (let ((*el-view* nil) (*el-search-cache* (list nil nil nil)))
-          (el-funcall (el-intern "mirimacs--highlight-range")
-                      (el-line-bound first nil)
-                      (el-line-bound (+ first (length lines)) nil))))
       (when (el-text-properties text)
-        (let (styles present)
+        (let ((cache (make-hash-table :test 'eq)) styles present)
           (loop for line across lines for n from first
                 for start = (+ left (el-line-bound n nil))
                 do (let (runs)
                      (el-map-face-runs
                       text start (+ start (length line))
                       (lambda (a b face)
-                        (when (consp face) (setq face (car face)))
-                        (when (and face (symbolp face))
-                          (push (el-to-js (- a start)) runs)
-                          (push (el-to-js (- b start)) runs)
-                          (push (el-to-js (el-symbol-name face)) runs))))
+                        (let ((color (editor-foreground face cache)))
+                          (when color
+                            (push (el-to-js (- a start)) runs)
+                            (push (el-to-js (- b start)) runs)
+                            (push (el-to-js color) runs)))))
                      (when runs (setq present t))
                      (push (apply #'js:array (nreverse runs)) styles)))
           (when present (apply #'js:array (nreverse styles))))))))
 
-(defun editor-frame (columns rows export)
-  (el-set-buffer (editor-window-buffer))
-  (multiple-value-bind (lines row col line left top offset count) (el-viewport rows columns)
-    (let* ((prompt *editor-prompt*)
+(defun editor-fontify (start end)
+  (when (and (< start end) (editor-variable "font-lock-mode"))
+    (let ((*el-search-cache* (list nil nil nil)))
+      (el-funcall (el-intern "mirimacs--fontify") start end))))
+
+(defun editor-window-frame (win active export prepare)
+  (multiple-value-bind (lines row col line left top offset count)
+      (el-viewport (editor-body-height win) (editor-body-width win) prepare)
+    (setf (el-window-left win) left)
+    (editor-window-start win t)
+    (let* ((prompt (and active *editor-prompt*))
            (label (when prompt
                     (if (editor-prompt-search-start prompt)
                         (concatenate 'string (if (editor-prompt-failed prompt) "Failing " "")
                                      (if (editor-prompt-forward prompt) "I-search: " "I-search backward: "))
                         (editor-prompt-label prompt))))
            (name (el-buffer-name *el-buffer*))
+           (mode (editor-variable "mode-name"))
            (frame
              (el-js-object
               "lines" (apply #'js:array (map 'list #'el-to-js lines))
               "top" top "offset" offset "count" count
               "tabWidth" (editor-tab-width)
-              "row" (if prompt (1+ rows) row)
+              "row" (if prompt (el-window-height win) row)
               "column" (if prompt (+ (length label) (editor-prompt-cursor prompt)) col)
-              "region" (editor-region row col left)
+              "region" (and active (editor-region row col left))
               "mode" (format nil "~A  ~A    L~D C~D    (~A)"
                              (if (el-buffer-modified *el-buffer*) "**" "--")
-                             name line (+ left col) (editor-variable "mode-name"))
+                             name line (+ left col) (if (consp mode) (car mode) mode))
               "echo" (if prompt (concatenate 'string label (editor-prompt-input prompt)) *editor-echo*)
               "quit" *editor-quit*)))
-      (when *editor-bell*
+      (when (el-window-parent win)
+        (js:define-data-property frame "x" (el-to-js (el-window-x win)))
+        (js:define-data-property frame "y" (el-to-js (el-window-y win)))
+        (js:define-data-property frame "width" (el-to-js (el-window-width win)))
+        (js:define-data-property frame "height" (el-to-js (el-window-height win))))
+      (when (and active *editor-bell*)
         (js:define-data-property frame "bell" (el-to-js t))
         (setq *editor-bell* nil))
       (let ((faces (editor-face-patch lines (+ top offset) left)))
@@ -506,6 +662,31 @@
         (js:define-data-property frame "text" (el-to-js (editor-export-text))))
       frame)))
 
+(defun editor-inactive-frame (win prepare)
+  ;; A buffer can appear more than once. Temporarily use this window's
+  ;; point and start without selecting it or changing buffer history.
+  (let* ((buffer (editor-window-buffer win)) (point (el-buffer-point buffer))
+         (top (el-buffer-top buffer)) (goal (el-buffer-goal buffer))
+         (*el-view* nil))
+    (el-with-thread-buffer (buffer)
+      (unwind-protect
+           (progn (el-goto (editor-window-point win))
+                  (editor-restore-top win)
+                  (editor-window-frame win nil nil prepare))
+        (setf (el-buffer-point buffer) point (el-buffer-top buffer) top
+              (el-buffer-goal buffer) goal)))))
+
+(defun editor-frame (export &optional prepare)
+  (el-set-buffer (editor-window-buffer))
+  (let* ((selected (editor-window))
+         (frame (editor-window-frame selected t export prepare)))
+    (when (el-window-parent selected)
+      (js:define-data-property
+       frame "windows" (apply #'js:array
+                              (loop for win in (editor-leaves) unless (eq win selected)
+                                    collect (editor-inactive-frame win prepare)))))
+    frame))
+
 (defun editor-dispatch (kind value columns rows name home)
   (let ((kind (el-from-js kind)) (value (el-from-js value))
         (columns (el-from-js columns)) (rows (el-from-js rows))
@@ -514,19 +695,18 @@
     (unless (and (every #'stringp (list kind value name home))
                  (integerp columns) (plusp columns) (integerp rows) (plusp rows))
       (el-error "Invalid editor input"))
-    (setq *editor-rows* rows *editor-columns* columns)
+    (editor-resize-frame columns rows)
     (handler-case
         (progn (el-run-finalizers)
                (editor-accept kind value name home)
                (when (editor-variable "deactivate-mark")
                  (editor-set "deactivate-mark" nil)
                  (el-funcall (el-intern "deactivate-mark")))
-               ;; One visible text window. The Lisp hook can update its
-               ;; buffer just before we take the viewport snapshot.
+               ;; Run the frame hook before taking any window snapshots.
                (el-set-buffer (editor-window-buffer))
                (let ((hook (editor-variable "pre-redisplay-function")))
                  (when hook (el-funcall hook nil)))
-               (editor-frame columns rows (equal kind "export")))
+               (editor-frame (equal kind "export") #'editor-fontify))
       (error (c)
         (editor-cancel)
         (editor-set "last-command" nil)
@@ -538,8 +718,14 @@
                   (el-funcall handler (el-error-descriptor c) nil (editor-variable "this-command"))
                   (setq *editor-echo* (princ-to-string c))))
           (error () (setq *editor-echo* (princ-to-string c))))
-        (editor-frame columns rows nil)))))
+        (editor-frame nil)))))
 
-(def-el "mirimacs--connect" (target)
+(def-el "mirimacs--connect" (target &optional root)
   (unless (equal target *editor-target*) (el-error "Expected ~A display" *editor-target*))
+  (setq *editor-windows-root*
+        (when root
+          (unless (and (stringp root) (plusp (length root))
+                       (find (char root (1- (length root))) "/\\"))
+            (el-error "Invalid Windows root"))
+          (substitute #\/ #\\ root)))
   (js:callback #'editor-dispatch :async t))

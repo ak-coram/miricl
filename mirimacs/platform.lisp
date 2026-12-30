@@ -3,7 +3,9 @@
 
 (defvar *editor-target* (miricl:target-case (:node "node") (:browser "browser")))
 (defvar *editor-home* "/")
+(defvar *editor-windows-root* nil)
 (defvar *editor-root* "/.mirimacs/31.1/lisp")
+(defvar *editor-data-directories* (make-hash-table :test 'equal))
 (defvar *editor-directories*
   '("emacs-lisp" "progmodes" "language" "international" "textmodes" "vc"))
 
@@ -17,12 +19,12 @@
                   "disabled-command-function" "prefix-arg" "current-prefix-arg"
                   "this-command" "this-original-command" "last-input-event" "overwrite-mode"
                   "history-delete-duplicates" "pre-command-hook" "post-command-hook" "command-history"
-                  "delayed-warnings-list"
+                  "delayed-warnings-list" "memory-full"
                   "system-configuration-options" "system-configuration-features"
                   "window-system" "initial-window-system" "standard-display-table"
                   "source-directory" "before-init-time" "after-init-time"
                   "after-load-alist" "executing-kbd-macro" "timer-list" "timer-idle-list"
-                  ;; A single text window with integral rows and explicit paste.
+                  ;; A text frame with integral rows and explicit paste.
                   "auto-window-vscroll" "highlight-nonselected-windows"
                   "select-active-regions" "interprogram-cut-function" "interprogram-paste-function"))
     (el-defvar (el-intern name) nil))
@@ -34,6 +36,7 @@
   (el-defvar (el-intern "temporary-file-directory") "/tmp/")
   (el-defvar (el-intern "small-temporary-file-directory") nil)
   (el-defvar (el-intern "data-directory") "/.mirimacs/31.1/etc/")
+  (el-defvar (el-intern "doc-directory") (editor-variable "data-directory"))
   ;; GNU's 32-bit interactive defaults. Libraries can bind and restore
   ;; these hints, but the host controls collection of WasmGC objects.
   (el-defvar (el-intern "gc-cons-threshold") 400000)
@@ -66,29 +69,53 @@
     (el-fset (el-intern (car pair)) (el-indirect (el-intern (cdr pair)))))
   (values))
 
+(defun editor-slashes (name)
+  (setq name (editor-filename-string name))
+  (if (and *editor-windows-root* (find #\\ name)) (substitute #\/ #\\ name) name))
+
+(defun editor-drive-p (path)
+  (and *editor-windows-root* (>= (length path) 2) (char= (char path 1) #\:)
+       (char<= #\A (char-upcase (char path 0)) #\Z)))
+
+(defun editor-guest-name (name)
+  ;; The standalone launcher mounts the current volume at /. Never
+  ;; redirect a path on another drive or share into this one.
+  (let ((path (editor-slashes name)))
+    (if (and *editor-windows-root*
+             (or (editor-drive-p path) (and (>= (length path) 2) (string= path "//" :end1 2))))
+        (let ((end (1- (length *editor-windows-root*))))
+          (unless (and (>= (length path) end)
+                       (string-equal path *editor-windows-root* :end1 end :end2 end)
+                       (or (editor-drive-p path) (= end (length path)) (char= #\/ (char path end))))
+            (el-signal "file-error" (list "Path outside the mounted Windows volume" name)))
+          (if (and (= end (length path)) (not (editor-drive-p path))) "/" (subseq path end)))
+        path)))
+
 (defun editor-directory (name)
-  (unless (stringp name) (el-wrong-type "stringp" name))
+  (setq name (editor-slashes name))
   (let ((slash (position #\/ name :from-end t)))
     (when slash (subseq name 0 (1+ slash)))))
 
 (defun editor-basename (name)
-  (unless (stringp name) (el-wrong-type "stringp" name))
+  (setq name (editor-slashes name))
   (subseq name (1+ (or (position #\/ name :from-end t) -1))))
 
 (defun editor-as-directory (name)
-  (unless (stringp name) (el-wrong-type "stringp" name))
+  (setq name (editor-slashes name))
   (cond ((equal name "") "./")
         ((char= (char name (1- (length name))) #\/) name)
         (t (concatenate 'string name "/"))))
 
 (defun editor-absolute-p (name)
-  (unless (stringp name) (el-wrong-type "stringp" name))
-  (and (plusp (length name)) (char= (char name 0) #\/)))
+  (setq name (editor-slashes name))
+  (or (eql (position #\/ name) 0)
+      (and (editor-drive-p name) (> (length name) 2) (char= #\/ (char name 2)))))
 
 (defun editor-expand (name &optional directory)
   (unless (stringp name) (el-wrong-type "stringp" name))
   (when (find (code-char 0) name) (el-error "File name contains NUL"))
-  (let* ((dir (or directory (editor-variable "default-directory") "/"))
+  (setq name (editor-guest-name name))
+  (let* ((dir (editor-guest-name (or directory (editor-variable "default-directory") "/")))
          (path (cond ((editor-absolute-p name) name)
                      ((equal name "~") *editor-home*)
                      ((and (>= (length name) 2) (string= name "~/" :end1 2))
@@ -112,7 +139,8 @@
 (defun editor-directory-p (path)
   (if (editor-private-path-p path)
       (let ((dir (string-right-trim "/" path)) (n (length *editor-root*)))
-        (or (equal dir *editor-root*)
+        (or (gethash dir *editor-data-directories*)
+            (equal dir *editor-root*)
             (and (< (length dir) n) (char= (char *editor-root* (length dir)) #\/)
                  (string= dir *editor-root* :end2 (length dir)))
             (and (> (length dir) n) (char= (char dir n) #\/)
@@ -168,7 +196,11 @@
               (when (and result (or (eq result (el-intern "dir-ok")) (not (editor-directory-p file))))
                 (return-from found file)))))))))
 (def-el "file-name-absolute-p" (name) (or (editor-absolute-p name) (eql (position #\~ name) 0)))
+(def-el "directory-name-p" (name)
+  (let ((path (editor-slashes name)))
+    (and (plusp (length path)) (char= (char path (1- (length path))) #\/))))
 (def-el "directory-file-name" (name)
+  (setq name (editor-slashes name))
   (if (equal name "/") name (string-right-trim "/" name)))
 (def-el "system-name" () *editor-target*)
 (def-el "daemonp" () nil)
@@ -209,6 +241,22 @@
       (el-signal "file-error" (list (js:from-js (js:property (js:javascript-error-value c) "message"))
                                     path)))))
 
+(defun editor-enable-data ()
+  ;; Register the embedded files alongside external sources without
+  ;; adding data directories to load-path or probing the host mount.
+  (let ((root (editor-variable "data-directory")))
+    (with-open-file (in "/mirimacs/data")
+      (loop for name = (read-line in nil) while name
+            for path = (concatenate 'string root name)
+            do (setf (gethash path *el-library-files*) :data)
+               (loop for end = (position #\/ path :from-end t)
+                       then (position #\/ path :from-end t :end end)
+                     while (and end (>= end (1- (length root))))
+                     do (let ((key (subseq path 0 end)))
+                          (when (gethash key *editor-data-directories*) (return))
+                          (setf (gethash key *editor-data-directories*) t))))))
+  (delete-file "/mirimacs/data"))
+
 (defun editor-enable-libraries ()
   (with-open-file (in "/mirimacs/libraries")
     (loop for name = (read-line in nil) while name
@@ -226,9 +274,18 @@
     (editor-set "load-path" paths))
   (setq *el-library-reader* #'editor-read-library))
 
-;; files.el asks which digests it can use for file-name transforms. Use
-;; the same Web Crypto operation on both targets and only advertise the
-;; algorithms the host API implements.
+;; Buffer hashing uses the accessible region and the visiting buffer's
+;; coding system. Ordinary strings and MD5 are handled by miriel.
+(el-defvar (el-intern "coding-system-for-write") nil)
+(defun editor-digest-buffer (object start end)
+  (unless (el-buffer-p object) (el-wrong-type "string-or-buffer-p" object))
+  (el-with-thread-buffer (object)
+    (values (el-buffer-substring (or start (el-point-min)) (or end (el-point-max)))
+            (or (editor-variable "coding-system-for-write") (editor-file-coding)))))
+
+(setq *el-digest-buffer* #'editor-digest-buffer)
+
+;; files.el asks which digests it can use for file-name transforms.
 (defvar *editor-digests*
   (mapcar (lambda (entry) (cons (el-intern (first entry)) (second entry)))
           '(("sha1" "SHA-1") ("sha256" "SHA-256") ("sha384" "SHA-384") ("sha512" "SHA-512"))))
@@ -243,16 +300,10 @@
            (unless (js:strict-equal api js:+undefined+) api)))))))
 
 (def-el "secure-hash-algorithms" ()
-  (when (editor-subtle) (mapcar #'car *editor-digests*)))
+  (cons (el-intern "md5") (when (editor-subtle) (mapcar #'car *editor-digests*))))
 
-(def-el "secure-hash" (algorithm object &optional start end binary)
-  (let* ((api (editor-subtle)) (name (cdr (assoc algorithm *editor-digests*)))
-         (content
-           (cond ((el-buffer-p object)
-                  (el-buffer-substring (or start 1) (or end (1+ (el-text-size (el-buffer-text object))))
-                                       (el-check-buffer object)))
-                 ((el-string-p object) (if (or start end) (el-subseq object start end) object))
-                 (t (el-wrong-type "string-or-buffer-p" object)))))
+(defun editor-web-digest (algorithm content)
+  (let ((api (editor-subtle)) (name (cdr (assoc algorithm *editor-digests*))))
     (unless (and api name) (el-error "Unavailable hash algorithm ~A" (print-elisp algorithm)))
     (let* ((bytes (if (stringp content)
                       (js:invoke (js:new (js:global "TextEncoder")) "encode" content)
@@ -262,7 +313,13 @@
            (digest (js:new (js:global "Uint8Array") (js:await-invoke api "digest" name bytes)))
            (count (el-from-js (js:property digest "length")))
            (data (make-array count :element-type '(unsigned-byte 8))))
-      (dotimes (i count) (setf (aref data i) (el-from-js (js:property digest i))))
-      (if binary data
-          (string-downcase (with-output-to-string (out)
-                             (loop for byte across data do (format out "~2,'0X" byte))))))))
+      (dotimes (i count data) (setf (aref data i) (el-from-js (js:property digest i)))))))
+
+(def-el "secure-hash" (algorithm object &optional start end binary)
+  (let ((data (cond ((eq algorithm (el-intern "md5"))
+                     (el-md5-bytes (el-digest-input object start end)))
+                    ;; Use the host's UTF-8 conversion for complete Unicode strings.
+                    ((and (stringp object) (not start) (not end))
+                     (editor-web-digest algorithm object))
+                    (t (editor-web-digest algorithm (el-digest-input object start end))))))
+    (if binary data (el-hash-hex data))))

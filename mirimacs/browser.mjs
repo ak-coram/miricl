@@ -1,4 +1,4 @@
-import {applyPatch, browserKey, cells, characterAt, layout} from './display.mjs';
+import {applyPatch, browserKey, cells, characterAt, layout, startDrag} from './display.mjs';
 import {canvasDisplay} from './canvas.mjs';
 
 const byId = id => document.getElementById(id);
@@ -55,7 +55,19 @@ function draw() {
   view = layout({...frame, lines: buffer, faces}, width, height, previous);
   const {screen, row, column} = view;
   canvas.draw(view);
-  if (screen[height] !== previous?.screen[height]) mode.textContent = screen[height];
+  if (screen[height] !== previous?.screen[height] || view.faces?.[height] !== previous?.faces?.[height]) {
+    const runs = view.faces?.[height];
+    if (!view.windows || !runs) mode.textContent = screen[height];
+    else {
+      mode.replaceChildren();
+      for (let i = 0; i < runs.length; i += 3) {
+        const span = document.createElement('span');
+        span.textContent = screen[height].slice(runs[i], runs[i + 1]);
+        span.style.backgroundColor = 'var(--' + runs[i + 2] + ')';
+        mode.append(span);
+      }
+    }
+  }
   if (screen[height + 1] !== previous?.screen[height + 1]) echo.textContent = screen[height + 1];
   // Point-only motion repositions a single cursor without repainting text.
   const line = row < height ? lines : echo;
@@ -151,14 +163,36 @@ byId('viewport').addEventListener('wheel', event => {
   });
 }, {passive: false});
 
-byId('viewport').onclick = event => {
-  input.focus();
-  if (!view || input.disabled) return;
+let drag;
+function pointerCell(event) {
   const box = lines.getBoundingClientRect();
-  const row = Math.floor((event.clientY - box.top) / cell.height);
-  if (row < 0 || row >= view.raw.length) return;
-  const column = (event.clientX - box.left) / cell.width;
-  send('point', row + ',' + characterAt(view.raw[row], column + view.start, view.tabWidth));
+  return [(event.clientX - box.left) / cell.width, Math.floor((event.clientY - box.top) / cell.height)];
+}
+lines.onpointerdown = event => {
+  if (!view || input.disabled || event.button !== 0 || !event.isPrimary) return;
+  event.preventDefault();
+  input.focus({preventScroll: true});
+  const update = startDrag(view, send, ...pointerCell(event));
+  if (!update) return;
+  lines.setPointerCapture(event.pointerId);
+  drag = {id: event.pointerId, update};
+};
+lines.onpointermove = event => {
+  if (drag?.id === event.pointerId) drag.update(...pointerCell(event));
+};
+lines.onpointerup = event => {
+  if (drag?.id !== event.pointerId) return;
+  drag.update(...pointerCell(event), true);
+  drag = undefined;
+};
+lines.onlostpointercapture = event => {
+  if (drag?.id === event.pointerId) drag = undefined;
+};
+echo.onclick = event => {
+  if (!view || input.disabled || event.button !== 0 || event.altKey || event.ctrlKey ||
+      event.metaKey || event.shiftKey) return;
+  input.focus({preventScroll: true});
+  if (view.row !== view.screen.length - 1) send('echo-area');
 };
 
 // Some reserved chords never reach a web page. Generate the same event

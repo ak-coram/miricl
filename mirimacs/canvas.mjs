@@ -1,4 +1,4 @@
-import {cells, previousRow} from './display.mjs';
+import {cells, previousRow, rgb} from './display.mjs';
 
 let graphemes;
 
@@ -42,24 +42,27 @@ function paintRow(ctx, grid, view, row) {
     // Both face runs and the region are UTF-16 offsets in printable text.
     // A region can interrupt a face or cover several separate faces.
     const highlighted = range && offset >= range[0] && offset < range[1];
-    let end = line.length, color = text;
+    let end = line.length, color = text, fill;
     if (highlighted) {
       end = range[1];
       color = selected;
+      fill = region;
     } else {
       if (range && offset < range[0]) end = range[0];
       while (runs && run < runs.length && runs[run + 1] <= offset) run += 3;
       if (runs && run < runs.length) {
         if (offset < runs[run]) end = Math.min(end, runs[run]);
         else {
-          color = face(runs[run + 2]);
+          const name = runs[run + 2];
+          if (name === 'mode-line' || name === 'mode-line-inactive') fill = face(name);
+          else color = face(name);
           end = Math.min(end, runs[run + 1]);
         }
       }
     }
     const piece = line.slice(offset, end), advance = cells(piece) * cell.width;
-    if (highlighted) {
-      ctx.fillStyle = region;
+    if (fill) {
+      ctx.fillStyle = fill;
       ctx.fillRect(x, top, advance, bottom - top);
     }
     ctx.fillStyle = color;
@@ -117,7 +120,9 @@ export function canvasDisplay(surface) {
     grid = {scale, cell, background: color('background'), text: color('text'),
       region: color('region'), selected: color('selected'),
       face(name) {
-        if (contrast.matches) return grid.text;
+        if (contrast.matches)
+          return name === 'mode-line' || name === 'mode-line-inactive' ? grid.background : grid.text;
+        if (rgb(name)) return name;
         if (!palette.has(name)) palette.set(name, color(name) || grid.text);
         return palette.get(name);
       }};

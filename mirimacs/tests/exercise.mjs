@@ -44,8 +44,12 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.echo.includes('GNU Emacs 31.1') && frame.echo.includes(target), 'Version command');
     await send('M-:', {text: '(+ 40 2)'}, 'RET');
     check(frame.echo === '42', 'Live evaluation');
-    await send('M-:', {text: '(eq (current-thread) main-thread)'}, 'RET');
+    await send('M-:', {text: '(eq (current-thr'}, 'TAB', {text: ') main-thread)'}, 'RET');
     check(frame.echo === 't', 'Main thread identity after editor callbacks');
+    await send('C-h', 'e');
+    check(frame.mode.includes('*Messages*') && frame.lines.includes('42'), 'View previous messages');
+    await send('C-x', 'b', {text: '*scra'}, 'TAB', 'RET');
+    check(frame.mode.includes('*scratch*'), 'Complete a buffer name');
     await send('C-a', 'C-SPC', 'C-e');
     check(frame.region.from === 0 && frame.region.to === 1, 'Visible active region');
     await send('C-w', 'C-y', 'C-y');
@@ -74,18 +78,59 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.lines[0] === '', 'CUA kill, yank and undo');
     await send('M-x', {text: 'cua-mode'}, 'RET');
     check(/disabled/iu.test(frame.echo), 'Disable CUA mode');
+    await send('C-x', 'C-f', {text: 'sample.el'}, 'RET');
+    check(frame.mode.includes('sample.el') && frame.mode.includes('Elisp'), 'Automatic Emacs Lisp mode');
+    await send({text: '(buffer-substring-no-prop'}, 'M-TAB');
+    check(frame.lines[0] === '(buffer-substring-no-properties', 'Complete an Elisp function at point');
+    await send('C-a', 'C-k');
     const form = '(defun f (x) (if x 123 "string")) ;; hello';
-    await send({text: form}, 'M-x', {text: 'mirimacs-highlight-mode'}, 'RET');
+    await send({text: form});
     check(JSON.stringify(frame.faces?.[0]) === JSON.stringify([
       1, 6, 'font-lock-keyword-face', 7, 8, 'font-lock-function-name-face',
-      14, 16, 'font-lock-keyword-face', 19, 22, 'font-lock-number-face',
-      23, 31, 'font-lock-string-face', 34, 42, 'font-lock-comment-face',
+      23, 31, 'font-lock-string-face', 34, 37, 'font-lock-comment-delimiter-face',
+      37, 42, 'font-lock-comment-face',
     ]), 'Font Lock keyword faces');
     await send('C-a', 'x');
     check(frame.faces?.[0][0] === 2, 'Refontify edited line');
-    await send('DEL', 'M-x', {text: 'mirimacs-highlight-mode'}, 'RET');
+    await send('DEL', 'M-x', {text: 'font-lock-mode'}, 'RET');
     check(!frame.faces && frame.lines[0] === form, 'Clear generated faces');
-    await send('C-SPC', 'C-e', 'C-w');
+    await send('M-x', {text: 'font-lock-mode'}, 'RET', 'C-e', {text: '\n"first\nsecond"\n;; comment'});
+    check(frame.faces?.[2]?.includes('font-lock-string-face') &&
+      frame.faces[3]?.includes('font-lock-comment-face'), 'Multiline syntax');
+    await send('C-p', 'C-p', 'C-a', 'C-d');
+    check(!frame.faces?.[2]?.includes('font-lock-string-face') || frame.faces[2][0] > 0,
+      'Refontify after removing opening quote');
+    await send('C-p', 'C-a', 'C-x', '2');
+    check(frame.windows?.length === 1 && frame.windows[0].y === frame.height &&
+      frame.height + frame.windows[0].height === 25, 'Split below');
+    await send('C-e', 'C-x', 'o');
+    check(frame.y > 0 && frame.column === 0 && frame.windows[0].column === form.length,
+      'Independent window points');
+    await send('x', 'C-x', '3');
+    check(frame.windows?.length === 2 && frame.windows.every(win => win.lines[0] === ('x' + form).slice(0, win.width))
+      && frame.windows.some(win => win.y === frame.y && win.x === frame.width), 'Nested split and shared edit');
+    frame = await editor.dispatch('resize', '', 100, 30);
+    check(frame.windows.some(win => win.width === 100) &&
+      frame.windows.some(win => win.x + win.width === 100 && win.y + win.height === 31), 'Resize splits');
+    frame = await editor.dispatch('point', '0,1,0');
+    check(frame.y === 0 && frame.column === 1, 'Select window by position');
+    frame = await editor.dispatch('drag-mouse-1', '0,9,0;0,2,0');
+    check(frame.column === 2 && frame.region?.from === 2 && frame.region.to === 9, 'Drag backwards');
+    frame = await editor.dispatch('point', '0,1,0');
+    check(!frame.region && frame.column === 1, 'Click clears the region');
+    await send('C-x', 'o', 'C-x', 'b', {text: 'lines'}, 'RET');
+    check(frame.mode.includes('lines') && frame.windows.every(win => win.mode.includes('sample.el')),
+      'Switch buffer in the selected window');
+    await send('C-x', '0');
+    check(frame.windows?.length === 1, 'Delete window');
+    await send('C-x', '1');
+    check(!frame.windows, 'Delete other windows');
+    await send('C-h', 'h');
+    check(frame.lines[0].includes('ways to write a "hello"') && frame.lines.some(line => line.includes('Grüß Gott')),
+      'View the installed enriched HELLO file');
+    await send('q');
+    check(frame.mode.includes('sample.el'), 'Quit the HELLO view');
+    await send('C-x', 'b', {text: 'lines'}, 'RET');
     await send('TAB', 'x', 'M-m');
     check(frame.column === 1 && frame.lines[0] === '\tx', 'Tab key and indentation');
     await send('M-\\');

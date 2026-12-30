@@ -1,15 +1,13 @@
 ;;;; Mule's mapping files and in-memory character sets.
 (in-package #:miriel)
 
-;; The application hosts read a named data file, on demand, from their
-;; own distribution. Neither evaluates its contents or consults a locale.
-(js:define-import editor-charset-source ("mirimacs" "charset") (:string) :promise)
-
+;; Decode maps on demand. A charset descriptor may only name a map
+;; registered in the image, never an arbitrary file on the user's disk.
 (defun editor-read-charset (name)
-  (handler-case (js:from-js (js:await (editor-charset-source name)))
-    (js:javascript-error (c)
-      (el-signal "file-error" (list (js:from-js (js:property (js:javascript-error-value c) "message"))
-                                    name)))))
+  (let ((path (concatenate 'string (el-value (el-intern "data-directory")) "charsets/" name ".map")))
+    (unless (eq (gethash path *el-library-files*) :data)
+      (el-signal "file-error" (list "Unknown charset map" name)))
+    (editor-read-file path)))
 
 (defstruct el-mapping
   (decode (make-hash-table :test 'eql))

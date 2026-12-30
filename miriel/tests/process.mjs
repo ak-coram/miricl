@@ -15,6 +15,7 @@ export async function testProcessMount(open, ...extra) {
     await copyFile(new URL('process.child.mjs', import.meta.url), path.join(directory, 'work', 'child.mjs'));
     const vm = await open(directory);
     try {
+      assert.equal((await vm.evaluateElisp('(emacs-pid)')).value, String(process.pid));
       const cases = [[new URL('process.el', import.meta.url), 'process-ok'], ...extra];
       for (const [url, expected] of cases) {
         const source = await readFile(url, 'utf8'), file = url.pathname;

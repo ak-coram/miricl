@@ -1,134 +1,61 @@
-// Build the tables used by international/characters.el and language/japanese.el.
-// Follow the pinned rules in admin/{charsets,unidata}/Makefile.in. Run
-// upstream awk generators only here, with no writes to the source tree.
+// Run the pinned Emacs charset rules entirely in a private build tree.
+// Make writes its stamp and sed filter into srcdir, even out of tree.
 import {execFileSync} from 'node:child_process';
-import {copyFile, mkdir, readFile, writeFile} from 'node:fs/promises';
+import {cp, mkdir, mkdtemp, readFile, readdir, rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {gunzipSync} from 'node:zlib';
 
-const copies = ['CP720', 'CP858', 'JISX213A', 'MULE-ethiopic', 'MULE-ipa',
-  'MULE-is13194', 'MULE-lviscii', 'MULE-sisheng', 'MULE-tibetan', 'MULE-uviscii'];
-
-function* records(file, text, pattern, skip) {
-  for (const line of text.split(/\r?\n/u)) {
-    if (!line || skip.test(line)) continue;
-    const row = pattern.exec(line);
-    if (!row) throw Error('Unsupported charset record in ' + file + ': ' + line);
-    yield row;
-  }
-}
-
-// compact.awk coalesces runs increasing in both code and Unicode.
-function compact(pairs) {
-  const hex = (n, width) => '0x' + n.toString(16).toUpperCase().padStart(width, '0');
-  let text = '';
-  for (let i = 0; i < pairs.length; i++) {
-    const [start, unicode] = pairs[i];
-    let end = start;
-    while (pairs[i + 1]?.[0] === end + 1 && pairs[i + 1][1] === unicode + end - start + 1) {
-      i++;
-      end++;
-    }
-    const width = end < 256 ? 2 : 4;
-    text += hex(start, width) + (end === start ? '' : '-' + hex(end, width)) + ' ' + hex(unicode, 4) + '\n';
-  }
-  return text;
-}
-
-function generate(cwd, name, files, input) {
-  const script = name + '.awk';
-  const text = execFileSync(process.env.AWK || 'awk', ['-f', script, ...files], {
-    cwd, input, encoding: 'utf8', env: {...process.env, LC_ALL: 'C'}, maxBuffer: Infinity,
-  });
-  if (!text.length) throw Error('Empty output from ' + script);
-  return text;
-}
-
-export async function packageCharsets(upstream, site) {
-  const src = path.join(upstream, 'admin/charsets');
-  const input = file => path.join(src, 'mapfiles', file);
-  const output = name => path.join(site, 'charsets', name + '.map');
-  await mkdir(path.join(site, 'charsets'), {recursive: true});
-  for (const name of copies) await copyFile(input(name + '.map'), output(name));
-  let count = copies.length;
-  async function emit(name, source, pairs) {
-    if (!pairs.length) throw Error('Empty charset ' + name + ' from ' + source);
-    await writeFile(output(name), '# Generated from ' + source + '\n' + compact(pairs));
-    count++;
-  }
-
-  // Only CNS planes 2–7 use this table. Planes 1 and 15 come from EUC-TW.
-  const cns = 'cns2ucsdkw.txt';
-  const planes = new Map();
-  for (const [, plane, code, unicode] of records(cns, await readFile(input(cns), 'utf8'),
-    /^C([2-7])-([0-9A-F]{4}) U\+([0-9A-F]{5})\b/u, /^C[1F]-/u)) {
-    if (!planes.has(plane)) planes.set(plane, []);
-    planes.get(plane).push([parseInt(code, 16), parseInt(unicode, 16)]);
-  }
-  const byCode = (a, b) => a[0] - b[0];
-  for (const plane of '234567')
-    await emit('CNS-' + plane, cns, (planes.get(plane) ?? []).sort(byCode));
-  // Like mapconv UNICODE2, keep the sort keys and JIS codes in comments
-  // until cp51932.awk has consumed them. The first code wins on duplicates.
-  const source = await readFile(input('CP932.TXT'), 'utf8');
-  const cp932 = Array.from(records('CP932.TXT', source,
-    /^(0x[89A-F][0-9A-F]{3})\s+(0x[0-9A-F]{4})\s/u, /^(#|0x[0-9A-F]{2}\s)/u),
-    ([, code, unicode]) => code + ' ' + unicode);
-  const keyed = generate(src, 'cp932', [], cp932.join('\n') + '\n');
-  const sorted = Array.from(records('cp932.awk', keyed,
-    /^(0x[0-9A-F]{4}) (0x[0-9A-F]{4}) # ([0-4])(?: [0-9A-F]{4})?$/u, /^$/u))
-    .sort((a, b) => a[3] - b[3]);
-  await emit('CP932-2BYTE', 'CP932.TXT', sorted.map(([, code, value]) => [Number(code), Number(value)]));
-
-  async function glibc(source, maps) {
-    const bytes = await readFile(path.join(src, 'glibc', source + '.gz'));
-    const text = gunzipSync(bytes).toString('utf8');
-    const body = /^CHARMAP\r?\n([\s\S]*?)^END CHARMAP/mu.exec(text);
-    if (!body) throw Error('Missing CHARMAP in ' + source);
-    const pairs = [];
-    for (const [, unicode, code] of records(source, body[1],
-      /^<U([A-F0-9]{4,8})>\s+((?:\/x[0-9a-f]{2}){1,4})\s/u, /^%/u))
-      pairs.push([parseInt(code.replaceAll('/x', ''), 16), parseInt(unicode, 16)]);
-    pairs.sort(byCode);
-    for (const [name, select] of Object.entries(maps))
-      await emit(name, 'glibc/localedata/charmaps/' + source, select(pairs));
-  }
-
-  // GLIBC-2-7 strips any plane selector and the high bit of both EUC bytes.
-  const euc = (pairs, prefix = 0) => pairs
-    .filter(([code]) => (code >>> 16) === prefix && (code & 0xffff) >= 0xa000)
-    .map(([code, value]) => [code & 0x7f7f, value]);
-  const jis = pairs => euc(pairs).map(([code, c]) => [code, c === 0x2015 ? 0x2014 : c]);
-  // The 2004 additions are a separate parent of the combined charset.
-  const additions = new Set();
-  for (const [, value] of records('JISX213A.map', await readFile(input('JISX213A.map'), 'utf8'),
-    /^0x[0-9A-F]+ (0x[0-9A-F]+)$/u, /^#/u)) additions.add(Number(value));
-  await glibc('EUC-JISX0213', {
-    JISX2131: rows => jis(rows).filter(([, c]) => !additions.has(c))
-      .map(([code, c]) => [code, c === 0x2299 ? 0x29bf : c]),
-    JISX2132: rows => euc(rows, 0x8f),
-  });
-  await glibc('EUC-JP', {JISX0208: jis, JISX0212: rows => euc(rows, 0x8f)});
-  await glibc('JIS_X0201', {JISX0201: rows => rows.filter(([code]) => code < 0xa0)
-    .concat(Array.from({length: 0xdf - 0xa1 + 1}, (_, i) => [0xa1 + i, 0xff61 + i]))});
-  await glibc('ISO-8859-6', {'8859-6': rows => rows});
-  await glibc('EUC-KR', {KSC5601: euc});
-  await glibc('EUC-TW', {'CNS-1': euc, 'CNS-F': rows => euc(rows, 0x8eaf)});
-  await glibc('GB2312', {GB2312: euc});
-  await glibc('BIG5', {BIG5: rows => rows.filter(([code]) => code >= 0xa000)});
-  await glibc('BIG5-HKSCS', {'BIG5-HKSCS': rows => rows.filter(([code]) => code >= 0x8000)});
+export async function packageCharsets(upstream, sources, data) {
+  const temp = await mkdtemp(path.join(tmpdir(), 'mirimacs-charsets-'));
+  const awk = process.env.AWK || 'awk', env = {...process.env, LC_ALL: 'C'};
   const generated = [];
-  const unidata = path.join(upstream, 'admin/unidata');
-  await mkdir(path.join(site, 'lisp/international'), {recursive: true});
-  async function library(dir, name, files, input) {
-    const text = generate(dir, name === 'charscript' ? 'blocks' : name, files, input);
-    const file = 'international/' + name + '.el';
-    await writeFile(path.join(site, 'lisp', file), text);
-    generated.push(file);
+  try {
+    await cp(path.join(upstream, 'admin/charsets'), path.join(temp, 'src'), {recursive: true});
+    await mkdir(path.join(temp, 'etc/charsets'), {recursive: true});
+    await mkdir(path.join(temp, 'lisp/international'), {recursive: true});
+    execFileSync('make', ['-s', '-f', 'src/Makefile.in', 'SHELL=/bin/sh', 'AWK=' + awk,
+      'srcdir=src', 'top_srcdir=.', 'top_builddir=.', 'all'], {cwd: temp, env});
+    for (const name of (await readdir(path.join(temp, 'etc/charsets'))).sort()) {
+      const file = 'charsets/' + name;
+      const bytes = await readFile(path.join(temp, 'etc', file));
+      if (!name.endsWith('.map') || !/^0x[0-9a-f]/imu.test(bytes.toString()))
+        throw Error('Invalid generated charset map ' + name);
+      data.set(file, bytes);
+    }
+    for (const name of ['cp51932.el', 'eucjp-ms.el']) {
+      const file = 'international/' + name;
+      sources.set(file, await readFile(path.join(temp, 'lisp', file)));
+      generated.push(file);
+    }
+  } finally {await rm(temp, {recursive: true, force: true});}
+
+  for (const [name, script, ...files] of [
+    ['charscript', 'blocks.awk', 'Blocks.txt', 'emoji-data.txt'],
+    ['emoji-zwj', 'emoji-zwj.awk', 'emoji-zwj-sequences.txt', 'emoji-sequences.txt'],
+  ]) {
+    const bytes = execFileSync(awk, ['-f', script, ...files],
+      {cwd: path.join(upstream, 'admin/unidata'), env, maxBuffer: Infinity});
+    sources.set('international/' + name + '.el', bytes);
+    generated.push('international/' + name + '.el');
   }
-  await library(unidata, 'charscript', ['Blocks.txt', 'emoji-data.txt']);
-  await library(unidata, 'emoji-zwj', ['emoji-zwj-sequences.txt', 'emoji-sequences.txt']);
-  await library(src, 'cp51932', [], sorted.map(row => row[0]).join('\n') + '\n');
-  await library(src, 'eucjp-ms', [], gunzipSync(await readFile(path.join(src, 'glibc/EUC-JP-MS.gz'))));
-  return {count, generated};
+  // Keep the large name table in the library archive. Loadup registers
+  // its two properties and Mule fetches the table on first use.
+  const local = file => readFile(new URL('../mirimacs/' + file, import.meta.url), 'utf8');
+  const unicode = file => readFile(path.join(upstream, 'admin/unidata', file), 'utf8');
+  const generator = await unicode('unidata-gen.el');
+  const start = generator.indexOf('(defsubst unidata-decode-word ');
+  const end = generator.indexOf('(defun unidata-get-decomposition ');
+  if (start < 0 || end <= start) throw Error('Missing GNU Unicode name functions');
+  const names = (await unicode('UnicodeData.txt')).trimEnd().split(/\r?\n/u).map(line => {
+    const fields = line.split(';'), [code, name] = fields, old = fields[10];
+    if (!/^[0-9A-F]+$/u.test(code) || !name || old === undefined) throw Error('Invalid UnicodeData record');
+    return '(#x' + code + ' ' + JSON.stringify(name) + (old ? ' ' + JSON.stringify(old) : '') + ')';
+  });
+  const table = (await local('uni-name.el.in'))
+    .replace('@name-functions@', () => generator.slice(start, end))
+    .replace('@names@', () => names.join('\n'));
+  sources.set('international/charprop.el', Buffer.from(await local('charprop.el')));
+  sources.set('international/uni-name.el', Buffer.from(table));
+  generated.push('international/charprop.el', 'international/uni-name.el');
+  return generated;
 }

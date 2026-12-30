@@ -37,7 +37,11 @@
              (eq (read "name?x") 'name?x)
              (eq (read (prin1-to-string (intern ".?x"))) (intern ".?x")))
   (error "Character literal consumed the wrong input"))
-(dolist (text '("?ab" "?\\ x" "?\\tx" "?\nx" "?a\u00a0"))
+(unless (and (= (read "?\\N{U+1f600}") ?😀) (equal (read "\"\\N{U+e0}\"") "à"))
+  (error "Numeric Unicode escape failed"))
+(dolist (text '("?ab" "?\\ x" "?\\tx" "?\nx" "?a\u00a0"
+                "?\\N{}" "?\\N{U+}" "?\\N{U+D800}" "?\\N{U+110000}"
+                "?\\N{u+41}" "?\\N{no such character}" "?\\N{à}"))
   (unless (and (condition-case nil (progn (read text) nil) (invalid-read-syntax t))
                (equal (read "[?a?b]") [97 98]))
     (error "Invalid character literal or recovery failed for %S" text)))

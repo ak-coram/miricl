@@ -1,6 +1,7 @@
 ;;;; Load complete upstream sources in the order specified by loadup.el.
 (in-package #:miriel)
 (editor-initialize)
+(editor-enable-data)
 (editor-enable-libraries)
 
 (defun editor-preload (through &optional after)
@@ -83,22 +84,10 @@
   (format t "Compiling editor modes and their upstream dependencies~%")
   (dolist (library '("regexp-opt" "rx" "cl-lib"))
     (el-require (el-intern library)))
-  (dolist (path '("/mirimacs/cua.el" "/mirimacs/highlight.el"))
+  (let ((path "/mirimacs/cua.el"))
     (el-load path)
     (delete-file path))
   (el-finish-definitions))
-;; Parse the built-in Font Lock patterns once, before saving the image.
-;; Keep only private copies as keys, never mutable user-supplied patterns.
-(let ((keywords (editor-variable "mirimacs-highlight-keywords"))
-      (programs (make-hash-table :test 'equal)))
-  (el-list-length keywords)
-  (progv (list (el-intern "search-spaces-regexp")) (list nil)
-    (dolist (spec keywords)
-      (when (and (consp spec) (stringp (car spec)))
-        (let ((key (copy-seq (car spec))))
-          (multiple-value-bind (program groups) (el-regexp-parse key)
-            (setf (gethash key programs) (cons program groups)))))))
-  (setq *el-regexp-programs* programs))
 (editor-set "noninteractive" nil)
 (in-package #:cl-user)
 (values)

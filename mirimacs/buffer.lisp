@@ -165,7 +165,8 @@
 
 (defvar *el-built-in-locals*
   (mapcar #'el-intern '("buffer-undo-list" "buffer-read-only" "buffer-file-name" "mark-active"
-                        "buffer-file-truename" "buffer-auto-save-file-name"
+                        "buffer-file-truename" "buffer-auto-save-file-name" "buffer-file-format"
+                        "buffer-display-table"
                         "default-directory" "major-mode" "mode-name" "enable-multibyte-characters"
                         "buffer-invisibility-spec")))
 (el-defvar (el-intern "major-mode") (el-intern "fundamental-mode"))
@@ -414,6 +415,11 @@
 (def-el "buffer-live-p" (object) (and (el-buffer-p object) (not (null (el-buffer-name object)))))
 (def-el "buffer-name" (&optional buffer) (el-buffer-name (el-check-buffer (or buffer *el-buffer*))))
 (def-el "buffer-list" (&optional frame) (declare (ignore frame)) (copy-list *el-buffers*))
+(def-el "bury-buffer-internal" (buffer)
+  (el-live-buffer (el-check-buffer buffer))
+  (setq *el-buffers* (nconc (delete buffer *el-buffers*) (list buffer)))
+  (el-run-hook (el-intern "buffer-list-update-hook") nil)
+  nil)
 (def-el "buffer-base-buffer" (&optional buffer) (el-buffer-base (el-check-buffer (or buffer *el-buffer*))))
 (def-el "buffer-file-name" (&optional buffer) (el-buffer-file (el-check-buffer (or buffer *el-buffer*))))
 (def-el "buffer-size" (&optional buffer) (el-text-size (el-buffer-text (el-check-buffer (or buffer *el-buffer*)))))
@@ -537,9 +543,8 @@
           (el-buffer-goal *el-buffer*) goal))
   nil)
 
-;; The two displays each own a VM with a single logical text window.
-;; The host retains the displayed strings. Keep just the geometry and
-;; damage in the VM. Text is shared by indirect buffers.
+;; The host retains the selected window's displayed strings. Keep just
+;; the geometry and damage in the VM. Text is shared by indirect buffers.
 (defstruct el-view text buffer top left columns count first-dirty last-dirty)
 (defvar *el-view* nil)
 (defun el-reset-viewport () (setq *el-view* nil))
@@ -589,7 +594,7 @@
                 last (max last (min bottom (1+ (el-view-last-dirty old))))))
         (values (min first last) last))))
 
-(defun el-viewport (height &optional columns)
+(defun el-viewport (height &optional columns prepare)
   ;; With COLUMNS, return a contiguous patch, its screen offset and
   ;; the new visible count. Without it return complete logical lines.
   (unless (and (integerp height) (plusp height)) (el-error "Invalid viewport height ~A" height))
@@ -607,6 +612,12 @@
                    (max 0 (- column (floor columns 2))) origin))
          (count (min height (- (1+ last) top))))
     (setf (el-buffer-top *el-buffer*) top)
+    ;; Fontification can change properties beyond the edited line. Include
+    ;; all of that damage in this patch, even when the characters match.
+    (when (and prepare (or (null old) (el-view-first-dirty old)
+                           (/= top (el-view-top old)) (/= count (el-view-count old))))
+      (funcall prepare (el-line-bound top nil) (el-line-bound (+ top count) nil))
+      (unless (eq old *el-view*) (setq old nil)))
     (multiple-value-bind (first end)
         (el-repaint-interval (and (= left origin) old) top (+ top count))
       (let ((patch (make-array (- end first))))
@@ -915,7 +926,7 @@
     (el-change-hook "after-change-functions" start (+ start (length string)) (- end start))
     deleted))
 
-(defun el-commit-edit (start end string before-markers inherit)
+(defun el-commit-edit (start end string before-markers inherit &optional (left start))
   (let* ((added (length string))
          (text (el-current-text))
          (line (el-line-index text (1- start)))
@@ -928,7 +939,7 @@
          ;; stickiness after validation and before mutating the text.
          (inherited (when properties
                       (el-check-property-edit text start end string)
-                      (when inherit (el-inherited-properties start))))
+                      (when inherit (el-inherited-properties left start))))
          (deleted (if string (el-text-insert text (1- start) string)
                       (el-text-delete text (1- start) (1- end)))))
     (el-damage text line last)
@@ -1002,6 +1013,148 @@
 
 (defun el-delete-region (start end)
   (multiple-value-bind (a b) (el-region-bounds start end) (el-edit a b nil)))
+
+;;; replace-region-contents
+(defun el-replacement-source (source start end)
+  ;; GNU Emacs still accepts a function of no arguments. Like
+  ;; save-excursion and save-restriction, restore both on nonlocal exit.
+  (when (el-function-p source)
+    (let ((buffer *el-buffer*) (point (el-copy-marker (el-point)))
+          (saved (el-funcall (el-intern "mirimacs--save-restriction"))))
+      (unwind-protect
+           (progn (el-set-restriction *el-buffer* start end)
+                  (setq source (el-funcall source)))
+        (el-funcall (el-intern "mirimacs--restore-restriction") saved)
+        (el-funcall (el-intern "mirimacs--restore-excursion") point))
+      (unless (eq buffer *el-buffer*) (el-error "Replacement function killed its buffer"))))
+  (cond ((el-string-p source) (values source nil))
+        ((el-buffer-p source)
+         (el-live-buffer source)
+         (values (el-copy-buffer-substring (el-point-min source) (el-point-max source) source) source))
+        ((and (vectorp source) (not (bit-vector-p source)))
+         (el-array-check source 2)
+         (let ((buffer (el-live-buffer (el-check-buffer (aref source 0)))))
+           (values (el-copy-buffer-substring (aref source 1) (aref source 2) buffer) buffer)))
+        (t (el-signal "wrong-type-argument"
+                      (list (mapcar #'el-intern '("or" "string" "buffer" "vector")) source)))))
+
+;; Myers's bidirectional search, as in GNU Emacs lib/diffseq.h. Each
+;; diagonal d = x - y + bias holds the furthest x reached from either
+;; end. Both frontiers share their workspace across all subdivisions.
+(defun el-replacement-split (old new x0 x1 y0 y1 forward backward limit deadline)
+  (let* ((bias (- (1+ y1) x0))
+         (high (+ 1 (- x1 x0) (- y1 y0)))
+         (fl (+ 1 (- y1 y0))) (fh fl)
+         (bl (+ 1 (- x1 x0))) (bh bl)
+         (odd (oddp (- fl bl))))
+    (setf (aref forward fl) x0 (aref backward bl) x1)
+    (loop for cost from 1 do
+      (when (and deadline (el-compare-time #'<= deadline nil)) (return nil))
+      (if (> fl 1) (progn (decf fl) (setf (aref forward (1- fl)) -1)) (incf fl))
+      (if (< fh high) (progn (incf fh) (setf (aref forward (1+ fh)) -1)) (decf fh))
+      (loop for d from fh downto fl by 2
+            for x = (max (1+ (aref forward (1- d))) (aref forward (1+ d)))
+            for y = (- (+ x bias) d)
+            do (loop while (and (< x x1) (< y y1) (char= (char old x) (char new y)))
+                     do (incf x) (incf y))
+               (setf (aref forward d) x)
+               (when (and odd (<= bl d bh) (<= (aref backward d) x))
+                 (return-from el-replacement-split (values x y))))
+      (if (> bl 1) (progn (decf bl) (setf (aref backward (1- bl)) (1+ x1))) (incf bl))
+      (if (< bh high) (progn (incf bh) (setf (aref backward (1+ bh)) (1+ x1))) (decf bh))
+      (loop for d from bh downto bl by 2
+            for x = (min (aref backward (1- d)) (1- (aref backward (1+ d))))
+            for y = (- (+ x bias) d)
+            do (loop while (and (> x x0) (> y y0) (char= (char old (1- x)) (char new (1- y))))
+                     do (decf x) (decf y))
+               (setf (aref backward d) x)
+               (when (and (not odd) (<= fl d fh) (<= x (aref forward d)))
+                 (return-from el-replacement-split (values x y))))
+      ;; At MAX-COSTS use the furthest forward diagonal as a heuristic.
+      (when (>= cost limit)
+        (let ((best-x x0) (best-y y0))
+          (loop for d from fh downto fl by 2
+                for x = (min x1 (aref forward d) (- (+ y1 d) bias))
+                for y = (- (+ x bias) d)
+                when (> (+ x y) (+ best-x best-y)) do (setq best-x x best-y y))
+          (return (values best-x best-y)))))))
+
+(defun el-replacement-edits (old new limit deadline)
+  ;; Trim equal ends before allocating the diagonal vectors. Completion
+  ;; usually inserts just a suffix. Visit subranges in order, coalesce
+  ;; adjacent edits and return them in descending buffer order.
+  (let ((todo (list (list 0 (length old) 0 (length new)))) forward backward edits)
+    (loop while todo for (a b c d) = (pop todo) do
+      (loop while (and (< a b) (< c d) (char= (char old a) (char new c)))
+            do (incf a) (incf c))
+      (loop while (and (< a b) (< c d) (char= (char old (1- b)) (char new (1- d))))
+            do (decf b) (decf d))
+      (cond ((and (< a b) (< c d))
+             (unless forward
+               (let ((size (+ 3 (- b a) (- d c))))
+                 (setq forward (make-array size) backward (make-array size))))
+             (multiple-value-bind (x y)
+                 (el-replacement-split old new a b c d forward backward limit deadline)
+               (unless x (return-from el-replacement-edits (values nil nil)))
+               (push (list x b y d) todo)
+               (push (list a x c y) todo)))
+            ((or (< a b) (< c d))
+             (when (and deadline (el-compare-time #'<= deadline nil))
+               (return-from el-replacement-edits (values nil nil)))
+             (if (and edits (= (second (car edits)) a) (= (fourth (car edits)) c))
+                 (setf (second (car edits)) b (fourth (car edits)) d)
+                 (push (list a b c d) edits)))))
+    (values edits t)))
+
+(defun el-commit-replacement (start end string inherit)
+  ;; Insert at END before deleting so markers at END follow the new
+  ;; text, even when they do not normally advance. Markers at START
+  ;; stay there. For pure insertion respect each marker's insertion type.
+  (let ((point (el-point)))
+    (when (plusp (length string))
+      (el-commit-edit end end string (< start end) inherit start))
+    (when (< start end)
+      (el-commit-edit start end nil nil nil)
+      (when (< start point end)
+        (setf (el-buffer-point *el-buffer*) (+ start (length string)))))))
+
+(defun el-replace-region (from to input inherit &optional limit deadline)
+  ;; Announce one change. Compare the live text after the before-change
+  ;; hook and commit only if it is still the version that was compared.
+  (when limit (el-undo-boundary))
+  (let* ((start (el-change-hook "before-change-functions" from to))
+         (end (min (el-point-max) (+ start (- to from))))
+         (text (el-current-text)) (tick (el-text-tick text))
+         (new (el-string input)) (runs (el-object-runs input)))
+    (multiple-value-bind (edits success)
+        (if limit (el-replacement-edits (el-buffer-substring start end) new limit deadline)
+            (values nil t))
+      (when (or (null limit) (not success))
+        (setq edits (list (list 0 (- end start) 0 (length new)))))
+      (miricl-threads:without-interrupts
+        (unless (and (eq text (el-current-text)) (= tick (el-text-tick text)))
+          (el-error "Buffer modified during comparison"))
+        (el-region-bounds start end)
+        (el-check-text-change start end)
+        (el-check-property-edit text start end input)
+        (loop for (a b c d) in edits
+              for string = (subseq new c d)
+              do (when runs (el-properties-to-string runs c d string))
+                 (el-commit-replacement (+ start a) (+ start b) string inherit)))
+      (el-change-hook "after-change-functions" start (+ start (length new)) (- end start))
+      success)))
+
+(def-el "replace-region-contents" (beg end source &optional max-secs max-costs inherit)
+  "Replace BEG through END from SOURCE, preserving unchanged text and markers."
+  (multiple-value-bind (from to) (el-region-bounds beg end)
+    (multiple-value-bind (input buffer) (el-replacement-source source from to)
+      (cond ((and (= from to) (zerop (length input))) t)
+            ((or (= from to) (zerop (length input)) (eql max-secs 0) (eql max-costs 0))
+             (el-replace-region from to input inherit))
+            ((eq buffer *el-buffer*) (el-error "Cannot replace a buffer with itself"))
+            ((and max-costs (not (integerp max-costs))) (el-wrong-type "integerp" max-costs))
+            (t (el-replace-region from to input inherit (or max-costs 1000000)
+                                  (and max-secs (el-time-arithmetic #'+ nil max-secs))))))))
 
 (defun el-commit-char-substitution (start end from to noundo)
   ;; A before-change hook can edit the region. Read the live text again

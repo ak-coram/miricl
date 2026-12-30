@@ -25,6 +25,10 @@ const command = async (key, name) => {
 };
 const visit = name => command('C-f', name);
 const save = () => command('C-s');
+const complete = async prefix => {
+  await send('text', prefix);
+  return (await send('key', 'TAB')).echo;
+};
 const exported = async () => (await send('export')).text;
 const visited = () => editor.vm.elispFunction('buffer-file-name')();
 const modified = () => editor.vm.elispFunction('buffer-modified-p')();
@@ -39,6 +43,7 @@ try {
   await utimes(at(file), 946684800, 946684800);
   await chmod(at(file), 0o750);
   await writeFile(at('one.txt'), 'other');
+  await writeFile(at('one.txt~'), 'backup');
   await writeFile(at('bad.txt'), Uint8Array.of(0x61, 0xc3));
   editor = await openEditor({...options, directory, file});
   const access = editor.vm.elispFunction('file-accessible-directory-p');
@@ -55,6 +60,38 @@ try {
   await editor.vm.evaluateElisp(await readFile(new URL('files.el', import.meta.url), 'utf8'),
     {file: '/tests/files.el', mode: 'native'});
   assert.equal(visitedSeconds(), await diskSeconds(file));
+
+  await command('C-f');
+  await send('text', '../');
+  const choices = await send('key', 'TAB');
+  assert.equal(choices.echo, 'Find file: ../');
+  assert.ok(choices.windows?.some(win => win.mode.includes('*Completions*') &&
+    win.lines.some(line => line.includes('one.txt')) && win.lines.some(line => line.includes('sub/'))));
+  assert.ok(!(await send('key', 'C-g')).windows);
+  assert.equal(visited(), '/sub/one.txt');
+  await command('C-f');
+  assert.equal(await complete('../su'), 'Find file: ../sub/');
+  assert.equal(await complete('on'), 'Find file: ../sub/one.txt');
+  await send('key', 'RET');
+  assert.equal(visited(), '/sub/one.txt');
+  await command('C-w');
+  assert.equal(await complete('~/on'), 'Write file: ~/one.txt');
+  await send('key', 'C-g');
+  await command('b');
+  assert.equal(await complete('*scr'), 'Switch to buffer: *scratch*');
+  await send('key', 'RET');
+  await save();
+  assert.equal(await complete('/su'), 'File to save in: /sub/');
+  await send('key', 'C-g');
+  await command('k');
+  assert.equal(await complete('one.t'), 'Kill buffer: one.txt');
+  await send('key', 'C-g');
+  await command('b', 'one.txt');
+  await send('key', 'M-:');
+  await send('text', '(current-thr)');
+  await send('key', 'left');
+  assert.equal((await send('key', 'TAB')).echo, 'Eval: (current-thread)');
+  await send('key', 'C-g');
 
   await send('text', '界\n');
   assert.equal(await disk(file), original);

@@ -37,6 +37,33 @@ export function characterAt(text, position, tabWidth = 8) {
   return index;
 }
 
+// Capture the original window and its painted cells until button 1 is
+// released. Lisp resolves character offsets in that window's buffer.
+export function startDrag(view, send, column, row) {
+  if (!view || column < 0 || column >= view.columns || row < 0 || row >= view.screen.length - 2) return;
+  const win = view.windows ? view.windows.find(w => w.x <= column && column < w.x + w.columns &&
+    w.y <= row && row < w.y + w.rows) : view;
+  if (!win?.raw.length) return;
+  const {x = 0, y = 0, raw, start, tabWidth} = win;
+  function position(column, row) {
+    const line = Math.max(0, Math.min(row - y, raw.length - 1));
+    const cell = row < y ? 0 : row >= y + raw.length ? Infinity : column - x + start;
+    return (y + line) + ',' + characterAt(raw[line], cell, tabWidth) + ',' + x;
+  }
+  const anchor = position(column, row);
+  let last = anchor;
+  return (column, row, release = false) => {
+    const end = position(column, row);
+    if (release) {
+      if (end === anchor) send('point', end);
+      else send('drag-mouse-1', anchor + ';' + end);
+    } else if (end !== last) {
+      last = end;
+      send('mouse-movement', anchor + ';' + end);
+    }
+  };
+}
+
 function visible(text, start, end, tabWidth = 8, offsets) {
   if (/^[ -~]*$/u.test(text)) return text.slice(start, end);
   let line = '', cell = 0;
@@ -52,9 +79,10 @@ function visible(text, start, end, tabWidth = 8, offsets) {
   return line;
 }
 
-// Named faces understood by the displays. Only these SGR codes reach
-// the terminal. Canvas gets its RGB colors from the Emacs faces.
+// Named faces from the initial palette. Modes loaded later supply
+// an Emacs terminal color index or a resolved RGB foreground.
 const colors = new Map([
+  ['mode-line', 7], ['mode-line-inactive', '2;7'],
   ['font-lock-comment-face', 90], ['font-lock-comment-delimiter-face', 90],
   ['font-lock-string-face', 32], ['font-lock-regexp-face', 32],
   ['font-lock-doc-face', 36], ['font-lock-doc-markup-face', 96],
@@ -71,7 +99,9 @@ const colors = new Map([
   ['font-lock-misc-punctuation-face', 37],
   ['warning', 91], ['error', 91], ['success', 92], ['shadow', 90], ['link', 94],
 ]);
-export const faceColor = name => colors.get(name);
+const terminalIndex = name => Number.isInteger(name) && name >= 0 && name < 8;
+export const faceColor = name => terminalIndex(name) ? 30 + name : colors.get(name);
+export const rgb = name => typeof name === 'string' && /^#[0-9a-f]{6}$/iu.test(name);
 
 // Map raw scalar boundaries to printable UTF-16 offsets once per changed
 // row. For plain ASCII the clipping origin alone gives that mapping.
@@ -81,7 +111,7 @@ function visibleFaces(runs, offsets, start, length) {
   for (let i = 0; i < runs.length; i += 3) {
     const from = runs[i], to = runs[i + 1], name = runs[i + 2];
     if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < last || to <= from ||
-        !colors.has(name)) continue;
+        !(colors.has(name) || terminalIndex(name) || rgb(name))) continue;
     last = to;
     const a = at(from), b = at(to);
     if (a < b) (visible ??= []).push(a, b, name);
@@ -162,6 +192,11 @@ export function previousRow(i, rows, scroll) {
 }
 
 export function layout(frame, columns, rows, previous) {
+  if (frame.windows) return layoutWindows(frame, columns, rows, previous);
+  return layoutWindow(frame, columns, rows, previous?.windows ? undefined : previous);
+}
+
+function layoutWindow(frame, columns, rows, previous) {
   const {lines, faces, top, row, column, mode, echo, region, tabWidth = 8} = frame;
   const cursor = row < rows ? cells(lines[row] ?? '', column, tabWidth) : cells(echo, column);
   const left = Math.max(0, cursor - columns + 1);
@@ -197,6 +232,51 @@ export function layout(frame, columns, rows, previous) {
   }
   return {screen, ranges, faces: styles, rawFaces: faces?.slice(), row, column: cursor - left,
     start, raw: lines.slice(), columns, top, scroll, tabWidth};
+}
+
+// Lisp supplies rectangles in cells. Compose printable strings from left
+// to right, translating face and region offsets only after clipping.
+function layoutWindows(frame, columns, rows, previous) {
+  const screen = Array(rows + 2).fill(''), faces = [], ranges = [], windows = [];
+  let row, column;
+  for (const pane of [frame, ...frame.windows].sort((a, b) => a.x - b.x)) {
+    const {x, y, width, height} = pane;
+    const border = x + width < columns;
+    const body = Math.max(1, height - 1);
+    const view = layoutWindow(pane, width - Number(border), body);
+    windows.push({x, y, columns: view.columns, rows: body, start: view.start,
+      raw: view.raw, tabWidth: view.tabWidth});
+    if (pane === frame) {
+      row = y + view.row;
+      column = x + view.column;
+    }
+    for (let i = 0; i < height; ++i) {
+      const r = y + i, offset = screen[r].length, mode = i === body;
+      const line = view.screen[i], runs = view.faces?.[i];
+      screen[r] += line + ' '.repeat(width - cells(line) - Number(!mode && border));
+      if (mode) {
+        (faces[r] ??= []).push(offset, screen[r].length, pane === frame ? 'mode-line' : 'mode-line-inactive');
+      } else {
+        if (border) screen[r] += '|';
+        if (view.ranges[i]) ranges[r] = view.ranges[i].map(index => index + offset);
+        for (let j = 0; j < (runs?.length ?? 0); j += 3)
+          (faces[r] ??= []).push(offset + runs[j], offset + runs[j + 1], runs[j + 2]);
+      }
+    }
+  }
+  // The minibuffer spans the frame, including when its prompt is wider
+  // than the selected window.
+  let start = 0;
+  if (frame.row === frame.height) {
+    row = rows + 1;
+    column = cells(frame.echo, frame.column);
+    start = Math.max(0, column - columns + 1);
+    column -= start;
+  }
+  screen[rows + 1] = visible(frame.echo, start, start + columns);
+  if (previous?.windows) for (const [i, runs] of faces.entries())
+    if (sameRuns(runs, previous.faces[i])) faces[i] = previous.faces[i];
+  return {screen, ranges, faces, row, column, columns, windows, scroll: 0};
 }
 
 // Keep native clipboard and IME events intact. Alt is Emacs Meta.

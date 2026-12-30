@@ -13,7 +13,7 @@
           (required (el-wrong-type "keymapp" object)))))
 
 (defun el-make-map (&optional prompt full)
-  (when (and prompt (not (stringp prompt))) (el-wrong-type "stringp" prompt))
+  ;; GNU retains any non-nil argument.  Only strings act as menu prompts.
   (append (list (el-intern "keymap")) (when full (list (el-make-char-table (el-intern "keymap"))))
           (when prompt (list prompt))))
 

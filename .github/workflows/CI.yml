@@ -1320,6 +1320,8 @@ jobs:
       - *runtime-images
       - name: Build and test mirimacs in Node and Chromium
         run: just build-mirimacs test-mirimacs
+      - name: Compress the browser image for distribution
+        run: node scripts/wasm-size.mjs --write-compressed build/mirimacs/mirimacs-browser.wasm
       - uses: actions/upload-artifact@v7
         with:
           name: mirimacs-node
@@ -1330,7 +1332,7 @@ jobs:
             !build/mirimacs/browser.mjs
             !build/mirimacs/canvas.mjs
             !build/mirimacs/worker.mjs
-            !build/mirimacs/mirimacs-browser.wasm
+            !build/mirimacs/mirimacs-browser.wasm*
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
@@ -1530,6 +1532,33 @@ jobs:
         if: runner.os == 'macOS'
         run: node tests/js-counter.mjs sh --prepare-only
 
+  windows-mirimacs:
+    name: Installed npm launcher / mirimacs on Windows
+    needs: js-modules
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          check-latest: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-launchers
+          path: packages
+      - name: Install the release tarball and run the PowerShell command
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'npm bin'
+          $package = Get-Item packages/mirimacs-*.tgz
+          npm install --global --prefix $prefix --offline --ignore-scripts $package.FullName
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:PATH = "$prefix;$env:PATH"
+          $version = mirimacs --node-arg=--no-warnings --version
+          if ($LASTEXITCODE -or $version -notlike "*$env:GITHUB_SHA*") { throw "Unexpected version $version" }
+          node mirimacs/tests/launcher.mjs "$prefix/node_modules/mirimacs/node.mjs"
+
   bundled-apps:
     name: React counters, Go studies and raftclj
     needs: [common-lisp-editors, clojure-editor]
@@ -1629,6 +1658,14 @@ jobs:
         with:
           pattern: application-*
           path: build/applications
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-launchers
+          path: build/npm
+      - name: Measure the terminal editor from the tested npm package
+        run: |
+          mkdir -p build/mirimacs
+          tar -xzf build/npm/mirimacs-*.tgz -C build/mirimacs --strip-components=1 package/mirimacs-node.wasm
       - uses: actions/download-artifact@v8
         with:
           name: acl2-math-books

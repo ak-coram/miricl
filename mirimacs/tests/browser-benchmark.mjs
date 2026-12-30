@@ -36,13 +36,10 @@ async function samplePage(highlight) {
     action();
   });
   const result = {rows, highlight, samples: {}};
-  if (highlight) {
+  if (!highlight) {
     key('F2')();
     key('F2')();
-    for (const k of ['x', ...'mirimacs-highlight-mode']) await measure(key(k), true);
-    result.activation = await measure(key('Enter'), true);
-    if (!/enabled/i.test(document.querySelector('#echo').textContent))
-      throw Error('Could not enable highlighting: ' + document.querySelector('#echo').textContent);
+    for (const k of ['x', ...'fundamental-mode', 'Enter']) await measure(key(k), true);
   }
   result.paste = await measure(paste);
   if (highlight && !result.paste.styled) throw Error('Expected highlighted text');

@@ -12,4 +12,15 @@
                (not (car-less-than-car '(2) '(2)))
                (condition-case nil (progn (car-less-than-car nil '(1)) nil) (wrong-type-argument t)))
     (error "Platform primitives failed")))
+(with-temp-buffer
+  (insert "xabcx")
+  (narrow-to-region 2 5)
+  (unless (and (memq 'md5 (secure-hash-algorithms))
+               (equal (md5 (current-buffer)) "900150983cd24fb0d6963f7d28e17f72")
+               (let ((coding-system-for-write 'emacs-internal))
+                 (equal (secure-hash 'md5 (current-buffer)) (md5 "abc")))
+               (equal (secure-hash 'md5 (current-buffer) 5 2) (md5 "abc"))
+               (equal (secure-hash 'md5 "abc" nil nil t)
+                      (unibyte-string 144 1 80 152 60 210 79 176 214 150 63 125 40 225 127 114)))
+    (error "Buffer restriction or binary digest failed")))
 'platform-ok

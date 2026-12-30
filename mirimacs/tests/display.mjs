@@ -8,7 +8,7 @@ import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import {setImmediate} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
-import {applyPatch, browserKey, cells, characterAt, layout, linePatch} from '../display.mjs';
+import {applyPatch, browserKey, cells, characterAt, faceColor, layout, linePatch} from '../display.mjs';
 import {terminal} from '../terminal.mjs';
 
 const frame = {top: 0, lines: ['abc', 'a\t😀界\x1b', ''], row: 1, column: 3, mode: '*scratch*', echo: ''};
@@ -34,6 +34,21 @@ const echo = layout({...frame, row: 4, column: 6, echo: 'abcdef'}, 4, 3);
 assert.equal(echo.screen.at(-1), 'def');
 assert.equal(echo.column, 3);
 assert.equal(echo.screen[0], 'abc');
+{
+  const split = {...frame, x: 8, y: 0, width: 10, height: 3, column: 1, row: 0,
+    lines: ['right'], faces: [[0, 5, 'font-lock-keyword-face']], region: {fromRow: 0, toRow: 0, from: 0, to: 5},
+    windows: [{...frame, x: 0, y: 0, width: 8, height: 3, column: 0, row: 0, lines: ['界']}]};
+  const view = layout(split, 18, 2);
+  assert.equal(view.screen[0], '界     |right     ');
+  assert.equal(view.column, 9);
+  assert.equal(view.screen[0].slice(...view.ranges[0]), 'right');
+  assert.equal(view.screen[0].slice(...view.faces[0].slice(0, 2)), 'right');
+  assert.deepEqual(view.faces[2], [0, 8, 'mode-line-inactive', 8, 18, 'mode-line']);
+  const prompt = layout({...split, row: 3, column: 14, echo: 'Find file: abc'}, 18, 2);
+  assert.equal(prompt.screen[3], 'Find file: abc');
+  assert.equal(prompt.row, 3);
+  assert.equal(prompt.column, 14);
+}
 const edited = {...frame, lines: frame.lines.slice()};
 const original = layout(edited, 20, 3);
 edited.lines[1] = 'changed';
@@ -59,6 +74,11 @@ const keyword = 'font-lock-keyword-face', string = 'font-lock-string-face', comm
   assert.deepEqual(marks.faces[0], [0, 2, comment, 2, 4, string, 4, 5, keyword]);
   const unknown = layout({...frame, faces: [[0, 1, 'constructor', 1, 2, 'region', 2, 3, 'unknown']]}, 20, 3);
   assert.equal(unknown.faces[0], undefined);
+  const resolved = layout({...frame, faces: [[0, 1, 0, 1, 2, '#ff0000', 2, 3, '#00ff00;']]}, 20, 3);
+  assert.deepEqual(resolved.faces[0], [0, 1, 0, 1, 2, '#ff0000']);
+  assert.equal(faceColor(0), 30);
+  assert.equal(faceColor(7), 37);
+  assert.equal(faceColor('1;31'), undefined);
 }
 
 // The Worker sends styling separately. Scrolling reuses runs, property
@@ -137,6 +157,7 @@ for (const [event, value] of [
 ]) assert.equal(browserKey(event), value);
 assert.equal(browserKey({key: 'w'}, 'Ctrl'), 'C-w');
 assert.equal(browserKey({key: 'v'}, 'Meta'), 'M-v');
+assert.equal(browserKey({key: 'Tab'}, 'Meta'), 'M-TAB');
 
 function tty() {
   const signals = new EventEmitter(), writes = [];
@@ -214,6 +235,61 @@ function tty() {
   await active;
 }
 
+// SGR reports can share a read with keys or span any number of reads.
+// Drag backwards out of an inactive window, across a tab and a wide glyph.
+{
+  const {input, output, signals} = tty(), events = [];
+  output.columns = 26;
+  output.rows = 8;
+  const split = {...frame, x: 0, y: 0, width: 9, height: 7, column: 0, row: 0, windows: [
+    {...frame, x: 9, y: 0, width: 17, height: 3, column: 0, row: 0, lines: ['right']},
+    {...frame, x: 9, y: 3, width: 17, height: 4, tabWidth: 4, lines: ['ab\t😀z', 'second']},
+  ]};
+  const active = terminal({frame: split, async dispatch(kind, value) {
+    events.push([kind, value]);
+    return split;
+  }}, input, output, signals);
+  input.write('a\x1b[<0;12;1M\x1b[<0;12;1m\x1b[D');
+  for (const byte of Buffer.from('\x1b[<0;16;4M\x1b[<32;14;4M')) input.write(Buffer.of(byte));
+  await setImmediate();
+  assert.deepEqual(events, [
+    ['key', 'a'], ['point', '0,2,9'], ['key', 'left'], ['mouse-movement', '3,4,9;3,3,9'],
+  ]);
+  events.length = 0;
+  input.write('\x1b[<32;14;4M\x1b[<32;3;3M\x1b[<0;3;3m');
+  input.write('\x1b[<64;5;1M\x1b[<65;5;1M');
+  input.write('\x1b[<0;12;8M\x1b[<0;12;8m\x1b[<0;12;8M\x1b[<0;13;8m');
+  // Ignore the divider, mode line, modified button and malformed reports.
+  input.write('\x1b[<0;9;1M\x1b[<0;9;1m\x1b[<0;12;3M\x1b[<0;12;3m\x1b[<4;2;1M\x1b[<4;2;1m');
+  input.write('\x1b[<0;0;1M\x1b[<0;;1M\x1b[<64;1;1;2M\x1b[<65;99999999999999999999;1M\x1b[<0;1\x1b[C');
+  input.end('\x1b[200~\x1b[<0;2;1M\x1b[<0;2;1m\x1b[201~b');
+  await active;
+  assert.deepEqual(events, [
+    ['mouse-movement', '3,4,9;3,0,9'], ['drag-mouse-1', '3,4,9;3,0,9'],
+    ['wheel', '-1'], ['wheel', '1'], ['echo-area', ''], ['key', 'right'],
+    ['text', '\x1b[<0;2;1M\x1b[<0;2;1m'], ['key', 'b'],
+  ]);
+}
+
+// While a prompt is active the same cells belong to the minibuffer.
+{
+  const {input, output, signals} = tty(), events = [];
+  output.columns = 300;
+  const prompt = {...frame, row: output.rows - 1, column: 11, echo: 'Find file: '};
+  const active = terminal({frame: prompt, async dispatch(kind, value) {
+    events.push([kind, value]);
+    return prompt;
+  }}, input, output, signals);
+  const basic = (button, x, y) => '\x1b[M' + String.fromCharCode(button + 32, x + 32, y + 32);
+  input.write('\x1b' + basic(0, 1, 1) + basic(32, 3, 1) + basic(3, 3, 1));
+  input.end('\x1b[<0;11;24M\x1b[<0;11;24m\x1b[<0;245;1M\x1b[<0;245;1m');
+  await active;
+  assert.deepEqual(events, [
+    ['key', 'escape'], ['mouse-movement', '0,0,0;0,2,0'], ['drag-mouse-1', '0,0,0;0,2,0'],
+    ['point', '0,3,0'],
+  ]);
+}
+
 for (const result of ['quit', 'signal', 'error']) {
   const {input, output, signals, writes} = tty(), events = [];
   const editor = {frame, async dispatch(kind, value, columns, rows) {
@@ -247,10 +323,13 @@ for (const result of ['quit', 'signal', 'error']) {
     ['text', 'a\x18\x03\n\x1b[A界😀'], ['resize', ''], ['key', 'C-x'], ['key', 'C-c'],
   ]);
   assert.equal(input.isRaw, false);
-  assert.ok(writes.at(-1).includes('\x1b[?2004l') && writes.at(-1).includes('\x1b[?1049l'));
+  for (const mode of [1049, 2004, 1002, 1006]) {
+    assert.ok(writes[0].includes('\x1b[?' + mode + 'h'));
+    assert.ok(writes.at(-1).includes('\x1b[?' + mode + 'l'));
+  }
   assert.ok(writes.some(text => text.includes('界^[')));
 }
-console.log('mirimacs key translation, display, bracketed paste and TTY cleanup passed.');
+console.log('mirimacs key translation, display, terminal mouse, bracketed paste and TTY cleanup passed.');
 
 if (process.argv[2]) {
   const site = path.resolve(process.argv[2]);
@@ -258,13 +337,14 @@ if (process.argv[2]) {
   const directory = await mkdtemp(path.join(tmpdir(), 'mirimacs-tty-'));
   try {
     const file = path.join(directory, 'note.txt');
-    await writeFile(file, 'original');
+    await writeFile(file, 'prefixoriginal');
     const editor = await openEditor({target: 'node', image: path.join(site, 'mirimacs-node.wasm'),
-      columns: 80, rows: 22, directory});
+      columns: 80, rows: 22, directory, file: 'note.txt'});
     const {input, output, signals} = tty();
     try {
       const active = terminal(editor, input, output, signals);
-      input.write('\x18\x06note.txt\r');
+      // Select "prefix" backwards and kill it with C-w before editing.
+      input.write('\x1b[<0;7;1M\x1b[<32;1;1M\x1b[<0;1;1m\x17');
       input.write('x\x1f\x1b[200~😀界\x1b[201~\x18\x13');
       input.end('\x18b*scratch*\r\x18\x06\x07\x18\x06note.txt\r\x18\x03');
       await active;

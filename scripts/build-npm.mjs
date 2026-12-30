@@ -59,11 +59,11 @@ for (const [name, description, required] of [
   await metadata(name, description, include, 'npm-bin.mjs', notice.join('\n'));
 }
 
-// Keep optional libraries and charset maps addressable by the same URLs as
+// Keep optional libraries addressable by the same URLs as
 // in the tested Node site. npm compresses them together in the tarball.
 const name = 'mirimacs';
 const include = ['node.mjs', 'npm-run.mjs', 'terminal.mjs', 'display.mjs', 'host.mjs',
-  'node-files.mjs', 'miricl-loader.mjs', 'mirimacs-node.wasm', 'charsets', 'lisp'];
+  'node-files.mjs', 'miricl-loader.mjs', 'mirimacs-node.wasm', 'lisp.tar'];
 const destination = path.join('build', 'npm', name);
 await fs.mkdir(destination, {recursive: true});
 for (const file of include)

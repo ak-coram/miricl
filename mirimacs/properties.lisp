@@ -97,7 +97,7 @@
   (el-lookup-char-property (el-text-properties-at position object) prop))
 
 (defun el-overlay-priorities (overlay)
-  (let* ((priority (el-lookup-char-property (el-overlay-plist overlay) (el-intern "priority")))
+  (let* ((priority (el-lookup-char-property (el-overlay-plist overlay) (el-intern "priority") nil))
          (primary (if (consp priority) (car priority) priority))
          (secondary (and (consp priority) (cdr priority))))
     (values (if (integerp primary) primary 0) (if (integerp secondary) secondary 0))))
@@ -136,11 +136,12 @@
          (right (el-text-properties-at pos buffer)))
     (el-lookup-char-property (el-sticky-source prop left right) prop)))
 
-(defun el-inherited-properties (pos)
+(defun el-inherited-properties (pos &optional (end pos))
   ;; Only text properties are copied. The overlay marker updates already
-  ;; determine which overlays cover the inserted characters.
+  ;; determine which overlays cover the inserted characters. When replacing
+  ;; text, take both neighbors outside the old region.
   (let ((left (when (> pos 1) (el-text-properties-at (1- pos))))
-        (right (el-text-properties-at pos))
+        (right (el-text-properties-at end))
         (front (el-intern "front-sticky")) (rear (el-intern "rear-nonsticky"))
         inherited fronts rears)
     (dolist (plist (list left right))
@@ -156,7 +157,7 @@
     (when rears (setq inherited (list* rear rears inherited)))
     inherited))
 
-(defun el-get-char-property (position prop &optional object insertion)
+(defun el-get-char-property (position prop &optional object insertion with-overlay)
   (let* ((window (and object (el-window-p object) object))
          (buffer (if window (editor-window-buffer window) (or object *el-buffer*)))
          (pos (el-position position))
@@ -178,14 +179,19 @@
                            (<= pos (el-marker-position rear))
                            (< pos (el-marker-position rear)))))
             (let* ((plist (el-overlay-plist overlay))
-                   (item (el-lookup-char-property plist prop))
-                   (target (and window (el-lookup-char-property plist (el-intern "window")))))
+                   (item (el-lookup-char-property plist prop nil))
+                   (target (and window (el-lookup-char-property plist (el-intern "window") nil))))
               (when (and item (or (not (el-window-p target)) (eq target window))
                          (or (null best) (el-overlay-precedes-p overlay best)))
                 (setq best overlay value item)))))))
-    (or value (if (and insertion (el-buffer-p buffer))
-                  (el-sticky-property pos prop buffer)
-                  (el-get-text-property pos prop buffer)))))
+    (unless best
+      (setq value (if (and insertion (el-buffer-p buffer))
+                      (el-sticky-property pos prop buffer)
+                      (el-get-text-property pos prop buffer))))
+    (if with-overlay (cons value best) value)))
+
+(def-el "get-char-property-and-overlay" (position prop &optional object)
+  (el-get-char-property position prop object nil t))
 
 (defun el-get-pos-property (position prop &optional object)
   (el-get-char-property position prop object t))

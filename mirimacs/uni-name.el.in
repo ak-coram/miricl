@@ -1,0 +1,27 @@
+;;; Unicode names from GNU Emacs admin/unidata.  -*- lexical-binding: t; -*-
+;; Keep the original algorithmic name lookup for Hangul and ideographs.
+;; Our sparse tables can store ordinary names directly.
+@name-functions@
+
+(let ((names (make-char-table 'char-code-property-table))
+      (old (make-char-table 'char-code-property-table))
+      first)
+  (set-char-table-extra-slot names 0 'name)
+  (set-char-table-extra-slot old 0 'old-name)
+  (set-char-table-extra-slot names 1 #'unidata-get-name)
+  (set-char-table-extra-slot names 2 #'unidata-put-name)
+  (set-char-table-extra-slot names 4
+                             (vector nil [CJK\ IDEOGRAPH TANGUT\ IDEOGRAPH HANGUL\ SYLLABLE]
+                                     unidata-name-jamo-name-table))
+  (dolist (entry '(@names@))
+    (let ((code (car entry)) (name (cadr entry)))
+      (cond ((/= (aref name 0) ?<) (aset names code name))
+            ((string-match-p ", First>$" name) (setq first code))
+            ((string-match-p ", Last>$" name)
+             (let ((kind (cond ((string-match-p "^<CJK Ideograph" name) 1)
+                               ((string-match-p "^<Tangut Ideograph" name) 2)
+                               ((string-match-p "^<Hangul Syllable" name) 3))))
+               (when kind (set-char-table-range names (cons first code) kind)))))
+      (when (cddr entry) (aset old code (nth 2 entry)))))
+  (define-char-code-property 'name names)
+  (define-char-code-property 'old-name old))

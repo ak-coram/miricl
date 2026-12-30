@@ -9,7 +9,7 @@
   background: var(--background);
 }
 * { box-sizing: border-box }
-body { height: 100dvh; margin: 0; display: flex; flex-direction: column; overflow: hidden }
+body { position: fixed; inset: 0; margin: 0; display: flex; flex-direction: column; overflow: hidden }
 header, button, dialog > div { display: flex; align-items: center; gap: .45rem }
 header {
   background: ButtonFace;
@@ -31,13 +31,15 @@ button[aria-pressed="true"] { color: HighlightText; background: Highlight; borde
   font-variant-ligatures: none;
 }
 #viewport { flex: 1; position: relative; margin-inline: var(--gutter); overflow: hidden; cursor: text }
-#lines, #mode, #echo { white-space: pre; overflow: hidden }
+#mode, #echo { white-space: pre; overflow: hidden }
 #lines {
   position: absolute;
   inset: 0;
+  overflow: hidden;
+  user-select: none;
   --selected: var(--text);
 }
-#buffer { display: block }
+#buffer { position: absolute; inset: 0 }
 #echo { position: relative }
 #measure { position: absolute; visibility: hidden; height: var(--line) }
 #input {

@@ -1,16 +1,17 @@
 import {constants} from 'node:os';
 import {emitKeypressEvents} from 'node:readline';
-import {faceColor, layout, previousRow} from './display.mjs';
+import {faceColor, layout, previousRow, startDrag} from './display.mjs';
 
-const enter = '\x1b[?1049h\x1b[?2004h\x1b[?7l';
-const leave = '\x1b[0m\x1b[?25h\x1b[?7h\x1b[?2004l\x1b[?1049l';
+// Request SGR coordinates and motion only while a button is held.
+const enter = '\x1b[?1049h\x1b[?2004h\x1b[?1006h\x1b[?1002h\x1b[?7l';
+const leave = '\x1b[0m\x1b[?25h\x1b[?7h\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?1049l';
 const move = (y, x = 0) => '\x1b[' + (y + 1) + ';' + (x + 1) + 'H';
 const names = new Map(Object.entries({
   backspace: 'DEL', tab: 'TAB', return: 'RET', enter: 'RET', pageup: 'prior', pagedown: 'next',
 }));
 
-function decode(send) {
-  let paste;
+function decode(send, mouse) {
+  let paste, fields, basic;
   return (_, key) => {
     const {name, sequence, meta, ctrl, code} = key;
     if (paste !== undefined) {
@@ -23,6 +24,40 @@ function decode(send) {
       send('text', paste.replace(/\r\n?/gu, '\n'));
       paste = undefined;
       return;
+    }
+    // Readline delivers the mouse prefix as one keypress, then the
+    // parameters individually. Accumulate only the three fields across
+    // reads, keeping the Escape key if it preceded the report.
+    if (code === '[<' || code === '[M') {
+      if (sequence.startsWith('\x1b\x1b')) send('key', 'escape');
+      basic = code === '[M';
+      fields = basic ? [] : [undefined];
+      return;
+    }
+    if (fields) {
+      let release;
+      if (basic) {
+        // Emulators ignoring 1006 can still send CSI M and three
+        // characters offset by 32. Button 3 means release.
+        if (sequence.length === 1 && sequence.charCodeAt(0) >= 32) {
+          fields.push(sequence === '\ufffd' ? NaN : sequence.charCodeAt(0) - 32);
+          if (fields.length < 3) return;
+          release = fields[0] === 3;
+          if (release) fields[0] = 0;
+        }
+      } else if (/^\d$/u.test(sequence)) {
+        fields[fields.length - 1] = (fields.at(-1) ?? 0) * 10 + Number(sequence);
+        return;
+      } else if (sequence === ';' && fields.length < 3) {fields.push(undefined); return;}
+      else if (/^[\x20-\x3f]$/u.test(sequence)) {fields[0] = NaN; return;}
+      else if (sequence === 'M' || sequence === 'm') release = sequence === 'm';
+      const [button, x, y] = fields;
+      fields = undefined;
+      if (release !== undefined) {
+        if (Number.isSafeInteger(button) && Number.isSafeInteger(x) && Number.isSafeInteger(y) && x && y)
+          mouse(button, x - 1, y - 1, release);
+        return;
+      }
     }
     if (name === 'paste-start') {paste = ''; return;}
     if (name === 'paste-end' || name === 'undefined') return;
@@ -69,14 +104,14 @@ function draw(output, frame, previous, columns, rows) {
     if (line === previous?.screen[j] && faces === previous?.faces?.[j] &&
         range?.[0] === old?.[0] && range?.[1] === old?.[1]) continue;
     changes += move(i);
-    if (i === rows) changes += '\x1b[7m';
+    if (i === rows && !view.windows) changes += '\x1b[7m';
     changes += '\x1b[2K';
     if (range) {
       const [a, b] = range;
       changes += colored(line, faces, 0, a) + '\x1b[7m' + line.slice(a, b) + '\x1b[0m' +
         colored(line, faces, b, line.length);
     } else changes += faces ? colored(line, faces, 0, line.length) : line;
-    if (i === rows) changes += '\x1b[0m';
+    if (i === rows && !view.windows) changes += '\x1b[0m';
   }
   if (changes || row !== previous?.row || column !== previous?.column)
     output.write(changes ? '\x1b[?25l' + changes + move(row, column) + '\x1b[?25h' : move(row, column));
@@ -122,9 +157,20 @@ export async function terminal(editor, input = process.stdin, output = process.s
       if (!draining) scheduled ??= setImmediate(flush);
     }).catch(stop);
   };
-  const resize = () => send('resize', '');
+  let drag;
+  const resize = () => {drag = undefined; send('resize', '');};
   const end = () => pending.then(() => stop());
-  const keypress = decode(send);
+  const keypress = decode(send, (button, column, row, release) => {
+    if (release) {
+      if (button === 0) drag?.(column, row, true);
+      drag = undefined;
+    } else if (button === 0) {
+      if (previous && row === previous.screen.length - 1 && row !== previous.row && column < previous.columns)
+        drag = (x, y, up) => {if (up && column === x && row === y) send('echo-area', '');};
+      else drag = startDrag(previous, send, column, row);
+    } else if (button === 32) drag?.(column, row);
+    else if (button === 64 || button === 65) send('wheel', button === 64 ? '-1' : '1');
+  });
   const restore = () => {
     input.pause();
     input.setRawMode(raw);

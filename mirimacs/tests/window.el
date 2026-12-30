@@ -10,6 +10,15 @@
       (eq (previous-window (minibuffer-window) t) (selected-window)))
  'window-order)
 
+(let ((key (make-symbol "test-terminal-parameter")))
+  (mirimacs-window-check
+   (and (not (set-terminal-parameter nil key 8))
+        (eq 8 (set-terminal-parameter (selected-frame) key 9))
+        (eq 9 (cdr (assq key (terminal-parameters))))
+        (eq 9 (terminal-parameter (frame-terminal) key))
+        (eq 9 (set-terminal-parameter nil key nil)))
+   'terminal-parameters))
+
 (mirimacs-window-check
  (and (force-window-update) (force-window-update (selected-window))
       (not (force-window-update 'invalid))

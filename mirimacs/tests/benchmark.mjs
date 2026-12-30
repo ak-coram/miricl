@@ -38,6 +38,10 @@ try {
   const motion = [['key', 'C-b'], ['key', 'C-f']];
   const vertical = [['key', 'C-p'], ['key', 'C-n']];
   await measure('firstEdit', typing, 1);
+  // Keep the synthetic long-line workload in a plain text buffer.
+  await editor.dispatch('key', 'M-x');
+  await editor.dispatch('text', 'fundamental-mode');
+  assert.match((await editor.dispatch('key', 'RET')).mode, /Fundamental/u);
   await measure('warmup', [...typing, ...motion], 64);
   await measure('typing', typing, 256);
   await measure('horizontalMotion', motion, 128);

@@ -29,6 +29,14 @@
 (defvar *el-group-gid* -1)
 (defvar *el-real-gid* -1)
 
+(def-el "emacs-pid" ()
+  ;; A browser worker and a standalone WASI image each have one process
+  ;; in their own virtual filesystem. Node uses the running host's PID.
+  (miricl:target-case
+    (:browser 1)
+    (:wasi 1)
+    (t (if (miricl:node-p) (el-from-js (js:property (js:global "process") "pid")) 1))))
+
 (def-el "user-uid" () *el-user-uid*)
 (def-el "user-real-uid" () *el-real-uid*)
 (def-el "group-gid" () *el-group-gid*)

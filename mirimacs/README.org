@@ -1,6 +1,6 @@
 #+title: mirimacs
 
-Mirimacs runs a single-window editor in a Node.js terminal and a browser
+Mirimacs runs an editor in a Node.js terminal and a browser
 Worker. The guest compiler in miricl compiles the Common Lisp editor and
 GNU Emacs Lisp to Wasm. Both images start with an editable =*scratch*=
 buffer and retain the compiler for new code.
@@ -14,12 +14,12 @@ contains the terminal editor and its Lisp libraries. It runs offline.
 
 #+begin_src sh
 npm install --global mirimacs
-mirimacs +12:3 README.org
+mirimacs +12:3 notes.txt
 mirimacs -Q --batch --eval '(princ (+ 40 2))'
 #+end_src
 
 Run =mirimacs --help= for supported options. As in Emacs, =+LINE:COLUMN=
-counts both from one. With several files, the last one is visible.
+counts both from one. GNU Emacs Lisp handles visits to multiple files.
 Use =C-x b= to switch buffers and =C-x C-c= to quit.
 The optional =--node-arg FLAG= prefix can be repeated before Emacs
 options. =NODE= selects a different Node executable.
@@ -33,23 +33,34 @@ With =-x FILE= the final numeric result sets the exit status.
 
 ** Build from source
 
-Use Node.js 26, the project's installed build tools, awk and a matching
+Use Node.js 26, the project's installed build tools, GNU Make, awk and a matching
 precompiled =miricl.wasm=. Follow the [[file:../README.org][miricl build instructions]] for the
 toolchain. The build reads the pinned GNU Emacs 31.1 checkout in
 =miriel/upstream= and verifies its revision, Lisp files and charset inputs.
-Only the build uses awk. The pinned charset and Unicode generators
-write their output under the build directory. Set =AWK= to select an executable.
+The pinned charset and Unicode rules run at build time with a POSIX
+shell, awk, sed, sort, gunzip, expr, cat and cp. They run in a temporary
+directory. Set =AWK= to select an executable.
 
 #+begin_src sh
 just build-mirimacs
-just mirimacs README.org
+just mirimacs
 #+end_src
 
 Run =just serve-mirimacs= and visit [[http://127.0.0.1:8080/][the local editor]] for the browser.
-Set =PORT= to change the port. Any static HTTP server can serve
-=build/mirimacs/= with JavaScript and Wasm MIME types. Keep =lisp/= and
-=charsets/= next to the images for optional loads. The initial editor
-requests neither directory.
+Set =PORT= to change the port. A static HTTP server can serve
+=build/mirimacs/= with JavaScript and Wasm MIME types. The editor images
+include the installed files from GNU Emacs's =etc/= tree and the generated
+charset maps. The browser opens =*scratch*= without fetching Lisp sources.
+
+Keep =lisp.tar= beside =host.mjs= for on-demand loading. The first member
+is =index.json=, followed by the pinned and generated Lisp sources under
+=lisp/=. Serve the archive uncompressed with HTTP byte ranges enabled.
+The browser reads the index on first use and requests the header and
+contents of each needed member. If the server ignores the range and
+returns the whole archive, the worker keeps that copy for the session.
+If the archive is missing, a load requiring its contents signals a file
+error. The editor never falls back to another site. The Node launcher
+reads the same archive locally. Use =tar -tf lisp.tar= to list the files.
 
 Canvas 2D draws the browser buffer, region and style runs at the
 display's pixel ratio. The browser uses the light-background defaults
@@ -65,7 +76,9 @@ Node uses the host home. =--init-directory DIR= changes
 =user-emacs-directory= while leaving personal initialization disabled.
 
 To use another compiler build, set =MIRICL_BUILD_DIR= to its directory.
-Node resolves relative names from the current directory. Evaluated Lisp has access
+Node resolves relative names from the current directory. On Windows,
+paths can use backslashes or forward slashes on the current volume.
+Evaluated Lisp has access
 to the JavaScript host, so only evaluate trusted code. Saving writes
 UTF-8, preserves a BOM and the detected line ending convention, checks
 the last visited contents and preserves ordinary file mode bits.
@@ -111,16 +124,36 @@ relying on a chord that could close the editor.
 | Move to line or buffer limits | C-a, C-e, M-<, M-> |
 | Insert a tab or spaces, go to indentation | Tab, M-m |
 | Remove surrounding spaces and tabs | M-\ |
-| Scroll | C-v, M-v, Page Down, Page Up, browser wheel |
+| Scroll | C-v, M-v, Page Down, Page Up, mouse wheel |
 | Set mark, kill region, copy region, yank | C-SPC, C-w, M-w, C-y |
 | Kill through end of line | C-k |
 | Undo | C-/, C-_, C-x u |
 | Search incrementally | C-s or C-r, repeat to advance, RET to finish |
 | Visit a file, save, write a new file | C-x C-f, C-x C-s, C-x C-w |
 | Switch or kill buffer | C-x b, C-x k |
-| Invoke a command by name | M-x, Tab to complete a prefix |
+| Split window below or right | C-x 2, C-x 3 |
+| Select another window | C-x o, or click in the window |
+| Set the region with the mouse | Drag with the left button |
+| Delete this window or the others | C-x 0, C-x 1 |
+| Read previous messages | C-h e, or click the inactive echo area |
+| Read the multilingual HELLO file, then quit the view | C-h h, q |
+| Invoke a command by name | M-x |
+| Complete a file, buffer, command or Lisp symbol in a prompt | Tab |
+| Complete an Emacs Lisp symbol at point | M-Tab |
 | Evaluate Lisp | M-:, C-x C-e, M-x eval-buffer, M-x eval-region |
 | Cancel or quit | C-g, C-x C-c |
+
+In the terminal, use an xterm-compatible emulator with SGR mouse
+reporting. Many terminals let you hold Shift while dragging to use
+the terminal's own text selection. The wheel scrolls the selected
+window. The browser and terminal both follow the inactive minibuffer
+binding for mouse-1, which opens =*Messages*= by default.
+
+Try =C-x b *scra= followed by Tab, or =M-: (current-thr= followed
+by Tab. When the prefix cannot be extended, =*Completions*= lists
+matches in a temporary window. Keep typing in the prompt to narrow
+the choice. In the browser, F2 F2 Tab sends =M-Tab= when the desktop
+reserves Alt-Tab.
 
 =M-x cua-mode= enables the vendored CUA bindings. With a selection,
 =C-x= kills the region and =C-c= copies it immediately. In the browser, use
@@ -130,12 +163,16 @@ deactivate the selection first because the terminal input does not
 distinguish the shifted chords. =C-v= yanks from the kill ring and
 =C-z= undoes. Browser clipboard paste remains separate.
 
-=M-x mirimacs-highlight-mode= toggles highlighting for simple Lisp
-forms in the current buffer. It runs the vendored Font Lock keyword
-compiler and matcher on changed visible lines. Rules cover definitions,
-keywords, strings, numbers and comments. Multiline syntax and general
-major-mode setup are still pending. Both modes are built into the
-image and start disabled.
+The scratch buffer starts in Lisp Interaction mode. Visiting an =.el=
+file selects Emacs Lisp mode. Both use the upstream Font Lock and JIT
+Lock libraries. Use =M-x font-lock-mode= to toggle highlighting in the
+current buffer and =M-x emacs-lisp-mode= to edit Lisp in another buffer.
+
+Visiting an =.org= file loads Org mode and its dependencies from
+=lisp.tar= on first use. This can take some time as the editor
+compiles the libraries. Org headings and TODO keywords use GNU's
+face definitions. Loading the mode and editing text do not imply
+support for all Org commands, export backends or Babel languages.
 
 Tab calls =insert-tab=. For spaces, evaluate =(setq indent-tabs-mode nil
 tab-width 4)= with =M-:= in the current buffer. Mode-specific indentation

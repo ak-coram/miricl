@@ -2,11 +2,16 @@
 (defun mirimacs-file-test-handler (operation path)
   (list operation path))
 (put 'mirimacs-file-test-handler 'operations
-     '(file-name-case-insensitive-p file-accessible-directory-p))
+     '(file-name-case-insensitive-p file-accessible-directory-p file-writable-p))
 
 (defun mirimacs-file-test-expand (_operation name _directory)
   name)
 (put 'mirimacs-file-test-expand 'operations '(expand-file-name))
+
+(let ((path (string-to-multibyte "/bin/sh")))
+  (unless (and (equal (file-name-directory path) "/bin/")
+               (equal (file-name-nondirectory path) "sh"))
+    (error "Failed to split a multibyte shell path")))
 
 (unless (and (equal (file-name-concat "a" "" nil "b/" "/c" "..") "a/b//c/..")
              (equal (file-name-concat nil "a" "" nil) "a")
@@ -14,7 +19,8 @@
                (wrong-type-argument t)))
   (error "File name concatenation changed the components"))
 
-(dolist (predicate '(file-name-case-insensitive-p file-accessible-directory-p file-executable-p file-regular-p))
+(dolist (predicate '(file-name-case-insensitive-p file-accessible-directory-p file-executable-p
+                     file-regular-p file-writable-p))
   (dolist (bad (list nil 42 (string ?a 0 ?b)))
     (unless (condition-case nil (progn (funcall predicate bad) nil)
               (wrong-type-argument t))
@@ -29,6 +35,8 @@
                       '(file-name-case-insensitive-p "mailto:user"))
                (equal (file-name-case-insensitive-p "emacs-lisp/../files.el")
                       '(file-name-case-insensitive-p "/.mirimacs/31.1/lisp/files.el"))
+               (equal (file-writable-p "emacs-lisp/../files.el")
+                      '(file-writable-p "/.mirimacs/31.1/lisp/files.el"))
                (equal (file-accessible-directory-p "")
                       '(file-accessible-directory-p "/.mirimacs/31.1/lisp"))
                (let ((inhibit-file-name-handlers '(mirimacs-file-test-handler))
@@ -47,6 +55,8 @@
                  (file-accessible-directory-p "emacs-lisp/")
                  (file-executable-p "emacs-lisp/")
                  (not (file-executable-p "files.el"))
+                 (not (file-writable-p "files.el"))
+                 (not (file-writable-p "new.el"))
                  (not (file-accessible-directory-p "EMACS-LISP"))
                  (not (file-accessible-directory-p "files.el"))
                  (not (file-name-case-insensitive-p "files.el"))

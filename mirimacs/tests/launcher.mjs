@@ -39,6 +39,12 @@ try {
     '("one.txt" 5 t)');
   assert.equal(run(['--chdir', work, '--script', 'script.el', 'script argument']).stdout, 'script argument');
   assert.equal(run(['-x', at('script.el'), 'return status'], 17).stdout, 'return status');
+  assert.equal(run(['--batch', at('one.txt'), '--eval', '(princ (buffer-string))']).stdout, 'a\nαbc');
+  if (process.platform === 'win32') {
+    const forward = at('one.txt').replaceAll('\\', '/');
+    assert.equal(run(['--batch', '--visit=' + forward, '--eval', '(princ (buffer-string))']).stdout, 'a\nαbc');
+    assert.equal(run(['--batch', 'editor project\\one.txt', '--eval', '(princ (buffer-string))']).stdout, 'a\nαbc');
+  }
   assert.equal(run(['--kill', '--eval', '(princ "done")']).stdout, 'done');
   run(['--batch', '--eval', '(kill-emacs 18)'], 18);
   run(['--batch', '--chdir', work, '--', '--batch']);

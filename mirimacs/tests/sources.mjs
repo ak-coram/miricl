@@ -2,12 +2,15 @@
 // offset and the original code for each exceptional character.
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {pinnedLispFiles, upstream} from './history.mjs';
+import {serve} from '../serve.mjs';
 
 const site = path.resolve(process.argv[2] ?? 'build/mirimacs');
-const {decodeSource} = await import(pathToFileURL(path.join(site, 'host.mjs')));
+const {decodeSource, libraryReader} = await import(pathToFileURL(path.join(site, 'host.mjs')));
+const library = libraryReader();
 const header = ';;; -*- coding: utf-8-emacs; lexical-binding: t -*-\n';
 const prefix = header + '😀�';
 const length = [...prefix].length;
@@ -26,7 +29,7 @@ assert.throws(() => decodeSource(bytes(0xc0, 0x80), 'data.map'), /invalid source
 
 for (const file of ['ethiopic', 'tibetan']) {
   const name = 'lisp/language/' + file + '.el';
-  const data = await readFile(path.join(site, name));
+  const data = Buffer.from(await library(name.slice('lisp/'.length)));
   const {codes, text} = decodeSource(data, name);
   // Count non-Unicode leading sequences independently of the decoder.
   const starts = data.toString('latin1').match(/[\xc0\xc1\xf5-\xf8]|\xf4[\x90-\xbf]/gu);
@@ -39,14 +42,14 @@ for (const file of ['ethiopic', 'tibetan']) {
   }
   if (file === 'ethiopic') assert.equal(codes[1], 0x1a01ca);
 }
-const modules = await readFile(path.join(site, 'lisp/eshell/esh-module-loaddefs.el'), 'utf8');
+const modules = new TextDecoder().decode(await library('eshell/esh-module-loaddefs.el'));
 const groups = [...modules.matchAll(/\(defgroup (eshell-[a-z-]+) nil/gu)].map(match => match[1]);
 const expected = [];
 const files = pinnedLispFiles();
 assert.ok(files.length);
 for (const name of files) {
   const original = await readFile(new URL(name, upstream));
-  assert.ok(original.equals(await readFile(path.join(site, name))), name);
+  assert.ok(original.equals(await library(name.slice('lisp/'.length))), name);
   if (!name.startsWith('lisp/eshell/em-')) continue;
   const file = path.posix.basename(name);
   const source = original.toString('utf8');
@@ -59,4 +62,45 @@ for (const name of files) {
   assert.ok(start >= 0 && end > start && modules.includes(source.slice(start, end)), name);
 }
 assert.deepEqual(groups.sort(), expected.sort());
+await assert.rejects(library('../host.mjs'), /No such library/u);
+
+// Exercise the real static server, including index reuse and seeking past
+// the start of the archive. Keep one complete-response fallback per reader.
+const url = server => new URL('http://127.0.0.1:' + server.address().port + '/lisp.tar');
+const server = await serve(site);
+const ranges = [];
+server.on('request', request => ranges.push(request.headers.range));
+try {
+  const remote = libraryReader(url(server));
+  assert.equal(ranges.length, 0);
+  assert.deepEqual(await remote('view.el'), await library('view.el'));
+  const n = ranges.length;
+  assert.deepEqual(await remote('emacs-lisp/radix-tree.el'), await library('emacs-lisp/radix-tree.el'));
+  assert.equal(ranges.length, n + 1);
+  for (const range of ranges) assert.match(range, /^bytes=\d+-\d+$/u);
+  const response = await fetch(url(server), {headers: {Range: 'bytes=-1024'}});
+  assert.equal(response.status, 206);
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array(1024));
+  const pastEnd = Number(response.headers.get('Content-Range').split('/')[1]);
+  assert.equal((await fetch(url(server), {headers: {Range: 'bytes=' + pastEnd + '-'}})).status, 416);
+} finally {server.close();}
+
+let requests = 0;
+const fallback = createServer(async (_, response) => {
+  ++requests;
+  if (requests === 1) response.writeHead(404).end();
+  else if (requests === 2) response.writeHead(206, {'Content-Range': 'bytes 1-512/2048'}).end();
+  else if (requests === 3) response.writeHead(206).end('truncated');
+  else response.end(await readFile(path.join(site, 'lisp.tar')));
+});
+await new Promise(resolve => fallback.listen(0, '127.0.0.1', resolve));
+try {
+  const remote = libraryReader(url(fallback));
+  await assert.rejects(remote('view.el'), /404/u);
+  await assert.rejects(remote('view.el'), /Content-Range/u);
+  await assert.rejects(remote('view.el'), /Truncated/u);
+  assert.deepEqual(await remote('view.el'), await library('view.el'));
+  assert.deepEqual(await remote('ielm.el'), await library('ielm.el'));
+  assert.equal(requests, 4);
+} finally {fallback.close();}
 console.log('mirimacs source decoding, Eshell modules and malformed-input recovery passed.');

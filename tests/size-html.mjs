@@ -210,6 +210,15 @@ try {
   fs.writeFileSync(path.join(mirielSite, 'miriel.wasm'), repeatedSections);
   fs.copyFileSync(wasiCommand, path.join(mirielSite, 'miriel-repl.wasm'));
   fs.writeFileSync(path.join(mirielSite, 'build.json'), JSON.stringify({assets: ['index.html', 'miriel.wasm']}));
+  const editorSite = path.join(directory, 'build/mirimacs/site');
+  fs.mkdirSync(editorSite, {recursive: true});
+  for (const asset of ['index.html', 'style.css', 'browser.mjs', 'worker.mjs', 'canvas.mjs', 'display.mjs',
+    'host.mjs', 'miricl-loader.mjs', 'lisp.tar']) fs.writeFileSync(path.join(editorSite, asset), asset);
+  fs.writeFileSync(path.join(editorSite, 'mirimacs-browser.wasm'), repeatedSections);
+  fs.writeFileSync(path.join(editorSite, '../mirimacs-node.wasm'), repeatedSections);
+  fs.mkdirSync(path.join(directory, 'build/npm'), {recursive: true});
+  const npmPackage = gzipSync(Buffer.from('test package'));
+  fs.writeFileSync(path.join(directory, 'build/npm/mirimacs-1.0.0.tgz'), npmPackage);
   const bundles = new Map([['gocl', 'study.wasm'], ['goclj', 'study.wasm'], ['raftclj', 'raftclj.wasm']]);
   for (const [app, bundle] of bundles) {
     const root = path.join(directory, 'build', app);
@@ -257,6 +266,13 @@ try {
   assert.equal(wasi.rawBytes, fs.statSync(wasiCommand).size);
   assert.match(renderImageSizes(report), /href="miriclj\/"/);
   assert.match(renderImageSizes(report), /href="miriel\/"/);
+  assert.match(renderImageSizes(report), /href="mirimacs\/"/);
+  const editor = report.artifacts.find(row => row.file === 'mirimacs/');
+  assert.ok(editor.files.some(file => file.file.endsWith('/mirimacs-browser.wasm')));
+  assert.ok(!editor.files.some(file => file.file.endsWith('lisp.tar') || file.file.endsWith('mirimacs-node.wasm')));
+  assert.ok(report.artifacts.some(row => row.file === 'build/mirimacs/site/lisp.tar'));
+  assert.equal(report.artifacts.find(row => row.file === 'build/mirimacs/mirimacs-node.wasm').npmBytes,
+    npmPackage.length);
   assert.equal(report.artifacts.find(row => row.file === 'build/miriel/site/miriel-repl.wasm').rawBytes,
     fs.statSync(wasiCommand).size);
   assert(report.artifacts.find(row => row.file === 'miriel/').files.some(file => file.file === 'build/miriel/site/miriel.wasm'));
@@ -407,6 +423,9 @@ try {
   const siteBuild = spawnSync(process.execPath, [builder, '--published-payloads', '--site-layout', directory, siteReport, 'index.html'], {encoding: 'utf8'});
   assert.equal(siteBuild.status, 0, siteBuild.stderr);
   const siteHtml = fs.readFileSync(siteReport, 'utf8');
+  assert.match(siteHtml, /href="\.\/mirimacs\/mirimacs-browser\.wasm\.br" download/);
+  assert.doesNotMatch(siteHtml, /href="[^"]*mirimacs-node\.wasm"/);
+  assert.ok(siteHtml.includes('downloads as ' + npmPackage.length + ' bytes'));
   const siteJson = JSON.parse(fs.readFileSync(path.join(publicDir, 'image-sizes.json'), 'utf8'));
   for (const file of editorLibraries) {
     assert.deepEqual(siteJson.artifacts.find(row => row.file === file), report.artifacts.find(row => row.file === file));

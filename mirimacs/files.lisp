@@ -1,4 +1,4 @@
-;;;; UTF-8 visits and saves for the one-window editor and files.el's find-file.
+;;;; UTF-8 visits and saves for files.el's find-file.
 (in-package #:miriel)
 
 (el-defvar (el-intern "buffer-file-coding-system") (el-intern "utf-8-unix"))
@@ -8,7 +8,7 @@
 ;; No idle auto-save timer and no user init file in the -Q editor.
 (el-defvar (el-intern "auto-save-timeout") nil)
 (el-defvar (el-intern "user-init-file") nil)
-;; No automatic saves have been made by the one-window editor.
+;; No automatic saves have been made by the editor.
 (def-el "recent-auto-save-p" () nil)
 (dolist (name '("file-name-handler-alist" "inhibit-file-name-handlers" "inhibit-file-name-operation"
                 "save-buffer-coding-system" "last-coding-system-used"
@@ -137,6 +137,24 @@
 (def-el "file-executable-p" (filename)
   (editor-file-predicate filename "file-executable-p" (lambda (path) (editor-file-access-p path 1))))
 
+(defun editor-file-creatable-p (path)
+  (let ((dir (editor-directory path)))
+    (and dir (editor-directory-p dir)
+         (miricl:target-case
+           (:node
+            ;; An inaccessible file or dangling link still occupies the
+            ;; name.  Check the entry without following the last link.
+            (and (eq (js:from-js (editor-host-attributes path)) js:+null+)
+                 (if *editor-windows-root* t (editor-file-access-p dir 3))))
+           (:browser t)))))
+
+(def-el "file-writable-p" (filename)
+  (editor-file-predicate
+   filename "file-writable-p"
+   (lambda (path)
+     (and (not (editor-private-path-p path))
+          (or (editor-file-access-p path 2) (editor-file-creatable-p path))))))
+
 (def-el "file-name-case-insensitive-p" (filename)
   (editor-file-predicate
    filename "file-name-case-insensitive-p"
@@ -192,6 +210,108 @@
 (defun editor-file-error (path message)
   (el-signal "file-error" (list message path)))
 
+(defun editor-directory-names (dir &optional subdirectories)
+  ;; Preserve directory types when requested by completion. Both file
+  ;; services supply them in the listing, avoiding a stat for each name.
+  (if (editor-private-path-p dir)
+      ;; Include immediate subdirectories just once. Names handed to
+      ;; Lisp must not share storage with keys in the private catalog.
+      (let ((names (make-hash-table :test 'equal)) (n (length dir)))
+        (maphash (lambda (path type)
+                   (declare (ignore type))
+                   (when (and (> (length path) n) (string= dir path :end2 n))
+                     (let* ((end (position #\/ path :start n)) (name (subseq path n end)))
+                       (setf (gethash name names) t)
+                       (when (and end subdirectories)
+                         (setf (gethash name subdirectories) t)))))
+                 *el-library-files*)
+        (loop for name being the hash-keys of names collect name))
+      (handler-case
+          (loop for file in (directory (merge-pathnames (make-pathname :name :wild :type :wild) dir))
+                for name = (editor-basename (string-right-trim "/" (namestring file)))
+                when (and subdirectories (null (pathname-name file)))
+                  do (setf (gethash name subdirectories) t)
+                collect name)
+        (file-error () (editor-file-error dir "Cannot list directory")))))
+
+(def-el "directory-files" (directory &optional full match nosort count)
+  (let* ((path (editor-expand-file-name directory))
+         (op (el-intern "directory-files")) (handler (editor-file-handler path op))
+         (dir (editor-as-directory path)))
+    (if handler (el-funcall handler op path full match nosort count)
+        (progn
+          (when (and count (not (and (typep count 'fixnum) (>= count 0))))
+            (el-wrong-type "wholenump" count))
+          (when (and match (not (el-string-p match))) (el-wrong-type "stringp" match))
+          (unless (editor-directory-p path) (editor-file-error path "Not a directory"))
+          (let (files)
+            (progv (list (el-intern "case-fold-search"))
+                   (list (and match (el-funcall (el-intern "file-name-case-insensitive-p") path)))
+              (dolist (name (list* "." ".." (editor-directory-names dir)))
+                (when (eql count 0) (return))
+                (when (or (null match) (el-string-match match name nil t nil))
+                  (push (if full (concatenate 'string dir name) (copy-seq name)) files)
+                  (when count (decf count)))))
+            (if nosort files (sort files #'string<)))))))
+
+(el-defvar (el-intern "completion-ignored-extensions") nil)
+
+(defun editor-ignored-completion-p (name input directoryp extensions fold)
+  ;; A directory suffix includes its slash.  An exact name remains
+  ;; eligible even when its extension is normally ignored.
+  (or (member name '("./" "../") :test #'equal)
+      (and (> (length name) (+ (length input) (if directoryp 1 0)))
+           (some (lambda (item)
+                   (when (el-string-p item)
+                     (let* ((suffix (el-string item)) (start (- (length name) (length suffix))))
+                       (and (>= start 0)
+                            (or (not directoryp) (> (length suffix) 1))
+                            (if fold (string-equal name suffix :start1 start)
+                                (string= name suffix :start1 start))))))
+                 extensions))))
+
+(defun editor-file-completion (file directory predicate all)
+  (let* ((path (editor-expand-file-name directory))
+         (op (el-intern (if all "file-name-all-completions" "file-name-completion")))
+         (handler (or (editor-file-handler path op) (editor-file-handler file op))))
+    (when handler
+      (return-from editor-file-completion
+        (if all (el-funcall handler op file path) (el-funcall handler op file path predicate))))
+    (let* ((input (editor-filename-string file))
+           (dir (editor-as-directory path))
+           (extensions (unless all (editor-variable "completion-ignored-extensions")))
+           (subdirectories (make-hash-table :test 'equal))
+           (fold (editor-variable "completion-ignore-case"))
+           (default (el-intern "default-directory"))
+           (include-all t) matches)
+      (el-list-length extensions)
+      (setq extensions (copy-list extensions))
+      (unless (editor-directory-p path)
+        (el-signal "file-missing" (list "Opening directory" "Not a directory" path)))
+      ;; Match completion-regexp-list on bare names before appending
+      ;; directory separators.  Like dired.c, call the predicate with the
+      ;; relative completion and the directory dynamically bound.
+      (progv (list default) (list (el-binding-value default path))
+        (dolist (entry (el-complete input (list* "." ".." (editor-directory-names dir subdirectories)) nil t))
+          (let* ((directoryp (or (member entry '("." "..") :test #'equal)
+                                 (gethash entry subdirectories)))
+                 (name (if directoryp (editor-as-directory entry) entry))
+                 (ignored (and (not all)
+                               (editor-ignored-completion-p name input directoryp extensions fold))))
+            (when (and include-all (not ignored))
+              (setq matches nil include-all nil))
+            (when (and (or include-all (not ignored))
+                       (or (not predicate) (el-funcall predicate name)))
+              (push name matches)))))
+      (if all matches
+          (progv (list (el-intern "completion-regexp-list")) (list nil)
+            (el-complete input matches nil nil))))))
+
+(def-el "file-name-completion" (file directory &optional predicate)
+  (editor-file-completion file directory predicate nil))
+(def-el "file-name-all-completions" (file directory)
+  (editor-file-completion file directory nil t))
+
 (dolist (name '("file-already-exists" "permission-denied"))
   (let ((sym (el-intern name)))
     (el-put sym (el-intern "error-conditions") (list sym (el-intern "file-error") (el-intern "error")))))
@@ -223,7 +343,7 @@
                        (t "file-error"))
                  (list "Creating directory" message path))))
 
-(def-el "make-directory-internal" (directory)
+(defun editor-make-directory (directory)
   ;; files.el handles file name handlers, existing directories and PARENTS.
   ;; This primitive must create exactly one new directory or signal an error.
   (let ((path (editor-expand (editor-filename-string (editor-expand-file-name directory)))))
@@ -251,9 +371,12 @@
          (file-error () (editor-file-error path "Cannot create directory")))))
     nil))
 
-(defun editor-file-path (name)
+(el-primitives ("make-directory-internal" (directory) editor-make-directory))
+
+(defun editor-file-path (name &optional visit)
   (let ((path (editor-expand name)))
-    (when (editor-private-path-p path)
+    (when (and (editor-private-path-p path)
+               (not (and visit (eq (gethash path *el-library-files*) :data))))
       (editor-file-error path "Reserved editor library"))
     (when (equal (editor-basename path) "")
       (editor-file-error path "Expected a file name"))
@@ -313,7 +436,7 @@
   (let* ((dir (editor-directory-p path))
          (name (if dir (editor-as-directory path) path))
          (size (cond (dir 0)
-                     (library
+                     ((and library (not (eq (gethash path *el-library-files*) :data)))
                       (when (gethash path *el-library-files*)
                         (multiple-value-bind (text codes) (el-read-library path)
                           ;; Each out-of-Unicode code replaces a three-byte U+FFFD.
@@ -356,7 +479,7 @@
       (when (and offset (not (typep offset '(integer 0 *)))) (el-wrong-type "natnump" offset)))
     (when (and beg end (> beg end)) (el-signal "args-out-of-range" (list beg end)))
     (let ((source
-            (if (editor-private-path-p path)
+            (if (and (editor-private-path-p path) (not (eq (gethash path *el-library-files*) :data)))
                 (when (gethash path *el-library-files*)
                   (when (or visit beg end) (editor-file-error path "Expected a complete library"))
                   (multiple-value-bind (text codes) (el-read-library path)
@@ -399,10 +522,13 @@
 
 (defun editor-file-buffer (path original &optional imported)
   (multiple-value-bind (text coding) (editor-decode-text (or original ""))
-    (let ((shorthands (when (and (>= (length path) 3) (string= ".el" path :start2 (- (length path) 3)))
-                        (el-file-shorthands text)))
-          (date (if (and original (not imported)) (editor-file-date path) :missing))
-          (buffer (el-create-buffer (el-unique-buffer-name (editor-basename path)))))
+    (let* ((mode (cond ((el-funcall (el-intern "string-suffix-p") ".el" path)
+                        (el-intern "emacs-lisp-mode"))
+                       ((el-funcall (el-intern "string-suffix-p") ".org" path)
+                        (el-intern "org-mode"))))
+           (shorthands (when (eq mode (el-intern "emacs-lisp-mode")) (el-file-shorthands text)))
+           (date (if (and original (not imported)) (editor-file-date path) :missing))
+           (buffer (el-create-buffer (el-unique-buffer-name (editor-basename path)))))
       (el-with-thread-buffer (buffer)
         (el-buffer-reset text path)
         (setf (el-buffer-visited-text buffer) (unless imported original)
@@ -410,6 +536,17 @@
         (editor-set "default-directory" (editor-directory path))
         (editor-set "buffer-file-coding-system" coding)
         (editor-set "last-coding-system-used" coding)
+        (when mode
+          (handler-case (el-funcall mode)
+            (error (c) (el-kill-buffer buffer) (error c))))
+        (when (eq (gethash path *el-library-files*) :data)
+          ;; Use GNU format.el for the read-only distribution, including
+          ;; text/enriched greetings. Never save decoded text over these files.
+          (handler-case
+              (progv (list (el-intern "buffer-undo-list")) (list t)
+                (el-funcall (el-intern "format-decode-buffer")))
+            (error (c) (el-kill-buffer buffer) (error c)))
+          (editor-set "buffer-read-only" t))
         (when shorthands
           (setf (gethash (el-intern "read-symbol-shorthands") *el-locals*) shorthands))
         (el-run-hook (el-intern "find-file-hook") nil)
@@ -435,7 +572,11 @@
      (unless (js:can-await-p) (editor-file-error path "Saving requires an asynchronous callback"))
      (handler-case (js:await (editor-host-save path text (js:to-js previous) (editor-file-modes)))
        (js:javascript-error (c)
-         (editor-file-error path (js:from-js (js:property (js:javascript-error-value c) "message")))))))
+         (let* ((error (js:javascript-error-value c))
+                (message (js:from-js (js:property error "message"))))
+           (if (equal (js:from-js (js:property error "code")) "EEXIST")
+               (el-signal "file-already-exists" (list message path))
+               (editor-file-error path message)))))))
   (:browser
    (defun editor-write-file (path text previous)
      (handler-case
@@ -443,9 +584,44 @@
            (when (and previous (not (equal previous (editor-read-file path))))
              (editor-file-error path "File changed since visited"))
            (with-open-file (out path :direction :output :element-type '(unsigned-byte 8)
-                                    :if-exists (if previous :supersede :error))
+                                    :if-does-not-exist :create :if-exists (and previous :supersede))
+             (unless out (el-signal "file-already-exists" (list "File already exists" path)))
              (write-sequence bytes out)))
        (file-error () (editor-file-error path "Cannot write file"))))))
+
+(defun editor-temp-token ()
+  ;; Draw fresh randomness after restoring an image.  fileio.c uses
+  ;; six filename characters between the caller's prefix and suffix.
+  (let* ((alphabet "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+         (part (make-string 6))
+         (array (js:new (js:global "Uint8Array") (length part))))
+    (js:invoke (js:global "crypto") "getRandomValues" array)
+    (dotimes (i (length part) part)
+      (setf (char part i) (char alphabet (mod (el-from-js (js:property array i)) (length alphabet)))))))
+
+(defun editor-temp-file (prefix dir-flag suffix text)
+  ;; files.el expands PREFIX and deals with magic file names.
+  (let ((base (editor-filename-string prefix))
+        (end (editor-filename-string suffix))
+        (contents (if (and (not dir-flag) (el-string-p text)) (el-string text) ""))
+        (*editor-file-modes* (if dir-flag #o700 #o600)))
+    ;; Expanding a slash followed by ".." could discard the random part.
+    (when (find #\/ (editor-slashes end))
+      (editor-file-error suffix "Temporary file suffix contains a directory separator"))
+    ;; Only the name-only operation may probe before creation. Otherwise
+    ;; use the same exclusive create as new files and directories.
+    (loop for name = (concatenate 'string base (editor-temp-token) end)
+          for path = (editor-file-path name)
+          do (handler-case
+                 (cond ((eql dir-flag 0) (unless (probe-file path) (return name)))
+                       (dir-flag (editor-make-directory path) (return name))
+                       (t (editor-write-file path contents nil) (return name)))
+               (elisp-error (c)
+                 (unless (eq (el-error-symbol c) (el-intern "file-already-exists")) (error c)))))))
+
+(el-primitives ("make-temp-file-internal" (prefix dir-flag suffix text) editor-temp-file))
+(def-el "make-temp-name" (prefix)
+  (editor-temp-file prefix 0 "" nil))
 
 (defun editor-save (&optional name)
   (let ((buffer (or (el-buffer-base *el-buffer*) *el-buffer*)))
@@ -488,7 +664,7 @@
   (def-el "find-file-noselect" (filename &optional nowarn rawfile wildcards)
     (declare (ignore nowarn wildcards))
     (when rawfile (el-error "Literal file visits are unavailable"))
-    (let ((path (editor-file-path filename)))
+    (let ((path (editor-file-path filename t)))
       (or (editor-visiting path) (editor-file-buffer path (editor-read-file path))))))
 
 (def-el "save-buffer" (&optional arg)

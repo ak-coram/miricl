@@ -47,30 +47,93 @@ export function decodeSource(bytes, name) {
   }
 }
 
-async function readAsset(directory, name) {
-  const root = new URL(directory, import.meta.url);
-  const url = new URL(name.split('/').map(encodeURIComponent).join('/'), root);
-  if (!url.href.startsWith(root.href)) throw Error('Invalid asset name.');
-  let bytes;
-  if (root.protocol === 'file:' && globalThis.process?.versions?.node) {
-    const {readFile} = await import('node:fs/promises');
-    bytes = await readFile(url);
-  } else {
-    const response = await fetch(url, {redirect: 'error'});
-    if (!response.ok) throw Error('Failed to load ' + name + ' (' + response.status + ')');
-    bytes = await response.arrayBuffer();
+// lisp.tar starts with an index of [relative name, byte length] pairs.
+// Keep it lazy. Opening *scratch* needs neither the index nor any source.
+export function libraryReader(url = new URL('./lisp.tar', import.meta.url)) {
+  let index, whole, total;
+  async function read(start, length) {
+    const end = start + length;
+    if (!Number.isSafeInteger(end) || (total !== undefined && end > total))
+      throw Error('Invalid range in lisp.tar');
+    if (whole) return whole.subarray(start, end);
+    if (url.protocol === 'file:' && globalThis.process?.versions?.node) {
+      const {open} = await import('node:fs/promises');
+      const file = await open(url, 'r');
+      try {
+        total ??= (await file.stat()).size;
+        if (end > total) throw Error('Truncated lisp.tar');
+        const bytes = new Uint8Array(length);
+        for (let offset = 0; offset < length;) {
+          const {bytesRead} = await file.read(bytes, offset, length - offset, start + offset);
+          if (!bytesRead) throw Error('Truncated lisp.tar');
+          offset += bytesRead;
+        }
+        return bytes;
+      } finally {await file.close();}
+    }
+    const span = start + '-' + (end - 1);
+    const response = await fetch(url, {headers: {Range: 'bytes=' + span}, redirect: 'error'});
+    if (response.status === 200) {
+      // Static hosts may ignore Range. Reuse that response for later loads.
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (end > bytes.length || (total !== undefined && bytes.length !== total))
+        throw Error('Truncated or inconsistent lisp.tar');
+      total = bytes.length;
+      whole = bytes;
+      return bytes.subarray(start, end);
+    }
+    if (response.status !== 206) throw Error('Failed to load lisp.tar (' + response.status + ')');
+    // Cross-origin hosts may hide Content-Range. Always check the actual
+    // length and the tar member name and size before decoding Lisp.
+    const range = response.headers.get('Content-Range');
+    if (range !== null) {
+      const size = Number(range.split('/')[1]);
+      if (!Number.isSafeInteger(size) || size < end || range !== 'bytes ' + span + '/' + size ||
+          (total !== undefined && size !== total)) throw Error('Unexpected Content-Range for lisp.tar');
+      total = size;
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length !== length) throw Error('Truncated response for lisp.tar');
+    return bytes;
   }
-  return decodeSource(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), name);
-}
-
-async function source(name) {
-  if (!name.endsWith('.el')) throw Error('Invalid library name.');
-  return readAsset('./lisp/', name);
-}
-
-async function charset(name) {
-  if (!/^[a-z0-9_-]+$/iu.test(name)) throw Error('Invalid charset name.');
-  return readAsset('./charsets/', name + '.map');
+  const decoder = new TextDecoder('utf-8', {fatal: true});
+  function memberSize(bytes, name) {
+    const field = (start, width) => decoder.decode(bytes.subarray(start, start + width)).split('\0')[0];
+    const size = field(124, 12);
+    if (field(0, 100) !== name || field(257, 6) !== 'ustar' || bytes[156] !== 48 || !/^[0-7]+$/u.test(size))
+      throw Error('Invalid lisp.tar member ' + name);
+    return parseInt(size, 8);
+  }
+  async function catalog() {
+    const size = memberSize(await read(0, 512), 'index.json');
+    const entries = JSON.parse(decoder.decode(await read(512, size)));
+    if (!Array.isArray(entries)) throw Error('Invalid lisp.tar index');
+    const files = new Map();
+    const padded = size => Math.ceil(size / 512) * 512;
+    let offset = 512 + padded(size);
+    for (const entry of entries) {
+      if (!Array.isArray(entry) || entry.length !== 2) throw Error('Invalid lisp.tar index entry');
+      const [name, length] = entry;
+      if (typeof name !== 'string' || !name.endsWith('.el') || files.has(name) ||
+          !Number.isSafeInteger(length) || length < 0) throw Error('Invalid lisp.tar entry ' + name);
+      files.set(name, {offset, length});
+      offset += 512 + padded(length);
+    }
+    if (!Number.isSafeInteger(offset) || (total !== undefined && offset + 1024 !== total))
+      throw Error('Invalid lisp.tar size');
+    return files;
+  }
+  return async name => {
+    index ??= catalog().catch(error => {
+      index = whole = total = undefined;
+      throw error;
+    });
+    const file = (await index).get(name);
+    if (!file) throw Error('No such library in lisp.tar: ' + name);
+    const bytes = await read(file.offset, 512 + file.length);
+    if (memberSize(bytes, 'lisp/' + name) !== file.length) throw Error('Wrong size for ' + name);
+    return bytes.subarray(512);
+  };
 }
 
 // A build uses the same catalog and decoding as the editor, without
@@ -78,6 +141,7 @@ async function charset(name) {
 function noFileService() {throw Error('No file service while building.');}
 
 export function editorImports({
+  source,
   save = noFileService,
   makeDirectory = noFileService,
   defaultFileModes = () => 0o755,
@@ -88,7 +152,11 @@ export function editorImports({
   attributes = () => null,
   accessibleDirectory = name => name === '/',
 } = {}) {
-  return {mirimacs: {source, charset, cells: (text, width) => cells(text, Infinity, width),
+  if (!source) {
+    const read = libraryReader();
+    source = async name => decodeSource(await read(name), name);
+  }
+  return {mirimacs: {source, cells: (text, width) => cells(text, Infinity, width),
     save, makeDirectory, defaultFileModes, caseInsensitive, access, regular, symlink, attributes, accessibleDirectory}};
 }
 
@@ -121,7 +189,8 @@ export async function openEditor({target, image, directory, file = '', columns =
         home = guest(homedir());
       }
     } else if (target !== 'browser') throw Error('Expected node or browser.');
-    const send = vm.elispFunction('mirimacs--connect')(target);
+    const root = files && directory === undefined && process.platform === 'win32' ? files.root : false;
+    const send = vm.elispFunction('mirimacs--connect')(target, root);
     let lines = [], faces, top = 0;
     async function dispatch(kind, value = '', width = columns, height = rows, name = '') {
       if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0)

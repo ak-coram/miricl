@@ -2,7 +2,7 @@
 ;;;; phase after the macros used by its function bodies are available.
 (in-package #:miriel)
 (let* ((*el-evaluation-mode* :native) (*el-deferred-functions* (list nil))
-       ;; Save the resumable prompts and single-window commands for the
+       ;; Save the resumable prompts and display commands for the
        ;; display. Keep the upstream definitions in their function cells.
        (display
          (loop for name in '("execute-extended-command" "eval-expression" "eval-last-sexp"
@@ -71,5 +71,17 @@
   (editor-set "line-move-visual" nil)
   (editor-set "line-move-ignore-invisible" nil)
   (editor-set "buffer-undo-list" nil))
+;; Parse the built-in Font Lock patterns once, before saving the image.
+;; Keep only private copies as keys, never mutable user-supplied patterns.
+(let ((keywords (editor-variable "lisp-el-font-lock-keywords-2"))
+      (programs (make-hash-table :test 'equal)))
+  (el-list-length keywords)
+  (progv (list (el-intern "search-spaces-regexp")) (list nil)
+    (dolist (spec keywords)
+      (when (and (consp spec) (stringp (car spec)))
+        (let ((key (copy-seq (car spec))))
+          (multiple-value-bind (program groups) (el-regexp-parse key)
+            (setf (gethash key programs) (cons program groups)))))))
+  (setq *el-regexp-programs* programs))
 (in-package #:cl-user)
 (values)

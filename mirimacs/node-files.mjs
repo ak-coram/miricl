@@ -152,7 +152,8 @@ class EditorFilesystem extends HostFilesystem {
         // Publish the completed file only if the destination is still free.
         try {await fs.link(temporary, file);}
         catch (error) {
-          if (error.code === 'EEXIST') throw Error('File already exists. Choose a different name.');
+          // Keep the error code so make-temp-file can retry on a collision.
+          if (error.code === 'EEXIST') error.message = 'File already exists. Choose a different name.';
           throw error;
         }
       }

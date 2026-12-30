@@ -1,6 +1,6 @@
 // Test the saved applications without a preliminary require or any init file.
 import assert from 'node:assert/strict';
-import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -47,10 +47,13 @@ async function exerciseApps({base, target, directory, historySource, nativeSourc
     await submit('(+ 40 2)');
     check(frame.lines.includes('42') && prompt(), 'Recover in IELM');
     await run('dunnet');
-    check(!frame.echo && frame.mode.includes('*dungeon*'), 'Start Dunnet');
+    const atPrompt = () => frame.row === frame.lines.length - 1 &&
+      frame.lines[frame.row] === '>' && frame.column === 1;
+    check(!frame.echo && frame.mode.includes('*dungeon*') && atPrompt(), 'Start Dunnet at the prompt');
     const before = frame.lines.length, command = frame.lines.at(-1);
     await submit('look');
-    check(!frame.echo && frame.lines.length > before + 1 && frame.lines.at(-1) === command, 'Dunnet input');
+    check(!frame.echo && frame.lines.length > before + 1 && frame.lines.at(-1) === command && atPrompt(),
+      'Dunnet input');
     await run('eshell');
     check(frame.mode.includes('*eshell*') && !/error|void-/iu.test(frame.echo), 'Start Eshell');
     await submit('echo mirimacs');
@@ -71,6 +74,24 @@ async function exerciseApps({base, target, directory, historySource, nativeSourc
     check(/not found/iu.test(frame.lines.at(-2)), 'Missing command in Eshell');
     await submit('echo $?');
     check(frame.lines.at(-2) === '1', 'Missing command status and recovery');
+    const orgStart = performance.now();
+    await app.dispatch('key', 'C-x');
+    await app.dispatch('key', 'C-f');
+    await submit('/notes.org');
+    check(frame.mode.includes('notes.org') && frame.mode.includes('(Org)'), 'Visit an Org file');
+    times['org-mode'] = Math.round(performance.now() - orgStart);
+    frame = await app.dispatch('text', '* TODO First\n** Second');
+    const color = (row, column) => {
+      const runs = frame.faces?.[row] ?? [];
+      for (let i = 0; i < runs.length; i += 3)
+        if (runs[i] <= column && column < runs[i + 1]) return runs[i + 2];
+    };
+    const level = color(0, 7), todo = color(0, 2), sublevel = color(1, 3);
+    check([level, todo, sublevel].every(value => value !== undefined) &&
+      level !== sublevel && level !== todo, 'Org heading levels and TODO Font Lock');
+    await app.dispatch('key', 'C-a');
+    frame = await app.dispatch('key', 'C-d');
+    check(frame.lines[1] === '* Second' && color(1, 2) === level, 'Refontify an edited Org heading');
     return {target, history, times};
   } catch (error) {
     throw Error((error.output?.slice(-500) ?? '') + (error.diagnostic?.text ?? error.message));
@@ -86,6 +107,7 @@ for (const target of ['node', 'browser']) {
   if (target === 'node') {
     const directory = await mkdtemp(path.join(tmpdir(), 'mirimacs-apps-'));
     try {
+      await mkdir(path.join(directory, 'tmp'));
       result = await exerciseApps({base: pathToFileURL(site + path.sep), target, directory, ...sources});
     } finally {await rm(directory, {recursive: true, force: true});}
   } else {

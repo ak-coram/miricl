@@ -1,4 +1,11 @@
 ;;; Keyboard lookup and remapping using keymap.el  -*- lexical-binding: t; -*-
+;; message.el passes a symbol to make-sparse-keymap.
+(dolist (map (list (make-sparse-keymap 'example-map) (make-keymap 'example-map)))
+  (unless (and (memq 'example-map (cdr map)) (null (keymap-prompt map)))
+    (error "Keymap lost a non-string entry or used it as a menu prompt"))
+  (set-keymap-parent map (make-sparse-keymap "Menu"))
+  (unless (equal (keymap-prompt map) "Menu")
+    (error "Missing inherited keymap prompt")))
 (let ((old-local (current-local-map))
       (old-global (current-global-map))
       (local (make-sparse-keymap))

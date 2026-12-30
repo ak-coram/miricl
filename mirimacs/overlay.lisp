@@ -21,7 +21,7 @@
     (when (and end (>= (el-marker-position front) end))
       (setf (el-marker-position front) end)
       (when (and (not insertion)
-                 (el-lookup-char-property (el-overlay-plist overlay) (el-intern "evaporate")))
+                 (el-lookup-char-property (el-overlay-plist overlay) (el-intern "evaporate") nil))
         (el-delete-overlay overlay))))
   overlay)
 
@@ -47,6 +47,35 @@
  ("move-overlay" (overlay beg end &optional buffer) el-move-overlay)
  ("delete-overlay" (overlay) el-delete-overlay))
 
+;; Since Emacs 29.1 this only validates its argument (buffer.c).
+(def-el "overlay-recenter" (position)
+  (el-position position)
+  nil)
+
+(defun el-overlapping-overlays (beg end empty &optional window)
+  ;; Indirect buffers share marker storage. Count only the front marker
+  ;; in the current buffer, even for an empty overlay with two markers.
+  (loop for marker in (el-text-markers (el-current-text))
+        for overlay = (el-marker-owner marker)
+        when (and overlay (eq marker (el-overlay-front overlay)) (eq *el-buffer* (el-marker-buffer marker))
+                  (let ((a (el-marker-position marker)) (b (el-marker-position (el-overlay-rear overlay))))
+                    (if (= a b)
+                        (and empty (<= beg a end)
+                             (or (< a end) (= beg end) (= end (1+ (el-text-size (el-current-text))))))
+                        (and (< a end) (> b beg))))
+                  (or (not window)
+                      (let ((target (el-lookup-char-property (el-overlay-plist overlay) (el-intern "window") nil)))
+                        (or (not (el-window-p target)) (eq target window)))))
+          collect overlay))
+
+(def-el "overlays-in" (beg end)
+  (el-overlapping-overlays (el-position beg) (el-position end) t))
+
+(def-el "overlays-at" (position &optional sorted)
+  (let* ((pos (el-position position))
+         (overlays (el-overlapping-overlays pos (1+ pos) nil (and (el-window-p sorted) sorted))))
+    (if sorted (sort overlays #'el-overlay-precedes-p) overlays)))
+
 (def-el "make-overlay" (beg end &optional buffer front-advance rear-advance)
   (let* ((front (make-el-marker :advance (not (null front-advance))))
          (rear (make-el-marker :advance (not (null rear-advance))))
@@ -63,7 +92,7 @@
 (def-el "overlay-properties" (overlay)
   (copy-list (el-overlay-plist (el-check-overlay overlay))))
 (def-el "overlay-get" (overlay prop)
-  (el-lookup-char-property (el-overlay-plist (el-check-overlay overlay)) prop))
+  (el-lookup-char-property (el-overlay-plist (el-check-overlay overlay)) prop nil))
 (def-el "overlay-put" (overlay prop value)
   (let* ((plist (el-overlay-plist (el-check-overlay overlay)))
          (entry (el-plist-member plist prop)))

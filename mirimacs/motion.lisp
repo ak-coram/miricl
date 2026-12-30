@@ -47,6 +47,25 @@
 (el-defvar (el-intern "ctl-arrow") t)
 (el-make-variable-buffer-local (el-intern "ctl-arrow"))
 
+(def-el "string-width" (string &optional from to)
+  ;; CHARACTER_WIDTH in GNU Emacs's buffer.h.  Each tab contributes
+  ;; tab-width columns regardless of where it occurs in the string.
+  (unless (el-string-p string) (el-wrong-type "stringp" string))
+  (when (and from (not (integerp from))) (el-wrong-type "integerp" from))
+  (when (and to (not (integerp to))) (el-wrong-type "integerp" to))
+  (let ((text (if (or from to) (el-subseq string from to) string))
+        (table (editor-variable "char-width-table"))
+        (tab (editor-tab-width))
+        (control (if (editor-variable "ctl-arrow") 2 4)))
+    (loop for i below (length text) for code = (el-string-code text i)
+          sum (cond ((<= 32 code 126) 1)
+                    ((= code 9) tab)
+                    ((= code 10) 0)
+                    ((< code 128) control)
+                    (t (let ((width (el-char-ref table code)))
+                         ;; sanitize_char_width maps invalid widths to 1000.
+                         (if (typep width '(integer 0 1000)) width 1000)))))))
+
 (defun el-scan-column (end &optional goal)
   ;; Return the reached column and position, and the last visible tab
   ;; and its starting column if GOAL fell inside it. Hidden text is

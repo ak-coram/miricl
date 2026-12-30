@@ -46,6 +46,10 @@ function observeCanvas() {
 
 const site = path.resolve(process.argv[2] ?? 'build/mirimacs');
 const server = await serve(site);
+const libraryRequests = [];
+server.on('request', request => {
+  if (request.url === '/lisp.tar') libraryRequests.push(request.headers.range);
+});
 let browser, page;
 try {
   browser = await openBrowser();
@@ -58,6 +62,7 @@ try {
     assert.equal(await js('document.body.dataset.state'), 'ready', await js('document.getElementById("echo").textContent'));
   };
   await ready();
+  assert.deepEqual(libraryRequests, []);
   const firstFrame = await js('performance.now()');
   assert.equal(await js('document.querySelectorAll("#lines > canvas").length'), 1);
   assert.ok(await js('document.querySelector("#buffer").textContent.trim()'));
@@ -80,8 +85,14 @@ try {
   const line = (i, value) => wait('paint.rows[' + i + ']?.text === ' + JSON.stringify(value));
   const mode = value => wait('document.querySelector("#mode").textContent.includes(' + JSON.stringify(value) + ')');
   const prompt = 'Boolean(document.querySelector("#echo .cursor"))';
+  const checkGeometry = async () => assert.ok(await js(`(() => {
+    const box = selector => document.querySelector(selector).getBoundingClientRect();
+    return box('#buffer').top === box('#lines').top && box('#buffer').left === box('#lines').left &&
+      Math.abs(box('#echo').bottom - innerHeight) < 1;
+  })()`), 'Canvas and cursor share an origin and the minibuffer reaches the bottom');
   await mode('*scratch*');
   await line(0, '');
+  await checkGeometry();
   assert.equal(await js('document.querySelector("#hint, header h1")'), null);
   assert.equal(await js('getComputedStyle(document.querySelector("#mode")).backgroundColor'), 'rgb(191, 191, 191)');
   assert.equal(await js('getComputedStyle(document.querySelector("#buffer")).getPropertyValue("--region").trim()'), '#eedc82');
@@ -96,8 +107,16 @@ try {
     return delivered;
   })()`), 'Toolbar intercepted a browser shortcut.');
 
+  await commandByName('emacs-version');
+  await wait('document.querySelector("#echo").textContent.includes("GNU Emacs")');
+  await js('document.querySelector("#echo").click()');
+  await mode('*Messages*');
+  await wait('paint.rows.some(row => row.text.includes("GNU Emacs"))');
+  await ctrl('x'); await key('b'); await text('*scra'); await key('Tab'); await key('Enter');
+  await mode('*scratch*');
   await ctrl('x'); await ctrl('f');
   await wait(prompt);
+  await checkGeometry();
   assert.deepEqual(await js('editorEvents.slice(-2)'), [['x', true], ['f', true]]);
   await ctrl('g');
   await wait('!' + prompt);
@@ -136,6 +155,21 @@ try {
     await command('Input.dispatchMouseEvent', {...point, type, button: 'left', clickCount: 1});
   await key('q'); await line(0, 'Aqö');
   await key('Backspace'); await line(0, 'Aö');
+  const end = await js(`(() => {
+    const box = document.querySelector('#lines').getBoundingClientRect();
+    const cell = document.querySelector('#measure').getBoundingClientRect();
+    return {x: box.left + 2 * cell.width, y: box.top + cell.height + 2};
+  })()`);
+  const mouse = (type, where) => command('Input.dispatchMouseEvent',
+    {...where, type, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1});
+  await mouse('mousePressed', point);
+  await mouse('mouseMoved', end);
+  await wait('paint.rows[0]?.selected && paint.rows[1]?.selected');
+  await mouse('mouseReleased', end);
+  await prefix('w');
+  await line(0, 'A界');
+  await ctrl('y');
+  await line(0, 'Aö'); await line(1, '😀界');
   await js('document.querySelector("#ctrl").click()');
   await key('x'); await ctrl('s');
   assert.deepEqual(await js('editorEvents.at(-1)'), ['s', true]);
@@ -148,6 +182,7 @@ try {
   const oldRows = await js('paint.rows.length');
   await command('Emulation.setDeviceMetricsOverride', {width: 390, height: 360, deviceScaleFactor: 1, mobile: false});
   await wait('paint.rows.length !== ' + oldRows);
+  await checkGeometry();
   await line(1, '😀界');
 
   // Observe the object passed to the actual anchor without downloading
@@ -194,6 +229,7 @@ try {
   assert.ifError(result.error);
   assert.equal(result.target, 'browser');
   reportHistory('Browser', result.history);
+  assert.ok(libraryRequests.length && libraryRequests.every(range => /^bytes=\d+-\d+$/u.test(range)));
   console.log('Browser Worker restored native commands and compiled an upstream library on demand.');
   await page.reload(); await ready(); await mode('*scratch*');
   await prefix('x'); await prefix('f'); await text('note.txt'); await key('Enter');
@@ -220,7 +256,7 @@ try {
   await wait(`!paint.rows.some(row => row.selected)`);
   await ctrl('x'); await key('b'); await text('faces'); await key('Enter'); await mode('faces');
   await text('(defun test () "hello")');
-  await commandByName('mirimacs-highlight-mode');
+  await commandByName('emacs-lisp-mode');
   const colored = 'paint.rows[0]?.runs.some(([text, color]) => text === "defun" && color === "#a020f0")';
   await wait(colored);
   await command('Emulation.setEmulatedMedia', {features: [{name: 'forced-colors', value: 'active'}]});
@@ -229,20 +265,42 @@ try {
   assert.equal(await js('new Set(paint.rows[0].runs.map(r => r[1])).size'), 1);
   await command('Emulation.setEmulatedMedia', {features: []});
   await wait(colored);
-  await commandByName('mirimacs-highlight-mode');
+  await commandByName('font-lock-mode');
   await wait('!' + colored);
   await ctrl('a');
   await wait('document.querySelector("#lines > .cursor")?.style.left === "0px"');
   await key('λ');
   await line(0, 'λ(defun test () "hello")');
+  await ctrl('x'); await key('3');
+  await wait('document.querySelectorAll("#mode > span").length === 2');
+  const click = await js(`(() => {
+    const box = document.querySelector('#lines').getBoundingClientRect();
+    return {x: box.left + box.width * .75, y: box.top + 4};
+  })()`);
+  for (const type of ['mousePressed', 'mouseReleased'])
+    await command('Input.dispatchMouseEvent', {...click, type, button: 'left', clickCount: 1});
+  await wait('parseFloat(document.querySelector("#lines > .cursor").style.left) > document.querySelector("#lines").clientWidth / 2');
+  await ctrl('x'); await key('1');
+  await wait('!document.querySelector("#mode > span")');
   await command('Emulation.setDeviceMetricsOverride', {width: 620, height: 410, deviceScaleFactor: 2, mobile: false});
   await wait('document.querySelector("#buffer").width > 800');
+  await checkGeometry();
   await line(0, 'λ(defun test () "hello")');
   assert.ok(await js(`(() => {
     const canvas = document.querySelector('#lines > canvas'), bounds = canvas.getBoundingClientRect();
     return canvas.width === Math.round(bounds.width * devicePixelRatio) &&
       canvas.height === Math.round(bounds.height * devicePixelRatio);
   })()`));
+  await commandByName('dunnet');
+  await mode('*dungeon*');
+  await wait(`paint.rows.some(row => row.text === '>')`);
+  assert.ok(await js(`(() => {
+    const box = id => document.querySelector(id).getBoundingClientRect();
+    const row = paint.rows.findIndex(row => row.text === '>');
+    const cell = box('#measure'), canvas = box('#buffer'), cursor = box('#lines .cursor');
+    return Math.abs(cursor.top - canvas.top - row * cell.height) < 1 &&
+      Math.abs(cursor.left - canvas.left - cell.width) < 1;
+  })()`), 'Point is directly after the Dunnet prompt');
   assert.deepEqual(browser.errors, []);
   console.log('mirimacs Worker, browser shortcuts, Unicode editing and file round trip passed.',
     'Ready observed at', Math.round(firstFrame), 'ms from navigation (50 ms polling).');

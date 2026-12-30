@@ -1,12 +1,16 @@
 ;;; mirimacs display and command-loop integration  -*- lexical-binding: t; -*-
 
-;; The one-window displays use logical order. The standard bindings for
+;; Both displays use logical order. The standard bindings for
 ;; left-char and right-char consult these before moving point.
 (setq visual-order-cursor-movement nil)
 (setq display-buffer-base-action '(display-buffer-same-window))
 
+(defun mirimacs--palette-face-p (face)
+  (or (string-prefix-p "font-lock-" (symbol-name face))
+      (memq face '(error warning success shadow link))))
+
 (defun mirimacs--warning-hook (function)
-  ;; On a single text window use warnings.el's echo-area presentation.
+  ;; Use warnings.el's echo-area presentation.
   ;; It still logs to *Warnings*. Run user hooks in their usual context.
   (if (eq function #'display-delayed-warnings)
       (let ((noninteractive t)) (funcall function))
@@ -49,11 +53,31 @@
                    "mode-line" (mirimacs--rgb (face-background 'mode-line-active nil t))
                    "mode-line-inactive" (mirimacs--rgb (face-background 'mode-line-inactive nil t)))))
       (dolist (face (face-list))
-        (when (or (string-prefix-p "font-lock-" (symbol-name face))
-                  (memq face '(error warning success shadow link)))
+        (when (mirimacs--palette-face-p face)
           (let ((color (mirimacs--rgb (face-foreground face nil t))))
             (when color (js-set colors (symbol-name face) color)))))
       colors))))
+
+(defun mirimacs--display-foreground (face)
+  ;; Modes loaded after startup can add faces. Ask faces.el to resolve
+  ;; their inherited foreground against the current frame.
+  (save-match-data
+    (cond ((mirimacs--palette-face-p face) (symbol-name face))
+          ((facep face)
+           (let ((color (face-foreground face nil t)))
+             (when color
+               (miriel-target-case
+                (:node (tty-color-translate color))
+                (:browser (mirimacs--rgb color)))))))))
+
+(defun mirimacs--fontify (start end)
+  ;; The hosts redisplay after input. Finish pending syntax invalidation
+  ;; here so changes in string or comment delimiters reach following lines.
+  (save-match-data
+    (when (and (bound-and-true-p jit-lock-context-unfontify-pos)
+               (< jit-lock-context-unfontify-pos (point-max)))
+      (jit-lock-context-fontify))
+    (font-lock-ensure start end)))
 
 (defun mirimacs--initialize-paths ()
   ;; The build has no user home, program search path or writable mount.
@@ -61,6 +85,10 @@
   ;; itself creates its private directory when the user starts a shell.
   (let ((noninteractive t))
     (setq abbreviated-home-dir nil)
+    ;; minibuffer.el sees system-type 'mirimacs while building the image.
+    ;; Learn the mounted filesystem's default before loading user settings.
+    (setq read-file-name-completion-ignore-case
+          (file-name-case-insensitive-p default-directory))
     (dolist (option '(user-mail-address rmail-spool-directory
                       eshell-directory-name eshell-aliases-file
                       eshell-history-file-name eshell-last-dir-ring-file-name
@@ -68,8 +96,17 @@
       (when (get option 'standard-value)
         (custom-reevaluate-setting option)))
     (miriel-target-case
-     (:node (add-to-list 'eshell-interpreter-alist
-                         '(mirimacs--local-program-p . mirimacs--run-program) t))
+     (:node
+      ;; The host's temp directory can be on another volume or outside
+      ;; the mount.  Keep /tmp/ unless a host setting resolves here.
+      (catch 'found
+        (dolist (dir (list (getenv "TMPDIR") (getenv "TMP") (getenv "TEMP")))
+          (when (and dir (file-name-absolute-p dir)
+                     (condition-case nil (file-accessible-directory-p dir) (file-error nil)))
+            (setq temporary-file-directory (file-name-as-directory (expand-file-name dir)))
+            (throw 'found t))))
+      (add-to-list 'eshell-interpreter-alist
+                   '(mirimacs--local-program-p . mirimacs--run-program) t))
      (:browser nil))))
 
 (defun mirimacs--save-message ()
@@ -92,11 +129,85 @@
                     (not (get cmd 'custom-loads))))))
       (command-execute cmd))))
 
+;; A prompt is resumed by the display on each keystroke.  Complete its
+;; text up to point without entering a recursive minibuffer read.
+(defvar mirimacs--completion-window nil)
+(defvar completion-show-help)
+(defvar completions-highlight-face)
+
+(defun mirimacs--hide-completions ()
+  (let ((window mirimacs--completion-window))
+    (setq mirimacs--completion-window nil)
+    (when (and (window-live-p window) (window-parent window)
+               (eq (window-buffer window) (get-buffer "*Completions*")))
+      (delete-window window))))
+
+(defun mirimacs--show-completions (matches prefix)
+  ;; Use the standard list mode and layout. Its usual navigation help
+  ;; assumes a recursive minibuffer with its own keymap.
+  (let ((standard-output (get-buffer-create "*Completions*"))
+        (inhibit-read-only t)
+        (completion-show-help nil)
+        (completions-highlight-face nil))
+    (unless (get-buffer-window standard-output)
+      (setq mirimacs--completion-window
+            (condition-case nil (split-window-below) (error nil)))
+      (when mirimacs--completion-window
+        (set-window-buffer mirimacs--completion-window standard-output)))
+    (when (get-buffer-window standard-output)
+      (with-current-buffer standard-output
+        (setq buffer-undo-list t)
+        (erase-buffer))
+      (display-completion-list (sort matches #'string-lessp) prefix)
+      (with-current-buffer standard-output
+        (goto-char (point-min))
+        (set-buffer-modified-p nil)
+        (setq buffer-read-only t)))))
+
+(defun mirimacs--try-completion (input table &optional predicate)
+  (let ((result (try-completion input table predicate)))
+    (when (and completion-auto-help (equal result input) (> (minibuffer-depth) 0))
+      (let ((matches (all-completions input table predicate)))
+        (when (cdr matches)
+          (mirimacs--show-completions matches
+                                      (if (eq table #'completion-file-name-table)
+                                          (file-name-nondirectory input)
+                                        input)))))
+    result))
+
+(defun mirimacs--complete-file (input)
+  ;; Only the connected user's home is available for tilde expansion.
+  (if (and (string-prefix-p "~" input) (not (file-name-directory input)))
+      (and (equal input "~") "~/")
+    (let ((completion-ignore-case read-file-name-completion-ignore-case))
+      (mirimacs--try-completion input #'completion-file-name-table))))
+
+(defvar read-buffer-completion-ignore-case nil)
+
+(defun mirimacs--complete-buffer (input)
+  (let ((completion-ignore-case read-buffer-completion-ignore-case))
+    (mirimacs--try-completion input (mapcar #'buffer-name (buffer-list))
+                              (when (equal input "")
+                                (lambda (name) (not (string-prefix-p " " name)))))))
+
+(defun mirimacs--complete-expression (input)
+  (with-syntax-table emacs-lisp-mode-syntax-table
+    (let ((start (length input)))
+      (while (and (> start 0)
+                  (memq (char-syntax (aref input (1- start))) '(?w ?_)))
+        (setq start (1- start)))
+      (when (< start (length input))
+        (let ((match (mirimacs--try-completion
+                      (substring input start) obarray
+                      (when (and (> start 0) (eq (aref input (1- start)) ?\())
+                        #'fboundp))))
+          (when (stringp match) (concat (substring input 0 start) match)))))))
+
 (defun execute-extended-command (&optional prefixarg)
   (interactive "P")
   (setq prefix-arg prefixarg)
   (mirimacs--prompt "M-x " #'mirimacs--command
-                    (lambda (input) (try-completion input obarray #'commandp))))
+                    (lambda (input) (mirimacs--try-completion input obarray #'commandp))))
 
 (defun eval-expression (expression &optional insert-value)
   (interactive "xEval: ")
@@ -153,5 +264,54 @@
 (dolist (table (cdr global-map))
   (when (char-table-p table)
     (set-char-table-range table '(256 . #x10ffff) 'self-insert-command)))
+
+(defun mirimacs--merge-messages ()
+  ;; Compare the last two complete lines, as in xdisp.c.  Compare the
+  ;; text literally, even if the message contains regexp metacharacters.
+  (forward-line -1)
+  (unless (bobp)
+    (let* ((start (point))
+           (line (buffer-substring-no-properties start (1- (point-max))))
+           (prev (progn (forward-line -1)
+                        (buffer-substring-no-properties (point) (1- start))))
+           (suffix (and (string-prefix-p line prev) (substring prev (length line))))
+           (count
+            (cond ((equal line prev) 2)
+                  ((and suffix (string-match "\\` \\[\\([1-9][0-9]*\\) times\\]\\'" suffix))
+                   (1+ (string-to-number (match-string 1 suffix))))
+                  ((and (string-match "\\.\\.\\." line)
+                        (string-prefix-p (substring line 0 (match-end 0)) prev)) 1))))
+      (when count
+        (delete-region (point) start)
+        (when (> count 1)
+          (goto-char (1- (point-max)))
+          (insert (format " [%d times]" count)))))))
+
+(defun mirimacs--log-message (text)
+  (unless (stringp messages-buffer-name)
+    (setq messages-buffer-name "*Messages*"))
+  (let ((limit message-log-max)
+        (message-log-max nil)
+        (deactivate-mark nil)
+        (inhibit-modification-hooks t)
+        (inhibit-read-only t))
+    (save-match-data
+      (with-current-buffer (or (get-buffer messages-buffer-name)
+                               (with-current-buffer (get-buffer-create messages-buffer-name)
+                                 (messages-buffer-mode)
+                                 (current-buffer)))
+        (buffer-disable-undo)
+        (save-restriction
+          (widen)
+          (let ((follow (eobp)))
+            (save-excursion
+              (goto-char (point-max))
+              (insert (substring-no-properties text) "\n")
+              (mirimacs--merge-messages)
+              (when (natnump limit)
+                (goto-char (point-max))
+                (forward-line (- limit))
+                (delete-region (point-min) (point))))
+            (when follow (goto-char (point-max)))))))))
 
 (provide 'mirimacs)
