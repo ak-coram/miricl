@@ -26,6 +26,33 @@
     (search-forward (concat ";; " section "\n"))
     (buffer-substring (point) (if (search-forward "\n;; " nil t) (match-beginning 0) (point-max)))))
 
+(defun miriclj-test-file-location (file)
+  ;; Let stock CIDER supply both filenames and the position of the form.
+  (erase-buffer)
+  (insert "(ns acme.order-item)\n\n(defn item-id [order] (:id order))\n")
+  (save-buffer)
+  (cl-flet ((check-location (line)
+              (let ((info (cider-var-info "acme.order-item/item-id")))
+                (cl-assert (and (equal file (nrepl-dict-get info "file"))
+                                (equal line (nrepl-dict-get info "line")))
+                           nil "Expected %s at line %d, received %S" file line info))))
+    (let* (loaded (cider-file-loaded-hook
+                   (cons (lambda () (setq loaded t)) cider-file-loaded-hook)))
+      (cider-load-buffer)
+      (miriclj-test-wait (lambda () loaded)))
+    (check-location 3)
+    ;; Move the same Var without saving so stale load-file metadata fails.
+    (goto-char (point-min))
+    (forward-line 2)
+    (insert "\n\n")
+    (search-forward "item-id")
+    (let* (evaluated (cider-after-eval-done-hook
+                      (cons (lambda () (setq evaluated t)) cider-after-eval-done-hook)))
+      (cider-eval-defun-at-point)
+      (miriclj-test-wait (lambda () evaluated)))
+    (check-location 5))
+  (message "CIDER preserved the absolute filename and updated the definition line."))
+
 (defun miriclj-test-namespace (conn)
   (let* ((project (make-temp-file (expand-file-name ".miriclj-cider-") t))
          (file (expand-file-name "src/clj/acme/order_item.clj" project))
@@ -52,6 +79,7 @@
             (cl-assert classpath-reply)
             (cl-assert (equal "42" (nrepl-dict-get (cider-nrepl-sync-request:eval (buffer-string)) "value")))
             (message "CIDER verified namespace inference from a connected file buffer.")
+            (miriclj-test-file-location file)
             (let ((cider-ns-edit-actions nil))
               (nrepl-sync-request
                (list "op" "eval" "code" (miriclj-test-section "cider-queries.clj" "definitions")) conn)

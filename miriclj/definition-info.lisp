@@ -94,26 +94,32 @@
               collect var))))
 
 ;; nREPL sees the written ns form even in a file without definitions.
-;; Ordinary evaluation and compiled libraries can retain paths on Vars.
-(defvar *namespace-sources* (make-hash-table :test 'equal))
+;; Store the path on the namespace itself so a removed and recreated
+;; namespace cannot inherit an old editor location.
 
 (defun source-name-p (name)
   (and (stringp name) (plusp (length name)) (char/= #\< (char name 0))))
 
 (defun record-namespace-source (form)
-  (let ((source (miriclj::form-file form)))
-    (when (and (equal "ns" (miriclj::operator-name form)) (source-name-p source))
-      (setf (gethash miriclj::*current-namespace* *namespace-sources*) source))))
+  (let ((source (miriclj::form-file form)) (reader miriclj::*diagnostic-reader*)
+        (ns (gethash miriclj::*current-namespace* miriclj::*namespaces*)))
+    (when (and ns (equal "ns" (miriclj::operator-name form)) (source-name-p source))
+      (setf (miriclj::clj-namespace-source ns)
+            (cons source (and reader (miriclj::source-reader-editor-file-p reader)))))))
 
 (defun namespace-source (ns &optional hint (search t))
-  "Return the recorded path and the Var supplying it, if any. Try HINT before any registry search."
-  (or (gethash ns *namespace-sources*)
-      (flet ((try (var)
-               (let ((file (gethash "file" (stored-var-meta var 1024))))
-                 (when (source-name-p file) (return-from namespace-source (values file var))))))
-        (when hint (try hint))
-        (when search
-          (dolist (var (registry-vars ns)) (unless (eq var hint) (try var)))))))
+  "Return the path, the supplying Var if any, and whether the path came from the editor."
+  (let* ((owner (gethash ns miriclj::*namespaces*))
+         (entry (and owner (miriclj::clj-namespace-source owner))))
+    (when entry (return-from namespace-source (values (car entry) nil (cdr entry)))))
+  (flet ((try (var)
+           (let* ((fields (stored-var-meta var 1024)) (file (gethash "file" fields)))
+             (when (source-name-p file)
+               (return-from namespace-source
+                 (values file var (miriclj::truthy-p (gethash "miriclj/editor-file" fields))))))))
+    (when hint (try hint))
+    (when search
+      (dolist (var (registry-vars ns)) (unless (eq var hint) (try var))))))
 
 (defun var-kind (var meta)
   "Classify VAR for display as a macro, function or ordinary Var."
@@ -131,7 +137,8 @@
   (miricl-threads:without-interrupts
     (loop with base = (concatenate 'string ns "/")
           for name being the hash-keys of table
-          when (prefix-p name base) collect (subseq name (length base)))))
+          when (and (prefix-p name base) (stringp (gethash name table)))
+            collect (subseq name (length base)))))
 
 (defun local-aliases (ns)
   "List the namespace aliases available in NS."

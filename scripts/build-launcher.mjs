@@ -87,12 +87,12 @@ while ($i -lt $args.Count) {
 }
 $guestArgs = @()
 if ($i -lt $args.Count) { $guestArgs = $args[$i..($args.Count - 1)] }
-# PowerShell can read the first MCP request before Node starts. Forward
-# piped text line by line. Only LSP needs the original byte framing.
-$lsp = $i -lt $args.Count -and $args[$i] -cmatch '^--(lsp|stdio|clientProcessId(=.*)?)$'
-if ($MyInvocation.ExpectingInput -and !$lsp) {
+# pwsh -File scans even untaken branches for a reference to $input.
+# Look it up only for a PowerShell pipeline. Otherwise let Node inherit
+# stdin intact, including the first LSP frame or MCP request.
+if ($MyInvocation.ExpectingInput) {
   $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-  $input | & $node @nodeArgs -e $code -- $PSCommandPath @guestArgs
+  (Get-Variable -Name input -ValueOnly) | & $node @nodeArgs -e $code -- $PSCommandPath @guestArgs
 } else {
   & $node @nodeArgs -e $code -- $PSCommandPath @guestArgs
 }

@@ -148,7 +148,7 @@
       (setf (clj-future-thread future)
             (start-async-thread
              (lambda ()
-               (let ((*var-bindings* bindings) (*conveyed-bindings* bindings)
+               (let ((*var-bindings* bindings) (*conveyed-bindings* bindings) (*pushed-bindings* nil)
                      (*current-namespace* namespace) (*evaluation-mode* mode))
                  (unwind-protect
                       (cache-failure
@@ -233,7 +233,7 @@
 
 (defun run-agent-action (agent action)
   (destructuring-bind (function args bindings namespace mode) action
-    (let ((*var-bindings* bindings) (*conveyed-bindings* bindings)
+    (let ((*var-bindings* bindings) (*conveyed-bindings* bindings) (*pushed-bindings* nil)
           (*current-namespace* namespace) (*evaluation-mode* mode) (*agent-sends* (list nil)))
       (handler-case
           (let* ((old (clj-agent-value agent))
@@ -323,6 +323,12 @@
     (read-completion completion ms :false)))
 
 (defcore "await" (0 nil) (&rest agents) (await-agents agents nil) nil)
+(defcore "await1" (1 1) (agent)
+  (require-agent agent)
+  (when (with-reference-lock ((clj-agent-state agent))
+          (or (clj-agent-busy agent) (clj-agent-queue agent)))
+    (await-agents (list agent) nil))
+  agent)
 (defcore "await-for" (1 nil) (ms &rest agents)
   (await-agents agents (checked-fixed-integer ms -9223372036854775808 9223372036854775807 t)))
 
@@ -458,6 +464,9 @@
 
 (install-var "miriclj.internal" "delay" #'new-delay)
 (install-var "miriclj.internal" "transaction" #'run-transaction)
+(install-var "miriclj.internal" "check-io"
+  (lambda (message)
+    (when *transaction* (raise-clj :state "~A" message))))
 
 ;; Translate only errors raised by the prompt protocol. The shared driver
 ;; disables this hook during user calls so their exceptions keep identity.

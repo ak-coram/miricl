@@ -141,7 +141,7 @@
   ;; syntax and the safety bounds on printing.
   (let* ((name (atom-text head)) (id (resolve-token *lint-package* name))
          (local (cond ((eq origin :global) nil) (origin origin) (sites (gethash id sites))))
-         (definitions (unless local (gethash id *lint-index*)))
+         (definitions (unless local (source-facts id)))
          (binding (and (not (cdr definitions)) (first definitions)))
          (source (cond (local doc)
                        ((and binding (current-binding-p binding (cdr id))) (binding-document binding))))
@@ -178,7 +178,7 @@
   ;; for the buffer. A finished DEFUN before the first syntax problem
   ;; can still supply an argument list for this buffer's completion.
   (let* ((id (resolve-token *lint-package* (atom-text head)))
-         (entries (and id (gethash id *lint-index*)))
+         (entries (and id (source-facts id)))
          (item (and (not (cdr entries)) (first entries)))
          (form (when item (binding-form item))))
     (when (and form (eq doc (binding-document item)) (not (node-incomplete form))

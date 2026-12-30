@@ -50,13 +50,6 @@
          (package (find-package name)))
     (if package (package-name package) name)))
 
-(defun source-external-p (doc owner canonical-name)
-  ;; SETF functions use the visibility of the underlying symbol.
-  (let* ((exports (document-exports doc)) (names (and exports (gethash owner exports))))
-    (when (and names (setter-spelling-p canonical-name))
-      (setf canonical-name (subseq canonical-name 6 (1- (length canonical-name)))))
-    (and names (gethash canonical-name names))))
-
 (defun quoted-literal (doc node)
   (cond ((and node (eq (node-kind node) :quoted)
               (char= (char (document-text doc) (node-start node)) #\'))

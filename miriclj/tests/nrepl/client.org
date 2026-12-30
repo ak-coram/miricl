@@ -64,7 +64,10 @@ echo '(= amount 40)' | MIRICLJ_NREPL_PORT=7888 emacs -Q --batch -l miriclj/tests
 
 The [[file:check-cider.el][client check]] activates CIDER and its dependencies, connects using
 =cider-connect-clj= with stock startup code and checks background output.
-It infers the namespace of a new source file, adds a missing alias and
+It infers the namespace of a new source file under =src/clj/=. It checks
+the absolute filename and line returned by =cider/info= after
+=cider-load-buffer= and after moving a definition without saving and
+running =cider-eval-defun-at-point=. It adds a missing alias and
 referral, evaluates the edited buffer and follows protocol and multimethod
 implementations to source. It lists references and visits definitions in both directions
 of a call tree. It instruments a [[file:cider-debug-demo.clj][function]], reads a breakpoint condition

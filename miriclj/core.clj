@@ -54,7 +54,18 @@
 
 (ns clojure.core)
 
+;; Syntax quote consumes the reader's qualified markers before evaluation.
+(def unquote)
+(def unquote-splicing)
+
 (def ^:dynamic *print-readably* true)
+(def ^:dynamic *print-length* nil)
+(def ^:dynamic *print-level* nil)
+(def ^:dynamic *print-meta* false)
+(def ^:dynamic *print-namespace-maps* false)
+(def ^:dynamic *print-dup* false)
+(def ^:dynamic *data-readers* {})
+(def ^:dynamic *default-data-reader-fn* nil)
 (def ^:dynamic *in* miriclj.internal/standard-input)
 (def ^:dynamic *out* miriclj.internal/standard-output)
 (def ^:dynamic *err* miriclj.internal/error-output)
@@ -62,6 +73,9 @@
 (def ^:dynamic *assert* true)
 (def ^:dynamic *ns* (find-ns 'user))
 (def ^:dynamic *file* nil)
+(def ^:dynamic *source-path* "The filename component of the current source." "NO_SOURCE_FILE")
+(def ^:dynamic *repl* "True during a REPL submission." false)
+(def ^:dynamic *compile-files* "True while compiling a source library." false)
 (def ^:dynamic *command-line-args* nil)
 (def ^:dynamic *1 nil)
 (def ^:dynamic *2 nil)
@@ -74,6 +88,11 @@
   {:major 0 :minor 0 :incremental 0 :qualifier miriclj.internal/build-revision})
 
 (defmacro pp "Pretty-print the last REPL result." [] `(pprint *1))
+
+(defmacro refer-clojure
+  "Refer to public clojure.core Vars with the same filters as refer."
+  [& filters]
+  (list* 'clojure.core/refer (list 'quote 'clojure.core) filters))
 
 (defmacro when [test & body]
   `(if ~test (do ~@body) nil))
@@ -169,6 +188,13 @@
 (defmacro sync [flags & body] `(miriclj.internal/transaction (fn [] ~@body)))
 (defmacro dosync [& body] `(sync nil ~@body))
 
+(defmacro io!
+  "Run body outside transactions. An initial string gives the error message."
+  [& body]
+  (let [message (when (string? (first body)) (first body))]
+    `(do (miriclj.internal/check-io ~(or message "I/O in transaction"))
+         ~@(if message (next body) body))))
+
 (defmacro while [test & body]
   `(loop [] (when ~test ~@body (recur))))
 
@@ -180,6 +206,20 @@
            (when (< ~i limit#) ~@body (recur (inc ~i))))))
     (throw (ex-info "dotimes requires a vector containing a name and a count" {}))))
 
+(defmacro amap
+  "Clone array as ret, set each index idx to the result of expr and return ret."
+  [array idx ret expr]
+  `(let [array# ~array size# (alength array#) ~ret (aclone array#)]
+     (dotimes [~idx size#] (aset ~ret ~idx ~expr))
+     ~ret))
+
+(defmacro areduce
+  "Accumulate expr over array indices idx with ret initially bound to init."
+  [array idx ret init expr]
+  `(let [size# (alength ~array)]
+     (loop [~idx 0 ~ret ~init]
+       (if (< ~idx size#) (recur (inc ~idx) ~expr) ~ret))))
+
 (defmacro with-precision [precision & exprs]
   (if (= (first exprs) :rounding)
     (let [mode (first (next exprs))]
@@ -190,6 +230,9 @@
 
 (defmacro with-out-str [& body]
   `(miriclj.internal/capture-output (fn [] ~@body)))
+
+(defmacro with-in-str [s & body]
+  `(miriclj.internal/string-input ~s (fn [] ~@body)))
 
 (defmacro time [expr]
   `(let [start# (miriclj.internal/clock-millis)
@@ -224,11 +267,13 @@
      (f)))
   ([f init coll]
    (miriclj.internal/reduce-storage-or f init coll
-     (loop [result init s (seq coll)]
-       (if s
-         (let [value (f result (first s))]
-           (if (reduced? value) (deref value) (recur value (next s))))
-         result)))))
+     (if (instance? clojure.lang.IReduceInit coll)
+       (.reduce coll f init)
+       (loop [result init s (seq coll)]
+         (if s
+           (let [value (f result (first s))]
+             (if (reduced? value) (deref value) (recur value (next s))))
+           result))))))
 
 (defn completing
   ([f] (completing f identity))
@@ -240,6 +285,22 @@
   ([xform f init coll]
    (let [step (xform f)]
      (step (reduce step init coll)))))
+
+(defn halt-when
+  "End transduction on the first input satisfying pred. Return that input,
+   or call retf with the completed result so far and the stopping input."
+  ([pred] (halt-when pred nil))
+  ([pred retf]
+   (fn [rf]
+     (let [halted (volatile! false)]
+       (fn
+         ([] (rf))
+         ([result] (if @halted result (rf result)))
+         ([result x]
+          (if (pred x)
+            (do (vreset! halted true)
+                (reduced (if retf (retf (rf result) x) x)))
+            (rf result x))))))))
 
 (defn into
   ([] [])
@@ -285,6 +346,41 @@
        (if (pos? n)
          (cons x (lazy-seq (repeat (dec n) x)))
          '())))))
+
+(defn replicate
+  "Return n copies of x. Prefer repeat in new code."
+  [n x] (repeat n x))
+
+(defn indexed?
+  "True for collections supporting efficient positional lookup."
+  [coll] (instance? clojure.lang.Indexed coll))
+
+(defn hash-combine
+  "Combine an integer hash x with the hash of y."
+  [x y] (miriclj.internal/mix-collection-hash (int x) (hash y)))
+
+(defn mix-collection-hash
+  "Finish a collection hash by combining its hash basis with the element count."
+  [hash-basis count] (miriclj.internal/mix-collection-hash hash-basis count))
+
+(defn hash-ordered-coll
+  "Hash the elements of coll in order, consistently with sequential equality."
+  [coll] (miriclj.internal/collection-hash coll true))
+
+(defn hash-unordered-coll
+  "Hash the elements of coll independently of their order. Map entries
+   contribute the ordered hash of their key and value."
+  [coll] (miriclj.internal/collection-hash coll false))
+
+(defn bounded-count
+  "Return the count for a counted collection, otherwise count at most n items."
+  [n coll]
+  (if (counted? coll)
+    (count coll)
+    (loop [i 0 xs coll]
+      (if (< i n)
+        (if-let [s (seq xs)] (recur (inc i) (rest s)) i)
+        i))))
 
 (defn ffirst [coll] (first (first coll)))
 (defn nfirst [coll] (next (first coll)))
@@ -360,6 +456,25 @@
 
 (defn constantly [value] (fn [& args] value))
 
+(defn memoize
+  "Cache the result of f by its arguments. Use with pure functions."
+  [f]
+  (let [cache (atom {})]
+    (fn [& args]
+      (if-let [hit (find @cache args)]
+        (val hit)
+        (let [result (apply f args)]
+          (swap! cache assoc args result)
+          result)))))
+
+(defn trampoline
+  "Invoke f, calling successive function results without arguments until
+   a non-function result is returned."
+  ([f]
+   (loop [step f]
+     (let [x (step)] (if (fn? x) (recur x) x))))
+  ([f & args] (trampoline (fn [] (apply f args)))))
+
 (defn comparator [pred]
   (fn [x y] (if (pred x y) -1 (if (pred y x) 1 0))))
 
@@ -422,6 +537,24 @@
                           (recur (next more) (conj heads (first s)) (conj tails (rest s)))))
                       (cons (miriclj.internal/invoke-row f heads) (step tails))))))]
      (step (cons coll colls)))))
+
+(defmacro lazy-cat
+  "Concatenate collections, evaluating each expression only when needed."
+  [& colls]
+  `(concat ~@(map (fn [expr] `(lazy-seq ~expr)) colls)))
+
+(defn replace
+  "Substitute values found in smap. Return a vector for a vector input,
+   a lazy sequence for other inputs, or a transducer when coll is omitted."
+  ([smap] (map (fn [x] (if-let [entry (find smap x)] (val entry) x))))
+  ([smap coll]
+   (if (vector? coll)
+     (loop [i 0 out coll]
+       (if (< i (count coll))
+         (let [entry (find smap (nth coll i))]
+           (recur (inc i) (if entry (assoc out i (val entry)) out)))
+         out))
+     (lazy-seq (map (fn [x] (if-let [entry (find smap x)] (val entry) x)) coll)))))
 
 (defn interleave
   ([] '())
@@ -573,6 +706,14 @@
     ;; Start two more futures ahead of the next result, even for infinite inputs.
     (step jobs (drop 2 jobs))))
 
+(defn pcalls
+  "Run zero-argument functions in futures and return lazy results in order."
+  [& fns] (pmap (fn [f] (f)) fns))
+
+(defmacro pvalues
+  "Evaluate expressions in futures and return lazy results in order."
+  [& exprs] `(pcalls ~@(map (fn [expr] `(fn [] ~expr)) exprs)))
+
 (defn drop-last
   ([coll] (drop-last 1 coll))
   ([n coll] (map (fn [x _] x) coll (drop n coll))))
@@ -588,6 +729,10 @@
      (when-let [s (seq coll)] (cons (first s) (take-nth n (drop n s)))))))
 
 (defn split-at [n coll] [(take n coll) (drop n coll)])
+(defn splitv-at
+  "Split coll at n into a vector prefix and a lazy remainder."
+  [n coll] [(into [] (take n) coll) (drop n coll)])
+
 (defn split-with [pred coll] [(take-while pred coll) (drop-while pred coll)])
 
 (defn cycle [coll]
@@ -607,6 +752,29 @@
 (defn iterate [f x]
   (miriclj.internal/lazy-walk-or iterate f x
     (cons x (lazy-seq (iterate f (f x))))))
+
+(defn iteration
+  "Build a seqable and reducible source by passing continuation keys to step.
+   Start with initk. For each result accepted by somef, emit its vf value
+   and continue with its kf key unless that key is nil."
+  [step & {:keys [somef vf kf initk] :or {somef some? vf identity kf identity}}]
+  (reify
+    clojure.lang.Seqable
+    (seq [_]
+      (let [walk (fn walk [k]
+                   (let [item (step k)]
+                     (when (somef item)
+                       (cons (vf item) (when-some [k (kf item)] (lazy-seq (walk k)))))))]
+        (walk initk)))
+    clojure.lang.IReduceInit
+    (reduce [_ f init]
+      (loop [result init k initk]
+        (let [item (step k)]
+          (if (somef item)
+            (let [out (f result (vf item))]
+              (if (reduced? out) @out
+                (if-some [next-k (kf item)] (recur out next-k) out)))
+            result))))))
 
 (defn interpose
   ([sep]
@@ -637,6 +805,8 @@
 
 (defn partition-all
   ([n]
+   (when-not (and (integer? n) (pos? n))
+     (throw (ex-info "Expected a positive integer partition size" {:size n})))
    (fn [rf]
      (let [pending (volatile! [])]
        (fn
@@ -655,6 +825,59 @@
    (lazy-seq
      (when-let [s (seq coll)]
        (cons (take n s) (partition-all n step (drop step s)))))))
+
+(defn partitionv
+  "Lazily partition coll into vectors of n items. An optional pad supplies
+   values for a final short partition."
+  ([n coll] (partitionv n n coll))
+  ([n step coll] (map vec (partition n step coll)))
+  ([n step pad coll] (map vec (partition n step pad coll))))
+
+(defn partitionv-all
+  "Lazily partition coll into vectors, keeping short partitions. With just
+   n return a transducer."
+  ([n] (partition-all n))
+  ([n coll] (partitionv-all n n coll))
+  ([n step coll] (map vec (partition-all n step coll))))
+
+(defn partition-by
+  "Group consecutive items with equal values of f. With just f return
+   a transducer that emits vectors."
+  ([f]
+   (fn [rf]
+     (let [previous (volatile! nil) pending (volatile! [])]
+       (fn
+         ([] (rf))
+         ([result]
+          (let [part @pending]
+            (vreset! pending [])
+            (rf (if (seq part) (unreduced (rf result part)) result))))
+         ([result x]
+          (let [k (f x) part @pending]
+            (if (or (empty? part) (= @previous k))
+              (do (vreset! previous k) (vreset! pending (conj part x)) result)
+              (let [out (rf result part)]
+                (vreset! previous k)
+                (vreset! pending (if (reduced? out) [] [x]))
+                out))))))))
+  ([f coll]
+   (lazy-seq
+     (when-let [s (seq coll)]
+       (let [x (first s) k (f x)
+             run (cons x (take-while (fn [y] (= k (f y))) (rest s)))]
+         (cons run (lazy-seq (partition-by f (drop (count run) s)))))))))
+
+(defn distinct?
+  "True when no two arguments are equal."
+  ([x] true)
+  ([x y] (not= x y))
+  ([x y & more]
+   (and (not= x y)
+        (loop [seen (hash-set x y) xs more]
+          (if xs
+            (let [x (first xs)]
+              (if (contains? seen x) false (recur (conj seen x) (next xs))))
+            true)))))
 
 (defn distinct
   ([]
@@ -721,13 +944,40 @@
                      (if s
                        (let [value (if colls (apply xf nil (first s)) (xf nil (first s)))]
                          (if (reduced? value)
-                           (do (xf nil) (sequence (deref outputs)))
+                           (do (xf (deref value)) (sequence (deref outputs)))
                            (let [batch (deref outputs)]
                              (if (seq batch)
                                (concat batch (lazy-seq (advance (rest s))))
                                (recur (next s))))))
                        (do (xf nil) (sequence (deref outputs))))))]
      (advance input))))
+
+(defn dedupe
+  "Remove adjacent duplicates lazily, or return a transducer."
+  ([]
+   (fn [rf]
+     (let [previous (volatile! (Object.))]
+       (fn ([] (rf)) ([result] (rf result))
+         ([result x]
+          (let [old @previous]
+            (vreset! previous x)
+            (if (= old x) result (rf result x))))))))
+  ([coll] (lazy-seq (sequence (dedupe) coll))))
+
+(defn ->Eduction
+  "Create a reusable view of coll transformed by xform."
+  [xform coll]
+  (reify
+    clojure.lang.Seqable
+    (seq [_] (seq (sequence xform coll)))
+    clojure.lang.IReduceInit
+    (reduce [_ f init] (transduce xform (completing f) init coll))))
+
+(defn eduction
+  "Apply the transducers preceding the final collection afresh each time
+   the result is reduced or sequenced."
+  [& xforms]
+  (->Eduction (apply comp (butlast xforms)) (last xforms)))
 
 (defmacro condp [pred expr & clauses]
   (let [p `pred# value `value#
@@ -833,6 +1083,36 @@
     (with-meta (persistent! (reduce-kv (fn [acc k v] (assoc! acc k (f v))) init m))
                (meta m))))
 
+(defn update-keys
+  "Return a map with each key k replaced by (f k). Keys should remain distinct."
+  [m f]
+  (with-meta (persistent! (reduce-kv (fn [out k v] (assoc! out (f k) v))
+                                     (transient {}) m))
+             (meta m)))
+
+(defn subseq
+  "Return entries in sorted order within one or two key bounds.
+   Use <, <=, > or >= with the ordering of the sorted map or set."
+  ([sc test key]
+   (if (or (identical? test >) (identical? test >=))
+     (seq (miriclj.internal/sorted-slice sc test key))
+     (lazy-seq (seq (miriclj.internal/sorted-slice sc test key)))))
+  ([sc start-test start-key end-test end-key]
+   (let [tail (miriclj.internal/sorted-slice sc start-test start-key)]
+     (when (seq tail)
+       (lazy-seq (seq (miriclj.internal/sorted-slice tail end-test end-key)))))))
+
+(defn rsubseq
+  "Return entries in reverse order within the same key bounds as subseq."
+  ([sc test key]
+   (if (or (identical? test <) (identical? test <=))
+     (rseq (miriclj.internal/sorted-slice sc test key))
+     (lazy-seq (rseq (miriclj.internal/sorted-slice sc test key)))))
+  ([sc start-test start-key end-test end-key]
+   (let [head (miriclj.internal/sorted-slice sc end-test end-key)]
+     (when (seq head)
+       (lazy-seq (rseq (miriclj.internal/sorted-slice head start-test start-key)))))))
+
 (defn merge [& maps]
   (when (some identity maps)
     (reduce (fn [m next-map] (conj (or m {}) next-map)) maps)))
@@ -862,6 +1142,11 @@
   `(let [v# (def ~n)]
      (when-not (miriclj.internal/var-has-root? v#) (def ~n ~value))))
 
+(defmacro defstruct
+  "Bind name to a struct definition with the given keys in declaration order."
+  [name & keys]
+  `(def ~name (create-struct ~@keys)))
+
 (defn with-bindings* [m f & args]
   (miriclj.internal/invoke-with-bindings m (fn [] (apply f args))))
 
@@ -887,8 +1172,72 @@
 (defmacro binding [bindings & body]
   `(with-bindings ~(miriclj.internal/var-bindings-form bindings) (try ~@body)))
 
+(defmacro with-local-vars
+  "Bind names to fresh Vars for the body. Read and update them with var-get and var-set."
+  [bindings & body]
+  (when-not (and (vector? bindings) (even? (count bindings))
+                 (every? #(and (symbol? %) (nil? (namespace %))) (take-nth 2 bindings)))
+    (throw (ex-info "Expected a vector of local name/value pairs" {:bindings bindings})))
+  (let [declarations (mapcat (fn [n] [n '(miriclj.internal/local-var)]) (take-nth 2 bindings))]
+    `(let [~@declarations]
+       (with-bindings (hash-map ~@bindings) ~@body))))
+
+(defn agent-errors
+  "Return a one-element list for a failed agent, or nil. Prefer agent-error."
+  [a]
+  (when-let [failure (agent-error a)] (list failure)))
+
+(defn clear-agent-errors
+  "Resume a failed agent with its current value. Prefer restart-agent."
+  [a]
+  (restart-agent a @a))
+
 (defmacro with-redefs [bindings & body]
   `(with-redefs-fn ~(miriclj.internal/var-bindings-form bindings) (fn [] ~@body)))
+
+(defn seque
+  "Return a lazy sequence that reads s in the background, buffering up to n
+   items ahead. The default buffer size is 100. Reading an item can block."
+  ([s] (seque 100 s))
+  ([n s]
+   (when-not (pos-int? n)
+     (throw (ex-info "seque needs a positive integer buffer size" {:size n})))
+   ;; A promise holds one item and the next promise, nil for end of input,
+   ;; or a failure to throw when that position is reached. A full buffer
+   ;; saves the producer's continuation and lets the worker exit.
+   (let [head (promise)
+         free (volatile! n)
+         paused (volatile! nil)
+         fill (bound-fn [input slot]
+                (future
+                  (loop [xs input p slot]
+                    (let [entry (try
+                                  (when-let [s (seq xs)] [nil (first s) (rest s)])
+                                  (catch Throwable e [e]))]
+                      (if (or (nil? entry) (first entry))
+                        (deliver p entry)
+                        (let [[_ value more] entry q (promise)]
+                          (deliver p [nil value q])
+                          (when (locking free
+                                  (if (zero? (vswap! free dec))
+                                    (do (vreset! paused [more q]) false)
+                                    true))
+                            (recur more q))))))))
+         pull (fn pull [p]
+                ;; Concurrent readers must give each slot back just once.
+                (let [step (delay
+                             (when-let [[error value q] @p]
+                               (when error (throw error))
+                               (when-let [[xs slot] (locking free
+                                                      (vswap! free inc)
+                                                      (let [resume @paused]
+                                                        (vreset! paused nil)
+                                                        resume))]
+                                 (fill xs slot))
+                               (cons value (pull q))))]
+                  (lazy-seq @step)))]
+     (fill s head)
+     (pull head))))
 
 (defn simple-ident? [x] (and (ident? x) (nil? (namespace x))))
 
@@ -896,6 +1245,17 @@
   (let [walk (fn walk [node]
                (lazy-seq (cons node (when (branch? node) (mapcat walk (children node))))))]
     (walk root)))
+
+(defn xml-seq
+  "Traverse an XML tree in depth-first order, including text children."
+  [root] (tree-seq map? :content root))
+
+(defn line-seq
+  "Read the next line from rdr, then read the remaining lines lazily.
+   The caller keeps the reader open while consuming the sequence."
+  [rdr]
+  (when-some [line (binding [*in* rdr] (read-line))]
+    (cons line (lazy-seq (line-seq rdr)))))
 
 (defn flatten [x]
   (remove sequential? (rest (tree-seq sequential? seq x))))
@@ -932,7 +1292,50 @@
                    ~input)))]
     (emit (seq bindings))))
 
+(defn find-protocol-impl
+  "Return the receiver for a direct implementation, the matching
+  extension map for an extended type, or nil."
+  [protocol x] (miriclj.internal/protocol-implementation protocol x))
+
+(defn find-protocol-method
+  "Look up a method keyword in the implementation returned by find-protocol-impl."
+  [protocol methodk x] (get (find-protocol-impl protocol x) methodk))
+
+(defprotocol Inst
+  "A point in time that can be expressed in milliseconds since the Unix epoch."
+  (inst-ms* [inst] "Return the epoch milliseconds of this instant."))
+
+(extend-type clojure.lang.Instant
+  Inst
+  (inst-ms* [inst] (miriclj.internal/instant-millis inst)))
+
+(defn inst?
+  "Return true if x satisfies Inst."
+  [x] (satisfies? Inst x))
+
+(defn inst-ms
+  "Return the number of milliseconds since the Unix epoch."
+  [inst] (inst-ms* inst))
+
 (ns miriclj.internal)
+(defprotocol ChunkBuilder
+  (append-to-chunk [buffer x])
+  (finish-chunk [buffer]))
+
+(defprotocol Chunk
+  (prepend-chunk [chunk more]))
+
+(defn indexed-chunk [items]
+  (reify
+    Chunk
+    (prepend-chunk [_ more] (chunk-sequence items more))
+    clojure.lang.Indexed
+    (count [_] (alength items))
+    (nth [_ i] (nth items i))
+    (nth [_ i fallback] (nth items i fallback))
+    clojure.lang.IReduceInit
+    (reduce [_ f init] (reduce f init items))))
+
 (defn predicate-row [pred items]
   (loop [s (seq items) last-value nil]
     (if s
@@ -948,6 +1351,53 @@
       last-value)))
 
 (ns clojure.core)
+(defn chunk-buffer
+  "Create a single-use buffer for up to capacity items."
+  [capacity]
+  (when-not (nat-int? capacity)
+    (throw (ex-info "Expected a nonnegative integer chunk capacity" {:capacity capacity})))
+  (let [items (volatile! (object-array (int capacity))) used (volatile! 0)]
+    (reify
+      clojure.lang.Counted
+      (count [_] @used)
+      miriclj.internal/ChunkBuilder
+      (append-to-chunk [_ x]
+        (when-not @items (throw (ex-info "Chunk buffer already consumed" {})))
+        (when (= @used capacity) (throw (ex-info "Chunk buffer full" {:capacity capacity})))
+        (aset @items @used x)
+        (vswap! used inc)
+        nil)
+      (finish-chunk [_]
+        (let [data @items]
+          (when-not data (throw (ex-info "Chunk buffer already consumed" {})))
+          (vreset! items nil)
+          (miriclj.internal/indexed-chunk
+            (if (= @used capacity) data (to-array (take @used data)))))))))
+
+(defn chunk-append
+  "Append x to a chunk buffer."
+  [buffer x] (miriclj.internal/append-to-chunk buffer x))
+
+(defn chunk
+  "Consume a buffer and return an indexed chunk of its populated items."
+  [buffer] (miriclj.internal/finish-chunk buffer))
+
+(defn chunk-cons
+  "Prepend a chunk to more. An empty chunk returns more unchanged."
+  [chunk more] (miriclj.internal/prepend-chunk chunk more))
+
+(defn chunk-first
+  "Return the current block of a chunked sequence."
+  [s] (miriclj.internal/indexed-chunk (miriclj.internal/chunk-items s)))
+
+(defn chunk-rest
+  "Return the unforced remainder after the current block."
+  [s] (miriclj.internal/chunk-tail s))
+
+(defn chunk-next
+  "Return a sequence after the current block, or nil if no items remain."
+  [s] (seq (chunk-rest s)))
+
 (defn every-pred [p & ps]
   (let [preds (cons p ps) many? (seq (drop 3 preds))]
     (fn [& args]
@@ -1030,6 +1480,25 @@
 
 (defmacro defmethod [multi dispatch & fn-tail]
   `(miriclj.internal/add-method ~multi ~dispatch (fn ~@fn-tail)))
+
+(defmulti print-method
+  "Write a value to a character writer. A keyword :type in metadata
+  overrides the value's class for dispatch."
+  (fn [value _]
+    (let [tag (:type (meta value))]
+      (if (keyword? tag) tag (class value)))))
+
+(defmulti print-dup
+  "Write readable, unabridged data including metadata. Dispatch on class.
+  Supply a method for types without a portable literal representation."
+  (fn [value _] (class value)))
+
+(miriclj.internal/add-method print-method :default miriclj.internal/default-print-method)
+(miriclj.internal/add-method print-dup :default miriclj.internal/default-print-dup)
+
+(defn print-simple
+  "Write a value's string representation and any requested metadata."
+  [value writer] (miriclj.internal/print-simple value writer))
 
 (ns clojure.pprint)
 

@@ -12,6 +12,16 @@ const modules = 'deps/@entries-npm-modules/node_modules/';
 const notices = [await readFile('LICENSE', 'utf8'), await readFile('DEPENDENCY-LICENSES.txt', 'utf8')];
 for (const name of ['react', 'react-dom', 'scheduler'])
   notices.push(name + '\n' + await readFile(modules + name + '/LICENSE', 'utf8'));
+// Both editions identify the exact upstream source and retain its notice.
+const classpath = await readFile('deps/@classpath.edn', 'utf8');
+const pin = classpath.match(/"deps\/git\/([a-f0-9]{40})\/src\/main\/clojure"/u)?.[1];
+if (!pin) throw Error('Run miriclj --prepare-deps to prepare clojure.data.zip.');
+const dataZip = 'deps/git/' + pin + '/';
+const source = 'src/main/clojure/clojure/data/zip.clj';
+const notice = (await readFile(dataZip + source, 'utf8')).match(/^(?:;[^\n]*\n)+/u)?.[0];
+if (!notice) throw Error('Missing clojure.data.zip copyright notice.');
+notices.push('clojure.data.zip\nhttps://github.com/clojure/data.zip/blob/' + pin + '/' + source,
+  notice, await readFile(dataZip + 'LICENSE', 'utf8'));
 const licenses = notices.join('\n\n');
 await write('LICENSES.txt', licenses);
 

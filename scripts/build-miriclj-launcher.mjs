@@ -21,7 +21,7 @@ notices.push(await readFile(new URL('../editor/lsp/kondo/NOTICE', import.meta.ur
 await writeLauncher(output, 'miriclj', {
   main: await readFile(path.join(runtime, 'miricl.js')),
   language: Buffer.from('miriclj'),
-  lint: Buffer.from(JSON.stringify({languageId: 'clojure', extensions: ['.clj', '.cljc']})),
+  lint: Buffer.from(JSON.stringify({languageId: 'clojure', extensions: ['.clj', '.cljc', '.cljs']})),
   command: await readFile(new URL('../miriclj/launcher-command.lisp', import.meta.url)),
   compiler: await readFile(new URL('../miriclj/load-core.lisp', import.meta.url)),
   ...images,

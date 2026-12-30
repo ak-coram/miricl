@@ -12,7 +12,7 @@ import {Worker} from 'node:worker_threads';
 import {gzipImage} from './image-gzip.mjs';
 import {installPackages, readProject} from './npm-install.mjs';
 
-import {prepared, readPreparedJs} from './js-project.mjs';
+import {prepared} from './js-project.mjs';
 export {readPreparedJs, clojureEntries} from './js-project.mjs';
 const utf8 = new TextDecoder('utf-8', {fatal: true});
 
@@ -135,7 +135,28 @@ async function loadRolldown(deps) {
   finally { hook?.deregister(); }
 }
 
-export async function bundleJs(root, deps, specifiers, packages) {
+// Record locations only in untransformed ESM entry sources. CommonJS,
+// export-star and the standalone fast path can still open the entry file.
+async function entrySource(root, file, parse) {
+  requireUnder(root, file);
+  const source = {path: path.relative(root, file).split(path.sep).join('/'), positions: [], digest: null};
+  if (parse && /\.[cm]?[jt]sx?$/iu.test(file)) {
+    const bytes = await fs.readFile(file);
+    const parsed = parse(file, utf8.decode(bytes));
+    if (!parsed.errors.length) {
+      for (const statement of parsed.module.staticExports)
+        for (const {exportName: entry, isType} of statement.entries) {
+          const name = entry.kind === 'Default' ? 'default' : entry.name;
+          if (!isType && name != null && entry.start != null && entry.end != null)
+            source.positions.push([name, entry.start, entry.end]);
+        }
+      if (source.positions.length) source.digest = createHash('sha256').update(bytes).digest('hex');
+    }
+  }
+  return source;
+}
+
+export async function bundleJs(root, deps, specifiers, packages, sources) {
   const [{rolldown}, {parseSync, Visitor}] = await loadRolldown(deps);
   // Keep the synthetic entry out of the application's filename space.
   const entry = '\0miricl-entry.mjs';
@@ -202,6 +223,13 @@ export async function bundleJs(root, deps, specifiers, packages) {
       }
     }).visit(parsed.program);
     const code = chunk.code + await notices(root, Object.keys(chunk.modules));
+    if (sources) {
+      for (const name of specifiers) {
+        const file = ids.get(name);
+        if (file && path.isAbsolute(file))
+          sources.set(name, await entrySource(root, file, exports.has(file) ? parseSync : null));
+      }
+    }
     return {code, modules: specifiers.map(name => [name, exports.get(ids.get(name)) ?? []])};
   } finally { await build.close(); }
 }
@@ -232,7 +260,9 @@ async function buildBundle(root, key, declarations, projectEntries, update, syst
       continue;
     }
     const name = packageName(specifier);
-    entries.add(specifier);
+    if (row.constraint) {
+      if (!name || name !== specifier) throw Error(`${row.source} must declare a package name for :npm/version (${specifier}).`);
+    } else entries.add(specifier);
     if (!name) {
       if (version) throw Error(`Local module ${specifier} cannot have an npm version.`);
       requireUnder(root, await fs.realpath(path.join(root, specifier)));
@@ -241,14 +271,20 @@ async function buildBundle(root, key, declarations, projectEntries, update, syst
       packages.get(name).push(row);
     }
   }
+  // A package can export only subpaths. Constrain the imported entries
+  // together and use the package itself only when it has no selected entry.
+  for (const [name, rows] of packages) if (rows.every(row => row.constraint)) entries.add(name);
   if (!entries.size) return;
-  const specifiers = [...entries].sort();
+  const specifiers = [...entries].sort(), sources = new Map();
   let manifest;
   if (specifiers.length === 1 && !packages.size && !tools.length) manifest = await standalone(root, specifiers[0]);
-  if (!manifest) {
+  if (manifest) {
+    const name = specifiers[0];
+    sources.set(name, await entrySource(root, await fs.realpath(path.join(root, name))));
+  } else {
     packages.set('rolldown', tools);
     await installPackages(deps, project, packages, update);
-    manifest = await bundleJs(root, deps, specifiers, packages);
+    manifest = await bundleJs(root, deps, specifiers, packages, sources);
   }
   if (system !== undefined) {
     manifest.system = system;
@@ -260,24 +296,44 @@ async function buildBundle(root, key, declarations, projectEntries, update, syst
   }
   const bytes = Buffer.from(JSON.stringify([manifest]));
   if (bytes.length > 32 * 1024 * 1024) throw Error('JavaScript bundle exceeds 32 MiB.');
-  return gzipImage(bytes);
+  const modules = [];
+  for (const [name, , hidden] of manifest.modules) {
+    const source = sources.get(name);
+    if (source) modules.push([name, source.path, !!hidden, source.positions, source.digest]);
+  }
+  return {compressed: gzipImage(bytes), sources: Buffer.from(JSON.stringify({system: system ?? null, modules}))};
+}
+
+async function generatedFile(file) {
+  try {
+    if (!(await fs.lstat(file)).isFile()) throw Error('Invalid generated dependency file ' + file);
+    return await fs.readFile(file);
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+async function replaceFile(file, bytes) {
+  if (!bytes) return fs.rm(file, {force: true});
+  const temp = file + '.' + randomUUID();
+  try {
+    await fs.writeFile(temp, bytes, {flag: 'wx'});
+    await fs.rename(temp, file);
+  } finally { await fs.rm(temp, {force: true}); }
 }
 
 export async function prepareJs(directory = '.', declarations = [], update = false, key, system = key, definition = false) {
   const root = await fs.realpath(directory), file = path.join(root, prepared(key));
-  const compressed = await buildBundle(root, key, declarations, !definition, update, system);
-  if (!compressed) {
-    // Selecting no modules on a later run must not preload a stale bundle.
-    await fs.rm(file, {force: true});
-    return;
+  const sidecar = path.join(root, 'deps', (key ?? '@entries') + '-sources.json');
+  const bundle = await buildBundle(root, key, declarations, !definition, update, system);
+  const previous = await generatedFile(sidecar), bytes = await generatedFile(file);
+  if (bundle) await fs.mkdir(path.dirname(file), {recursive: true});
+  const changed = bundle ? !previous?.equals(bundle.sources) : !!previous;
+  if (changed) await replaceFile(sidecar, bundle?.sources);
+  try {
+    // Selecting no modules on a later run clears both generated files.
+    if (bundle ? !bytes?.equals(bundle.compressed) : bytes) await replaceFile(file, bundle?.compressed);
+  } catch (error) {
+    if (changed) await replaceFile(sidecar, previous);
+    throw error;
   }
-  if (!(await readPreparedJs(root, key))?.equals(compressed)) {
-    await fs.mkdir(path.dirname(file), {recursive: true});
-    const temp = file + '.' + randomUUID();
-    try {
-      await fs.writeFile(temp, compressed, {flag: 'wx'});
-      await fs.rename(temp, file);
-    } finally { await fs.rm(temp, {force: true}); }
-  }
-  return file;
+  if (bundle) return file;
 }

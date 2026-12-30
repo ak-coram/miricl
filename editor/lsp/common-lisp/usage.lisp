@@ -9,6 +9,7 @@
 (defvar *usage-outer* nil)
 (defvar *recursive-usage* nil)
 (defvar *check-free-variables* t)
+(defvar *reference-sites* nil)
 
 (defmacro with-usage-scope (&body body)
   (let ((barrier (gensym)))
@@ -27,8 +28,8 @@
   ;; A global SPECIAL proclamation need not give the variable a value.
   ;; An unsaved declaration with the same name is also reason to abstain,
   ;; even if the package's import relationships are incomplete.
-  (or (not (null (gethash (if exact (list* :binding owner name) (cons :global-value name))
-                          *lint-index*)))
+  (or (not (null (if exact (source-facts (cons owner name) :binding)
+                     (gethash (cons :global-value name) *lint-index*))))
       (let ((package (source-package owner)))
         (multiple-value-bind (symbol status) (when package (find-symbol name package))
           ;; NIL itself is a bound symbol. For a live symbol macro, ask
@@ -56,7 +57,10 @@
                       :declaration (when (or (equal owner "COMMON-LISP")
                                              (find (char name 0) "*_+&"))
                                      :skip))
-          *uses*)))
+          *uses*)
+    (when *reference-sites*
+      (record-site site (if (eq t function-p) :function (or function-p :value))
+                   :declaration owner name (first *uses*)))))
 
 (defun note-usage-declaration (kind sites)
   (when (or *uses* (eq kind 'special))
@@ -67,11 +71,13 @@
         (multiple-value-bind (owner name) (lint-symbol target)
           (let ((use (usage-entry owner name fn)))
             (cond ((not owner) (uncertain-usage))
-                  ((and (eq kind 'special) (not use) (not fn))
+                  ((and (eq kind 'special) (not fn)
+                        (or (not use) (member use *usage-outer*)))
                    ;; A free SPECIAL declaration applies to references
-                   ;; within this body, even in a nullary function.
-                   (push (make-usage :owner owner :name name :site site :declaration :skip) *uses*))
-                  (use
+                   ;; within this body. It can hide an outer lexical
+                   ;; variable but does not introduce a new binding.
+                   (push (make-usage :owner owner :name name :site site :declaration :free-special) *uses*))
+                  ((and use (not (eq (usage-declaration use) :free-special)))
                    ;; A free IGNORE in a nested LOCALLY doesn't apply to
                    ;; earlier or later references in the enclosing body.
                    (setf (usage-declaration use)
@@ -113,8 +119,9 @@
           (values use (not (member owner '("COMMON-LISP" "KEYWORD") :test #'equal))))))))
 
 (defun read-variable (node)
-  (when (or *uses* *check-free-variables*)
+  (when (or *uses* *check-free-variables* *reference-sites*)
     (multiple-value-bind (use uncertain) (check-variable-reference node)
+      (when *reference-sites* (reference-variable node :read))
       (cond (use (setf (usage-read use) node))
             ;; A free name can be a global symbol macro whose expansion
             ;; refers to a local binding.

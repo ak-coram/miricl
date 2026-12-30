@@ -87,12 +87,16 @@ unsuppressed use of each missing name gets a diagnostic.
 
 * Required namespaces
 
-The server checks references through an alias, a fully qualified name
-or an explicit =:refer=. For example, with these files in the same LSP
-session, the second file gets an =invalid-arity= finding on =(p/fetch 1)=.
+The server checks references through aliases, fully qualified names
+and explicit =:refer= lists. With =:refer :all= and =use= it tracks
+the provider's public names, leaving conflicting imports unresolved.
+For =use= it applies =:only=, =:exclude= and =:rename= before resolving
+calls. A renamed call retains the original Var's arity. For example, with
+these files in the same LSP session, the second file gets an
+=invalid-arity= finding on =(p/fetch 1)=.
 
 #+begin_src clojure
-;; provider.clj
+;; sample/provider.clj
 (ns sample.provider)
 (defn fetch [a b] [a b])
 #+end_src
@@ -108,19 +112,75 @@ The [[https://github.com/microsoft/language-server-protocol/blob/gh-pages/_speci
 Changing =fetch= to take one argument clears the finding in the caller
 without saving either file. Each connection owns its unsaved text.
 
-For a namespace already loaded into the guest, the server can also use
-the path recorded for its =ns= form by nREPL or a Var's source metadata.
-It scans readable =.clj= and =.cljc= files in the guest filesystem and
-checks the namespace name. It caches the signatures and visibility,
-checking the path and file timestamp on subsequent queries. A save
-notification clears this file cache. When source is unavailable, the
-server can use the arities of installed miriclj functions.
+* Project files
 
-Open documents take precedence. No source is evaluated or loaded for
-linting. A dedicated =miriclj --lsp= process has no project mount.
-A live guest with =--lsp-port= or a browser can use sources already
-available to that guest. Requiring a namespace alone grants no file
-access. There is no workspace crawl or persistent classpath index.
+Start =miriclj --lsp= in the project directory or select it with
+=miriclj --directory PATH --lsp=. The browser development worksheet
+uses its mounted project at =file:///project/=. The server ignores
+the editor's =rootUri= and workspace folders.
+
+The server follows literal =:require= and =:use= clauses and top-level
+=require= and =use= forms transitively from open buffers. Opening
+=caller.clj= above allows the server to find =sample/provider.clj= on a
+source path. A form such as =(use '[sample.provider :only [fetch]])=
+selects the same file. The server never walks the directory tree.
+To include calls in an unrelated file, open that file too.
+
+With =deps.edn=, lookup uses =:paths= (default =src/=) and the paths of
+[[file:../../../miriclj/README.org::*Prepare and require modules][prepared Git libraries]]. After editing the manifest, run
+=miriclj --prepare-deps= to update the library paths. The server skips
+stale pins. Without =deps.edn=, lookup starts in the project directory.
+The [[file:../../../miriclj/README.org::*Load source and package a Clojure library][require search order]] applies. For each namespace spelling, the server
+tries =.clj=, =.cljc= and =.cljs= in turn, checking all source paths
+for one extension before moving to the next. It tries hyphens before
+replacing them with underscores. Navigation and diagnostic requests
+check for saved changes, even without file notifications. Indexing
+never evaluates forms or fetches dependencies.
+
+The source paths apply to namespace lookup. Explicit relative filenames
+in CIDER and =load-file= start in the project directory. With
+~{:paths ["src"]}~, send =src/sample/provider.clj= for the example above.
+
+Open buffers take precedence over their saved files. A buffer outside
+the project participates in navigation and diagnostics in both directions
+while open. Its directory stays off the source path. Closing the buffer
+discards its edits. The server keeps a saved file in the index only
+while an open buffer requires it directly or indirectly.
+
+For a required namespace, the server checks =:paths= and prepared Git
+sources before live source metadata from CIDER. If the index has no
+source for a loaded namespace, diagnostics can use a path recorded
+by nREPL for its =ns= form or stored on a Var.
+The server verifies the namespace name in the guest file and caches
+signatures and visibility. Subsequent queries check the path and file
+timestamp. A save notification clears this cache. When source is
+unavailable, the server can use the arities of installed miriclj functions.
+
+* Source navigation
+
+Use =workspace/symbol= to find declarations by name or qualified name
+in open buffers and the namespaces they require.
+The server keeps distinct definition sites even when it cannot identify
+a unique provider. A jump or hover from a caller requires an unambiguous
+visible definition. An unsaved provider edit can change the location,
+signature and diagnostics in the caller.
+
+For a live Var in a namespace outside the index, go to definition can
+follow the Var's recorded file within the host's mount. The server reads
+the current text and looks for a unique public definition with the same
+namespace and name. Moving a definition changes the jump destination.
+Deleting it removes the jump. This lookup leaves the file out of the
+project index.
+
+=textDocument/references= and =textDocument/documentHighlight= follow
+lexical scopes, aliases and referrals. For example, the name
+in =p/fetch= has the same references as =sample.provider/fetch=, even
+inside a =let= that binds a different =fetch=. The cursor may be anywhere
+in the qualified token. The result range covers just =fetch=. The
+=includeDeclaration= option controls whether references include binding
+sites. Highlights show writes and declarations separately from reads.
+An ignored lint finding does not hide a reference. Quoted data, inactive
+reader branches and the arguments of unknown macros stay opaque.
 
 * Completion
 
@@ -166,6 +226,13 @@ arities from names. Unavailable modules, dynamic property lookups,
 =js/= globals and local names for default imports get no missing
 export findings.
 
+Run =miriclj --prepare-deps= to record JavaScript entry files in
+=deps/@entries-sources.json=. In that project, go to definition
+on the import string opens the entry file. On a qualified or referred
+export, the server can also select a static export in the original
+ES module when Rolldown supplied its position and the source still
+matches. Otherwise the jump goes to the start of the entry file.
+
 * Coverage
 
 The table describes the supported cases.
@@ -175,7 +242,7 @@ Upstream rules that need the full analyzer can report different results.
 |------+---------------------+----------------|
 | Literals | Duplicate map keys and set elements, including compound keys. | Tagged data, reader macros and some namespaced maps. |
 | Bindings | Unused bindings, duplicate parameters, binding vectors, common destructuring and lexical shadows. | Macro-defined scopes, unbound defaults and some nested destructuring. |
-| Namespaces | Unused requires, referred Vars, imports and private Vars. Duplicate requires, refers and conflicting aliases. Calls to known private Vars across files. | Project indexing, unavailable namespaces, complex libspecs and namespace/path matching. |
+| Namespaces | Unused requires, referred Vars, imports and private Vars. Duplicate requires, refers and conflicting aliases. Calls to known private Vars across files. | Unavailable namespaces, complex libspecs and namespace/path matching. |
 | References and calls | Undefined values, functions and callbacks, core, local and required function signatures, multiple arities, variadics, anonymous functions, common higher-order calls, literal callability. | Primitives without signatures, arbitrary macro expansion, threading, type inference and protocol implementation checks. |
 | Control flow | Missing else, invalid if and cond, constant cond tests, duplicate and quoted case tests, missing when bodies and try clauses, direct recur checks. | Full tail-position and reachability analysis, loop-without-recur and general constant propagation. |
 | Other warnings | Single logical and comparison operands, redundant do and let, unused literal values. | General unused expressions, format strings, docstrings, test-specific checks and library-specific rules. |
@@ -223,6 +290,15 @@ For unqualified names, the server rechecks the introduction site of
 each declaration against the current source locations. Cached lookups
 also record whether the live registry supplied a missing definition.
 
+[[file:../clojure/references.lisp][The use index]] runs the lexical walk on demand after collecting the
+declarations. Local offsets belong to one file revision.
+Var identity uses the namespace and name. Each file keeps token and
+name ranges by binding and rechecks the source and live lookups that
+affected its walk. Moving a provider changes a jump without forcing
+every caller to rescan. Indexed dependencies retain text and declaration
+summaries. The server reconstructs one syntax tree at a time when
+finding their uses.
+
 [[file:lint.clj][The literal and condition checks]] use rewrite-clj nodes for candidate
 keys and conditions. Ordinary calls and distinct keys need no second
 parse. [[file:cursor.clj][The input adapter]] normalizes CRLF and lone CR. The [[file:cursor.lisp][string cursor]]
@@ -261,8 +337,7 @@ loaded namespaces and unsaved changes across documents.
 * Dependency decisions
 
 The upstream =clj-kondo.core/run!= entry point does not compile directly.
-The namespace lowerer rejects its =:refer-clojure= clause. JVM imports,
-reflection flags, prefix libspecs and class calls occur throughout its
+JVM imports, reflection flags, prefix libspecs and class calls occur throughout its
 statically required namespaces. The generated =var-info-gen= and
 =var-info= libraries compile unchanged, but their symbol sets cannot
 supply arities. The parser and tools.reader are already vendored inside

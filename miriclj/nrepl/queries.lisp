@@ -135,16 +135,15 @@
     (if path (dict "path" path) (dict))))
 
 (defun known-alias-targets ()
-  ;; :require can record an alias or a referred name before loading
-  ;; the target namespace. Include both registries when suggesting names.
+  ;; A module can appear only in the alias or referral registry.
   (let ((targets (dict)))
     (miricl-threads:without-interrupts
       (loop for ns being the hash-keys of miriclj::*namespaces*
             do (setf (gethash ns targets) t))
       (loop for ns being the hash-values of miriclj::*namespace-aliases*
             do (setf (gethash (display-owner ns) targets) t))
-      (loop for q being the hash-values of miriclj::*namespace-refers*
-            do (setf (gethash (display-owner (subseq q 0 (position #\/ q))) targets) t)))
+      (loop for q being the hash-values of miriclj::*namespace-refers* when (stringp q)
+              do (setf (gethash (display-owner (subseq q 0 (position #\/ q))) targets) t)))
     (sort (loop for name being the hash-keys of targets collect name) #'string<)))
 
 (defun query-alias (job)
@@ -166,15 +165,17 @@
                       collect (dict "ns" name "source" "suggested"))))))
 
 (defun mapped-name-p (ns name)
-  ;; A referral can already reserve the name even if its owner hasn't
-  ;; loaded yet. Don't intern a core Var just to answer an editor query.
-  (let ((local (miriclj::qualified-name ns name)))
+  ;; Don't intern a core Var just to answer an editor query. An explicit
+  ;; NS-UNMAP hides even an otherwise implicit clojure.core referral.
+  (let* ((local (miriclj::qualified-name ns name))
+         (target (gethash local miriclj::*namespace-refers*)))
     (or (miriclj::special-form-name-p name)
         (miriclj::find-var local)
-        (gethash local miriclj::*namespace-refers*)
-        (gethash (gethash local miriclj::*namespace-aliases*) miriclj::*module-specifiers*)
-        (miriclj::find-var (miriclj::qualified-name "clojure.core" name))
-        (miriclj::core-function name))))
+        (and (not (eq target :unmapped))
+             (or target
+                 (gethash (gethash local miriclj::*namespace-aliases*) miriclj::*module-specifiers*)
+                 (miriclj::find-var (miriclj::qualified-name "clojure.core" name))
+                 (miriclj::core-function name))))))
 
 (defun missing-candidates (ns qualifier name)
   ;; The client edits the ns form. Never suggest replacing an alias or

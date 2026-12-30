@@ -3,12 +3,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {readGzipOutput, testLint, withLauncher} from '../../tests/launcher-fixture.mjs';
 import {testPorts} from '../../tests/repl-bridge-fixture.mjs';
+import {testLauncherGit} from './launcher-git.mjs';
 import {connect, readForms} from './nrepl/wire.mjs';
 
 const port = 7888 + testPorts.tcp - 4005;
 const quit = await readForms('../quit.clj');
 await withLauncher('miriclj', async (launch, cwd, help) => {
   await testLint(launch, cwd, help, import.meta.url, '.clj', {status: 3, column: 6});
+  await testLauncherGit(launch);
   assert.match(help, /--nrepl-port/u);
   assert.match(help, /--nrepl\s/u);
   assert.doesNotMatch(help, /--swank-port|--slynk-port/u);

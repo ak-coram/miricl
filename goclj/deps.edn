@@ -1,0 +1,4 @@
+{:paths ["src"]
+ :deps {react     {:npm/version "^19"}
+        react-dom {:npm/version "^19"}
+        io.github.clojure/data.zip {:git/sha "c4d090b5769a3a4c5772de193e073d4d45e1ea4b"}}}

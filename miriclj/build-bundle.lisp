@@ -8,7 +8,8 @@
 (multiple-value-bind (file warnings failed)
     (compile-file '("/packages.lisp" "/data.lisp" "/diagnostics.lisp" "/reader.lisp" "/builder.lisp"
                     "/lower.lisp" "/refs.lisp" "/async.lisp" "/string.lisp" "/regex.lisp" "/edn.lisp" "/macros.lisp" "/type-runtime.lisp" "/type-frontend.lisp"
-                    "/hierarchies.lisp" "/transients.lisp" "/arrays.lisp" "/interop.lisp" "/io.lisp")
+                    "/hierarchies.lisp" "/transients.lisp" "/arrays.lisp" "/interop.lisp" "/io.lisp"
+                    "/core-info.lisp")
                   :block-compile t :output-file "/frontend-hir.wasm")
   (declare (ignore warnings))
   (unless (and file (not failed)) (error "Failed to compile the miriclj frontend."))

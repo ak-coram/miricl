@@ -61,6 +61,14 @@ export async function ciderState(port) {
     const withoutRefer = state(await send('cider/undef', {ns: 'cider.consumer', sym: 'child'}));
     assert.deepEqual(withoutRefer['cider.consumer'].refers, {});
     assert.equal(withoutRefer['cider.consumer'].aliases.origin, ns);
+    assert.equal(state(await evaluate('refer'))['cider.consumer'].refers.parent, ns + '/parent');
+    const unmapped = await evaluate('unmap');
+    assert.equal(value(unmapped), '[nil nil]');
+    assert.deepEqual(state(unmapped)['cider.consumer'].refers, {});
+    assert.ok((await op('resolve-missing', {ns: 'cider.consumer', symbol: 'parent'})).candidates
+      .some(candidate => candidate.name === ns));
+    assert.ok((await op('resolve-alias', {alias: 'consumer'})).candidates
+      .some(candidate => candidate.ns === 'cider.consumer'));
     assert.equal(value(await evaluate('restored')), '24');
     assert.equal(value(await evaluate('validator')), 'true');
     assert.ok((await op('toggle-trace-var', {ns, sym: 'guarded'})).status.includes('error'));
@@ -72,6 +80,33 @@ export async function ciderState(port) {
     const cleared = state(await send('cider/undef-all', {ns: 'cider.consumer'}));
     assert.deepEqual(cleared['cider.consumer'], {aliases: {}, interns: {}, refers: {}});
     await op('undef-all', {ns});
+    const temporary = state(await evaluate('temporary'));
+    assert.ok(temporary['cider.retired'].interns.gone);
+    assert.equal(temporary['cider.consumer'].aliases.retired, 'cider.retired');
+    assert.equal(temporary['cider.consumer'].refers.gone, 'cider.retired/gone');
+    assert.equal((await op('toggle-trace-ns', {ns: 'cider.retired'}))['ns-status'], 'traced');
+    assert.deepEqual((await op('list-traced'))['traced-vars'], ['cider.retired/gone']);
+    const removal = state(await evaluate('remove'));
+    // Stock CIDER decodes [] as nil and merges the entry into its cache.
+    assert.deepEqual(removal['cider.retired'], []);
+    assert.deepEqual(removal['cider.consumer'], {aliases: {}, interns: {}, refers: {}});
+    const traces = await op('list-traced');
+    assert.deepEqual(traces['traced-vars'], []);
+    assert.deepEqual(traces['traced-nses'], []);
+    assert.equal((await op('untrace-all'))['untraced-count'], 0);
+    const absent = await evaluate('absent');
+    assert.equal(value(absent), 'nil');
+    assert.equal(state(absent), undefined);
+    assert.deepEqual(state(await evaluate('recreate'))['cider.retired'], {aliases: {}, interns: {}, refers: {}});
+    assert.deepEqual(state(await evaluate('remove'))['cider.retired'], []);
+    await evaluate('print-settings');
+    assert.equal(value(await evaluate('print-value')), '^{:flag true} [# ...]');
+    assert.equal(value(await send('eval', {code: code['print-value'],
+      'nrepl.middleware.print/print': 'cider.nrepl.pprint/pr',
+      'nrepl.middleware.print/options': {level: 2}})), '^{:flag true} [#:item{:key 1} ...]');
+    await evaluate('print-duplicate');
+    assert.equal(value(await evaluate('print-value')), '^{:flag true} [#:item{:key 1} 2]');
+    assert.equal(value(await peer.request({op: 'eval', code: code['print-value']})), '[{:item/key 1} 2]');
     const pending = peer.send({op: 'cider/trace-subscribe', session});
     assert.ok((await peer.expect(pending))['cider/trace-subscribe']);
     await send('close');

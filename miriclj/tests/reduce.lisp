@@ -14,6 +14,10 @@
              (assert (eq expected (handler-case (walk (core-function "+") xs)
                                     (clj-error (e) (clj-error-category e)))))))
     (dolist (xs (list (%map-entry #()) (%subvector (%collection :map #(1 2)) 0 1)
+                      (%collection :vector (%primitive-vector (keyword-value "int") 1 #()))
+                      (%collection :vector (%primitive-vector (keyword-value "int") 1 (vector #())))
+                      (%collection :vector (%primitive-vector (keyword-value "int") 1
+                                             (vector (make-primitive-array '(signed-byte 16) 32 nil nil))))
                       (%collection :seq (cons :pending :bad))
                       (indexed-position 0 1 0)
                       (indexed-position 0 1 (sequence-vector 1 nil nil))
@@ -24,6 +28,32 @@
                 (clj-error (e) (eq :bounds (clj-error-category e)))))
       (assert (handler-case (progn (last-storage-item (last-storage xs)) nil)
                 (clj-error (e) (eq :bounds (clj-error-category e))))))
+    ;; Check the actual array element types on construction, copying an
+    ;; existing leaf with assoc and opening a new one with conj.
+    (dolist (spec '(("boolean" bit) ("char" (unsigned-byte 32))
+                    ("byte" (signed-byte 8)) ("short" (signed-byte 16))
+                    ("int" (signed-byte 32)) ("long" (signed-byte 64))
+                    ("float" single-float) ("double" double-float)))
+      (let* ((kind (keyword-value (first spec)))
+             (type (upgraded-array-element-type (second spec)))
+             (xs (apply (core-function "vector-of") kind (make-list 32 :initial-element 65)))
+             (edited (assoc-pair xs 0 66)) (grown (conj-one edited 67)))
+        (assert (not (eq type t)))
+        (loop for v in (list xs edited grown) for i in '(0 0 32)
+              for block = (primitive-vector-leaf (collection-storage v) i) do
+          (assert (equal type (array-element-type block))))))
+    ;; An early reduction need not read a later damaged leaf. Restoring
+    ;; that leaf must make both indexed and sequential reads work again.
+    (let* ((v (apply (core-function "vector-of") (keyword-value "int") (loop for i below 34 collect i)))
+           (blocks (primitive-vector-blocks (collection-storage v))) (tail (svref blocks 1)))
+      (assert (eq :primitive-int (array-component-class tail)))
+      (setf (svref blocks 1) #())
+      (assert (= 31 (walk (lambda (a x) (if (= x 31) (make-reduced x) a)) v)))
+      (reject v)
+      (setf (svref blocks 1) tail)
+      (assert (= 33 (checked-nth v 33)))
+      (assert (= 561 (walk (core-function "+") v)))
+      (assert (= 1122 (funcall (core-function "reduce-kv") (lambda (a k x) (+ a k x)) 0 v))))
     ;; A new REST observes the current fill pointer. A previously shared
     ;; tail keeps the extent it had when it was first taken.
     (let* ((a (make-array 4 :adjustable t :fill-pointer 2 :initial-element 1))

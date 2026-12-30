@@ -34,6 +34,9 @@ export async function ciderQueries(port) {
     const source = '/external/src/cider/invoice.clj';
     await run('load-file', {file: code.definitions, 'file-path': source});
     assert.deepEqual((await query('classpath')).classpath, []);
+    const failed = await peer.request({op: 'eval', session, code: code['missing-referral']});
+    assert.ok(failed.some(r => r.status?.includes('eval-error')), JSON.stringify(failed));
+    await query('info', {sym: 'stale/charge'}, 'no-info');
     await run('eval', {code: code.aliases});
     const sym = 'inv/charge';
     const info = await query('info', {sym});

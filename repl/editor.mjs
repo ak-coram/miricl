@@ -1,4 +1,5 @@
 import {WorksheetInput} from './input.mjs';
+import {projectDefinitions} from './project-definitions.mjs';
 import {Compartment} from '@codemirror/state';
 import {keymap} from '@codemirror/view';
 import {StreamLanguage, syntaxHighlighting} from '@codemirror/language';
@@ -51,10 +52,11 @@ export function installEditor(config, syntax, clojure, lspExtensions = []) {
       return [language, syntaxHighlighting(classHighlighter), closeBrackets(),
         keymap.of(closeBracketsKeymap), this.server.of([])];
     }
-    connect(worker) {
+    connect(worker, projectUri) {
       const client = this.client = new LSPClient({
         extensions: [serverCompletion({override: true}), hoverTooltips(), signatureHelp(),
-          keymap.of(jumpToDefinitionKeymap), serverDiagnostics(), ...lspExtensions],
+          projectUri ? projectDefinitions(worker, projectUri, language) : keymap.of(jumpToDefinitionKeymap),
+          serverDiagnostics(), ...lspExtensions],
       }).connect(transport(worker));
       client.initializing.then(() => {
         if (this.client !== client) return;

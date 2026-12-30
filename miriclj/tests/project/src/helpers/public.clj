@@ -1,0 +1,5 @@
+(ns helpers.public)
+(defn advance [x] (inc x))
+(defmacro twice [x] `(+ ~x ~x))
+(def spare :spare)
+(def ^:private secret :private)

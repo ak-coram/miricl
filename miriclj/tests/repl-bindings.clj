@@ -1,0 +1,10 @@
+(assert (and *repl* (not *compile-files*)))
+(in-ns 'terminal.temporary)
+(assert (= 'terminal.temporary (ns-name *ns*)))
+(assert (= *ns* (remove-ns 'terminal.temporary)))
+(assert (= 'user (ns-name *ns*)))
+(assert (nil? (find-ns 'terminal.temporary)))
+(in-ns 'terminal.nested)
+(binding [*ns* (the-ns 'user)] (remove-ns 'terminal.nested))
+(assert (= ['user :user/ready nil] [(ns-name *ns*) ::ready (find-ns 'terminal.nested)]))
+:repl-bindings-passed

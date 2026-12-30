@@ -45,8 +45,9 @@ export function manifest(kind) {
     const files = ['documents', 'symbols', 'syntax', 'scanner', 'bindings', 'project', 'index',
       'clauses', 'usage', 'types', 'calls', 'classes', 'live-classes', 'structure',
       'class-checks', 'packages', 'analysis', 'diagnostics', 'call-completion', 'object-completion',
-      'syntax-completion', 'indentation', 'queries', 'protocol', 'transport'];
-    return [...units, ...files.map(name => 'editor/lsp/common-lisp/' + name + '.lisp')];
+      'syntax-completion', 'indentation', 'references', 'queries', 'protocol', 'transport'];
+    return [...units, ...files.map(name => 'editor/lsp/common-lisp/' + name + '.lisp'),
+      'editor/lsp/sources.lisp'];
   }
   if (!Object.hasOwn(pins, kind)) throw new Error('Specify an editor library (swank, slynk or lsp).');
   return readEditorManifest(`editor/${kind}.txt`, units);

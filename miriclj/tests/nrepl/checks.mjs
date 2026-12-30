@@ -142,6 +142,10 @@ export async function language(port) {
     assert.equal((await lookup('price/charge', {session:b})).name,'charge');
     assertValues(await run('(str (ns-name *ns*))', {ns:'consumer'}), '"consumer"');
     assertValues(await run('(str (ns-name *ns*))'), '"live.editor"');
+    assertValues(await run(code.flags), '[true false]');
+    for (const file of ['/src/demo/item.clj', 'C:\\src\\demo\\item.clj']) {
+      assertValues(await run(code.basename, {file}), '"item.clj"');
+    }
     const file = await peer.request({op:'load-file', session:a, file:code.file, 'file-path':'/tmp/edit.clj','file-name':'edit.clj'});
     assertValues(file, '[42 "/tmp/edit.clj"]');
     assert.ok(file.every(r => !('ns' in r)));
@@ -169,6 +173,9 @@ export async function language(port) {
     peer = await connect(port);
     assertValues(await run('(charge 40)'), '42');
     assertValues(await run('(price/charge 40)', {session:b}), '42');
+    assertValues(await run(code['move-existing'], {session:b}), 'nil');
+    assertValues(await run(code['remove-existing']), 'transient.editor');
+    assertValues(await run(code['after-remove'], {session:b}), '[user nil]');
     assertStatus(await peer.request({op:'close',session:a}),'session-closed');
     assertStatus(await peer.request({op:'close',session:b}),'session-closed');
   } finally {peer.close();}

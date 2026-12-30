@@ -1,0 +1,5 @@
+(ns other.retry)
+(defonce attempts (atom 0))
+(def answer (swap! attempts inc))
+(when (= answer 1)
+  (throw (ex-info "Initializer failed after interning the Var" {})))

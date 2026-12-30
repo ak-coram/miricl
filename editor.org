@@ -37,8 +37,8 @@ starts without editor listeners.
 For a fresh process, configure the editor to run =miricl --lsp= for
 Common Lisp or =miriclj --lsp= for Clojure. Both use standard input
 and output for LSP. You can pass =--stdio= and =--clientProcessId PID=.
-The dedicated process skips the terminal, project filesystem mount and
-prepared JavaScript modules. In Emacs, for example, add these entries
+The dedicated process uses a read-only filesystem and skips terminal
+startup and prepared JavaScript modules. In Emacs, add these entries
 and run =M-x eglot= in a source buffer.
 
 #+begin_src emacs-lisp
@@ -55,16 +55,81 @@ miricl --lsp-port 4012 --slynk-port 4011
 miriclj --lsp-port 4013 --nrepl-port 7888
 #+end_src
 
-Each connection has its own unsaved buffers. Completion, hover and
-signature help consult lexical bindings, open documents and installed
-definitions. Go to definition returns locations in open documents.
-Document symbols and structural diagnostics work on incomplete source.
+Each connection keeps its own unsaved buffers. Completion,
+hover and signature help consult lexical bindings, project source and
+installed definitions. Go to definition can also open a saved source
+file. Document highlights show occurrences of the selected binding in
+the current buffer. Document symbols and structural diagnostics work
+on incomplete source.
 The scanner recognizes common binding forms without invoking project
 readers or macros. It does not evaluate, compile or load edited files.
 Custom syntax and generated definitions can therefore be missing.
 The client can request diagnostics or receive them on edits. Completion
 and signature help include short documentation when available. Hover
 provides the longer description.
+
+*** Source files
+
+Start the server in the project directory or pass =--directory PATH=.
+For example, =miriclj --directory goclj --lsp= uses =goclj/deps.edn=.
+The server ignores the editor's =rootUri= and workspace folders. You
+can open buffers from anywhere. An open buffer takes precedence over
+its saved text without adding its directory to the search path.
+
+- Common Lisp uses open buffers and the live image. In a shared REPL
+  session, a plain =(load "src/helpers.lisp")= is enough to record
+  source locations. For a live function, macro or setter, go to
+  definition verifies the declaration in the saved file. The server
+  never guesses a path from a package name or scans ASDF systems.
+- Clojure follows literal =:require= and =:use= clauses and top-level
+  =require= and =use= forms transitively from open buffers. It uses the same [[file:miriclj/README.org::*Load source and package a Clojure library][search order]]
+  as the runtime. With =deps.edn=, it checks =:paths= (default =src/=)
+  and matching prepared Git sources in =deps/@classpath.edn=. Without
+  =deps.edn=, it starts in the project directory. A namespace found
+  this way takes precedence over live source metadata from CIDER.
+
+References and =workspace/symbol= search open buffers in both languages.
+Clojure also searches the saved files of required namespaces. Open an
+unrelated caller to include it in the results. Looking up a live
+definition does not add its file to the index.
+
+A standalone =--lsp= process has its own image. Use =--lsp-port= in
+the terminal where you load or evaluate code to share live definitions.
+When a buffer closes, the server discards its unsaved text. A saved
+Clojure file stays in the index only while an open buffer depends on it.
+
+For a local file, CIDER sends the absolute filename by default when you
+load the buffer or evaluate a definition. Miriclj records that path and
+the definition's line. No CIDER configuration is needed.
+
+The =:paths= entries apply to namespace lookup. With ~{:paths ["src"]}~,
+=require= and LSP can find =foo.bar= in =src/foo/bar.clj=. If you call
+=(load-file "src/foo/bar.clj")= or an nREPL client sends a relative
+filename, miriclj resolves it from the project directory. A relative
+=foo/bar.clj= therefore identifies a different file.
+
+With =--directory= or a browser mount, the server can reread a closed
+file only when the host can map it into the mount. A client path such
+as =/other/foo.clj= never
+falls back to the project's =foo.clj= or =other/foo.clj=. The live Var
+can still supply its signature. An open LSP buffer can supply the
+source range even outside the mount. Two evaluations of the same namespace and
+Var update one live definition, regardless of the filenames.
+
+JavaScript preparation records module locations in =deps/*-sources.json=.
+Go to definition on a literal module name opens the entry file chosen by
+the browser bundler, including for package subpaths. For a known static
+export the server selects its name if the file contents still match. For
+dynamic exports and changed files it opens the entry at the beginning.
+Keep these indexes and installed sources in the development directory.
+The packaged application does not need them.
+
+Use the cursor anywhere in a qualified name to find references. Each
+result selects the name within the token. For example, a Clojure
+namespace alias and a referral can point to the same Var. A local
+binding with that spelling has its own references. In Common Lisp,
+function, setter, variable and class names have separate references.
+Quoted data and unknown macro bodies can hide uses from the scanner.
 
 *** Common Lisp indentation
 
@@ -172,7 +237,7 @@ In a shared REPL and LSP image, after evaluating
 =(defparameter *api* (js:module "react"))=, try =(js:invoke *api* "use")=
 at top level. Completion checks the variable's current value against
 registered namespaces on each request. It skips uncertain scopes.
-The server consults open system definitions and registry keys without
+The server consults indexed system definitions and registry keys without
 loading systems or modules or reading JavaScript property values.
 
 Edits invalidate the affected top-level forms. The server reuses other
@@ -194,13 +259,13 @@ warning without editing the caller.
 Type checks use bounded compiler queries and skip opaque types and
 user predicates.
 
-For project calls the server uses the open documents on that connection.
-It can also consult a loaded definition's recorded file in the guest
+For calls across files, the server uses open buffers. It can also
+consult a loaded definition's recorded file in the guest
 filesystem. An open version of that file takes precedence over disk.
 The next check consults the current function again. Replacing it at
 the REPL without source information disqualifies its old file, even
 when the caller has not changed. The server never guesses filenames
-from package names or opens paths supplied by a client URI.
+from package names.
 
 *** Clojure diagnostics and completion
 
@@ -208,21 +273,37 @@ The miriclj launcher and the browser LSP image include
 [[file:editor/lsp/kondo/README.org][clj-kondo diagnostics]]. Both check the open buffer using the same fixed
 rule levels. The server applies incremental edits in order, coalesces
 pending diagnostics for each buffer and reuses unchanged forms.
-Calls and ordinary value references can use definitions in other documents
-managed by the same LSP connection. For loaded namespaces, miriclj
-also checks recorded source files available in the guest filesystem.
+Calls and ordinary value references can use definitions in open buffers
+and their required namespaces. If the index has no source for a loaded
+namespace, miriclj can check the file recorded in the live image.
 Completion uses the same namespace and arity information for aliases,
 referrals and callback candidates.
 
 *** Browser connections
 
 The [[file:repl/README.org][browser worksheets]] run the language server in the evaluation worker.
+Offline, F12 navigates within the input. On a local development server,
+append =?dev= to use the served directory for source lookup.
+F12 opens a read-only view of a definition in another file. Escape
+returns to the scratch buffer without changing the text or transcript.
+The worksheet uses =file:///project/= for the served directory. An
+external editor connected to this worksheet needs the same URI mapping
+to identify its open buffers with the corresponding saved files.
+
 After loading the library, =(miricl-lsp:connect send)= accepts a
 JavaScript function that receives one JSON string per outgoing message.
 It returns a JavaScript function for incoming JSON strings. This
 transport uses the same dispatcher as the stream servers. A client
 can send =shutdown= and =exit= to end its session. Closing the worksheet
 terminates the worker and its session together.
+
+An embedding can supply =imports.miriclLsp.project= to =loadMiricl=.
+Have the callback return a [[file:repl/project.mjs][browserProject]] for the running session.
+Its second argument maps the editor's file URI prefix to the served
+tree. With =file:///work/app/=, a request for =file:///work/app/src/a.clj=
+uses =/src/a.clj= in the guest. Pass the language's file extensions
+as the third argument. A fourth argument can list virtual source files
+to expose, even without the development server.
 
 For an external editor connecting to a browser guest, authorize the port on the relay with =--editor-port=
 and make the matching library available in the guest filesystem. Enter
@@ -476,6 +557,13 @@ below. JVM middleware such as =refactor-nrepl= is unavailable.
   frame in the error buffer to visit the failing expression or the call
   in its caller. Navigation requires source coordinates and a path Emacs
   can resolve. Optimized calls can have missing frames.
+- CIDER can send source from outside the served directory. The guest
+  records the path CIDER sends without adding it to the classpath.
+  Emacs can visit that file even if the browser cannot read it.
+  For LSP diagnostics, connect that buffer to the language server too.
+  A shared image can check calls against live Vars after the buffer
+  closes. A jump to a closed file requires a readable source with a
+  matching declaration. A definition typed at the REPL may have no file.
 - CIDER infers the namespace of a new file from the local project layout.
   The guest reports an empty classpath. Use =M-x cider-ns-add-missing=
   on a name such as =bill/charge= to add a require with the alias =bill=.

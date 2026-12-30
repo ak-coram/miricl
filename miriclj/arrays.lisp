@@ -66,29 +66,14 @@
                                                     ((eq type 'double-float) 0d0)
                                                     ((eq type 'single-float) 0f0)
                                                     (t 0)))))
-      (when (and supplied (not fill)) (setf items (seq-value init)))
+      (when (and supplied (not fill))
+        (cond ((plusp size) (setf items (seq-value init)))
+              ((not (truthy-p (funcall (core-function "seqable?") init)))
+               (raise-clj :type "Expected a seqable value"))))
       (loop for i below size while items do
         (setf (aref array i) (primitive-array-value type (seq-first items)))
         (when (< (1+ i) size) (setf items (seq-next items))))
       array)))
-
-(defmacro define-primitive-array (name type)
-  `(defcore ,name (1 2) (size-or-seq &optional (init nil supplied))
-     (make-primitive-array ',type size-or-seq init supplied)))
-
-(define-primitive-array "byte-array" (signed-byte 8))
-(define-primitive-array "short-array" (signed-byte 16))
-(define-primitive-array "int-array" (signed-byte 32))
-(define-primitive-array "long-array" (signed-byte 64))
-(define-primitive-array "float-array" single-float)
-(define-primitive-array "double-array" double-float)
-(define-primitive-array "char-array" (unsigned-byte 32))
-(define-primitive-array "boolean-array" bit)
-
-(defcore "bytes" (1 1) (value)
-  (cond ((clj-nil-p value) nil)
-        ((and (vectorp value) (equal (array-element-type value) '(signed-byte 8))) value)
-        (t (raise-clj :type "Expected a byte array"))))
 
 (defparameter *primitive-component-types*
   '((:primitive-boolean . bit) (:primitive-char . (unsigned-byte 32))
@@ -106,6 +91,14 @@
            (cond ((eq type t) :object-class)
                  ((eq type 'fixnum) :primitive-long)
                  (t (car (rassoc type *primitive-component-types* :test #'equal))))))))
+
+(defmacro define-array-var (name arglists doc arity parameters &body body)
+  `(progn
+     (defcore ,name ,arity ,parameters ,@body)
+     (install-extension ,(concatenate 'string "clojure.core/" name) ',arglists ,doc (core-function ,name))))
+
+(define-array-var "bytes?" ((x)) "True for a byte array." (1 1) (x)
+  (clj-bool (eq (array-component-class x) :primitive-byte)))
 
 (defun compatible-component-p (actual expected)
   (cond ((consp expected)
@@ -172,6 +165,15 @@
            (make-reference-array component (coerce items 'simple-vector)))
           (t (raise-clj :type "Expected an array component class")))))
 
+(define-array-var "to-array-2d" ((coll))
+    "Build an object array of rows using to-array on each item. Rows can have different lengths."
+    (1 1) (coll)
+  (unless (or (seq-value-p coll) (kindp coll :set))
+    (raise-clj :type "Expected a collection of rows"))
+  (let ((rows (loop for s = (seq-value coll) then (seq-next s) while s
+                    collect (funcall (core-function "to-array") (seq-first s)))))
+    (make-reference-array (cons :array :object-class) (coerce rows 'simple-vector))))
+
 (defun require-language-array (object)
   (setf object (array-elements object))
   (unless (and (vectorp object) (not (stringp object)))
@@ -199,10 +201,114 @@
 (defcore "aget" (2 nil) (array index &rest indices)
   (reduce #'indexed-get indices :initial-value (indexed-get array index)))
 
-(defcore "aset" (3 nil) (array index &rest path-and-value)
+(defun set-array-path (array index path-and-value &optional cast targets)
   (loop while (rest path-and-value) do
     (setf array (indexed-get array index) index (pop path-and-value)))
-  (indexed-set array index (first path-and-value)))
+  (let ((value (first path-and-value)))
+    (if cast
+        (let ((component (array-component-class array)))
+          (unless (member component targets)
+            (raise-clj :type "Array cannot accept ~A elements" cast))
+          ;; Coerce before widening to the array's actual element type.
+          ;; The expression itself yields the original value.
+          (let ((item (funcall (core-function cast) value)))
+            (indexed-set array index
+                         (if (and (characterp item) (not (eq component :primitive-char)))
+                             (char-code item) item)))
+          value)
+        (indexed-set array index value))))
+
+(defcore "aset" (3 nil) (array index &rest path-and-value)
+  (set-array-path array index path-and-value))
+
+(defparameter *primitive-vector-kinds* nil)
+
+(defmacro define-primitive-array (name component &rest wider)
+  `(progn
+     (push (cons (keyword-value ,name) ,component) *primitive-vector-kinds*)
+     (defcore ,(concatenate 'string name "-array") (1 2) (size-or-seq &optional (init nil supplied))
+       (make-primitive-array (cdr (assoc ,component *primitive-component-types*)) size-or-seq init supplied))
+     (define-array-var ,(concatenate 'string name "s") ((xs))
+         ,(concatenate 'string "Check that xs is a " name " array or nil and return it.")
+         (1 1) (xs)
+       (cond ((clj-nil-p xs) nil)
+             ((eq (array-component-class xs) ,component) xs)
+             (t (raise-clj :type "Expected a ~A array" ,name))))
+     (define-array-var ,(concatenate 'string "aset-" name) ((array idx val) (array idx idx2 & idxv))
+         ,(concatenate 'string "Store val as " name " at the indicated array indices and return val.")
+         (3 nil) (array index &rest path-and-value)
+       (set-array-path array index path-and-value ,name '(,component ,@wider)))))
+
+(define-primitive-array "boolean" :primitive-boolean)
+(define-primitive-array "byte" :primitive-byte :primitive-short :primitive-int :primitive-long :primitive-float :primitive-double)
+(define-primitive-array "short" :primitive-short :primitive-int :primitive-long :primitive-float :primitive-double)
+(define-primitive-array "char" :primitive-char :primitive-int :primitive-long :primitive-float :primitive-double)
+(define-primitive-array "int" :primitive-int :primitive-long :primitive-float :primitive-double)
+(define-primitive-array "long" :primitive-long :primitive-float :primitive-double)
+(define-primitive-array "float" :primitive-float :primitive-double)
+(define-primitive-array "double" :primitive-double)
+
+;; Validate the directory before descending into an array, even for
+;; restored vectors. A directory can only use ordinary vector storage.
+(defun checked-primitive-vector-size (storage)
+  (let ((size (primitive-vector-size storage)) (blocks (primitive-vector-blocks storage))
+        (component (cdr (assoc (primitive-vector-kind storage) *primitive-vector-kinds*))))
+    (unless (and component (typep size '(integer 0 *))
+                 (or (simple-vector-p blocks) (vector-tree-p blocks))
+                 (= (ceiling size 32) (vector-storage-size blocks)))
+      (raise-clj :bounds "Invalid primitive vector layout"))
+    (values size component)))
+
+(defun primitive-vector-leaf (storage index)
+  (multiple-value-bind (size component) (checked-primitive-vector-size storage)
+    (unless (and (integerp index) (<= 0 index) (< index size))
+      (raise-clj :bounds "Invalid primitive vector index ~A" index))
+    (let ((block (vector-item (primitive-vector-blocks storage) (ash index -5))))
+      (unless (and (vectorp block) (= (length block) 32) (eq (array-component-class block) component))
+        (raise-clj :bounds "Invalid primitive vector block at index ~D" index))
+      block)))
+
+(defun primitive-vector-items (storage index)
+  ;; Cursors and reducers use one ordinary block at a time. Never expose
+  ;; a mutable primitive array or the unused suffix of a shortened leaf.
+  (let* ((block (primitive-vector-leaf storage index))
+         (n (min 32 (- (primitive-vector-size storage) (logand index -32))))
+         (items (make-array n)))
+    (dotimes (i n items) (setf (svref items i) (array-language-value block i)))))
+
+(defun primitive-vector-element (type cast value)
+  ;; Use the language's checked cast before adapting booleans and characters
+  ;; to the private array representation.
+  (primitive-array-value type (funcall cast value)))
+
+(defun primitive-vector-with (storage index item)
+  (multiple-value-bind (n component) (checked-primitive-vector-size storage)
+    (let* ((i (or index n)) (kind (primitive-vector-kind storage))
+           (type (cdr (assoc component *primitive-component-types*)))
+           (value (primitive-vector-element type (core-function (named-value-text kind)) item))
+           (offset (logand i 31))
+           (block (if (and (= i n) (zerop offset))
+                      (make-primitive-array type 32 nil nil)
+                      (copy-seq (primitive-vector-leaf storage (- i offset))))))
+      (setf (aref block offset) value)
+      (%primitive-vector kind (if (= i n) (1+ n) n)
+                         (vector-storage-with (primitive-vector-blocks storage) (ash i -5) block)))))
+
+(define-array-var "vector-of" ((t) (t & elements))
+    "Build a persistent vector of :int, :long, :float, :double, :byte, :short, :char or :boolean.
+Elements are coerced to that type on construction and on every update."
+    (1 nil) (kind &rest items)
+  (let ((component (cdr (assoc kind *primitive-vector-kinds*))))
+    (unless component (raise-clj :argument "Unknown vector-of type ~A" (pr-value kind)))
+    (let* ((type (cdr (assoc component *primitive-component-types*)))
+           (cast (core-function (named-value-text kind)))
+           (n (length items)) (blocks (make-array (ceiling n 32))))
+      (dotimes (j (length blocks))
+        (let ((block (make-primitive-array type 32 nil nil)))
+          (loop for i below 32 while items do
+            (setf (aref block i) (primitive-vector-element type cast (pop items))))
+          (setf (svref blocks j) block)))
+      (%collection :vector (%primitive-vector kind n (collection-storage (fresh-vector blocks)))))))
 
 (defcore "alength" (1 1) (array)
   (if (and (js:available-p) (js:valuep array)) (foreign-get array "length")

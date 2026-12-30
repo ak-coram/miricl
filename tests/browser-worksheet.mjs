@@ -1,10 +1,120 @@
 // Exercise CodeMirror against the actual in-worker language server.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 import {openBrowser} from './editor-browser.mjs';
+import {entry as jsEntry, files as jsFiles, javascriptCaller} from './lsp/js-definition.mjs';
+import {startHost, testPorts} from './repl-bridge-fixture.mjs';
+
+const ready = 'document.querySelector("#source")?.dataset.lsp === "ready" && !document.querySelector("#evaluate").disabled';
+const source = 'document.getElementById("source")';
+
+async function projectNavigation(browser, file, clj) {
+  const project = await fs.mkdtemp(path.join(os.tmpdir(), 'miricl-worksheet-'));
+  let host, page;
+  try {
+    const sources = 'src α', name = clj ? 'transform' : 'lsp-project-transform';
+    const clojureFixture = file => readFileSync(new URL('../miriclj/tests/' + file, import.meta.url), 'utf8');
+    const input = clj ? clojureFixture('lint-caller.clj').replace(/\r\n?/gu, '\n') : '(lsp-project-transform 1 2)';
+    const fixture = clj
+      ? clojureFixture('lint-provider.clj')
+      : readFileSync(new URL('./lsp/project-provider.lisp', import.meta.url), 'utf8').split(/^;;; \w+\r?\n/mu)[2];
+    const filename = clj ? 'lint/provider.clj' : 'provider #1.lisp';
+    const write = async (name, text) => {
+      const location = path.join(project, name);
+      await fs.mkdir(path.dirname(location), {recursive: true});
+      await fs.writeFile(location, text);
+    };
+    await fs.copyFile(file, path.join(project, 'index.html'));
+    const manifest = path.join(project, 'deps.edn');
+    if (clj) {
+      await write('deps.edn', '{:paths ["' + sources + '"]}');
+      // The same require resolves at the project root without deps.edn.
+      await write(filename, fixture);
+      await write(sources + '/sample/work.clj', clojureFixture('kondo/fixtures/completion-provider.clj'));
+    }
+    const provider = sources + '/' + filename;
+    await write(provider, fixture.replace(/\r?\n/gu, '\r\n'));
+    for (const [name, text] of Object.entries(jsFiles)) await write(name, text);
+    host = await startHost('node', process.env.MIRICL_TEST_REPL ?? 'miricl-repl.wasm', 'dev-server', project);
+    const url = 'http://127.0.0.1:' + testPorts.http + '/';
+    page = await browser.open(url + '?dev=' + testPorts.websocket);
+    const {wait, evaluate, command} = page;
+    await wait(ready);
+    const matches = (query = name) => evaluate(source + '.client.request("workspace/symbol", {query:' + JSON.stringify(query) +
+      '}).then(items => items.map(item => item.location.uri))');
+    // Neither server should discover unopened sources from a directory scan.
+    assert.deepEqual(await matches(), []);
+    const select = (text, cursor) => evaluate(source + '.value = ' + JSON.stringify(text) + '; ' + source + '.focus(); ' +
+      source + '.setSelectionRange(' + cursor + ',' + cursor + ')');
+    const press = async (key, windowsVirtualKeyCode) => {
+      for (const type of ['keyDown', 'keyUp'])
+        await command('Input.dispatchKeyEvent', {type, key, code: key, windowsVirtualKeyCode});
+    };
+    const preview = 'document.querySelector("#project-definition[open]")';
+    if (clj) {
+      const cursor = input.indexOf(name) + 2;
+      await select(input, cursor);
+      await press('F12', 123);
+      await wait(preview + ' && getSelection().toString() === ' + JSON.stringify(name));
+      assert.ok((await evaluate(preview + '.querySelector("h2").textContent')).includes(provider));
+      assert.equal(await evaluate(preview + '.querySelector(".cm-content").isContentEditable'), false);
+      await press('Escape', 27);
+      await wait('!' + preview);
+      assert.equal(await evaluate(source + '.value'), input);
+      assert.equal(await evaluate(source + '.selectionStart'), cursor);
+      assert.equal(await evaluate('document.querySelector("#history").childElementCount'), 0);
+      assert.deepEqual(await matches(), ['file:///project/' + encodeURIComponent(sources) + '/' + filename]);
+      assert.deepEqual(await matches('probe-one'), [], 'An unrelated namespace on :paths stays unopened');
+      await write(provider, '; moved\n' + fixture);
+      await press('F12', 123);
+      await wait(preview + ' && getSelection().toString() === ' + JSON.stringify(name));
+      await evaluate(preview + '.querySelector("button").click()');
+      await wait('!' + preview);
+      await fs.unlink(manifest);
+      await press('F12', 123);
+      await wait(preview + ' && getSelection().toString() === ' + JSON.stringify(name));
+      assert.ok((await evaluate(preview + '.querySelector("h2").textContent')).startsWith(filename));
+      await press('Escape', 27);
+      await wait('!' + preview);
+      assert.deepEqual(await matches(), ['file:///project/' + filename]);
+      assert.deepEqual(await matches('probe-one'), []);
+    } else {
+      const local = fixture.replace(/\r\n?/gu, '\n') + '\n' + input;
+      await select(local, local.lastIndexOf(name) + 2);
+      await press('F12', 123);
+      await wait(source + '.selectionStart === ' + local.indexOf(name));
+      assert.equal(await evaluate(source + '.value'), local);
+      assert.ok(await evaluate('!' + preview));
+    }
+    const caller = (await javascriptCaller(clj ? '.clj' : '.lisp')).replace(/\r\n?/gu, '\n');
+    const member = caller.indexOf('render', caller.indexOf(clj ? 'w/render' : 'module-export'));
+    assert.ok(member >= 0);
+    await select(caller, member + 2);
+    await press('F12', 123);
+    await wait(preview + ' && getSelection().toString() === "render"');
+    assert.ok((await evaluate(preview + '.querySelector("h2").textContent')).includes(jsEntry));
+    assert.ok(await evaluate('!' + preview + '.querySelector(".cm-content [class*=tok-]")'));
+    await press('Escape', 27);
+    await wait('!' + preview);
+    assert.equal(await evaluate(source + '.value'), caller);
+    assert.equal(await evaluate('document.querySelector("#history").childElementCount'), 0);
+    if (!clj) assert.deepEqual(await matches(), []);
+    // A worksheet served without the development bridge has no file access.
+    await command('Page.navigate', {url});
+    await wait('!location.search && ' + ready);
+    assert.deepEqual(await matches(), []);
+    console.log(file, 'F12 navigation, read-only JavaScript preview and scratch isolation passed.');
+  } finally {
+    await page?.close();
+    await host?.close();
+    await fs.rm(project, {recursive: true, force: true});
+  }
+}
 
 const browser = await openBrowser();
 const files = process.argv.slice(2);
@@ -17,10 +127,8 @@ try {
     await command('Network.emulateNetworkConditions',
       {offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0});
     await command('Page.navigate', {url: pathToFileURL(path.resolve(file)).href});
-    const ready = 'document.querySelector("#source")?.dataset.lsp === "ready" && !document.querySelector("#evaluate").disabled';
     await wait(ready);
     const clj = await js('document.title.includes("Clojure")');
-    const source = 'document.getElementById("source")';
     const value = () => js(source + '.value');
     const key = async (key, code, windowsVirtualKeyCode, modifiers = 2) => {
       for (const type of ['keyDown', 'keyUp'])
@@ -198,6 +306,7 @@ try {
     assert.equal(await js('document.querySelectorAll(".session-open").length'), 0, 'Deletion persists');
     await page.close();
     console.log(file, 'offline Emacs keys, completion docs, hover, signatures, diagnostics, definition, highlighting, scrolling and fresh sessions passed.');
+    await projectNavigation(browser, file, clj);
   }
   assert.deepEqual(browser.errors, []);
 } finally {await browser.close();}

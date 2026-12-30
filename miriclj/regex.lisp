@@ -1,11 +1,11 @@
 ;;;; Portable Pattern and Matcher operations. Positions are character indices.
 (in-package #:miriclj)
 
-(defstruct (clj-pattern (:constructor %pattern (source body groups)))
-  source body groups (scanners (vector :uncompiled :uncompiled)))
+(defstruct (clj-pattern (:constructor %pattern (source body groups names)))
+  source body groups names (scanners (vector :uncompiled :uncompiled)))
 (defstruct (clj-matcher (:constructor %matcher (pattern text)))
   pattern text (next 0) spans)
-(defstruct (pattern-parser (:constructor pattern-parser (text))) text (pos 0) (flags 0) (groups 0))
+(defstruct (pattern-parser (:constructor pattern-parser (text))) text (pos 0) (flags 0) (groups 0) names)
 
 (defun pattern-issue (p control &rest args)
   (raise-clj :argument "Invalid regular expression at offset ~D: ~A"
@@ -43,14 +43,60 @@
            (pattern-issue p "Isolated low surrogate U+~4,'0X" code))
           (t code))))
 
+(defun pattern-group-name (p)
+  (let ((start (pattern-parser-pos p)))
+    (loop for ch = (pattern-peek p) do
+      (cond ((and ch (or (char<= #\a ch #\z) (char<= #\A ch #\Z))) (pattern-take p))
+            ((= start (pattern-parser-pos p)) (pattern-issue p "Expected a letter in a group name"))
+            ((and ch (char<= #\0 ch #\9)) (pattern-take p))
+            ((pattern-eat p #\>)
+             (return (subseq (pattern-parser-text p) start (1- (pattern-parser-pos p)))))
+            (t (pattern-issue p "Expected a letter, digit or '>' in a group name"))))))
+
+(defun pattern-reference (p c)
+  (if (char= c #\k)
+      (progn
+        (unless (pattern-eat p #\<) (pattern-issue p "Expected '<' before a group name"))
+        (let ((name (pattern-group-name p)) (names (pattern-parser-names p)))
+          (or (and names (gethash name names)) (pattern-issue p "Unknown group ~A" name))))
+      ;; The first digit always names a group. Consume subsequent digits
+      ;; only while they still identify a preceding capture.
+      (let ((group (digit-char-p c)))
+        (loop for next = (pattern-peek p) while (and next (char<= #\0 next #\9)) do
+          (let ((number (+ (* group 10) (digit-char-p next))))
+            (when (> number (pattern-parser-groups p)) (return))
+            (pattern-take p)
+            (setf group number)))
+        group)))
+
+(defun pattern-property (p negate)
+  (let* ((braces (pattern-eat p #\{))
+         (start (pattern-parser-pos p))
+         (name (if braces
+                   (progn
+                     (loop until (pattern-eat p #\}) do (pattern-take p))
+                     (subseq (pattern-parser-text p) start (1- (pattern-parser-pos p))))
+                   (string (code-char (pattern-take p))))))
+    ;; Reuse the target's letter and decimal digit tables. Ordinary \d
+    ;; and \w retain their ASCII semantics.
+    (cond ((member name '("L" "IsL" "IsLetter" "gc=L" "general_category=L") :test #'equal)
+           (if negate :non-letter :letter))
+          ((member name '("Nd" "IsNd" "IsDigit" "gc=Nd" "general_category=Nd") :test #'equal)
+           (if negate :non-digit :digit))
+          (t (pattern-issue p "Unsupported Unicode property ~A" name)))))
+
 (defun pattern-escape (p in-class)
   (let* ((n (pattern-take p)) (c (and (< n 128) (code-char n))))
     (case c
       ((#\d #\D #\w #\W #\s #\S) c)
+      ((#\p #\P) (pattern-property p (char= c #\P)))
       (#\t 9) (#\n 10) (#\r 13) (#\f 12) (#\a 7) (#\e 27)
       (#\x (pattern-hex p 2)) (#\u (pattern-unicode p))
       ((#\b #\B #\A #\Z #\z)
        (if in-class (pattern-issue p "Unexpected class escape ~C" c) (list :anchor c)))
+      ((#\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9 #\k)
+       (when in-class (pattern-issue p "Backreference inside a class"))
+       (list :reference (pattern-reference p c)))
       (t (when (and c (alphanumericp c)) (pattern-issue p "Unsupported escape ~C" c))
          n))))
 
@@ -74,6 +120,34 @@
             (push start items))))
     (list :class items invert (pattern-parser-flags p))))
 
+(defun pattern-width (body)
+  ;; Lookbehind searches the feasible starting positions, shortest first.
+  ;; A nil upper bound allows all earlier offsets under the usual work budget.
+  (labels ((width (node)
+             (case (car node)
+               ((:class :any) (values 1 1))
+               (:reference (values 0 nil))
+               (:group (pattern-width (second node)))
+               (:choice
+                (let ((lo nil) (hi 0))
+                  (dolist (branch (second node))
+                    (multiple-value-bind (a b) (pattern-width branch)
+                      (setf lo (if lo (min lo a) a) hi (and hi b (max hi b)))))
+                  (values lo hi)))
+               (:repeat
+                (multiple-value-bind (a b) (width (second node))
+                  (let ((n (fourth node)))
+                    (values (* a (third node))
+                            (cond ((or (eql b 0) (eql n 0)) 0)
+                                  ((and b n) (* b n)))))))
+               (t (values 0 0)))))
+    (let ((lo 0) (hi 0))
+      (dolist (node body)
+        (multiple-value-bind (a b) (width node)
+          (incf lo a)
+          (setf hi (and hi b (+ hi b)))))
+      (values lo hi))))
+
 (defun pattern-group (p depth)
   (when (> depth 32) (pattern-issue p "Group nesting exceeds 32"))
   (let ((outer (pattern-parser-flags p)) (kind :group) (number nil))
@@ -82,6 +156,15 @@
           ((pattern-eat p #\:) nil)
           ((pattern-eat p #\=) (setf kind :ahead))
           ((pattern-eat p #\!) (setf kind :negative-ahead))
+          ((pattern-eat p #\<)
+           (cond ((pattern-eat p #\=) (setf kind :behind))
+                 ((pattern-eat p #\!) (setf kind :negative-behind))
+                 (t (let* ((name (pattern-group-name p))
+                           (names (or (pattern-parser-names p)
+                                      (setf (pattern-parser-names p) (make-hash-table :test 'equal)))))
+                      (when (gethash name names) (pattern-issue p "Duplicate group name ~A" name))
+                      (setf number (incf (pattern-parser-groups p))
+                            (gethash name names) number)))))
           (t (let ((flags outer) (enable t) (seen nil))
                (loop for ch = (pattern-peek p)
                      for bit = (case ch (#\i 1) (#\m 2) (#\s 4)) do
@@ -96,7 +179,9 @@
     (let ((body (pattern-alternatives p (1+ depth))))
       (unless (pattern-eat p #\)) (pattern-issue p "Unclosed group"))
       (setf (pattern-parser-flags p) outer)
-      (list kind body number))))
+      (if (member kind '(:behind :negative-behind))
+          (multiple-value-bind (lo hi) (pattern-width body) (list kind body lo hi))
+          (list kind body number)))))
 
 (defun pattern-atom (p depth)
   (let ((flags (pattern-parser-flags p)))
@@ -146,7 +231,7 @@
   (when (> (length source) 8192) (raise-clj :argument "Regular expression exceeds 8192 characters"))
   (let* ((p (pattern-parser source)) (body (pattern-alternatives p 0)))
     (when (pattern-peek p) (pattern-issue p "Unexpected closing parenthesis"))
-    (%pattern source body (pattern-parser-groups p))))
+    (%pattern source body (pattern-parser-groups p) (pattern-parser-names p))))
 
 (defmethod make-load-form ((value clj-pattern) &optional environment)
   (declare (ignore environment))
@@ -158,16 +243,23 @@
 (defun regex-class-test (item n)
   (cond ((integerp item) (= item n))
         ((consp item) (<= (car item) n (cdr item)))
+        ((keywordp item)
+         (let ((c (code-char n)))
+           (ecase item
+             (:letter (alpha-char-p c)) (:non-letter (not (alpha-char-p c)))
+             (:digit (digit-char-p c)) (:non-digit (not (digit-char-p c))))))
         (t (let ((member (case item
                           ((#\d #\D) (<= 48 n 57))
                           ((#\s #\S) (or (= n 32) (<= 9 n 13)))
                           ((#\w #\W) (regex-word-p n)))))
              (if (upper-case-p item) (not member) member)))))
 
+(defun regex-fold (n flags)
+  (and (logtest 1 flags) (cond ((<= 65 n 90) (+ n 32)) ((<= 97 n 122) (- n 32)))))
+
 (defun regex-in-class-p (n items invert flags)
   (and n
-       (let* ((fold (and (logtest 1 flags) (cond ((<= 65 n 90) (+ n 32))
-                                                 ((<= 97 n 122) (- n 32)))))
+       (let* ((fold (regex-fold n flags))
               (found (some (lambda (item) (or (regex-class-test item n)
                                              (and fold (regex-class-test item fold)))) items)))
          (if invert (not found) found))))
@@ -258,17 +350,41 @@
     (if (eq entry :uncompiled) (setf (aref cache index) (make-pattern-scanner pattern full))
         entry)))
 
-(defun regex-run (text start body captures full)
-  ;; Only bounded lookahead nesting uses the Lisp control stack. Branches
+(defun regex-reference-end (text start limit saved number flags)
+  ;; A backtracking branch sees its own most recent successful capture.
+  ;; Charge both the search through history and the text comparisons.
+  (dolist (capture saved)
+    (regex-charge start)
+    (when (= number (car capture))
+      (let* ((span (cdr capture)) (end (+ start (- (cdr span) (car span)))))
+        (return
+          (and (<= end limit)
+               (loop for i from start below end for j from (car span)
+                     for a = (char-code (char text (regex-charge i)))
+                     for b = (char-code (char text j))
+                     always (or (= a b) (eql (regex-fold a flags) b)))
+               end))))))
+
+(defun regex-behind (text i op saved)
+  (let ((lo (third op)) (hi (fourth op)))
+    (loop for start from (- i lo) downto (if hi (max 0 (- i hi)) 0) do
+      (multiple-value-bind (end captured) (regex-run text start (second op) saved i)
+        (when end (return (values end captured)))))))
+
+(defun regex-run (text start body captures required-end)
+  ;; Only bounded assertion nesting uses the Lisp control stack. Branches
   ;; share immutable work lists and capture histories until they diverge.
-  (let ((pending (list (list body start captures))) (saved-branches 1))
+  ;; Assertions inspect the original subject, even when their enclosing
+  ;; match must finish at an interior position for lookbehind.
+  (let ((pending (list (list body start captures))) (saved-branches 1)
+        (limit (or required-end (length text))))
     (loop while pending do
       (decf saved-branches)
       (destructuring-bind (todo i saved) (pop pending)
         (loop do
           (regex-charge i)
           (unless todo
-            (when (or (not full) (= i (length text))) (return-from regex-run (values i saved)))
+            (when (or (not required-end) (= i required-end)) (return-from regex-run (values i saved)))
             (return))
           (let ((op (pop todo)))
             (case (first op)
@@ -278,7 +394,7 @@
                  (when (cddr op) (push (cons :sequence (cddr op)) todo))
                  (push (second op) todo)))
               ((:class :any)
-               (let ((n (and (< i (length text)) (char-code (char text i)))))
+               (let ((n (and (< i limit) (char-code (char text i)))))
                  (unless (if (eq (first op) :class)
                              (regex-in-class-p n (second op) (third op) (fourth op))
                              (and n (or (logtest 4 (second op)) (not (regex-line-p n)))))
@@ -296,9 +412,15 @@
                  (when number (push (list :end-group number i) todo))
                  (push (cons :sequence (second op)) todo)))
               (:end-group (push (list* (second op) (third op) i) saved))
-              ((:ahead :negative-ahead)
-               (multiple-value-bind (end new-saved) (regex-run text i (second op) saved nil)
-                 (if (eq :ahead (first op))
+              (:reference
+               (let ((end (regex-reference-end text i limit saved (second op) (third op))))
+                 (if end (setf i end) (return))))
+              ((:ahead :negative-ahead :behind :negative-behind)
+               (multiple-value-bind (end new-saved)
+                   (if (member (first op) '(:ahead :negative-ahead))
+                       (regex-run text i (second op) saved nil)
+                       (regex-behind text i op saved))
+                 (if (member (first op) '(:ahead :behind))
                      (if end (setf saved new-saved) (return))
                      (when end (return)))))
               (:repeat
@@ -349,7 +471,7 @@
                      (return-from regex-advance (regex-save-match matcher start end spans))))
                   (t (setf (clj-matcher-next matcher) (1+ size)) (return-from regex-advance nil)))))))
     (loop for start from (clj-matcher-next matcher) to size do
-      (multiple-value-bind (end captures) (regex-run text start (clj-pattern-body pattern) nil full)
+      (multiple-value-bind (end captures) (regex-run text start (clj-pattern-body pattern) nil (and full size))
         (when end
           (let ((spans (make-array (1+ (clj-pattern-groups pattern)) :initial-element nil)))
             (dolist (capture captures)
@@ -402,46 +524,61 @@
       (loop while (and parts (equal (first parts) "")) do (pop parts)))
     (vector-value (nreverse parts))))
 
-(defun replace-literal-text (text match replacement)
+(defun replace-literal-text (text match replacement first-only)
   (with-output-to-string (out)
     (let ((n (length match)) (end 0))
       (loop for i = (if (zerop n) end (search match text :start2 end)) while i do
         (write-string text out :start end :end i)
         (write-string replacement out)
         (setf end (+ i n))
+        (when first-only (return))
         (when (zerop n)
           (when (= end (length text)) (return))
           (write-char (char text end) out)
           (incf end)))
       (write-string text out :start end))))
 
+(defun replacement-group (pattern rep i)
+  ;; Return the numbered capture and the final character consumed.
+  (let ((limit (length rep)) (count (clj-pattern-groups pattern)))
+    (when (and (< i limit) (char= (char rep i) #\{))
+      (let ((end (position #\} rep :start (1+ i))) (names (clj-pattern-names pattern)))
+        (unless end (raise-clj :argument "Unterminated group name in replacement"))
+        (let* ((name (subseq rep (1+ i) end)) (group (and names (gethash name names))))
+          (unless group (raise-clj :argument "No capture group named ~A" name))
+          (return-from replacement-group (values group end)))))
+    (unless (and (< i limit) (char<= #\0 (char rep i) #\9))
+      (raise-clj :argument "Expected a capture group number or name after '$'"))
+    (let ((group (digit-char-p (char rep i))))
+      (when (> group count) (raise-clj :argument "No capture group ~D" group))
+      (loop while (and (< (1+ i) limit) (char<= #\0 (char rep (1+ i)) #\9)) do
+        (let ((new (+ (* group 10) (digit-char-p (char rep (1+ i))))))
+          (when (> new count) (return))
+          (incf i)
+          (setf group new)))
+      (values group i))))
+
 (defun regex-expand-replacement (out m rep)
-  (let ((limit (length rep)) (count (clj-pattern-groups (clj-matcher-pattern m))))
+  (let ((limit (length rep)))
     (loop for i from 0 below limit for c = (char rep i) do
       (case c
         (#\\ (incf i)
              (when (>= i limit) (raise-clj :argument "Unterminated replacement escape"))
              (write-char (char rep i) out))
-        (#\$ (incf i)
-             (unless (and (< i limit) (char<= #\0 (char rep i) #\9))
-               (raise-clj :argument "Expected a capture group number after '$'"))
-             (let ((g (digit-char-p (char rep i))))
-               (when (> g count) (raise-clj :argument "No capture group ~D" g))
-               (loop while (and (< (1+ i) limit) (char<= #\0 (char rep (1+ i)) #\9)) do
-                 (let ((new (+ (* g 10) (digit-char-p (char rep (1+ i))))))
-                   (when (> new count) (return))
-                   (incf i)
-                   (setf g new)))
+        (#\$ (multiple-value-bind (g end) (replacement-group (clj-matcher-pattern m) rep (1+ i))
+               (setf i end)
                (let ((span (aref (clj-matcher-spans m) g)))
                  (when span (write-string (clj-matcher-text m) out :start (car span) :end (cdr span))))))
         (t (write-char c out))))))
 
-(defun regex-replace (receiver match replacement)
+(defun regex-replace (receiver match replacement &optional first-only)
   (let ((text (receiver-text receiver)))
-    (cond ((characterp match)
+    (cond ((and first-only (or (characterp match) (stringp match)))
+           (replace-literal-text text (string match) (scalar-text-value replacement) t))
+          ((characterp match)
            (unless (characterp replacement) (raise-clj :type "Expected a replacement character"))
            (substitute replacement match text))
-          ((stringp match) (replace-literal-text text match (require-text replacement)))
+          ((stringp match) (replace-literal-text text match (require-text replacement) nil))
           ((clj-pattern-p match)
            (let* ((m (regex-matcher match text)) (subject (clj-matcher-text m)) (end 0))
              (with-output-to-string (out)
@@ -450,13 +587,22 @@
                    (write-string subject out :start end :end (car span))
                    (if (stringp replacement) (regex-expand-replacement out m replacement)
                        (write-string (require-text (invoke-value-1 replacement (regex-groups m))) out))
-                   (setf end (cdr span))))
+                   (setf end (cdr span))
+                   (when first-only (return))))
                (write-string subject out :start end))))
           (t (raise-clj :type "Expected a string, character or regular expression pattern")))))
 
-(define-string-var "split" (2 3) (text pattern &optional (limit 0)) (regex-split text pattern limit))
-(define-string-var "replace" (3 3) (text match replacement) (regex-replace text match replacement))
-(define-string-var "re-quote-replacement" (1 1) (s)
+(define-string-var "split" ((s re) (s re limit))
+  "Split s at matches of re. A positive limit bounds the number of pieces."
+  (text pattern &optional (limit 0)) (regex-split text pattern limit))
+(define-string-var "replace" ((s match replacement))
+  "Replace every occurrence of a character, string or regex. A regex can take a replacement function."
+  (text match replacement) (regex-replace text match replacement))
+(define-string-var "replace-first" ((s match replacement))
+  "Replace only the first character, string or regex match. A replacement function receives the regex match."
+  (text match replacement) (regex-replace text match replacement t))
+(define-string-var "re-quote-replacement" ((replacement))
+  "Escape dollar signs and backslashes for literal use in regex replacements." (s)
   (with-output-to-string (out)
     (loop for c across (require-text s) do
       (when (member c '(#\$ #\\)) (write-char #\\ out))

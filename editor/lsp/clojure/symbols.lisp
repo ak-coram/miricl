@@ -119,7 +119,8 @@
       (let ((local (miriclj::qualified-name (context-namespace context) name)))
         (or (and (miriclj::find-var local) local)
             (cdr (assoc name (context-refers context) :test #'equal))
-            (gethash local miriclj::*namespace-refers*)
+            (let ((target (gethash local miriclj::*namespace-refers*)))
+              (if (eq target :unmapped) local target))
             (miriclj::qualified-name "clojure.core" name)))))
 
 (defun context-module (context owner)

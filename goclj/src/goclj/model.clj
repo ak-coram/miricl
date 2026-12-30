@@ -1,4 +1,6 @@
-(ns goclj.model)
+(ns goclj.model
+  (:require [clojure.zip :as zip]
+            [clojure.data.zip :as dz]))
 
 (def sizes [9 13 19])
 (def columns "ABCDEFGHJKLMNOPQRST")
@@ -110,6 +112,37 @@
           (get children (+ i delta))
           (recur (inc i)))))))
 
+(defn active-path [{:keys [nodes cursor]}]
+  (loop [path '() id cursor]
+    (if id (recur (conj path id) (:parent (nth nodes id))) path)))
+
+(defn variation? [nodes id]
+  (when-let [parent (:parent (nth nodes id))]
+    (not= id (first (:children (nth nodes parent))))))
+
+(defn- cursor-location [{:keys [nodes] :as tree}]
+  ;; Expose moves as zipper nodes, resolving child IDs only as we descend.
+  ;; The constructor stores IDs again so positions keep their identity.
+  (let [root (zip/zipper (comp seq :children)
+                         #(map nodes (:children %))
+                         (fn [node children] (assoc node :children (mapv :id children)))
+                         (first nodes))]
+    (reduce (fn [loc id]
+              (some #(when (= id (:id (zip/node %))) %) (dz/children loc)))
+            root (rest (active-path tree)))))
+
+(defn promote
+  "Make the path to the cursor the main line, preserving the order of other variations."
+  [tree]
+  (reduce (fn [tree loc]
+            (if-let [before (zip/lefts loc)]
+              (let [parent (zip/up loc)
+                    children (cons (zip/node loc) (concat before (zip/rights loc)))
+                    move (zip/make-node parent (zip/node parent) children)]
+                (assoc-in tree [:nodes (:id move)] move))
+              tree))
+          tree (dz/ancestors (cursor-location tree))))
+
 (defn navigate [tree action arg]
   (let [here (position tree)]
     (case action
@@ -119,6 +152,7 @@
                                  :captures (:captures here) :passes (inc (:passes here))})
       :undo (select tree (:parent here))
       :redo (select tree (get (:preferred tree) (:id here)))
+      :promote (promote tree)
       :select (select tree arg)
       :previous (select tree (sibling tree -1))
       :next (select tree (sibling tree 1))

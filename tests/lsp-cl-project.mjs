@@ -1,6 +1,54 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {gzipSync} from 'node:zlib';
+import {withProjectFiles} from './lsp-session.mjs';
+
+export async function testLiveDefinitions(image, library) {
+  const [, provider, caller, load, stripped] = readFileSync(new URL('./lsp/cl-live.lisp', import.meta.url), 'utf8')
+    .split(/^;;; [a-z]+\r?\n/mu);
+  const file = 'live #1 %.lisp';
+  await withProjectFiles(image, library, ['.lisp'], {[file]: provider}, async ({vm, open, close, request}, url) => {
+    const textDocument = {uri: url('caller.lisp')}, uri = url(file);
+    const mount = text => vm.mountFile('/' + file, new TextEncoder().encode(text));
+    const symbols = () => request('workspace/symbol', {query: 'lsp-live'});
+    const target = (line = 0) => request('textDocument/definition', {
+      textDocument, position: {line, character: caller.split('\n')[line].indexOf('lsp-live')},
+    });
+    const declaration = (line, offset = 0) => {
+      const source = provider.split('\n')[line], start = source.indexOf('lsp-live');
+      const end = source.indexOf(line === 2 ? ')' : ' ', start);
+      return [{uri, range: {start: {line: line + offset, character: start},
+        end: {line: line + offset, character: end}}}];
+    };
+    open(textDocument.uri, caller);
+    mount(provider);
+    assert.deepEqual(await symbols(), []);
+    assert.equal(await target(), null);
+    await vm.evaluateAsync(load, {eof: true});
+    for (let line = 0; line < 3; line++)
+      assert.deepEqual(await target(line), declaration(line + 1));
+    assert.deepEqual(await symbols(), []);
+
+    // Reread only the file named by this live definition. Never execute it,
+    // trust stale coordinates or retain declarations after a lookup.
+    mount('(error "Never load this revision.")\n' + provider);
+    assert.deepEqual(await target(), declaration(1, 1));
+    for (const text of [provider.replace('lsp-live-cell', 'removed'), provider + provider,
+      provider + '(', '(defun lsp-live-cell)', '#?(custom)\n' + provider]) {
+      mount(text);
+      assert.equal(await target(), null, text);
+    }
+    mount(provider);
+    open(uri, '');
+    assert.equal(await target(), null);
+    close(uri);
+    assert.deepEqual(await target(), declaration(1));
+    await vm.evaluateAsync(stripped, {eof: true});
+    assert.equal(await target(), null);
+    assert.deepEqual(await target(1), declaration(2));
+  });
+  console.log('Common Lisp live definitions verified on Node and browser mounts.');
+}
 
 export default async function project({open, change, close, pull, request, send, vm}) {
   const uri = 'file:///project-client.lisp', asd = 'file:///tools.asd';
@@ -135,16 +183,29 @@ export default async function project({open, change, close, pull, request, send,
   const [, loaded, saved, stripped, replacement] = readFileSync(new URL('./lsp/project-provider.lisp', import.meta.url), 'utf8')
     .split(/^;;; [a-z]+$/m);
   const path = '/project-provider.lisp', provider = 'file://' + path;
-  await vm.evaluateAsync(loaded, {source: path, eof: true});
-  vm.mountFile(path, new TextEncoder().encode(saved));
   change(uri, '(lsp-project-transform 1)', ++version);
   const mismatch = async () => (await pull(uri)).some(x => x.code === 'invalid-arity');
+  // Without a project mapper, an escape or fragment in an editor URI
+  // cannot identify a file that literally contains those characters.
+  for (const source of ['/literal%20name.lisp', '/literal#fragment.lisp']) {
+    await vm.evaluateAsync(loaded, {source, eof: true});
+    vm.mountFile(source, new TextEncoder().encode(saved));
+    const alias = 'file://' + source;
+    open(alias, '');
+    assert(await mismatch(), alias);
+    close(alias);
+  }
+  await vm.evaluateAsync(loaded, {source: path, eof: true});
+  vm.mountFile(path, new TextEncoder().encode(saved));
   assert(await mismatch());
   open(provider, loaded);
   assert(!await mismatch());
   change(provider, '(defun elsewhere () 1)', 2);
   change(uri, '(lsp-project-transform 1 2 3)', ++version);
   assert(!await mismatch());
+  assert.equal(await request('textDocument/hover', {
+    textDocument: {uri}, position: {line: 0, character: 6},
+  }), null);
   close(provider);
   change(uri, '(lsp-project-transform 1)', ++version);
   assert(await mismatch());

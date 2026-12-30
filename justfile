@@ -52,6 +52,7 @@ miriclj-dev:
 
 test-miriclj-runtime:
     {{ quote(node) }} miriclj/tests/run.mjs
+    {{ quote(node) }} miriclj/tests/required-library.mjs
     {{ quote(node) }} miriclj/tests/library.mjs
     {{ quote(node) }} miriclj/tests/snapshot.mjs
     {{ quote(node) }} miriclj/tests/wasi.mjs
@@ -159,14 +160,19 @@ test-miricl-lsp: _lspdev
 
 test-miricl-lints:
     {{ quote(node) }} tests/lsp-common-lisp.mjs {{ quote(build_dir) }}
+    {{ quote(node) }} tests/lsp-project.mjs miricl {{ quote(build_dir / 'miricl.wasm') }} {{ quote(build_dir / 'miricl-lsp.wasm') }}
+    {{ quote(node) }} tests/lsp-javascript.mjs miricl {{ quote(build_dir / 'miricl.wasm') }} {{ quote(build_dir / 'miricl-lsp.wasm') }}
 
 test-miriclj-lsp: _lspdev
-    {{ lsp_check }} --workspace goclj --include '*.clj' -- {{ lsp_launcher }}miriclj --lsp
+    {{ lsp_check }} --workspace goclj --include 'src/goclj/*.clj' -- {{ lsp_launcher }}miriclj --directory goclj --lsp
 
 # Run the pinned clj-kondo subset and exercise the built LSP in Node.
 test-miriclj-kondo:
     {{ quote(node) }} miriclj/tests/kondo/upstream.mjs {{ quote(build_dir / 'miriclj-lsp.wasm') }}
     {{ quote(node) }} miriclj/tests/kondo/lsp.mjs node {{ quote(build_dir / 'miriclj-lsp.wasm') }}
+    {{ quote(node) }} tests/lsp-project.mjs miriclj build/miriclj/site/miriclj-image.wasm.gz {{ quote(build_dir / 'miriclj-lsp.wasm') }}
+    {{ quote(node) }} tests/lsp-javascript.mjs miriclj build/miriclj/site/miriclj-image.wasm.gz {{ quote(build_dir / 'miriclj-lsp.wasm') }}
+    {{ quote(node) }} miriclj/tests/lsp-deps.mjs build/miriclj/site/miriclj-image.wasm.gz {{ quote(build_dir / 'miriclj-lsp.wasm') }}
 
 test-miriclj-kondo-browser:
     {{ quote(node) }} miriclj/tests/kondo/lsp.mjs browser {{ quote(build_dir / 'miriclj-lsp.wasm') }}
@@ -298,7 +304,7 @@ build-gocl: setup-gocl
     cd gocl && {{ quote(node) }} package.mjs ../build/gocl
 
 build-goclj: setup-goclj
-    cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle model.clj sgf.clj dom.clj app.clj --native --output study.wasm
+    cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle src/goclj/app.clj --native --output study.wasm
     cd goclj && {{ quote(node) }} package.mjs ../build/goclj
 
 build-raftclj: setup-raftclj

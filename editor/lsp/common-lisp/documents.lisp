@@ -5,15 +5,15 @@
   (:export #:start-server #:stop-server #:serve-stdio #:connect))
 (in-package #:miricl-lsp)
 
-(defstruct session socket stdio send (state :new) (encoding "utf-16") pull publish-version hierarchy
+(defstruct session provider socket stdio send (state :new) (encoding "utf-16") pull publish-version hierarchy
   deadline features indexed changed (index (make-hash-table :test 'equal))
   (sources (make-hash-table :test 'equal))
   (source-size 0)
   (documents (make-hash-table :test 'equal)))
 
 (defstruct document uri version text lines columns regions edit due problems barrier
-  definitions contexts packages exports proclamations project contributions dependencies lint)
-(defstruct context namespace aliases uses imports uncertain)
+  definitions contexts packages exports proclamations project contributions dependencies lint references)
+(defstruct context namespace aliases nicknames uses imports uncertain)
 (defstruct binding name owner kind params doc site form document context installed)
 (defstruct job message method id size cancelled)
 (defvar *job* nil)

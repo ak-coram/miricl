@@ -187,6 +187,10 @@
   (handler-case (clj-bool (delete-file name)) (file-error () :false)))
 
 (defun install-suite-adapter ()
+  ;; SUITE-EXPAND implements these two portability macros. Declare their
+  ;; Vars so an explicit :refer resolves before expanding the test forms.
+  (intern-var "clojure.core-test.portability/when-var-exists")
+  (intern-var "clojure.core-test.portability/with-temp-file")
   (install-var "miriclj.test" "register" #'suite-register)
   (install-var "miriclj.test" "check" #'suite-check)
   (install-var "miriclj.test" "host-class" #'suite-host-class)

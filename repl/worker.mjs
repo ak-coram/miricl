@@ -1,8 +1,9 @@
 import {loadMiricl, readMiriclFile} from './miricl-loader.mjs';
 import {loadChessExample} from './repl-modules.mjs';
 import {onInspect, inspectCommand} from './miricl/inspect.mjs';
+import {browserProject} from './project.mjs';
 
-let session, receive;
+let session, receive, project;
 const stops = new Map();
 function onDebugger(event) {
   if (event.type === 'stopped') {
@@ -32,16 +33,21 @@ async function start({image, development, chess, library, connect, clojure}) {
     send(message) {postMessage({type: 'lsp', message});},
   };
   session = await loadMiricl(image, {
+    imports: {miriclLsp: {project: () => project}},
     modules: {worksheet}, onDebugger, onInspect: clojure ? undefined : onInspect,
     dev: development && {...development, onStatus: state => postMessage({type: 'development', state})},
     onOutput: output => postMessage({type: 'output', output}),
     onNamespace: namespace => postMessage({type: 'namespace', namespace}),
     onThreadError: error => postMessage({type: 'thread-error', ...reportFields(error)}),
   });
+  const projectUri = development && 'file:///project/';
+  if (projectUri)
+    project = browserProject(session, projectUri,
+      clojure ? ['.clj', '.cljc', '.cljs'] : ['.lisp', '.lsp', '.cl', '.asd']);
   await loadChessExample(session, () => readMiriclFile(chess));
   session.mountFile('/worksheet-lsp.wasm', await readMiriclFile(library));
   await session.evaluateAsync(connect, {source: '/connect.lisp', eof: true});
-  postMessage({type: 'ready', namespace: session.clojureNamespace, lsp: true});
+  postMessage({type: 'ready', namespace: session.clojureNamespace, lsp: true, projectUri});
 }
 
 async function evaluate({source, file, mode, revision, line, column, start}) {
@@ -62,6 +68,11 @@ self.onmessage = async ({data}) => {
   try {
     if (data.type === 'start') await start(data);
     else if (data.type === 'lsp') receive(data.message);
+    else if (data.type === 'project-read' && project) {
+      const {id, uri, type} = data;
+      try {postMessage({type, id, uri, text: await project.read(uri)});}
+      catch (error) {postMessage({type, id, uri, error: error.message});}
+    }
     else if (data.type === 'inspect-command') inspectCommand(data);
     else if (data.type === 'debug-command') {
       const stop = stops.get(data.sessionId);

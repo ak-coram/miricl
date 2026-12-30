@@ -28,7 +28,9 @@
                   "completionProvider" (js:object "triggerCharacters" (js:array "/" ":" "\""))
                   "hoverProvider" t
                   "signatureHelpProvider" (js:object "triggerCharacters" (js:array "(" " "))
+                  "referencesProvider" t "documentHighlightProvider" t "workspaceSymbolProvider" t
                   "definitionProvider" t "documentSymbolProvider" t)))
+      (when (initialize-provider session) (setf (session-project session) (make-project)))
       (when pull
         (js:define-data-property reply "diagnosticProvider"
           (js:object "interFileDependencies" t "workspaceDiagnostics" nil)))
@@ -56,7 +58,7 @@
   (unless (session-pull session)
     (maphash
      (lambda (uri doc)
-       (when (and (not (eq provider doc)) (document-lint doc)
+       (when (and (document-version doc) (not (eq provider doc)) (document-lint doc)
                   (dependencies-changed-p session doc affected))
          (setf (document-lint doc) nil (document-dependencies doc) nil)
          (queue-publication session uri)))
@@ -82,16 +84,18 @@
          (item (field params "textDocument"))
          (old (gethash uri (session-documents session))))
     (if (equal method "textDocument/didClose")
-        (progn (set-document session uri nil) (publish session uri nil))
+        (progn (set-document session uri nil) (invalidate-project session) (publish session uri nil))
         (let ((open (equal method "textDocument/didOpen"))
               (version (or (integer-value (field item "version")) (invalid))))
-          (when (or open (and old (> version (document-version old))))
+          (when (or open (and old (document-version old) (> version (document-version old))))
+            (when open (project-open session uri))
             (let ((committed nil))
               (unwind-protect
                    (let ((doc (if open (snapshot uri version (text-field item "text"))
                                   (apply-edits session old uri version (field params "contentChanges")))))
                      (set-document session uri doc)
                      (setf committed t)
+                     (unless (session-pull session) (invalidate-project session))
                      (publish session uri doc (not open)))
                 ;; A missing edit makes subsequent offsets meaningless. Keep
                 ;; just a version marker until a full replacement or reopen.
@@ -105,8 +109,11 @@
                (if (eq (session-state session) :shutdown) :exited :aborted)))
         ((and (eq (session-state session) :starting) (equal method "initialized"))
          (setf (session-state session) :ready))
+        ((and (eq (session-state session) :ready) (equal method "workspace/didChangeWatchedFiles"))
+         (invalidate-project session))
         ((and (eq (session-state session) :ready) (equal method "textDocument/didSave"))
          ;; A save can update a guest file within the same timestamp tick.
+         (invalidate-project session)
          (clear-source-cache session)
          (refresh-callers session))
         ((and (eq (session-state session) :ready)
@@ -120,7 +127,7 @@
         ((eq (session-state session) :shutdown) (fail -32600 "Server shut down"))
         ((equal method "shutdown") (setf (session-state session) :shutdown) js:+null+)
         ((not (eq (session-state session) :ready)) (fail -32002 "Expected initialized"))
-        (t (checkpoint) (query session method params))))
+        (t (checkpoint) (reconcile session method) (query session method params))))
 
 (defun message-id (message)
   (let ((id (field message "id")))

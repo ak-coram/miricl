@@ -81,12 +81,13 @@ async function buildOverlay(dependencies) {
   const compiler = await loadMiricl(runtime);
   try {
     for (const name of ['packages.lisp', 'data.lisp', 'diagnostics.lisp', 'reader.lisp', 'builder.lisp', 'lower.lisp', 'string.lisp', 'regex.lisp', 'edn.lisp', 'refs.lisp', 'async.lisp', 'macros.lisp',
-      'type-runtime.lisp', 'type-frontend.lisp', 'hierarchies.lisp', 'transients.lisp', 'arrays.lisp', 'interop.lisp', 'io.lisp', 'core.clj', 'load-core.lisp', 'wasi-repl.lisp', 'build-bundle.lisp', 'miricl-asdf.wasm']) {
+      'type-runtime.lisp', 'type-frontend.lisp', 'hierarchies.lisp', 'transients.lisp', 'arrays.lisp', 'interop.lisp',
+      'io.lisp', 'core-info.lisp', 'core.clj', 'load-core.lisp', 'wasi-repl.lisp', 'build-bundle.lisp', 'miricl-asdf.wasm']) {
       compiler.mountFile('/' + name, await fs.readFile(path.join(app, name)));
     }
     compiler.mountFile('/' + dependencyFile, dependencies);
     const sources = [];
-    for (const name of ['test', 'threads']) {
+    for (const name of ['test', 'threads', 'zip']) {
       const guest = '/miriclj/' + name + '.clj';
       compiler.mountFile(guest, await fs.readFile(path.join(app, name + '.clj')));
       sources.push('"' + guest + '"');

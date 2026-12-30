@@ -5,7 +5,7 @@ each keep their own move history.
 
 * Set up
 
-Use Node.js 26 and [[https://ak-coram.github.io/miricl/bin/miriclj][miriclj]] on your =PATH=.
+Use Node.js 26, Git and [[https://ak-coram.github.io/miricl/bin/miriclj][miriclj]] on your =PATH=.
 Run the commands below in your copy of =goclj/=, in PowerShell or a Unix
 shell. The directory can live outside the miricl checkout.
 
@@ -16,10 +16,17 @@ from the same distribution into this directory. Keep the image compressed.
 miriclj --prepare-deps
 #+end_src
 
-The launcher reads [[file:package.json][package.json]] and installs packages in
-=deps/@entries-npm-modules/=. The development page preloads
-=deps/@entries-modules.js.gz=. Repeat preparation after changing dependencies.
-Use =miriclj --update-deps= to refresh packages within their ranges.
+The launcher reads [[file:deps.edn][deps.edn]], installs React in =deps/@entries-npm-modules/=
+and fetches the pinned [[https://github.com/clojure/data.zip][data.zip]] commit into =deps/git/=. The development
+page preloads =deps/@entries-modules.js.gz= and finds the Clojure library
+through =deps/@classpath.edn=. Repeat preparation after editing =deps.edn=.
+Use =miriclj --update-deps= to refresh npm packages within their ranges
+and fetch the pinned commit again. To switch data.zip versions, change
+=:git/sha= in =deps.edn=.
+
+The =:paths ["src"]= setting lets =goclj.app= require =goclj.model=,
+=goclj.sgf= and =goclj.dom= directly. Both the development page and
+the bundle start with [[file:src/goclj/app.clj][src/goclj/app.clj]].
 
 * Develop locally
 
@@ -33,12 +40,13 @@ game. Reload the page to start over.
 * Build for production
 
 #+begin_src sh
-miriclj --bundle model.clj sgf.clj dom.clj app.clj --native --output study.wasm
+miriclj --bundle src/goclj/app.clj --native --output study.wasm
 node package.mjs
 #+end_src
 
-The launcher bundles the prepared JavaScript with the Clojure code in
-=study.wasm=. [[file:package.mjs][The packager]] writes two versions of the game.
+The launcher bundles the prepared JavaScript, the game and
+=clojure.data.zip= in =study.wasm=. [[file:package.mjs][The packager]] writes two versions
+of the game. Both include the license and a link to the pinned source.
 Open =build/index.html= directly to play offline. For static hosting,
 publish =build/site/= including =LICENSES.txt=. Serve the gzip files as
 ordinary downloads. The loader decompresses them in the browser.
@@ -49,6 +57,16 @@ Rebuild after editing the source.
 Play Black B1, White A1, Black A2 to capture A1. Undo and play C3 to
 keep A1. Select either third move in the tree to revisit its position.
 Redo follows the most recently visited continuation.
+
+With C3 selected, choose *Make main line* in History. C3 moves to the
+left of A2, which stays available for review. At a deeper move the
+button promotes the path to that move at every fork. It is disabled
+when the selected move is already on the main line.
+
+In [[file:src/goclj/model.clj][the model]], a =clojure.zip= zipper follows the child IDs of each
+position. =clojure.data.zip/children= finds the selected branch and
+=clojure.data.zip/ancestors= walks back up to reorder its forks.
+The board and captures at each position stay unchanged.
 
 An occupied point, suicide or immediate ko recapture leaves the turn
 unchanged. Pass twice to review the game without scoring.
@@ -61,7 +79,7 @@ Right switch variations.
 * Load or export an SGF game
 
 In History, choose *Load SGF* and select a local =.sgf= file. Games
-without a saved cursor open at the end of the main line. Loading
+without a saved cursor or Redo choices open at the end of the main line. Loading
 replaces the history for that board size only. If any variation fails,
 your game stays intact.
 
@@ -71,9 +89,10 @@ White. A dash means no komi was given. Zero appears as =0=.
 
 Choose *Export SGF* to download =game.sgf= with the names and komi
 from the file, the starting position, moves, passes and all variations
-in their original order. Both gocl and goclj remember the selected move
-and Redo choices using the private =XC= and =XP= properties. Other SGF
-readers may ignore them.
+in the order shown in History. Both gocl and goclj remember the
+selected move and Redo choices using the private =XC= and =XP=
+properties. Readers that ignore these properties still see the
+promoted line first.
 
 Use one UTF-8 Go record per file on a 9×9, 13×13 or 19×19 board.
 Put names, komi and setup stones (=AB=, =AW=, =AE=) in the root node.

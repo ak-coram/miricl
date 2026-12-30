@@ -28,6 +28,14 @@
 (ns cider.consumer)
 [(origin/child 4) (child 4) (caller 4)]
 
+;; refer
+(require '[cider.origin :refer [parent]])
+
+;; unmap
+(ns-unmap 'cider.consumer 'parent)
+(ns-unmap 'cider.consumer 'inc)
+[(resolve 'parent) (resolve 'inc)]
+
 ;; validator
 (ns cider.origin)
 (def armed (atom false))
@@ -52,3 +60,29 @@
 
 ;; observe
 (watched)
+
+;; temporary
+(ns cider.retired)
+(defn gone [] 1)
+(ns cider.consumer (:require [cider.retired :as retired :refer [gone]]))
+
+;; remove
+(remove-ns 'cider.retired)
+
+;; absent
+(find-ns 'cider.retired)
+
+;; recreate
+(create-ns 'cider.retired)
+
+;; print-settings
+(set! *print-length* 1)
+(set! *print-level* 1)
+(set! *print-meta* true)
+(set! *print-namespace-maps* true)
+
+;; print-value
+(with-meta [{:item/key 1} 2] {:flag true})
+
+;; print-duplicate
+(set! *print-dup* true)

@@ -3,7 +3,7 @@
 (defstruct form kind value meta file line column stamp start end generated-p)
 (defstruct (js-literal-code (:constructor js-literal-code (kind children))) kind children)
 (defstruct (source-reader (:constructor make-source-reader (text &optional (file "<repl>") (mode :code) options)))
-  text file mode options (stamp (list nil)) revision (base 0)
+  text file mode options (stamp (list nil)) revision editor-file-p stream (base 0)
   (index 0) (line 1) (column 1) (depth 0) anonymous-p)
 
 (setf (documentation 'make-source-reader 'function)
@@ -119,11 +119,17 @@
 
 (defun peek-source (reader)
   (let ((i (source-reader-index reader)) (s (source-reader-text reader)))
-    (when (< i (length s)) (char s i))))
+    (cond ((< i (length s)) (char s i))
+          ((source-reader-stream reader)
+           (peek-char nil (source-reader-stream reader) nil nil)))))
 
 (defun take-source (reader)
-  (let ((char (peek-source reader)))
+  (let* ((stream (source-reader-stream reader))
+         (char (if stream (read-char stream nil nil) (peek-source reader))))
     (when char
+      ;; Keep the spelling consumed by this read. Peeking must never
+      ;; consume the first character of the next form on the stream.
+      (when stream (vector-push-extend char (source-reader-text reader)))
       (incf (source-reader-index reader))
       (if (member char '(#\Return #\Newline))
           (progn
@@ -138,6 +144,13 @@
   (member char '(#\Space #\Tab #\Return #\Newline #\Page #\,)))
 
 (defun skip-space (r)
+  (when (source-reader-stream r)
+    (loop with comment = nil for c = (peek-source r) while c do
+      (cond ((member c '(#\Return #\Newline)) (setf comment nil))
+            ((char= c #\;) (setf comment t))
+            ((not (or comment (whitespace-p c))) (return)))
+      (take-source r))
+    (return-from skip-space))
   (let* ((text (source-reader-text r)) (length (length text))
          (start (source-reader-index r)) (pos start)
          (line (source-reader-line r)) (line-start nil) (comment nil))
@@ -164,6 +177,8 @@
   (or (null char) (whitespace-p char) (find char "()[]{}\";@`^~\\")))
 
 (defun token-text (r start)
+  (when (source-reader-stream r)
+    (loop until (delimiter-p (peek-source r)) do (take-source r)))
   (let* ((text (source-reader-text r)) (length (length text))
          (from (source-reader-index r)) (pos from)
          (stop (loop while (< pos length)
@@ -423,13 +438,8 @@
     (setf (form-generated-p operator) t (form-end operator) (form-end operand))
     (derived-form origin :list (list operator operand))))
 
-(defstruct (clj-conditional (:constructor make-conditional (text))) text)
-
-(defmethod make-load-form ((value clj-conditional) &optional environment)
-  (declare (ignore environment))
-  `(make-conditional ,(clj-conditional-text value)))
-
 (defun reader-conditional (r origin)
+  (when (eq *read-cond* :reject) (reader-issue r :reader "Reader conditionals are not allowed"))
   (let ((splice (eql (peek-source r) #\@)))
     (when splice (take-source r))
     (skip-space r)
@@ -438,13 +448,14 @@
     (when (eq *read-cond* :preserve)
       ;; Validate the syntax even though no branch is selected. Preserve
       ;; nested tags and splices verbatim without invoking data readers.
-      (let ((*suppress-data-readers* t))
-        (read-delimited r #\))
+      (let* ((*suppress-data-readers* t)
+             (items (read-delimited r #\))))
         (return-from reader-conditional
           (derived-form origin :literal
-            (make-conditional (subseq (source-reader-text r)
-                                      (- (form-start origin) (source-reader-base r))
-                                      (source-reader-index r)))))))
+            (make-reader-value (clj-bool splice) (make-data :list (mapcar #'quoted-value items))
+                               (subseq (source-reader-text r)
+                                       (- (form-start origin) (source-reader-base r))
+                                       (source-reader-index r)))))))
     (let ((*pending-reader-forms* nil) (*reader-opener* origin) (selected nil))
       (loop for feature = (next-reader-form r #\)) while feature do
         (unless (eq :keyword (form-kind feature)) (reader-issue r :reader "Expected feature keyword"))
@@ -513,7 +524,8 @@
   (loop with start = (source-reader-index r) for c = (take-source r) do
     (unless c (reader-issue r :incomplete "Unterminated regex literal"))
     (case c
-      (#\" (return (unless (or *suppress-data-readers* (eq (source-reader-mode r) :syntax))
+      (#\" (return (unless (or (and *suppress-data-readers* (not (eq *read-cond* :preserve)))
+                               (eq (source-reader-mode r) :syntax))
                      (handler-case
                          (compile-pattern (subseq (source-reader-text r) start (1- (source-reader-index r))))
                        (clj-error (e) (reader-issue r :reader "~A" (clj-error-message e)))))))
@@ -551,7 +563,10 @@
          (let* ((end (+ (source-reader-base r) (source-reader-index r)))
                 (body (required-form r)))
            (setf (form-end tag) end)
-           (cond (*suppress-data-readers* (derived-form origin :literal nil))
+           (cond (*suppress-data-readers*
+                  (derived-form origin :literal
+                    (when (and (eq *read-cond* :preserve) (eq (source-reader-mode r) :code))
+                      (make-reader-value (%name :symbol name) (quoted-value body)))))
                  ((and (not (eq (source-reader-mode r) :edn)) (equal name "js"))
                   (read-js-literal r origin body))
                  ((and (not (eq (source-reader-mode r) :edn)) (equal name "queue"))
@@ -616,8 +631,10 @@
                     (unary-form origin "quote" (required-form r))))
            (#\@ (unary-form origin "clojure.core/deref" (required-form r)))
            (#\` (read-template (required-form r)))
-           (#\~ (unary-form origin (if (eql (peek-source r) #\@) (progn (take-source r) "unquote-splicing")
-                                       "unquote") (required-form r)))
+           (#\~ (unary-form origin (if (eql (peek-source r) #\@)
+                                       (progn (take-source r) "clojure.core/unquote-splicing")
+                                       "clojure.core/unquote")
+                            (required-form r)))
            (t (parse-atom r origin (token-text r start)))))
     (decf (source-reader-depth r))))
 
@@ -677,7 +694,32 @@ Use :ALLOW to select reader conditional branches or :PRESERVE to retain the cond
                         (seq-value value)
                         :pending))))
 
-(defun write-clj-items (value s kind readably preview depth layout)
+(defun printable-identifier-p (kind text)
+  (and (valid-name-p text) (notany #'delimiter-p text)
+       (or (eq kind :keyword)
+           (and (not (member text '("nil" "true" "false") :test #'equal))
+                (not (find (char text 0) "#'"))
+                (not (digit-char-p (char text 0)))
+                (not (and (> (length text) 1) (find (char text 0) "+-")
+                          (digit-char-p (char text 1))))))))
+
+(defun printable-map-namespace (value)
+  ;; The reader expects a symbol for the prefix. A symbol key such as
+  ;; part/nil would change type if printed unqualified inside #:part{}.
+  (loop with owner for cur = (seq-value value) then (seq-next cur) while cur
+          for key = (value-get (seq-first cur) 0)
+          for slash = (and (named-value-p key) (named-value-separator key))
+          for text = (and slash (named-value-text key)) do
+      (unless slash (return nil))
+      (unless owner
+        (setf owner (subseq text 0 slash))
+        (unless (and (printable-identifier-p :symbol owner) (not (find #\/ owner))) (return nil)))
+      (unless (and (string= owner text :end2 slash)
+                   (printable-identifier-p (named-value-kind key) (subseq text (1+ slash))))
+        (return nil))
+      finally (return owner)))
+
+(defun write-clj-items (value s kind readably preview depth layout namespace)
   (let ((map-p (eq kind :map))
         (events (getf (cdr layout) :events))
         (limit (cond (preview 12) (layout (getf (cdr layout) :length))))
@@ -696,17 +738,31 @@ Use :ALLOW to select reader conditional branches or :PRESERVE to retain the cond
             (funcall events (if map-p :linear :fill))
             (progn
               (write-char #\Space s)
-              (when layout (pprint-newline (if map-p :linear :fill) s)))))
+              (when (and layout (not (getf (cdr layout) :plain)))
+                (pprint-newline (if map-p :linear :fill) s)))))
       (when limited (write-string "..." s) (return))
       (when (eq cur :pending) (write-string "#<lazy>" s) (return))
       (let ((item (seq-first cur)))
         (when map-p
-          (write-clj-value (value-get item 0) s readably preview depth layout)
+          (let ((key (value-get item 0)))
+            (when namespace
+              (setf key (%name (named-value-kind key)
+                               (subseq (named-value-text key) (1+ (length namespace)))
+                               (named-value-meta key) nil)))
+            (write-clj-value key s readably preview depth layout))
           (write-char #\Space s)
           (setf item (value-get item 1)))
         (write-clj-value item s readably preview depth layout)))))
 
-(defun write-clj-value (value s &optional (readably t) preview (depth 0) layout)
+(defun write-clj-metadata (value s readably depth layout)
+  (when (and (getf (cdr layout) :meta) (or (named-value-p value) (collection-p value)))
+    (let ((meta (value-meta value)))
+      (when (and meta (seq-value meta))
+        (write-char #\^ s)
+        (write-clj-value meta s readably nil depth layout)
+        (write-char #\Space s)))))
+
+(defun write-clj-value (value s &optional (readably t) preview (depth 0) layout builtin)
   ;; A debugger preview shares a node budget across the whole value. Its
   ;; cdr permits sequence realization only for an explicit evaluation.
   (let ((budget (or preview layout)))
@@ -727,6 +783,21 @@ Use :ALLOW to select reader conditional branches or :PRESERVE to retain the cond
                (and (fboundp 'clj-var-p) (clj-var-p value) (> (length (clj-var-qualified-name value)) 256))
                (and (fboundp 'unbound-root-p) (unbound-root-p value)))
            (return-from write-clj-value (write-string "#<name>" s)))))
+  ;; Diagnostics and debugger previews never run user print methods.
+  (when (and (not builtin) (getf (cdr layout) :printer))
+    (let ((method (custom-print-method value s (cdr layout))))
+      (when method (return-from write-clj-value (invoke-value-2 method value s)))))
+  (when (and (getf (cdr layout) :dup)
+             (not (or (null value) (eq t value) (eq :false value)
+                      (clj-number-p value) (stringp value) (characterp value)
+                      (and (named-value-p value)
+                           (eql (named-value-separator value) (namespace-separator (named-value-text value)))
+                           (printable-identifier-p (named-value-kind value) (named-value-text value)))
+                      (collection-p value) (clj-pattern-p value)
+                      (clj-uuid-p value) (clj-instant-p value) (clj-reader-value-p value))))
+    (raise-clj :argument "No portable print-dup method for ~A"
+               (or (language-class-name (language-class value)) "this value")))
+  (write-clj-metadata value s readably depth layout)
   (cond ((null value) (write-string "nil" s))
         ((eq :js-undefined value) (write-string "#js/undefined" s))
         ((eq t value) (write-string "true" s))
@@ -738,7 +809,17 @@ Use :ALLOW to select reader conditional branches or :PRESERVE to retain the cond
            (when truncated (write-string "..." s))))
         ((clj-pattern-p value) (print-regex value s))
         ((clj-uuid-p value) (format s "#uuid \"~A\"" (clj-uuid-text value)))
-        ((clj-conditional-p value) (write-string (clj-conditional-text value) s))
+        ((clj-reader-value-p value)
+         (let ((marker (clj-reader-value-marker value)) (source (clj-reader-value-source value)))
+           (if (and source (not preview))
+               (write-string source s)
+               (progn
+                 (if (named-value-p marker)
+                     (progn (write-char #\# s)
+                            (write-clj-value marker s readably preview depth layout)
+                            (write-char #\Space s))
+                     (write-string (if (truthy-p marker) "#?@" "#?") s))
+                 (write-clj-value (clj-reader-value-form value) s readably preview depth layout)))))
         ((clj-instant-p value) (write-instant value s t))
         ((characterp value)
          (if readably
@@ -764,17 +845,21 @@ Use :ALLOW to select reader conditional branches or :PRESERVE to retain the cond
            (format s "#~A" (language-class-name (class-of value))))
          (let* ((events (getf (cdr layout) :events))
                 (kind (if (record-value-p value) :map (collection-kind value)))
-                (prefix (case kind (:map "{") (:set "#{") (:queue "#queue [") (:vector "[") (t "(")))
+                (namespace (and (kindp value :map) (getf (cdr layout) :namespace-maps)
+                                (printable-map-namespace value)))
+                (prefix (case kind
+                          (:map (if namespace (concatenate 'string "#:" namespace "{") "{"))
+                          (:set "#{") (:queue "#queue [") (:vector "[") (t "(")))
                 (suffix (case kind ((:map :set) "}") ((:vector :queue) "]") (t ")"))))
-           (if (and layout (not events))
+           (if (and layout (not events) (not (getf (cdr layout) :plain)))
                (pprint-logical-block (s nil :prefix prefix :suffix suffix)
-                 (write-clj-items value s kind readably nil (1+ depth) layout))
+                 (write-clj-items value s kind readably nil (1+ depth) layout namespace))
                (progn
                  (write-string prefix s)
                  (when events (funcall events :open))
                  (if (and preview (or (>= depth 4) (and (eq kind :seq) (not (cdr preview)))))
                      (write-string "..." s)
-                     (write-clj-items value s kind readably preview (1+ depth) layout))
+                     (write-clj-items value s kind readably preview (1+ depth) layout namespace))
                  (when events (funcall events :close))
                  (write-string suffix s)))))
         ((typep value 'clj-error) (format s "#error[~A]" (clj-error-message value)))

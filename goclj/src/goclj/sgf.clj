@@ -215,8 +215,7 @@
   (let [{:keys [turn board parent point]} (nth nodes id)]
     (str (if parent
            (str (if (= turn :white) ";B" ";W") (sgf-point size point)
-                (when (and (= id (get preferred parent))
-                           (not= id (first (:children (nth nodes parent)))))
+                (when (and (= id (get preferred parent)) (m/variation? nodes id))
                   "XP[]"))
            (str "(;FF[4]GM[1]CA[UTF-8]SZ[" size "]"
                 (write-property "PB" black-name)

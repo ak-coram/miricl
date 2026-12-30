@@ -5,7 +5,12 @@
 (defn unpack [[x y] & more] x)
 (defmacro twice [n] (list 'clojure.core/+ n n))
 
+;; missing-referral
+(require '[cider.invoice :as stale :refer [not-defined]])
+
 ;; aliases
+(ns ledger.pending)
+(def later :pending)
 (ns cider.checkout (:require [cider.invoice :as inv]
                              [ledger.pending :refer [later]]))
 

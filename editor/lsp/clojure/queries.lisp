@@ -1,4 +1,4 @@
-;;;; Clojure queries over the current version of each open document.
+;;;; Clojure queries over the current project and client snapshots.
 (in-package #:miricl-lsp)
 
 (defun location (session binding)
@@ -40,39 +40,93 @@
                             "source" "miriclj" "message" message)))
     results))
 
-(defun visible-p (context item owner name)
-  (let ((home (binding-owner item)) (current (context-namespace context)))
-    (and (or (not (binding-private item)) (equal current home))
-         (if owner (equal owner home)
-             (or (equal home current)
-                 (equal (cdr (assoc name (context-refers context) :test #'equal))
-                        (concatenate 'string home "/" name)))))))
-
 (defun map-definitions (session doc callback)
-  (dolist (item (document-definitions doc)) (funcall callback item))
+  (when doc (dolist (item (document-definitions doc)) (funcall callback item)))
   (maphash (lambda (uri other)
              (declare (ignore uri))
              (unless (eq doc other)
+               (checkpoint)
                (ensure-analyzed other)
-               (dolist (item (document-definitions other)) (funcall callback item))))
+               (unless (document-problems other)
+                 (dolist (item (document-definitions other)) (funcall callback item)))))
            (session-documents session)))
 
-(defun bindings-at (session doc point path spelling &optional direct)
-  (let ((context (context-at doc point)) (matches nil))
-    (multiple-value-bind (owner name) (resolve-name context spelling)
-      (unless owner
-        (let ((local (find name (local-bindings doc point path) :key #'binding-name :test #'equal)))
-          (when local (return-from bindings-at (list local)))))
-      (map-definitions session doc
-        (lambda (item)
-          (checkpoint)
-          (cond ((and direct (eq (binding-document item) doc) (eq (binding-site item) (first path)))
-                 (return-from bindings-at (list item)))
-                ((and (equal name (binding-name item)) (visible-p context item owner name))
-                 (push item matches)))))
-      (or (nreverse matches)
-          (let ((live (live-binding context spelling)))
-            (when live (list live)))))))
+(defun workspace-symbols (session params)
+  (let ((query (text-field params "query")) (result (js:array)))
+    (map-definitions session nil
+      (lambda (item)
+        (checkpoint)
+        (let ((name (binding-name item)) (owner (binding-owner item)) (kind (binding-kind item)))
+          (when (or (search query name :test #'char-equal)
+                    (search query (miriclj::qualified-name owner name) :test #'char-equal))
+            (let ((symbol (js:object "name" name "kind" (symbol-kind-number kind)
+                                     "location" (location session item))))
+              (unless (eq kind :namespace) (js:define-data-property symbol "containerName" owner))
+              (js:invoke result "push" symbol))))))
+    result))
+
+(defun public-var-file (session var)
+  (when var
+    (let ((fields (miriclj.editor:stored-var-meta var 1024)))
+      (unless (miriclj::truthy-p (gethash "private" fields))
+        (recorded-source-path session (gethash "file" fields)
+                              (miriclj::truthy-p (gethash "miriclj/editor-file" fields)))))))
+
+(defun unshadowed-live-binding (session context spelling &optional key)
+  ;; A renamed or emptied buffer no longer supplies the old namespace,
+  ;; but still takes precedence over the Var recorded at that URI.
+  ;; A wildcard import can rename a Var. In that case the source
+  ;; spelling alone cannot identify its entry in the live registry.
+  (let* ((resolved (and key (miriclj::find-var (miriclj::qualified-name (car key) (cdr key)))))
+         (item (if resolved (var-binding resolved context) (live-binding context spelling)))
+         (owner (and item (binding-owner item)))
+         (var (or resolved (and owner (miriclj::find-var (miriclj::qualified-name owner (binding-name item))))))
+         (file (public-var-file session var)))
+    (unless (and (guest-source-path-p file)
+                 (gethash (namespace-source-uri session file) (session-documents session)))
+      item)))
+
+(defun binding-at (session doc point path node)
+  (let* ((context (context-at doc point)) (spelling (atom-text node))
+         (site (occurrence-at session doc node)) (key (and site (occurrence-key site))))
+    (cond
+      ((integerp key)
+       ;; Keep the parameter names recovered by completion, but only
+       ;; from the declaration actually selected by the semantic walk.
+       (or (find key (local-bindings doc point path)
+                 :key (lambda (binding) (node-start (binding-site binding))))
+           (let ((decl (gethash key (reference-index-positions (document-occurrences doc)))))
+             (when decl
+               (make-binding :name spelling :local t :document doc :kind :variable
+                             :site (make-node :begin (occurrence-name-start decl)
+                                              :finish (occurrence-end decl)))))))
+      ((and site (eq (occurrence-role site) :declaration))
+       (or (find node (document-definitions doc) :key #'binding-site)
+           (source-binding session doc (car key) (cdr key))))
+      ((and key (eq (car key) :namespace))
+       (let ((provider (gethash (cdr key) (open-namespaces session))))
+         (when (and provider (not (eq provider :ambiguous)) (not (document-problems provider)))
+           (find (cdr key) (document-definitions provider) :test #'equal
+                 :key (lambda (item) (when (eq (binding-kind item) :namespace) (binding-name item)))))))
+      (key
+       (or (source-binding session doc (car key) (cdr key))
+           (unshadowed-live-binding session context spelling (when (context-refer-all context) key))))
+      ;; Incomplete forms still need local signature help while typing.
+      ;; Never substitute a live Var for a hidden project definition.
+      (t
+       (multiple-value-bind (owner name) (resolve-name context spelling)
+         (or (when (document-problems doc)
+               (or (unless owner
+                     (find name (local-bindings doc point path) :key #'binding-name :test #'equal))
+                   ;; An unfinished caller can still ask about a complete
+                   ;; provider, without committing uses for the broken form.
+                   (let* ((scope (make-lint-scope :session session :doc doc
+                                                  :navigation (make-reference-index)))
+                          (target (index-reference scope node :read)))
+                     (when (consp target) (source-binding session doc (car target) (cdr target))))))
+             (let ((item (unshadowed-live-binding session context spelling)))
+               (when (and item (not (gethash (binding-owner item) (open-namespaces session))))
+                 item))))))))
 
 (defun completion-kind (kind)
   (case kind (:namespace 9) (:class 7) (:method 2) ((:function :macro) 3)
@@ -129,6 +183,11 @@
     (or (and (equal op ":require") (equal (operator-name outer) "ns"))
         (and (equal op "require") (null outer)))))
 
+(defun use-clause-p (clause outer)
+  (let ((op (operator-name clause)))
+    (or (and (equal op ":use") (equal (operator-name outer) "ns"))
+        (and (equal op "use") (null outer)))))
+
 (defun completion-context (doc context point containers locals)
   ;; Inspect the enclosing slots only. Incomplete forms participate
   ;; even when the version cannot yet be linted.
@@ -139,10 +198,10 @@
     (when form
       (case (node-kind form)
         (:list
-         (cond ((and (zerop slot) (equal parent-op "ns")) (values :options '(":require")))
+         (cond ((and (zerop slot) (equal parent-op "ns")) (values :options '(":require" ":use")))
                ((zerop slot)
                 (values :call (unless (node-incomplete form) (length (rest (parts form))))))
-               ((and (equal op ":require") (equal parent-op "ns")) :namespace)
+               ((and (member op '(":require" ":use") :test #'equal) (equal parent-op "ns")) :namespace)
                ((and (= slot 1) (member op '("def" "defonce" "defn" "defn-" "defmacro" "ns") :test #'equal))
                 :declaration)
                (t (let ((spec (gethash op *lint-callbacks*)))
@@ -150,12 +209,17 @@
                       (values :callback (callback-arity spec (nthcdr (1+ slot) (parts form)))))))))
         (:vector
          (cond
-           ((require-clause-p parent outer)
+           ((or (require-clause-p parent outer) (use-clause-p parent outer))
             (cond ((zerop slot) :namespace)
                   ((oddp slot)
-                   (values :options (if (source-string (first (parts form)))
-                                        '(":as" ":refer" ":default") '(":as" ":refer"))))
+                   (values :options (cond ((use-clause-p parent outer) '(":as" ":only" ":exclude" ":rename"))
+                                          ((source-string (first (parts form))) '(":as" ":refer" ":default"))
+                                          (t '(":as" ":refer")))))
                   (t :declaration)))
+           ((and (use-clause-p outer (fourth containers))
+                 (loop for (key value) on (rest (parts parent)) by #'cddr
+                       thereis (and (eq form value) (member (atom-text key) '(":only" ":exclude") :test #'equal))))
+            (values :refer (atom-text (first (parts parent)))))
            ((and (require-clause-p outer (fourth containers))
                  (loop for (key value) on (rest (parts parent)) by #'cddr
                        thereis (and (eq form value) (equal (atom-text key) ":refer"))))
@@ -169,12 +233,17 @@
                 :declaration))
            ((parameter-vector-p parent parent-op form) (values :options '("&")))))
         (:map
-         (when (and (evenp slot) parent (eq (node-kind parent) :vector))
-           (let ((op (scoped-operator doc context outer locals)))
-             (when (or (parameter-vector-p outer op parent)
-                       (and (binding-vector-op-p op) (eq parent (second (parts outer)))
-                            (evenp (position form (parts parent)))))
-               (values :options '(":keys" ":syms" ":strs" ":as" ":or"))))))))))
+         (cond
+           ((and (use-clause-p outer (fourth containers))
+                 (loop for (key value) on (rest (parts parent)) by #'cddr
+                       thereis (and (eq form value) (equal (atom-text key) ":rename"))))
+            (if (evenp slot) (values :refer (atom-text (first (parts parent)))) :declaration))
+           ((and (evenp slot) parent (eq (node-kind parent) :vector))
+            (let ((op (scoped-operator doc context outer locals)))
+              (when (or (parameter-vector-p outer op parent)
+                        (and (binding-vector-op-p op) (eq parent (second (parts outer)))
+                             (evenp (position form (parts parent)))))
+                (values :options '(":keys" ":syms" ":strs" ":as" ":or")))))))))))
 
 (defun map-known-namespaces (session callback)
   (loop for ns being the hash-keys of (open-namespaces session) do (funcall callback ns :namespace))
@@ -190,11 +259,20 @@
         ((or (gethash ns (open-namespaces session)) (gethash ns miriclj::*namespaces*))
          (required-exports session ns hint))))
 
+(defun referred-pairs (session context)
+  (let* ((explicit (context-refers context)) (all (context-refer-all context))
+         (owners (when all (refer-all-owners session all))))
+    (if owners
+        (append explicit
+                (loop for name being the hash-keys of owners using (hash-value target)
+                      when (consp target) collect (cons name (miriclj::qualified-name (car target) (cdr target)))))
+        explicit)))
+
 (defun map-referred-names (session context prefix callback)
   ;; Consult an owner once per query. A blank prefix must not make
   ;; completion read every dependency from the guest filesystem.
   (let ((owners (make-hash-table :test 'equal)) (reads 8))
-    (loop for (name . target) in (context-refers context)
+    (loop for (name . target) in (referred-pairs session context)
           when (and (<= (length prefix) (length name)) (string= prefix name :end2 (length prefix))) do
       (checkpoint)
       (let* ((slash (position #\/ target)) (ns (subseq target 0 slash))
@@ -381,8 +459,8 @@
          (head (first (parts form))) (name (atom-text head))
          (items (js:array)) (count 0) (budget 32768))
     (when (and name (< (length name) 1024))
-      (dolist (binding (bindings-at session doc point path name))
-        (dolist (params (binding-params binding))
+      (let ((binding (binding-at session doc point path head)))
+        (dolist (params (and binding (binding-params binding)))
           (when (< count 32)
             (let ((entry (js:object "label" (signature-label name params))))
               (setf budget (add-documentation entry binding budget))
@@ -390,27 +468,52 @@
             (incf count)))))
     (if (plusp count) (js:object "signatures" items) js:+null+)))
 
+(defun external-definition (session doc point node)
+  ;; Only a resolved occurrence identifies the Var, including referrals
+  ;; and aliases. An indexed namespace wins even when it is ambiguous,
+  ;; incomplete or no longer contains the old live definition.
+  (let* ((site (occurrence-at session doc node)) (key (and site (occurrence-key site))))
+    (when (and (consp key) (stringp (car key)))
+      (let* ((owner (car key)) (name (cdr key))
+             (module (context-module (context-at doc point) owner)))
+        (cond (module (module-definition session module nil name))
+              ((not (gethash owner (open-namespaces session)))
+               (let* ((target (miriclj::qualified-name owner name))
+                      (var (miriclj::find-var target))
+                      (file (public-var-file session var))
+                      (source (and (guest-source-path-p file) (verified-source-document session file)))
+                      (item (and source (not (document-incomplete-index source))
+                                 (gethash name (open-exports source owner)))))
+                 ;; The stored line may have moved. Use the scanner's unique
+                 ;; public binding and recheck the Var after guest I/O.
+                 (when (and item (not (binding-private item))
+                            (eq var (miriclj::find-var target))
+                            (equal file (public-var-file session var)))
+                   (js:array (location session item))))))))))
+
 (defun reference-query (session doc method point path)
   (let ((name (atom-text (first path))))
     (unless (and name (<= (length name) 1024)) (return-from reference-query js:+null+))
-    (let ((matches (bindings-at session doc point path name t)))
-      (cond ((null matches) js:+null+)
-            ((equal method "textDocument/hover") (hover session doc (first path) name (first matches)))
-            ;; An installed definition's revision and the client's document
-            ;; version are unrelated. Only return verified buffer locations.
-            ((not (binding-site (first matches))) js:+null+)
-            (t (let ((sites (js:array)))
-                 (loop for item in matches do
-                   (js:invoke sites "push" (location session item)))
-                 sites))))))
+    (let ((item (binding-at session doc point path (first path))))
+      (cond ((and (equal method "textDocument/definition")
+                  (not (and item (or (binding-site item) (binding-local item))))
+                  (not (member (node-kind (first path)) '(:quoted :keyword))))
+             (or (external-definition session doc point (first path)) js:+null+))
+            ((null item) js:+null+)
+            ((equal method "textDocument/hover") (hover session doc (first path) name item))
+            ((not (binding-site item)) js:+null+)
+            (t (js:array (location session item)))))))
 
 (defun query (session method params)
+  (when (equal method "workspace/symbol") (return-from query (workspace-symbols session params)))
   (unless (member method '("textDocument/documentSymbol" "textDocument/diagnostic"
                            "textDocument/completion" "textDocument/hover"
+                           "textDocument/references" "textDocument/documentHighlight"
                            "textDocument/definition" "textDocument/signatureHelp") :test #'equal)
     (fail -32601 "Method not found"))
   (let ((doc (gethash (document-uri-of params) (session-documents session))))
-    (unless (and doc (document-text doc)) (fail -32801 "Expected a synchronized document"))
+    (unless (and doc (document-version doc) (document-text doc))
+      (fail -32801 "Expected a synchronized document"))
     (ensure-analyzed doc)
     (cond ((equal method "textDocument/documentSymbol") (symbols session doc))
           ((equal method "textDocument/diagnostic")
@@ -418,9 +521,18 @@
           (t
            (let* ((point (offset session doc (field params "position")))
                   (completing (equal method "textDocument/completion"))
-                  (path (path-at doc point completing)) (node (first path)))
-             (cond ((and node (eq (node-kind node) :string))
-                    (if completing (module-completions session doc point path) js:+null+))
+                  (path (path-at doc point)) (node (first path)))
+             (cond ((equal method "textDocument/references") (references session doc node nil params))
+                   ((equal method "textDocument/documentHighlight") (references session doc node t params))
+                   ((and node (eq (node-kind node) :string))
+                    (cond (completing (module-completions session doc point path))
+                          ((and (equal method "textDocument/definition")
+                                (or (require-clause-p (second path) (third path))
+                                    (and (second path) (eq (node-kind (second path)) :vector)
+                                         (eq node (first (parts (second path))))
+                                         (require-clause-p (third path) (fourth path)))))
+                           (module-definition session (source-string node) nil nil))
+                          (t js:+null+)))
                    ((and node (member (node-kind node) '(:comment :quoted :opaque))) js:+null+)
                    (completing (completions session doc point path))
                    ((equal method "textDocument/signatureHelp") (signature-help session doc point path))

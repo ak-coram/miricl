@@ -18,10 +18,18 @@
 
 (defun repl-evaluate (form evaluate)
   (declare (ignore form))
-  (let* ((*var-bindings* (append *repl-history* *var-bindings*))
-         (value (funcall evaluate)))
-    (shift-repl-history value)
-    value))
+  (let ((*var-bindings* (acons (mark-var-bound (var-at "clojure.core/*repl*")) t
+                               (append *repl-history* *var-bindings*))))
+    (unwind-protect
+         (with-binding-scope
+           (let ((value (funcall evaluate)))
+             (shift-repl-history value)
+             value))
+      ;; A nested binding could have removed the enclosing namespace.
+      ;; Restore a live selection before reading the next form or prompting.
+      (let ((cell (assoc (var-at "clojure.core/*ns*") *var-bindings*)))
+        (setf *repl-namespace* (live-repl-namespace (cdr cell))
+              (cdr cell) *repl-namespace*)))))
 
 (defun wasi-prompt ()
   (if (plusp (length *wasi-pending*))
@@ -110,7 +118,7 @@
                      nil))))))))
 
 (defun wasi-read-input (text eof)
-  (let ((reader (make-source-reader text "<stdin>")))
+  (let ((reader (make-source-reader text "<stdin>")) (*var-bindings* (submission-bindings t)))
     (setf (source-reader-line reader) *wasi-line* (source-reader-base reader) *wasi-base*
           (source-reader-column reader) *wasi-column* *wasi-pending* "")
     (with-clojure-diagnostics (reader :eval)

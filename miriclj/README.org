@@ -80,9 +80,13 @@ directory.
 
 Set your editor's Clojure server command to =miriclj --lsp=. This starts
 a fresh image over standard input and output. Clients can also pass
-=--stdio= and =--clientProcessId PID=. Open buffers get completion,
-hover, signature help, go to definition, document symbols and diagnostics
-without running the code.
+=--stdio=, =--clientProcessId PID= and =--directory PATH=. Open buffers get
+completion, hover, signature help, go to definition, references, highlights,
+symbols and diagnostics without running the code. Run the server in the directory
+containing =deps.edn= to follow requires through its source paths and
+prepared Git dependencies. Without a manifest the server looks up
+required namespaces relative to the working directory. It never loads
+the files into the runtime. See [[file:../editor.org::*Source files][source navigation]].
 
 To share live Vars with the terminal REPL and CIDER, run
 
@@ -92,13 +96,32 @@ miriclj --lsp-port 4012 --nrepl-port 7888
 
 Connect the LSP client to =127.0.0.1:4012= and CIDER to =127.0.0.1:7888=.
 Omit =--nrepl-port 7888= if you only need LSP. The Node.js launcher
-includes the server. In a browser guest, load [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]] and
-authorize the port with =--editor-port 4012= on the [[file:../editor.org][editor relay]].
+includes the server.
+
+To share a browser app's live Vars with an external editor, start LSP
+in the same browser guest as the app and nREPL. Put [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]]
+in the served directory and add =--editor-port 4012= to the [[file:../editor.org][editor relay]]
+command. Evaluate these forms separately in the guest, then connect
+the editor to =127.0.0.1:4012=.
+
+#+begin_src clojure
+(miriclj/load-library "/miriclj-lsp.wasm")
+(lsp.server/start-server :port 4012)
+#+end_src
+
+For project source lookup in a custom page, pass =imports.miriclLsp.project=
+to =loadMiricl=. Have it return a [[file:../repl/project.mjs][browserProject]] for the running app.
+The [[file:../repl/worker.mjs][worksheet worker]] uses =file:///project/= for the served directory.
+Use your editor's file URI prefix instead to map local filenames from
+CIDER. See [[file:../editor.org::*Browser connections][browser connections]] for the callback arguments.
+
 The launcher and browser LSP image include [[file:../editor/lsp/kondo/README.org][live clj-kondo diagnostics]].
 Both hosts use the same built-in rules. The linter highlights unresolved
 names in calls, callbacks and value expressions. It checks references
-to required Vars against unsaved documents in the same LSP session,
-readable guest sources for loaded namespaces and installed Vars.
+to required Vars against unsaved documents in the same LSP session
+and sources found through the [[*Load source and package a Clojure library][require search path]]. If no such source
+provides the namespace, LSP can use the file recorded by CIDER or the
+live Var in a shared runtime.
 Completion uses the same definitions for namespace aliases and
 =:refer= lists. In calls and common callbacks, it ranks functions
 whose arities match the arguments already present.
@@ -111,8 +134,8 @@ LSP uses the JavaScript host for JSON.
 * Lint source files
 
 Use the same checks at the terminal. Supply one or more files or
-directories. The launcher scans directories recursively for =.clj= and
-=.cljc= files and checks calls across the supplied namespaces.
+directories. The launcher scans directories recursively for =.clj=,
+=.cljc= and =.cljs= files and checks calls across the supplied namespaces.
 
 #+begin_src sh
 miriclj --lint src/example/core.clj
@@ -163,7 +186,8 @@ The browser worksheet ends the session. Choose *Restart* to start fresh.
 * Develop your own browser app
 
 Save this as =index.html= beside [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]], [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]] and
-[[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm][miriclj-nrepl.wasm]]. The page starts nREPL only in development mode.
+[[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm][miriclj-nrepl.wasm]]. In development mode this page starts nREPL.
+To add LSP to the same guest, see [[*Connect a language server][Connect a language server]].
 
 #+begin_src html
 <!doctype html>
@@ -220,10 +244,63 @@ Disconnect manually to stop following that REPL.
 =M-x miriclj-cider-cancel-reconnect= stops all miriclj retries.
 See [[file:../editor.org][editor setup]] for standalone use.
 
-* Package a Clojure library
+* Load source and package a Clojure library
 
-Pass the source files in load order. The launcher compiles them into
-one portable library, so later files can use macros from earlier ones.
+Set =:paths= in [[*Prepare and require modules][deps.edn]] to one or more project directories. For
+example, with ={:paths ["src" "shared"]}=, requiring =my-app.game-tree=
+searches for =my-app/game-tree.clj= in =src/= and then =shared/=. If neither
+file exists it tries =.cljc= and then =.cljs= in the same directories. It
+then repeats that search with the [[https://clojure.org/reference/libs][Clojure path]] =my_app/game_tree=.
+This replaces every period with a slash and every hyphen with an
+underscore. The first existing file must load successfully and declare
+the requested namespace. An error in it stops the search.
+
+For local files, CIDER already sends the absolute filename when you
+load a buffer or evaluate a definition. Miriclj records the path and
+line automatically. If you use =(load-file "src/my-app/game-tree.clj")=
+or an nREPL client sends a relative filename, the path starts at the
+project directory.
+
+The =:paths= entries apply to namespace lookup. For a required namespace,
+LSP checks those directories and prepared Git sources before falling back
+to the location recorded by CIDER in the same runtime. Unsaved edits in
+an open LSP buffer take precedence over that file's saved contents.
+The dynamic Var =*file*= holds the full recorded path. =*source-path*=
+holds its last component, for example =game-tree.clj=.
+
+The same reader and compiler handle all three extensions. Use portable
+Clojure forms in =.cljs= files and =:miriclj= or =:default= branches in
+reader conditionals. JavaScript APIs need a JavaScript host. The
+=require= function and =ns= declarations check referred Vars and load a
+namespace once. Use =load-file= to evaluate a particular source again.
+=load-file=, =load-string= and =load-reader= restore the caller's namespace.
+
+=use= and =:use= load a namespace and refer its public Vars. Select
+names with =:only= or =:exclude= and change their local spelling with
+=:rename=. For example, =(use '[prices.tax :only [total]])= makes
+=total= available in the current namespace. Removing a namespace with
+=remove-ns= clears its mappings, including aliases and referrals to
+it. Existing Var references retain their values. Requiring the same
+namespace again reads its source into a fresh namespace.
+
+=load= evaluates extensionless resources each time. In =prices.tax=,
+=(load "rates")= looks for =prices/rates.clj= on the source path, then
+=.cljc= and =.cljs=. A leading slash as in =(load "/shared/rates")=
+starts at a source root. An application bundle includes dependencies
+loaded by =require= and =use=. Explicit =load= and =load-file= calls
+still need readable resources when the bundle runs.
+
+#+begin_src clojure
+(require '[my-app.game-tree :as tree])
+(get (ns-aliases *ns*) 'tree)
+(contains? (loaded-libs) 'my-app.game-tree)
+#+end_src
+
+Pass the entry file to =--bundle=. The launcher includes source dependencies
+loaded by =require= during compilation, in initialization order. A packaged
+app can start without the original source tree. Runtime-only loads still
+need readable source files. You can also pass several files in load order
+so later files can use macros from earlier ones.
 
 #+begin_src sh
 miriclj --bundle src/price.clj src/shop.clj --output shop.wasm
@@ -315,6 +392,46 @@ MIRICL compacts the FASL records. Entry-point pruning of Clojure Vars
 is currently unsupported.
 
 * Pretty-print data
+
+Use =*print-length*=, =*print-level*= and =*print-meta*= to control the
+ordinary printers. For instance, =(binding [*print-length* 2] (pr-str (range)))=
+returns ="(0 1 ...)"=. Bind =*print-namespace-maps*= to =true= to print
+maps with a common key namespace using the =#:name{...}= shorthand.
+
+The ordinary printers dispatch on =print-method=. A keyword in the
+value's =:type= metadata takes precedence over its class. To print a
+custom type, define a method that takes the value and a writer and uses
+=print-simple= for literal text. With =*print-dup*= true, =print-dup=
+dispatches by class and writes finite literal data with escaping and
+metadata, ignoring the display limits. Supply a method for records
+and other objects without a portable literal representation.
+
+Use =with-in-str= with =read-line= or =line-seq= to
+consume character input. =read= consumes one form from a character
+stream, defaulting to =*in*=. =read+string= also returns its spelling.
+These readers and =read-string= support =:eof=, =:read-cond= and
+=:features=. The dynamic =*data-readers*= and
+=*default-data-reader-fn*= bindings apply to the code reader. Use
+=clojure.edn/read-string= for data with its own reader options.
+
+For Common Lisp format strings, use =clojure.pprint/cl-format=. The
+Wasm runtime handles numeric formatting, iteration and conditionals.
+Pass =nil= for a string, =true= for =*out*= or an open character writer.
+Use finite collections with iteration directives such as =~{...~}=.
+Miriclj converts collection arguments to lists for those format strings.
+The ordinary =format= and =printf= functions use percent directives.
+
+#+begin_src clojure
+(require '[clojure.pprint :as pp])
+(pp/cl-format nil "~{~d~^, ~}" [2 3 5])  ; => "2, 3, 5"
+(pp/cl-format true "~:d~%" 12345)
+#+end_src
+
+String search, including =clojure.string/index-of= and =last-index-of=,
+reports Unicode scalar indices, as do =count= and =subs=. Regular
+expressions support lookbehind, named captures, backreferences and
+the Unicode properties =L= and =Nd=. Integer arithmetic promotes on
+overflow, so =(inc 9223372036854775807)= yields =9223372036854775808N=.
 
 The browser worksheet pretty-prints results by default. Use =pprint=
 to print a value and =(pp)= at the REPL to print the
@@ -414,8 +531,40 @@ and cleanup with =use-fixtures=, using =:once= for a namespace or
 =:each= for an individual test. Each fixture receives a zero-argument
 function that runs the enclosed tests.
 
-Miriclj has no project classpath, so [[https://docs.cider.mx/cider/testing/running_tests.html][CIDER's test commands]] only see
-loaded namespaces, even for a project-wide run.
+[[https://docs.cider.mx/cider/testing/running_tests.html][CIDER's test commands]] only see loaded namespaces, even for a
+project-wide run. Require the test namespaces or evaluate their
+buffers first.
+
+* Struct maps and primitive vectors
+
+=defstruct= and =create-struct= define a fixed set of map keys.
+=struct= fills the keys in order and =struct-map= accepts key/value
+pairs. Omitted keys hold =nil=. You can add and remove extra keys.
+An =accessor= reads a declared key from maps built with that definition.
+
+#+begin_src clojure
+(defstruct point :x :y)
+(def read-x (accessor point :x))
+(read-x (struct point 3 4))                  ; => 3
+(struct-map point :x 3 :label "start")       ; => {:x 3, :y nil, :label "start"}
+#+end_src
+
+=vector-of= stores values in blocks of 32 elements. Each block is a
+specialized miricl vector. For example, =(conj (vector-of :int 1 2) 3)=
+returns =[1 2 3]= backed by a =(signed-byte 32)= array. Construction,
+=conj= and =assoc= check the element type. An update copies or adds one
+block and shares all the other blocks with the original vector.
+
+| Element type                        | Storage                                   |
+|-------------------------------------+-------------------------------------------|
+| =:boolean=                          | Bits                                      |
+| =:byte=, =:short=, =:int=, =:long= | Signed integers of 8, 16, 32 or 64 bits   |
+| =:float=, =:double=                 | Single or double precision floating point |
+| =:char=                             | Unicode scalar values in unsigned 32 bits |
+
+Indexed reads access the specialized block directly. Sequences and
+reductions convert one block at a time to ordinary Clojure values.
+Struct maps and primitive vectors have no transient form.
 
 * Persistent queues
 
@@ -438,7 +587,44 @@ Queues are sequential collections. Equality and hashing use the
 elements in FIFO order, so an equal vector or list works as the
 same map key.
 
+* Sequence chunks and read-ahead
+
+When =(chunked-seq? s)= is true, =chunk-first= returns the current
+block. Use =count= and =nth= to inspect its items. =chunk-rest= skips
+the block without forcing a lazy tail. =chunk-next= asks for the next
+sequence and returns =nil= at the end.
+
+Use =chunk-append= to fill a fixed-capacity buffer. Calling =chunk=
+consumes the buffer and includes only the items you added.
+
+#+begin_src clojure
+(let [b (chunk-buffer 3)]
+  (chunk-append b :a)
+  (chunk-append b :b)
+  (chunk-cons (chunk b) '(:c)))    ;; => (:a :b :c)
+#+end_src
+
+=(seque n xs)= starts reading =xs= on a green thread and buffers up
+to =n= items in order. Supply a positive integer or use =(seque xs)=
+for 100 items. The worker exits when the buffer fills and reading
+resumes as you consume items. An upstream operation such as =map=
+can still realize a whole chunk at once. Reading a result can wait
+for the producer and raises any source error at the affected item.
+
 * Channels and green threads
+
+Use =binding= for dynamic Vars. With =with-local-vars= each local name
+denotes a fresh Var that you read with =var-get= or =deref= and update
+with =var-set=. Pair an explicit =push-thread-bindings= with
+=pop-thread-bindings= in a =finally= block within the same evaluation.
+A pop cannot remove a surrounding =binding= or a parent thread's frame.
+Interactive submissions bind =*repl*= to true. =*compile-files*= is true
+while the library compiler evaluates source forms.
+
+=await1= waits for pending actions and returns the agent. Use
+=agent-error= and =restart-agent= for failure handling. The older
+=agent-errors= and =clear-agent-errors= also work. Mark side effects
+with =io!= to reject them before execution inside =dosync=.
 
 The default image provides =clojure.core.async=. Use =go= and
 =go-loop= with =<!=, =>!= and =alts!=. A go block runs on a miricl
@@ -522,6 +708,12 @@ Trying to suspend inside an ordinary call, reuse a continuation, or
 perform a prompt operation in =dosync= raises a catchable exception.
 
 * Built-in type names
+
+=inst?= accepts built-in instants and values that implement the =Inst=
+protocol. Define =inst-ms*= on an application type to support =inst-ms=.
+For a protocol extended to an existing type, =find-protocol-impl= returns
+the extension's method map and =find-protocol-method= looks up a method
+by keyword. A direct implementation returns the receiver itself.
 
 Miriclj prints built-in language types with =clojure.lang= names.
 These include =clojure.lang.Instant=, =clojure.lang.UUID=,
@@ -719,16 +911,122 @@ Clojure promises and futures use their existing APIs.
 
 ** Prepare and require modules
 
-See [[file:../goclj/README.org][goclj]] and the [[file:tests/counter/counter.clj][React counter]] for browser applications.
+Use =deps.edn= to select project source directories and declare Git
+libraries or npm packages. For example, save this file in the project
+directory to use the Clojure source in =clojure/data.zip=.
+
+#+begin_src clojure
+{:paths ["src"]
+ :deps {io.github.clojure/data.zip
+        {:git/sha "c4d090b5769a3a4c5772de193e073d4d45e1ea4b"}}}
+#+end_src
+
+Install the Git command-line client on the Node host for the first
+fetch and for updates. Run these commands in the project directory.
+
+#+begin_src sh
+git --version
+miriclj --prepare-deps
+miriclj
+#+end_src
+
+On Windows, install Git for Windows with =git.exe= on =PATH=.
+In PowerShell, check the executable and start the same project.
+
+#+begin_src powershell
+Get-Command git.exe
+miriclj --prepare-deps
+miriclj
+#+end_src
+
+At the REPL, load a namespace from the prepared source tree.
+
+#+begin_src clojure
+(require '[clojure.data.zip :as dz])
+(dz/auto? [])
+;; => true
+#+end_src
+
+*** Pin Git libraries
+
+Use the full 40-digit commit ID for =:git/sha=. With =:git/tag= you
+can give a hexadecimal prefix of that commit ID. Preparation checks
+the tag's commit against the pin. Set =:deps/root= to a relative
+directory to use a library inside a larger repository. Use forward
+slashes in project paths on every platform.
+
+The group =io.github.clojure= in the example selects GitHub's
+=clojure= organization. Other recognized groups include
+=io.gitlab.ORG=, =org.bitbucket.ORG= and =org.codeberg.ORG=.
+For another host or repository name, supply =:git/url=. It accepts
+HTTPS, SSH (including =git@host:group/repo.git=) and local file URLs.
+A Windows file URL looks like =file:///C:/Projects/my%20library=.
+For private repositories, configure Git's credential helper or an SSH
+agent on the Node host before preparation. Git terminal prompts are
+disabled. Keep credentials out of =deps.edn= and the URL.
+
+The launcher follows Git libraries' own =deps.edn= files. Each library
+name must resolve to one commit and project directory. Use libraries
+that work from portable source. Symbolic links, Git submodules, paths that
+conflict on Windows, JVM builds and Maven downloads are unsupported.
+The launcher ignores Maven coordinates in the application's manifest
+and accepts an =org.clojure/clojure= coordinate in a library. Other
+unsupported library dependencies stop preparation.
+
+The generated source trees live in =deps/git/= and the verification
+records in =deps/.git-cache/=. Repeat =miriclj --prepare-deps= after
+editing =deps.edn=. It checks cached sources and reuses them offline.
+Use =miriclj --update-deps= to fetch and verify the pins again. To
+switch Git versions, change the pin. Local edits to a cached tree
+cause an error. Save any changes elsewhere and remove that generated
+tree before preparing it again.
+
+At run time, =require= reads source files from the project's =:paths=
+and the prepared paths in =deps/@classpath.edn=. Keep the matching
+=deps.edn=, classpath and source files available in the guest filesystem
+when loading source in a browser or on WASI. Only the Node preparation
+commands fetch libraries. A project with =deps.edn= defaults to =src/=,
+as does a Git library with no manifest. Without a project =deps.edn=,
+the launcher searches the working directory.
+
+The generated classpath contains the original manifest text and an
+ordered vector of Git library source directories relative to the project.
+Project paths precede these directories for each filename. The manifest
+must still match, including whitespace. This check prevents loading an
+obsolete pin after an edit.
+
+*** Select JavaScript packages
+
+See [[file:../goclj/README.org][goclj]] and the [[file:tests/counter/counter.clj][React counter]] for browser applications. To specify
+versions in =deps.edn=, add package names to =:deps=.
+
+#+begin_src clojure
+{:paths ["src"]
+ :deps {"react" {:npm/version "^19"}
+        "react-dom" {:npm/version "^19"}}}
+#+end_src
 
 =miriclj --prepare-deps= reads string imports from =ns= forms in
-=.clj= and =.cljc= files and uses the project's =package.json=.
-Select additional entries with =--js-entry= or =miricl.entries=.
+=.clj=, =.cljc= and =.cljs= files on the source path. An import of
+="react-dom/client"= uses the range declared for ="react-dom"= and
+selects just that subpath. With no selected import, a package named
+in =:deps= supplies its own entry. The project's =package.json= can
+supply version ranges with or without =deps.edn=. All declared ranges
+for a package must agree. Select additional entries with =--js-entry=
+or =miricl.entries= in =package.json=.
+
 The Node launcher includes Arborist and needs no npm executable. It
 keeps packages and the lockfile under =deps/@entries-npm-modules/=.
 On Windows it loads Rolldown's native binding from a verified copy in
 the user's temporary directory so the project files stay writable.
 Run =miriclj --update-deps= to update packages within the declared ranges.
+
+For editor navigation the launcher also writes =deps/@entries-sources.json=.
+It maps module names to the selected local or npm entry files. For
+static ES module exports parsed by Rolldown, go to definition can select
+the export name while the source still matches. Other jumps open the
+entry file at the top. The editor reads this index without running
+JavaScript. Distributing the application requires no source index.
 
 The Node launcher preloads =deps/@entries-modules.js.gz=. In browser
 development set =dev.jsBundle= to =true= to preload this file. Repeat

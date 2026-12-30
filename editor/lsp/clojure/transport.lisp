@@ -123,6 +123,7 @@
 (defun process-jobs (session inbox)
   (unwind-protect
        (loop
+         (scan-idle session inbox)
          (await-job session inbox)
          (let ((job (miricl-threads:without-interrupts
                       (setf (inbox-active inbox) (pop (inbox-jobs inbox))))))

@@ -100,10 +100,6 @@
 (defn ^:redef move-label [{:keys [depth turn move]}]
   (if (zero? depth) "Start" (str "Move " depth ", " (colors (m/opponent turn)) " " move)))
 
-(defn active-path [{:keys [nodes cursor]}]
-  (loop [path #{} id cursor]
-    (if id (recur (conj path id) (:parent (nth nodes id))) path)))
-
 (defn branch [node path current built]
   (let [{:keys [id turn move depth children]} node
         color (when (pos? depth) (m/opponent turn))]
@@ -147,12 +143,16 @@
 (defn history [tree panel notice]
   ;; Children always have larger IDs than their parent. Build leaves first
   ;; so a long main line takes no recursive calls on the Clojure stack.
-  (let [nodes (:nodes tree) path (active-path tree)
+  (let [nodes (:nodes tree) path (set (m/active-path tree))
         root (loop [id (dec (count nodes)) built {}]
                (let [item (branch (nth nodes id) path (= (:cursor tree) id) built)]
                  (if (zero? id) item (recur (dec id) (assoc built id item)))))]
     (h :aside nil
-       (h :h2 nil "History")
+       (h :div #js {:className "history-title"}
+          (h :h2 nil "History")
+          (h :button #js {:id "promote" :disabled (not-any? #(m/variation? nodes %) path)
+                          :title "Move the selected variation to the left at every fork"}
+             "Make main line"))
        (h :div #js {:className "files"}
           (h :input #js {:id "sgf-file" :type "file" :accept ".sgf,application/x-go-sgf"
                          :hidden true :onChange (fn [event] (read-sgf! event notice))})

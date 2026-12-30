@@ -48,12 +48,14 @@
                    (push (cons (literal (first (parts alias)))
                                (canonical-package (literal (second (parts alias)))))
                          (context-aliases context))))
+                ((equal key ":nicknames")
+                 (dolist (item items) (push (literal item) (context-nicknames context))))
                 ((member key '(":shadow" ":import-from" ":shadowing-import-from") :test #'equal)
                  (let ((source (if (equal key ":shadow") owner (canonical-package (literal (pop items))))))
                    (dolist (item items)
                      (setf (gethash (literal item) (context-imports context)) source))))
                 ((equal key ":export") (record-exports doc owner items context))
-                ((not (member key '(":nicknames" ":intern" ":size" ":documentation") :test #'equal))
+                ((not (member key '(":intern" ":size" ":documentation") :test #'equal))
                  (uncertain)))))
       ;; The target's DEFPACKAGE defaults to (:USE :CL). An explicit
       ;; empty :USE must leave this list empty.
@@ -131,7 +133,23 @@
         (document-definitions doc) nil (document-contexts doc) nil (document-exports doc) nil
         (document-regions doc) nil (document-edit doc) nil (document-contributions doc) nil
         (document-dependencies doc) nil (document-packages doc) nil (document-proclamations doc) nil
-        (document-lint doc) nil (document-project doc) nil))
+        (document-lint doc) nil (document-project doc) nil (document-references doc) nil))
+
+(defun detach-declarations (doc)
+  ;; Retain just the declaration headers used by completion, classes
+  ;; and proclamation checks. Break each node's region back-link to the
+  ;; enclosing trees, including comments and unrelated top-level forms.
+  (project-declarations doc)
+  (dolist (item (document-definitions doc))
+    (let ((form (binding-form item)))
+      (case (binding-kind item)
+        ((:function :macro :method :variable :constant)
+         (when (cdddr (parts form))
+           (setf (node-children form) (subseq (parts form) 0 3))))
+        (:class (setf (node-children form) (list (first (parts form))))))))
+  (loop for r across (document-regions doc) do
+    (setf (region-forms r) nil (region-comments r) nil))
+  (setf (document-regions doc) nil))
 
 (defun ensure-analyzed (doc)
   ;; Cancellation can interrupt a move. Retry from the committed text.
@@ -169,7 +187,9 @@
                      ((stringp key) (setf (context-uncertain (cdr old)) t))
                      (t (setf (cdr old) nil))))))
       (dolist (context (document-packages doc))
-        (add (context-namespace context) context))
+        (add (context-namespace context) context)
+        (dolist (nickname (context-nicknames context))
+          (add (cons :nickname nickname) context)))
       (when (document-exports doc)
         (maphash (lambda (owner names) (add (cons :external owner) names)) (document-exports doc)))
       (unless (or (document-problems doc) (document-barrier doc))
@@ -205,24 +225,45 @@
     (loop for doc being the hash-values of (session-documents session)
           when (and (document-text doc) (not (document-contributions doc))) do
       (ensure-analyzed doc)
-      (index-document (session-index session) doc))
+      (index-document (session-index session) doc)
+      (when (and (not (document-version doc)) (document-regions doc)) (detach-declarations doc)))
     (setf (session-indexed session) t))
   (session-index session))
 
 (defvar *lint-index* nil)
-(defvar *lint-session* nil)
 (defvar *lint-package* nil)
+
+(defun source-owner (name)
+  ;; A global nickname is usable only when unambiguous. Resolve lazily so
+  ;; opening or withdrawing a DEFPACKAGE also changes existing callers.
+  (let ((entries (gethash (cons :nickname name) *lint-index*)))
+    (cond ((not entries) name)
+          ((and (first entries) (not (rest entries)) (not (context-uncertain (first entries)))
+                (not (gethash name *lint-index*)))
+           (context-namespace (first entries))))))
+
+(defun source-facts (id &optional kind)
+  ;; IN-PACKAGE may itself have used a nickname. Contributions are keyed
+  ;; by source spelling until all packages in the project are known.
+  (let* ((package (car id)) (context (first (gethash package *lint-index*)))
+         (facts (gethash (if kind (cons kind id) id) *lint-index*)))
+    (when context
+      (dolist (alias (context-nicknames context))
+        (when (equal (source-owner alias) package)
+          (let ((key (cons alias (cdr id))))
+            (setf facts (append (gethash (if kind (cons kind key) key) *lint-index*) facts))))))
+    facts))
 
 (defun known-name-context-p (package owner name)
   ;; A source-only package may depend on exports we cannot inspect. A
   ;; shadow declaration can also reserve a name for a separate provider.
-  (let ((contexts (gethash package *lint-index*)))
+  (let* ((package (source-owner package)) (contexts (gethash package *lint-index*)))
     (and (not (member owner '("COMMON-LISP" "KEYWORD") :test #'equal))
          (if contexts
              (and (not (rest contexts))
                   (not (context-uncertain (first contexts)))
                   (not (gethash name (context-imports (first contexts))))
-                  (every (lambda (used) (or (gethash used *lint-index*) (source-package used)))
+                  (every (lambda (used) (or (gethash (source-owner used) *lint-index*) (source-package used)))
                          (context-uses (first contexts))))
              (source-package package))
          (or (gethash owner *lint-index*) (source-package owner))
@@ -233,34 +274,40 @@
   (and owner name (observed-value (list* :visible *lint-package* owner name))))
 
 (defun exported-p (owner name)
+  (unless (setf owner (source-owner owner)) (return-from exported-p nil))
   (or (loop for names in (gethash (cons :external owner) *lint-index*) thereis (gethash name names))
       (and (not (gethash owner *lint-index*))
            (let ((package (source-package owner)))
              (and package (eq (nth-value 1 (find-symbol name package)) :external))))))
 
 (defun symbol-home (owner name &optional defining)
-  (let* ((entries (gethash owner *lint-index*)) (context (first entries)))
-    (cond
-      ((or (rest entries) (and context (context-uncertain context))) nil)
-      (context
-       (or (gethash name (context-imports context))
-           (let ((home nil))
-             (dolist (used (context-uses context))
-               (when (exported-p used name)
-                 (when (and home (not (equal home used))) (return-from symbol-home nil))
-                 (setf home used)))
-             ;; An open definition can shadow a name still inherited in
-             ;; this image, even when the shadowing operation lives in
-             ;; another file. Do not apply a foreign signature to it.
-             (cond ((not home) owner)
-                   ((and (not defining) (gethash (cons owner name) *lint-index*)) nil)
-                   (t home)))))
-      (t
-       (let ((package (source-package owner)))
-         (multiple-value-bind (symbol status) (when package (find-symbol name package))
-           (cond ((not status) owner)
-                 ((and (eq status :inherited) (gethash (cons owner name) *lint-index*)) nil)
-                 ((symbol-package symbol) (package-name (symbol-package symbol))))))))))
+  ;; Follow re-exports, including imports through package nicknames.
+  ;; Cyclic source declarations cannot establish a unique home.
+  (let ((seen nil))
+    (loop
+      (unless (setf owner (source-owner owner)) (return nil))
+      (let* ((entries (gethash owner *lint-index*)) (context (first entries))
+             (home (and context (gethash name (context-imports context)))))
+        (when (or (rest entries) (and context (context-uncertain context))) (return nil))
+        (unless context
+          (let ((package (source-package owner)))
+            (multiple-value-bind (symbol status) (when package (find-symbol name package))
+              (return (cond ((not status) owner)
+                            ((and (eq status :inherited) (gethash (cons owner name) *lint-index*)) nil)
+                            ((symbol-package symbol) (package-name (symbol-package symbol))))))))
+        (unless home
+          (dolist (used (context-uses context))
+            (when (exported-p used name)
+              (let ((target (source-owner used)))
+                (when (and home (not (equal home target))) (return-from symbol-home nil))
+                (setf home target))))
+          ;; An open definition may shadow a name still inherited in the
+          ;; image. Never apply a foreign signature in that case.
+          (when (and home (not defining) (source-facts (cons owner name))) (return nil)))
+        (when (or (not home) (equal home owner)) (return owner))
+        (unless seen (setf seen (make-hash-table :test 'equal)))
+        (when (gethash owner seen) (return nil))
+        (setf (gethash owner seen) t owner home)))))
 
 (defun standard-definition-name (package spelling)
   ;; A DEFUN does not intern a fresh symbol over an inherited one. Resolve
@@ -289,7 +336,7 @@
   (unless (or (find #\: spelling) (find #\| spelling) (find #\\ spelling))
     (let* ((name (string-upcase spelling)) (owner (symbol-home package name)))
       (return-from resolve-token (values (when owner (cons owner name)) name))))
-  (let ((context (or (first (gethash package *lint-index*)) (make-context :namespace package))))
+  (let ((context (or (first (gethash (source-owner package) *lint-index*)) (make-context :namespace package))))
     (multiple-value-bind (owner name prefix visibility valid) (resolve-name context spelling)
       (declare (ignore prefix))
       (when (and valid (plusp (length name))
@@ -333,7 +380,7 @@
     out))
 
 (defun global-signature (owner name)
-  (let* ((definitions (gethash (cons owner name) *lint-index*))
+  (let* ((definitions (source-facts (cons owner name)))
          (symbol (installed-operator owner name)))
     (when definitions
       (when (or (rest definitions) (not (first definitions))) (return-from global-signature nil))

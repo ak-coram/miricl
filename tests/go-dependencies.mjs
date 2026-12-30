@@ -1,7 +1,7 @@
-// Run after preparing both projects. gocl starts with an ASDF system
+// Run after building both projects. gocl starts with an ASDF system
 // alone, so its manifest and lock here are both outputs of preparation.
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
+import {readFile, readdir} from 'node:fs/promises';
 import {gunzipSync} from 'node:zlib';
 import {readPreparedJs} from '../scripts/js-project.mjs';
 
@@ -36,3 +36,29 @@ for (const app of ['gocl', 'goclj']) {
   console.log(`${app} uses React ${react.version} and Rolldown ${versions.rolldown} (npm lock v${lock.lockfileVersion}).`);
 }
 assert.equal(releases.size, 1, 'Both applications and renderers must share one React release.');
+
+// Keep editor source locations and the Git checkout out of both editions
+// of goclj. The public notice links to the exact source that was bundled.
+const output = 'build/goclj/';
+for (const file of await readdir(output, {recursive: true}))
+  assert.doesNotMatch(file, /(?:^|[\\/])(?:deps|.*-sources\.json|@classpath\.edn)$/u);
+const sidecar = await readFile('goclj/deps/@entries-sources.json', 'utf8');
+const modules = JSON.parse(sidecar).modules;
+const prepared = gunzipSync(await readPreparedJs('goclj'));
+const study = await readFile(output + 'site/study.wasm');
+for (const name of ['react', 'react-dom/client']) {
+  const entry = modules.find(([specifier]) => specifier === name);
+  assert.ok(entry?.[1], 'Missing development location for ' + name);
+  for (const payload of [prepared, study])
+    assert.ok(!payload.includes(entry[1]), 'Bundled a development path for ' + name);
+}
+const pin = (await readFile('goclj/deps.edn', 'utf8')).match(/:git\/sha\s+"([a-f0-9]{40})"/u)[1];
+const source = 'src/main/clojure/clojure/data/zip.clj';
+const original = await readFile('goclj/deps/git/' + pin + '/' + source, 'utf8');
+for (const file of ['index.html', 'site/LICENSES.txt']) {
+  const text = await readFile(output + file, 'utf8');
+  assert.ok(text.includes('https://github.com/clojure/data.zip/blob/' + pin + '/' + source));
+  assert.ok(text.includes('Copyright (c) Chris Houser'));
+  assert.ok(text.includes('Eclipse Public License - v 1.0'));
+  assert.ok(!text.includes(original) && !text.includes(sidecar));
+}

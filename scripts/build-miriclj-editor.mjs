@@ -24,7 +24,7 @@ function manifest(kind) {
   const rule = name => 'editor/lsp/kondo/' + name + '.lisp';
   return [...units, source('documents'), source('syntax'), source('symbols'), rule('cursor'),
     kondoManifest, rule('diagnostics'), rule('analysis'), rule('namespaces'),
-    source('queries'), source('protocol'), source('transport')];
+    source('project'), source('references'), source('queries'), source('protocol'), source('transport'), 'editor/lsp/sources.lisp'];
 }
 
 function prepare(file, sources, work) {

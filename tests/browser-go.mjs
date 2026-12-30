@@ -238,6 +238,7 @@ async function start(page, url, mobile, mode) {
   const ready = await inPage(page, () => new Promise(resolve =>
     requestAnimationFrame(() => requestAnimationFrame(() => resolve(Math.round(performance.now()))))));
   await expectPosition(page, {size: 9, id: 0, depth: 0, count: 1, turn: 'B', black: 0, white: 0});
+  if (clojure) assert.ok(await page.evaluate('document.querySelector("#promote").disabled'));
   await checkLayout(page, mobile);
   console.log(app, mode, mobile ? 'mobile' : 'desktop', 'board visible after', ready, 'ms');
 }
@@ -271,7 +272,9 @@ async function checkComponents(page, host) {
 
 async function development(browser) {
   const launcher = path.join('build/launchers', clojure ? 'miriclj' : 'miricl');
-  const host = await startHost('launcher', launcher, 'dev-server', app);
+  const host = process.env.MIRICL_TEST_REPL
+    ? await startHost('node', process.env.MIRICL_TEST_REPL, 'dev-server', app)
+    : await startHost('launcher', launcher, 'dev-server', app);
   const base = 'http://127.0.0.1:' + testPorts.http;
   try {
     // Serve the production bundle in place, before Pages packaging.
@@ -290,9 +293,10 @@ async function development(browser) {
         if (step.action === 'size') break;
         await act(page, step);
       }
-      if (!clojure) await checkComponents(page, host);
+      if (clojure) await promote(page, false);
+      else await checkComponents(page, host);
       // A failure after connecting must close the bridge and show the error.
-      const source = clojure ? 'app.clj' : 'dev.lisp';
+      const source = clojure ? 'src/goclj/app.clj' : 'dev.lisp';
       await page.command('Network.setBlockedURLs', {urls: ['*/' + source]});
       await page.command('Page.reload', {ignoreCache: true});
       await page.wait('document.querySelector("#app")?.textContent.includes("' + source + '")', 30000);
@@ -422,22 +426,42 @@ async function wideFork(page, touch) {
   await checkHistory(page);
 }
 
+async function promote(page, touch) {
+  const before = await inPage(page, position);
+  checkPosition(before, fork.at(-1).expect);
+  assert.ok(await page.evaluate('!document.querySelector("#promote").disabled'));
+  await click(page, '#promote', touch);
+  await page.wait('document.querySelector("#promote").disabled');
+  assert.deepEqual(await inPage(page, position), before);
+  assert.deepEqual(await inPage(page, () =>
+    [...document.querySelectorAll('.tree [data-id]')].map(button => +button.dataset.id)), [0, 1, 2, 4, 3]);
+  await checkHistory(page);
+}
+
 async function sgfFiles(page, touch) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), app + '-sgf-'));
+  const download = async name => {
+    await click(page, '#export-sgf', touch);
+    await waitFor(async () => (await fs.readdir(directory)).includes('game.sgf'), 'SGF download');
+    const saved = path.join(directory, name);
+    await fs.rename(path.join(directory, 'game.sgf'), saved);
+    return saved;
+  };
   try {
     const branch = await inPage(page, position);
     checkPosition(branch, {blackName: 'Black', whiteName: 'White', komi: '—'});
     await page.command('Browser.setDownloadBehavior', {behavior: 'allow', downloadPath: directory});
-    await click(page, '#export-sgf', touch);
-    let download;
-    await waitFor(async () => {
-      download = (await fs.readdir(directory)).find(name => name.endsWith('.sgf'));
-      return download;
-    }, 'SGF download');
-    const saved = path.join(directory, download);
+    const saved = await download('original.sgf');
     const text = await fs.readFile(saved, 'utf8');
     for (const token of ['SZ[9]', 'B[bi]', 'W[ai]', 'B[ah]', 'B[cg]'])
       assert.ok(text.includes(token), text);
+    let promoted;
+    if (clojure) {
+      await promote(page, touch);
+      promoted = await download('promoted.sgf');
+      const current = await fs.readFile(promoted, 'utf8');
+      assert.ok(current.endsWith('(;B[cg]XC[])(;B[ah]))'), current);
+    }
 
     // Intercept the picker click, then supply real files through Chromium.
     await inPage(page, () => {
@@ -475,6 +499,14 @@ async function sgfFiles(page, touch) {
     await fs.writeFile(zero, '(;SZ[9]PB[Lee]KM[0];B[aa])');
     await load(zero);
     await expectPosition(page, {depth: 1, move: 'A9', blackName: 'Lee', whiteName: 'White', komi: '0'});
+    if (clojure) {
+      await load(promoted);
+      // SGF import allocates IDs in file order. C3 now precedes A2.
+      await expectPosition(page, {...branch, id: 3});
+      assert.ok(await page.evaluate('document.querySelector("#promote").disabled'));
+      await act(page, {action: 'next', expect: {...fork[2].expect, id: 4, count: 5}}, touch);
+      await act(page, navigation[0], touch);
+    }
     await load(saved);
     await expectPosition(page, branch);
     await act(page, navigation[0], touch);

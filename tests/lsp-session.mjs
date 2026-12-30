@@ -1,6 +1,6 @@
 // Exercise the same JSON transport used by the offline worksheet.
-export async function withSession(loadMiricl, image, library, connect, encoding, push, run) {
-  let handle, deliver, id = 0;
+export async function withSession(loadMiricl, image, library, connect, encoding, push, run, options = {}) {
+  let handle, deliver, project, id = 0;
   const replies = [], errors = [];
   const worksheet = {
     listen(fn) {handle = fn;},
@@ -11,8 +11,11 @@ export async function withSession(loadMiricl, image, library, connect, encoding,
     },
   };
   const other = {get trigger() {errors.push('Completion read the trigger getter');}};
-  const vm = await loadMiricl(image, {modules: {worksheet, 'other-api': other}, onThreadError: e => errors.push(e.message)});
+  const imports = options.project ? {miriclLsp: {project: () => project}} : undefined;
+  const vm = await loadMiricl(image, {modules: {worksheet, 'other-api': other}, imports,
+    onThreadError: e => errors.push(e.message)});
   try {
+    project = await options.project?.(vm);
     vm.mountFile('/worksheet-lsp.wasm', library);
     await vm.evaluateAsync(connect, {source: '/connect.lisp', eof: true});
     function send(method, params, id) {handle(JSON.stringify({jsonrpc: '2.0', method, params, id}));}
@@ -33,9 +36,10 @@ export async function withSession(loadMiricl, image, library, connect, encoding,
       diagnostic: {}, formatting: {}, rangeFormatting: {rangesSupport: true}, onTypeFormatting: {},
     };
     const {capabilities} = await request('initialize',
-      {capabilities: {general: {positionEncodings: [encoding]}, textDocument}});
+      {...options.initialize, capabilities: {general: {positionEncodings: [encoding]}, textDocument,
+        ...options.capabilities}});
     send('initialized', {});
-    await run({vm, capabilities, send, request, receive,
+    await run({vm, project, capabilities, send, request, receive,
       open(uri, text, version = 1) {
         send('textDocument/didOpen', {textDocument: {uri, version, text, languageId: 'common-lisp'}});
       },
@@ -49,4 +53,41 @@ export async function withSession(loadMiricl, image, library, connect, encoding,
     send('exit', {});
     if (errors.length) throw Error(JSON.stringify(errors));
   } finally {vm.close();}
+}
+
+// Replay a prepared project through the Node provider and the worksheet's
+// in-memory mounts. The browser test needs no dev server or network access.
+export async function withProjectFiles(image, library, extensions, files, run) {
+  const fs = await import('node:fs/promises');
+  const path = await import('node:path');
+  const {pathToFileURL} = await import('node:url');
+  const {loadMiricl} = await import('../scripts/miricl-loader.mjs');
+  const {nodeProject} = await import('../scripts/lsp-project.mjs');
+  const {browserProject} = await import('../repl/project.mjs');
+  const args = [loadMiricl, await fs.readFile(image), await fs.readFile(library),
+    await fs.readFile('repl/connect.lisp', 'utf8')];
+  const directory = await fs.mkdtemp('build/lsp-project-');
+  try {
+    const write = async (file, text) => {
+      const target = path.join(directory, file);
+      await fs.mkdir(path.dirname(target), {recursive: true});
+      await fs.writeFile(target, text);
+    };
+    for (const [file, text] of Object.entries(files)) await write(file, text);
+    const url = file => pathToFileURL(path.resolve(directory, file)).href;
+    await withSession(...args, 'utf-8', false,
+      client => run(client, url, write, text => new TextEncoder().encode(text).length),
+      {project: () => nodeProject(directory, extensions)});
+  } finally { await fs.rm(directory, {force: true, recursive: true}); }
+
+  const prefix = 'file:///project/';
+  const url = file => prefix + file.split('/').map(encodeURIComponent).join('/');
+  const mount = (vm, file, text) => vm.mountFile('/' + file, new TextEncoder().encode(text));
+  await withSession(...args, 'utf-32', false,
+    client => run(client, url, (file, text) => mount(client.vm, file, text), text => [...text].length,
+      uri => client.project.read(uri)),
+    {project(vm) {
+      for (const [file, text] of Object.entries(files)) mount(vm, file, text);
+      return browserProject(vm, prefix, extensions, Object.keys(files));
+    }});
 }

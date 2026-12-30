@@ -50,7 +50,7 @@
   ;; A unique source macro or a live macro can supply a body count.
   ;; The client needs no copy of the running image's macro table.
   (let* ((owner (car id)) (name (cdr id))
-         (definitions (gethash id *lint-index*))
+         (definitions (source-facts id))
          (symbol (installed-operator owner name)))
     (cond ((equal owner "COMMON-LISP") symbol)
           ((and definitions (not (rest definitions)) (first definitions)

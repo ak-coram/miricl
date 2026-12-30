@@ -21,14 +21,14 @@ main {
   box-shadow: 5px 5px #555588;
 }
 main > p { margin: 0; padding: 16px; }
-header, footer, h2 {
+header, footer, .history-title {
   display: flex;
   align-items: center;
   background: var(--tag);
   padding: 11px 15px;
   gap: 20px;
 }
-header, h2 { border-bottom: var(--rule); }
+header, .history-title { border-bottom: var(--rule); }
 h1, h2 { font-size: inherit; margin: 0; }
 h1 {
   display: flex;
@@ -67,7 +67,7 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; pos
 .commands { gap: 6px; }
 #pass { background: #eeeecc; }
 header [data-selected="true"] { background: var(--ink); color: var(--paper); }
-header button:enabled:hover, .files button:hover, #pass:hover { background: #cccc88; color: var(--ink); }
+header button:enabled:hover, .history-title button:enabled:hover, .files button:hover, #pass:hover { background: #cccc88; color: var(--ink); }
 #turn { margin-left: auto; font-weight: bold; white-space: nowrap; }
 [data-color]::before {
   content: "";
@@ -101,7 +101,8 @@ svg text { text-anchor: middle; dominant-baseline: central; font-size: 31px; fil
   [data-turn="W"] [data-stone="."]:hover .stone { fill: white; stroke: var(--ink); stroke-width: 3; opacity: .62; }
 }
 aside { min-height: 0; border-left: var(--rule); display: flex; flex-direction: column; }
-h2 { padding-block: 9px; }
+.history-title { justify-content: space-between; gap: 6px; padding: 6px 10px; }
+.history-title button { font-size: 13px; padding: 4px 7px; }
 .files {
   display: flex;
   gap: 6px;
@@ -198,7 +199,6 @@ footer { border-top: var(--rule); font-size: 14px; flex-wrap: wrap; column-gap: 
   .workspace { grid-template-columns: minmax(0, 1fr); }
   svg:has([data-point="N13"]) text { font-size: 39px; }
   aside { height: clamp(170px, 28svh, 300px); border-left: none; border-top: var(--rule); }
-  h2 { padding: 6px 10px; }
   .tree { padding-block: 6px; }
   .keys { display: none; }
   footer { padding: 10px; font-size: 12px; column-gap: 13px; }

@@ -25,11 +25,10 @@
     vm = await loadMiricl('./miriclj-image.wasm.gz', {
       dev, onThreadError: report
     });
-    for (const file of ['model.clj', 'sgf.clj', 'dom.clj', 'app.clj']) {
-      const source = await fetch(file, {cache: 'no-store'}).catch(() => null);
-      if (!source?.ok) throw new Error('Cannot read ' + file);
-      await vm.evaluateClojure(await source.text(), {file: '/' + file});
-    }
+    const file = 'src/goclj/app.clj';
+    const source = await fetch(file, {cache: 'no-store'}).catch(() => null);
+    if (!source?.ok) throw new Error('Cannot read ' + file);
+    await vm.evaluateClojure(await source.text(), {file: '/' + file});
     await vm.clojureFunction('goclj.app/mount!')(element);
     globalThis.miriclInterpreter = vm;
   } catch (error) {

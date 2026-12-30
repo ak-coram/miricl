@@ -49,12 +49,12 @@
     (compile-error-at form "Syntax quote exceeds form size or nesting limit"))
   (let ((op (operator-name form)) (kind (form-kind form)))
     (cond
-      ((equal op "unquote") (template-argument form))
-      ((equal op "unquote-splicing") (compile-error-at form "Splicing requires an enclosing collection"))
+      ((equal op "clojure.core/unquote") (template-argument form))
+      ((equal op "clojure.core/unquote-splicing") (compile-error-at form "Splicing requires an enclosing collection"))
       ((member kind '(:list :map :set :vector :queue :js-array :js-object))
        (let ((parts
                (loop for item in (form-value form) collect
-                 (if (equal (operator-name item) "unquote-splicing")
+                 (if (equal (operator-name item) "clojure.core/unquote-splicing")
                      (template-argument item)
                      (derived-form item :vector (list (expand-template item (1+ depth))))))))
          (let ((result (apply #'macro-call form "miriclj.internal/template"

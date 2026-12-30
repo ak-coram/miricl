@@ -14,6 +14,21 @@
 ;; relative
 (def entry 1)
 
+;; flags
+[*repl* *compile-files*]
+
+;; basename
+*source-path*
+
+;; move-existing
+(ns transient.editor)
+
+;; remove-existing
+(ns-name (remove-ns 'transient.editor))
+
+;; after-remove
+[(ns-name *ns*) (find-ns 'transient.editor)]
+
 ;; replacement
 (defn charge "Charge two." [x] (+ x 2))
 

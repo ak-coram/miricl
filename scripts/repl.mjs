@@ -3,7 +3,8 @@ import fs from 'node:fs/promises';
 import readline from 'node:readline';
 import path from 'node:path';
 import {loadMiricl} from './miricl-loader.mjs';
-import {clojureEntries, runPreparation, projectPreparation, readPreparedJs} from './js-project.mjs';
+import {prepareClojureProject, runPreparation, projectPreparation, readPreparedJs} from './js-project.mjs';
+import {nodeProject} from './lsp-project.mjs';
 import {HostLoopback, checkPorts} from './host-loopback.mjs';
 import {diagnosticUI} from '../repl/repl-diagnostics.mjs';
 import {collectCompilationStatistics, writeCompilationStatistics} from './compilation-statistics.mjs';
@@ -21,7 +22,7 @@ export async function runMiricl(asset) {
   const serverFlags = new Map(!asset ? [] : clojure ? [['--nrepl-port', 'nrepl']] :
     [['--swank-port', 'swank'], ['--slynk-port', 'slynk']]);
   if (asset) serverFlags.set('--lsp-port', 'lsp');
-  let lsp = false, stdio = false, clientPid, lspArgs = 0;
+  let lsp = false, stdio = false, clientPid, lspArgs = 0, directoryArgs = 0;
   let mcp = false, mcpArgs = 0;
   const options = {devServer: false, tcpBridge: false, entryPoints: [], keep: [], editorPorts: []};
   let automatic = 0;
@@ -154,6 +155,7 @@ export async function runMiricl(asset) {
       '--entry': 'entryPoints', '--keep': 'keep', '--report': 'report', '--output': 'output', '--tcp-port': 'tcpPort',
       '--websocket-port': 'websocketPort', '--http-port': 'httpPort', '--editor-port': 'editorPorts'}[name];
     if (key) {
+      if (key === 'directory') directoryArgs += arg.includes('=') ? 1 : 2;
       if (['directory', 'httpPort', 'websocketPort'].includes(key)) mcpArgs += arg.includes('=') ? 1 : 2;
       const value = arg.includes('=') ? arg.slice(name.length + 1) : args[++i];
       if (value === undefined) throw new Error(`Missing value for ${name}.`);
@@ -161,7 +163,7 @@ export async function runMiricl(asset) {
       if (key === 'linking') {
         directLinking = linkingModes.get(value);
         if (!directLinking) throw new Error('--direct-linking expects off, core or all.');
-      } else if (clojure && key === 'bundle' && /\.clj$/i.test(value)) {
+      } else if (clojure && key === 'bundle' && /\.clj[cs]?$/i.test(value)) {
         options.bundle = value;
         sources = [value];
         while (args[i + 1] && !args[i + 1].startsWith('-')) sources.push(args[++i]);
@@ -191,8 +193,8 @@ export async function runMiricl(asset) {
   }
   // Explicit images use the ordinary Node loader and their own matching libraries.
   const embedded = image === undefined ? asset : null;
-  if (lspArgs && (!lsp || args.length !== lspArgs))
-    throw Error('Use --lsp [--stdio] [--clientProcessId PID] without other launcher options.');
+  if (lspArgs && (!lsp || args.length !== lspArgs + directoryArgs))
+    throw Error('Use --lsp [--stdio] [--clientProcessId PID] [--directory PATH] without other launcher options.');
   const hasCommand = actions.length > 0 || main || quitAfterInit || disableDebugger;
   const batch = clojure ? hasCommand && main !== 'repl' : quitAfterInit || main === 'script' || main === 'stdin';
   const editor = options.editorPorts.length || automatic;
@@ -207,10 +209,10 @@ export async function runMiricl(asset) {
     throw new Error('Evaluation and scripts require a local terminal without build or program arguments.');
   if (batch && servers.size) throw new Error('Automatic editor servers require a REPL.');
   if (sources) {
-    if (!embedded || sources.some(file => !/\.clj$/i.test(file)))
-      throw new Error('Expected .clj source files after --bundle.');
+    if (!embedded || sources.some(file => !/\.clj[cs]?$/i.test(file)))
+      throw new Error('Expected .clj, .cljc or .cljs source files after --bundle.');
     if (!options.output) throw new Error('Clojure bundles require --output PATH.');
-  } else if (directLinking) throw new Error('--direct-linking requires --bundle with .clj sources.');
+  } else if (directLinking) throw new Error('--direct-linking requires --bundle with Clojure sources.');
   if (commandArgs && (!image || browserRepl || options.devServer || options.tcpBridge || options.bundle || options.optimize))
     throw new Error('Program arguments require a local program image.');
   if (servers.size && !embedded)
@@ -253,8 +255,8 @@ export async function runMiricl(asset) {
 
   *command-line-args* holds the remaining strings even during initialization,
   or nil if there are none. Scripts and -main print their own output.
-  If -main is missing, look under the working directory for .clj or .cljc
-  files. For example, demo.say-hello maps to demo/say_hello.clj.
+  If -main is missing, search :paths for .clj, .cljc and .cljs
+  files. Try demo/say-hello before demo/say_hello for demo.say-hello.
   A .wasm or .wasm.gz path selects an image.
 
   miriclj -e '(+ 20 22) nil false'
@@ -302,9 +304,9 @@ export async function runMiricl(asset) {
   ` : ''}--full-trace               Print full local traces and expansion details
   ,details                   Show the last local reports until the next input
 
-  ${!asset ? '' : `--prepare-deps${clojure ? '             Read module entries from Clojure ns forms' : ' [SYSTEM]    Read ASDF entries or use --js-entry alone'}
+  ${!asset ? '' : `--prepare-deps${clojure ? '             Prepare deps.edn Git sources and JavaScript modules' : ' [SYSTEM]    Read ASDF entries or use --js-entry alone'}
                              Prepare the JavaScript bundle under deps/
-  --update-deps${clojure ? '              Refresh npm dependencies within project ranges' : ' [SYSTEM]     Refresh Quicklisp distributions and npm dependencies'}
+  --update-deps${clojure ? '              Verify Git pins and refresh npm dependencies within ranges' : ' [SYSTEM]     Refresh Quicklisp distributions and npm dependencies'}
   --js-entry SPECIFIER       Add an entry to either dependency command (repeatable)
   `}${clojure ? `--bundle FILE.clj ...      Compile Clojure sources in order (requires --output, optional --native)
   --direct-linking MODE      Clojure linking policy: core (default), all or off
@@ -324,7 +326,7 @@ export async function runMiricl(asset) {
   --tcp-port PORT             TCP REPL port for --repl-bridge (4005)
   --http-port PORT            HTTP port (8000)
   --editor-port PORT          Authorize guest loopback listen (repeatable, up to 8)
-  --directory PATH           Terminal filesystem root or directory to serve`);
+  --directory PATH           Terminal or LSP filesystem root, or directory to serve`);
   } else if (version) {
     const vm = await loadMiricl(embedded?.('image') ?? await fs.readFile(image ?? 'miricl.wasm'),
       {imports: {miriclCommand: {prepare() {}}}});
@@ -366,9 +368,28 @@ export async function runMiricl(asset) {
     }
   }
 
-  // No terminal, project mount, prepared modules or startup files here.
+  function project() {
+    return nodeProject(options.directory, JSON.parse(embedded('lint')).extensions);
+  }
+
+  async function mountFilesystem(interpreter, terminalFiles, writable, command) {
+    const {HostFilesystem} = await import('./host-filesystem.mjs');
+    const nativePaths = terminalFiles && options.directory === undefined;
+    const filesystem = new HostFilesystem(interpreter,
+      nativePaths ? path.parse(process.cwd()).root : options.directory, writable);
+    if (nativePaths) {
+      const cwd = process.cwd().slice(path.parse(process.cwd()).root.length).split(path.sep).join('/');
+      await interpreter.evaluateAsync(`(setq *default-pathname-defaults* (pathname ${lispString('/' + (cwd ? cwd + '/' : ''))})) (values)`, {eof: true});
+    } else if (command) {
+      await interpreter.evaluateAsync('(setq *default-pathname-defaults* (pathname "/")) (values)', {eof: true});
+    }
+    return filesystem;
+  }
+
+  // Read-only mount after the temporary editor library has been removed.
+  // Stdio never executes project startup or loads prepared modules.
   async function languageServer() {
-    let sockets, monitor;
+    let sockets, monitor, filesystem;
     function watch(pid) {
       if (!pid || monitor) return;
       monitor = setInterval(() => {
@@ -378,18 +399,20 @@ export async function runMiricl(asset) {
       monitor.unref();
     }
     const vm = await loadMiricl(embedded('image'), {
-      imports: {miriclLsp: {claim: () => sockets.claimStdio(), watch}},
+      imports: {miriclLsp: {claim: () => sockets.claimStdio(), watch, project}},
       onOutput: text => process.stderr.write(text),
       onThreadError: error => console.error(error.message),
     });
     try {
       sockets = new HostLoopback(vm, []);
       await loadEditor(vm, 'lsp');
+      filesystem = await mountFilesystem(vm, true, false);
       watch(clientPid);
       const result = await vm.evaluateAsync('(miricl:exit (miricl-lsp:serve-stdio))', {eof: true});
       process.exitCode = result.quit ? result.exitCode : 1;
     } finally {
       clearInterval(monitor);
+      filesystem?.close();
       sockets?.close();
       vm.close();
       // Guest shutdown drains stdout. An aborted write can keep Node
@@ -457,7 +480,7 @@ export async function runMiricl(asset) {
     const interpreter = await loadMiricl(compilerImage ?? await fs.readFile(selectedImage), {
       jsBundle,
       moduleDirectory: options.directory,
-      imports: {miriclCommand: {
+      imports: {miriclLsp: {project}, miriclCommand: {
         dependencyMode() {
           if (!embedded || clojure || options.bundle || options.optimize) throw Error('No dependency service.');
           return prepareDeps ? 'command' : 'interactive';
@@ -495,17 +518,8 @@ export async function runMiricl(asset) {
       try { await loadEditor(interpreter, 'lsp'); }
       catch (error) { interpreter.close(); throw error; }
     }
-    const {HostFilesystem} = await import('./host-filesystem.mjs');
     const terminalFiles = !options.bundle && !options.optimize;
-    const nativePaths = terminalFiles && options.directory === undefined;
-    const filesystem = new HostFilesystem(interpreter,
-      nativePaths ? path.parse(process.cwd()).root : options.directory, terminalFiles);
-    if (nativePaths) {
-      const cwd = process.cwd().slice(path.parse(process.cwd()).root.length).split(path.sep).join('/');
-      await interpreter.evaluateAsync(`(setq *default-pathname-defaults* (pathname ${lispString('/' + (cwd ? cwd + '/' : ''))})) (values)`, {eof: true});
-    } else if (command) {
-      await interpreter.evaluateAsync('(setq *default-pathname-defaults* (pathname "/")) (values)', {eof: true});
-    }
+    const filesystem = await mountFilesystem(interpreter, terminalFiles, terminalFiles, command);
     const sockets = editor ? new HostLoopback(interpreter, options.editorPorts, automatic) : undefined;
     if (embedded) {
       try {
@@ -565,8 +579,10 @@ export async function runMiricl(asset) {
     if (prepareDeps) {
       try {
         if (clojure) {
-          for (const entry of await clojureEntries(interpreter, options.directory)) dependencies.push(entry);
+          const project = await prepareClojureProject(interpreter, options.directory, {update: updateDeps});
+          for (const entry of project.entries) dependencies.push(entry);
           await prepareModules();
+          await project.commit();
         } else {
           const operation = updateDeps ? 'update-deps' : 'prepare-deps';
           await present(interpreter.evaluateAsync(`(progn (miricl-asdf:${operation} ${lispString(dependencySystem)}) (values))`, {eof: true}));

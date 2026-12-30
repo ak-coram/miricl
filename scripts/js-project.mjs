@@ -1,6 +1,8 @@
+import {randomUUID} from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {Worker} from 'node:worker_threads';
+import {prepareGitDependencies, projectDirectory} from './git-dependencies.mjs';
 
 // ASDF supplies a single encoded filename component for the full system
 // name. Explicit JS entries and miriclj have no associated ASDF system.
@@ -18,22 +20,83 @@ export async function readPreparedJs(root = '.', key) {
   catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
-export async function clojureEntries(vm, root = '.') {
+const ignored = new Set(['build', 'deps', 'node_modules', '.git', '.git-cache']);
+
+async function sourceDirectory(root, relative) {
+  let directory = root;
+  for (const part of relative.split('/')) {
+    if (!part) continue;
+    directory = path.join(directory, part);
+    try {
+      if (!(await fs.lstat(directory)).isDirectory())
+        throw Error('Expected a project source directory at ' + directory);
+    } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  }
+  return true;
+}
+
+// Keep the previous classpath in effect until npm preparation succeeds too.
+// The guest compares the embedded manifest with the project's current text.
+async function publishClasspath(root, manifest, paths) {
+  if (!await sourceDirectory(root, 'deps')) {
+    if (paths) throw Error('Missing prepared Git dependencies under ' + root);
+    return;
+  }
+  const file = path.join(root, 'deps', '@classpath.edn');
+  if (!paths) return fs.rm(file, {force: true});
+  const next = file + '.' + randomUUID();
+  try {
+    const text = '{:manifest ' + JSON.stringify(manifest) + ' :paths ' + JSON.stringify([...paths]) + '}\n';
+    await fs.writeFile(next, text, {flag: 'wx'});
+    await fs.rename(next, file);
+  } finally { await fs.rm(next, {force: true}); }
+}
+
+export async function prepareClojureProject(vm, root = '.', options) {
+  root = await fs.realpath(root);
+  let text;
+  try { text = utf8.decode(await fs.readFile(path.join(root, 'deps.edn'))); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const settings = vm.clojureFunction('miriclj.internal/project-module-settings');
+  const project = text === undefined ? {paths: [''], packages: [], git: []} : settings(text);
+  const libraries = await prepareGitDependencies(root, project, settings, options);
   const discover = vm.clojureFunction('miriclj.internal/javascript-modules');
-  const entries = [];
+  const entries = [], visited = new Set(), paths = new Set();
   async function visit(relative) {
+    if (visited.has(relative)) return;
+    visited.add(relative);
     for (const file of await fs.readdir(path.join(root, relative), {withFileTypes: true})) {
-      const source = relative + file.name;
-      if (file.isDirectory() && !['build', 'deps', 'node_modules', '.git'].includes(file.name))
-        await visit(source + '/');
-      if (file.isFile() && /\.cljc?$/iu.test(source)) {
-        const text = utf8.decode(await fs.readFile(path.join(root, source)));
-        for (const specifier of discover(text, source)) entries.push({specifier, source});
+      const source = relative ? relative + '/' + file.name : file.name;
+      if (file.isDirectory() && !ignored.has(file.name.toLowerCase())) await visit(source);
+      if (file.isFile() && /\.clj[cs]?$/iu.test(source)) {
+        const contents = utf8.decode(await fs.readFile(path.join(root, source)));
+        for (const specifier of discover(contents, source)) entries.push({specifier, source});
       }
     }
   }
-  await visit('');
-  return entries;
+  for (const {root: base, project: config} of [{root: '', project}, ...libraries]) {
+    const source = path.posix.join(base, 'deps.edn');
+    if (base) {
+      const missing = config.unsupported.filter(name => name !== 'org.clojure/clojure');
+      if (missing.length) throw Error(source + ' requires unsupported dependencies ' + missing.join(', '));
+    }
+    for (const [specifier, version] of config.packages)
+      entries.push({specifier, version, source, constraint: true});
+    for (const value of config.paths) {
+      const dir = projectDirectory(value);
+      const relative = base && dir ? base + '/' + dir : base || dir;
+      if (base) paths.add(relative);
+      // An explicit :paths entry can select generated application sources.
+      // Keep package installations out of the application's own scan.
+      if (!base && /^(?:deps|node_modules|\.git-cache)(?:\/|$)/iu.test(dir)) continue;
+      if (await sourceDirectory(root, relative)) await visit(relative);
+    }
+  }
+  return {entries, commit: () => publishClasspath(root, text, libraries.length ? paths : null)};
+}
+
+export async function clojureEntries(vm, root, options) {
+  return (await prepareClojureProject(vm, root, options)).entries;
 }
 
 // Each preparation gets its own JS module cache. On Windows prepare-js

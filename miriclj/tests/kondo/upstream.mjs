@@ -42,7 +42,7 @@ function support() {
 
 const image = process.argv[2] ?? 'miriclj-lsp.wasm';
 verifyKondo([...units, ...extras, tests + 'test_utils.clj', tests + 'main_test.clj']);
-const session = await openNodeSession({onOutput: s => process.stdout.write(s)});
+const session = await openNodeSession({site: process.env.MIRICLJ_TEST_SITE, onOutput: s => process.stdout.write(s)});
 async function evaluate(file, text) {
   const result = await session.evaluate(text, {mode: 'native', file});
   if (result.output) process.stdout.write(result.output);

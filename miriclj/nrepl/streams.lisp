@@ -137,7 +137,7 @@
   (miricl-gray:stream-finish-output *standard-output*))
 
 (defun with-session (request function)
-  (let* ((session (request-session request)) (bindings (copy-alist (session-bindings session)))
+  (let* ((session (request-session request)) (bindings (copy-alist (live-session-bindings session)))
          (load-p (equal "load-file" (field request "op")))
          (namespace (cond (load-p (session-name session))
                           ((equal "eval" (field request "op")) (field request "ns"))))
@@ -145,10 +145,11 @@
          (*standard-input* (make-instance 'input-stream :request request))
          (*standard-output* (make-output request "out"))
          (*error-output* (make-output request "err"))
-         (local (list (cons (dynamic-var "*file*") file)
-                      (cons (dynamic-var "*in*") *standard-input*)
-                      (cons (dynamic-var "*out*") *standard-output*)
-                      (cons (dynamic-var "*err*") *error-output*))))
+         (local (list* (cons (dynamic-var "*repl*") t)
+                       (cons (dynamic-var "*in*") *standard-input*)
+                       (cons (dynamic-var "*out*") *standard-output*)
+                       (cons (dynamic-var "*err*") *error-output*)
+                       (miriclj::source-file-bindings file))))
     (when namespace
       (push (cons (dynamic-var "*ns*") (gethash namespace miriclj::*namespaces*)) local))
     (unwind-protect

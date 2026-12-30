@@ -7,7 +7,7 @@ import {pathToFileURL} from 'node:url';
 import {diagnosticUI} from '../repl/repl-diagnostics.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
 
-const skip = new Set(['.git', '.hg', '.svn', '.bzr', '_darcs', 'node_modules']);
+const skip = new Set(['.git', '.hg', '.svn', '.bzr', '_darcs', '.git-cache', 'node_modules']);
 const escape = diagnosticUI.escape;
 const MiB = 1024 * 1024;
 const levels = [null, 'error', 'warning', 'info', 'hint'];

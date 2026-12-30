@@ -78,7 +78,7 @@
                  (miriclj::*code-tag-hook* (when *debug-run* #'read-debug-tag)))
             (catch (or *debug-run* '#:no-debugger)
               (miriclj:eval-source code
-                :file (or (miriclj::var-value (dynamic-var "*file*")) "<repl>")
+                :file (or (miriclj::var-value (dynamic-var "*file*")) "<repl>") :editor-file t
                 :line (field request "line" 1) :column (field request "column" 1)
                 :read-cond (let ((mode (field request "read-cond" "allow")))
                              (cond ((equal mode "allow") :allow) ((equal mode "preserve") :preserve)

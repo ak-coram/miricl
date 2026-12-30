@@ -79,16 +79,26 @@
   (let ((history (mapcar #'dynamic-var '("*1" "*2" "*3")))
         (vars (append *session-vars*
                       (mapcar #'dynamic-var
-                        '("*print-readably*" "*flush-on-newline*" "*math-context*"
+                        '("*print-readably*" "*print-length*" "*print-level*" "*print-meta*"
+                          "*print-namespace-maps*" "*print-dup*" "*flush-on-newline*" "*math-context*"
                           "*compiler-options*" "*assert*" "*e" "*ns*"))))
-        (local (mapcar #'dynamic-var '("*in*" "*out*" "*err*" "*file*"))))
+        (local (mapcar #'dynamic-var '("*in*" "*out*" "*err*" "*file*" "*source-path*" "*repl*"))))
     (loop for (var) in miriclj::*var-bindings*
           unless (or (member var local) (member var history)) do (pushnew var vars))
     (append (mapcar #'list history)
             (loop for var in vars collect (cons var (miriclj::var-value var))))))
 
+(defun live-session-bindings (session)
+  ;; A different session can remove the namespace between requests.
+  ;; Return to user instead of silently adopting a new namespace of that name.
+  (let* ((bindings (session-bindings session)) (cell (assoc (dynamic-var "*ns*") bindings))
+         (ns (cdr cell)) (name (miriclj::named-value-text (miriclj::clj-namespace-name ns))))
+    (unless (eq ns (gethash name miriclj::*namespaces*))
+      (setf (cdr cell) (miriclj::intern-namespace "user")))
+    bindings))
+
 (defun session-name (session)
-  (miriclj::namespace-binding-name (cdr (assoc (dynamic-var "*ns*") (session-bindings session)))))
+  (miriclj::namespace-binding-name (cdr (assoc (dynamic-var "*ns*") (live-session-bindings session)))))
 
 (defun new-session (server fields &optional parent)
   (let ((bindings (copy-alist (if parent (session-bindings parent) (server-bindings server)))))

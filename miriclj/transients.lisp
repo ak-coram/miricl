@@ -91,7 +91,8 @@
 
 (defun make-transient-value (value)
   (unless (and (collection-p value) (member (collection-kind value) '(:vector :set :map))
-               (not (or (map-entry-p value) (subvector-p value) (sorted-collection-p value))))
+               (not (or (map-entry-p value) (subvector-p value) (struct-map-p value)
+                        (primitive-vector-p (collection-storage value)) (sorted-collection-p value))))
     (raise-clj :type "Collection does not support transient edits"))
   (let ((kind (collection-kind value)) (storage (collection-storage value)))
     (cond ((and (eq kind :map) (simple-vector-p storage))
@@ -121,7 +122,7 @@
                  (eq (collection-kind version) kind)
                  (not (or (clj-transient-used edit) (clj-transient-pending-table-update edit)
                           (collection-meta version) (ordered-collection-p version)
-                          (map-entry-p version) (subvector-p version)))
+                          (map-entry-p version) (subvector-p version) (struct-map-p version)))
                  (or (consp storage) (typep storage 'fset:ch-map)))
       (raise-clj :bounds "Invalid transient hash collection version"))
     storage))
@@ -451,8 +452,8 @@
   ;; Keep traversal local, even when a nested callback reuses the cursor.
   (let* ((source (when (consp coll) (position-source coll)))
          (storage (if source (sequence-vector-storage source) (vector-base-storage coll)))
-         (flat (simple-vector-p storage))
-         (size (unless source (if flat (length storage) (vector-tree-size storage))))
+         (flat (simple-vector-p storage)) (primitive (primitive-vector-p storage))
+         (size (unless source (vector-storage-size storage)))
          (start 0) (end size) (stride 1))
     (cond (source
            (setf stride (sequence-vector-step source))
@@ -463,7 +464,7 @@
     (when (= start end) (return-from reduce-vector-storage init))
     ;; Cache the checked tree layout, never a later leaf or element.
     (multiple-value-bind (shift root tail)
-        (unless flat (checked-vector-shift storage))
+        (unless (or flat primitive) (checked-vector-shift storage))
       (let* ((cutoff (and tail (- size (length tail))))
              (backward (eql stride -1)) (origin start)
              (collect (and (not keyed) (vector-collector-p step)))
@@ -477,7 +478,8 @@
           (let* ((at (if backward (1- end) start))
                  ;; Each branch checks the leaf on demand. A tail was checked
                  ;; with the header. All individual slots remain live.
-                 (block (cond (flat storage) ((>= at cutoff) tail)
+                 (block (cond (flat storage) (primitive (primitive-vector-items storage at))
+                              ((>= at cutoff) tail)
                               (t (vector-branch root shift at))))
                  (first (if flat at (logand at 31)))
                  (n (min (- end start) (if backward (1+ first) (- (length block) first))))
@@ -543,7 +545,8 @@
     ;; Only the captured primitive cannot expose an intermediate vector.
     ;; An explicit Var or a user reducer keeps its ordinary callbacks.
     (if (and (eq step #'conj-one) (kindp init :vector)
-             (not (or (subvector-p init) (map-entry-p init))))
+             (not (or (subvector-p init) (map-entry-p init)
+                      (primitive-vector-p (collection-storage init)))))
         (let ((result (reduce-storage-steps #'collect-vector-item init coll storage cursor)))
           (if (eq result init) init
               (%collection :vector (vector-buffer-storage result) (value-meta init))))

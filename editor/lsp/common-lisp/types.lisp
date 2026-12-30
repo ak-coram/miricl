@@ -76,7 +76,7 @@
 (defun declared-signature (owner name range)
   ;; Resolve a proclamation where it was written, including its type
   ;; names. Store only detached data in a caller's dependency summary.
-  (let ((claims (gethash (list* :ftype owner name) *lint-index*)))
+  (let ((claims (source-facts (cons owner name) :ftype)))
     (when (and (first claims) (null (rest claims)) (not (eq range :macro)))
       (destructuring-bind (context form spec target) (first claims)
         (let ((*lint-package* (context-namespace context)))
@@ -103,6 +103,8 @@
                          (otherwise (and op (source-type (first items)))))
             do (when (member op '(ignore ignorable special))
                  (note-usage-declaration op (rest items)))
+               (when *reference-sites*
+                 (reference-declaration op items))
             when type do
         (loop for site in (if (member op '(ftype type)) (cddr items) (cdr items)) do
           (multiple-value-bind (owner name) (lint-symbol site)

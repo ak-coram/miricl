@@ -2,7 +2,7 @@
 (in-package :miriclj)
 
 (defstruct unbound-root qualified-name)
-(defstruct clj-var qualified-name root-cell macro-p dynamic-p inline-arities
+(defstruct clj-var qualified-name namespace root-cell macro-p dynamic-p inline-arities
   (state (make-reference-state)))
 ;; CAR holds the live root even after unmap. CDR points back to the
 ;; owner until the first thread binding. Keep the cycle out of printing.
@@ -14,8 +14,11 @@
 (defun clj-var-root (var) (car (clj-var-root-cell var)))
 (defun (setf clj-var-root) (value var) (setf (car (clj-var-root-cell var)) value))
 (defvar *var-bindings* nil)
+(defvar *pushed-bindings* nil)
 (defvar *conveyed-bindings* nil)
-(defstruct (clj-namespace (:constructor new-namespace (name))) name (state (make-reference-state)))
+(defstruct (clj-namespace (:constructor new-namespace (name))) name (state (make-reference-state))
+  load-state source)
+(defvar *loading-namespaces* nil)
 ;; Strings index the portable symbol keys. Only the symbol entry holds the Var.
 ;; Both entries follow the owning registry when a suite or thread binds *VARS*.
 (defvar *vars* (make-hash-table :test 'equal))
@@ -58,9 +61,24 @@
        (raise-clj :compile "Nested eval or macro expansion limit exceeded"))
      ,@body))
 
+#+sbcl (defvar *var-intern-lock* (sb-thread:make-mutex))
+
+(defmacro with-registry-lock (&body body)
+  #+sbcl `(sb-sys:without-interrupts (sb-thread:with-mutex (*var-intern-lock*) ,@body))
+  #-sbcl `(miricl-threads:without-interrupts ,@body))
+
 (defun intern-namespace (name)
   (or (gethash name *namespaces*)
-      (setf (gethash name *namespaces*) (new-namespace (%name :symbol name)))))
+      (let ((new (new-namespace (%name :symbol name))))
+        (with-registry-lock
+          (or (gethash name *namespaces*) (setf (gethash name *namespaces*) new))))))
+
+(defun installed-namespace (name)
+  (let ((owner (intern-namespace name)))
+    (unless (clj-namespace-load-state owner)
+      (with-registry-lock
+        (unless (clj-namespace-load-state owner) (setf (clj-namespace-load-state owner) :loaded))))
+    owner))
 
 (defun clj-namespace-meta (ns) (reference-state-meta (clj-namespace-state ns)))
 
@@ -81,23 +99,38 @@
   (pushnew qualified *pending-names* :test #'equal)
   (pushnew qualified *predeclared-vars* :test #'equal))
 
-#+sbcl (defvar *var-intern-lock* (sb-thread:make-mutex))
+(defun new-var (qualified &optional dynamic-p)
+  (let* ((cell (cons (make-unbound-root :qualified-name qualified) nil))
+         (new (make-clj-var :qualified-name qualified :root-cell cell :dynamic-p dynamic-p)))
+    (setf (cdr cell) new)
+    new))
+
+(defun prepare-var (qualified)
+  (or (find-var qualified) (new-var qualified)))
+
+(defun publish-var (new)
+  (let* ((qualified (clj-var-qualified-name new))
+         (name (subseq qualified 0 (position #\/ qualified)))
+         (owner (installed-namespace name)))
+    ;; A competing intern may have published while we prepared the Var.
+    ;; Defer interrupts across the recheck and both registry writes.
+    (with-registry-lock
+      (unless (eq owner (gethash name *namespaces*))
+        (raise-clj :state "Namespace ~A was removed while defining ~A" name qualified))
+      (let ((key (or (gethash qualified *vars*) (symbol-key qualified))))
+        (or (gethash key *vars*)
+            (setf (clj-var-namespace new) owner
+                  (gethash qualified *vars*) key
+                  (gethash key *vars*) new))))))
 
 (defun intern-var (qualified)
-  (or (find-var qualified)
-      (let* ((cell (cons (make-unbound-root :qualified-name qualified) nil))
-             (new (make-clj-var :qualified-name qualified :root-cell cell)))
-        (setf (cdr cell) new)
-        (intern-namespace (subseq qualified 0 (position #\/ qualified)))
-        ;; A competing intern may have published while we prepared the Var.
-        ;; Defer interrupts across the recheck and both registry writes.
-        (flet ((publish ()
-                 (let ((key (or (gethash qualified *vars*) (symbol-key qualified))))
-                   (or (gethash key *vars*)
-                       (setf (gethash qualified *vars*) key
-                             (gethash key *vars*) new)))))
-          #+sbcl (sb-sys:without-interrupts (sb-thread:with-mutex (*var-intern-lock*) (publish)))
-          #-sbcl (miricl-threads:without-interrupts (publish))))))
+  (or (find-var qualified) (publish-var (prepare-var qualified))))
+
+(defun declare-required-var (var)
+  ;; A bundled closure may already refer to this object. A different
+  ;; live Var must never silently receive only half of its references.
+  (unless (eq var (publish-var var))
+    (raise-clj :state "Conflicting Var while loading ~A" (clj-var-qualified-name var))))
 
 (defun install-qualified-var (qualified value &optional macro-p)
   (bind-var-root (intern-var qualified) value macro-p))
@@ -122,14 +155,16 @@
     (register-core-link (symbol-key qualified) function)
     var))
 
+(defun parameter-vectors (arglists)
+  (make-data :list (loop for args in arglists
+                         collect (make-data :vector
+                                   (loop for arg in args
+                                         collect (%name :symbol (string-downcase arg)))))))
+
 (defun install-extension (qualified arglists doc function &key redef)
   ;; Give host-defined extensions the same Var metadata as a written defn.
-  (let* ((parameters (loop for args in arglists
-                           collect (make-data :vector
-                                     (loop for arg in args
-                                           collect (%name :symbol (string-downcase arg))))))
-         (meta (assoc-pair (assoc-pair nil (keyword-value "doc") doc)
-                           (keyword-value "arglists") (make-data :list parameters))))
+  (let ((meta (assoc-pair (assoc-pair nil (keyword-value "doc") doc)
+                          (keyword-value "arglists") (parameter-vectors arglists))))
     (when redef (setf meta (assoc-pair meta (keyword-value "redef") t)))
     (if (equal (subseq qualified 0 (position #\/ qualified)) "clojure.core")
         (install-core-function qualified meta function)
@@ -181,6 +216,7 @@
             (qualified-name owner tail)))
         (let ((local (qualified-name namespace name)))
           (cond ((or (find-var local) (member local *pending-names* :test #'equal)) local)
+                ((eq (gethash local *namespace-refers*) :unmapped) local)
                 ((gethash local *namespace-refers*))
                 ;; A bare module alias denotes its live namespace object.
                 ((and (plusp (hash-table-count *module-specifiers*))
@@ -291,7 +327,12 @@
 
 (defun namespace-binding-name (value)
   (unless (clj-namespace-p value) (raise-clj :type "Expected a namespace for *ns*"))
-  (named-value-text (clj-namespace-name value)))
+  (let ((name (named-value-text (clj-namespace-name value))))
+    ;; Aliases and referrals are indexed by name. An old namespace
+    ;; object must never modify the new owner's entries.
+    (unless (eq value (gethash name *namespaces*))
+      (raise-clj :state "Namespace ~A was removed" name))
+    name))
 
 (defcore "find-ns" (1 1) (name) (gethash (require-symbol-text name) *namespaces*))
 (defcore "create-ns" (1 1) (name) (intern-namespace (require-symbol-text name)))
@@ -317,13 +358,132 @@
 
 (defcore "ns-interns" (1 1) (ns) (namespace-vars ns nil))
 (defcore "ns-publics" (1 1) (ns) (namespace-vars ns t))
+(defcore "loaded-libs" (0 0) ()
+  (make-data :set (loop for owner being the hash-values of *namespaces*
+                        when (eq (clj-namespace-load-state owner) :loaded)
+                          collect (clj-namespace-name owner))))
+
+(defun namespace-mappings (ns table)
+  (let* ((name (namespace-binding-name (namespace-object ns)))
+         (prefix (concatenate 'string name "/")) (size (length prefix))
+         (map (%collection :map #())))
+    (flet ((add (key value)
+             (when value (setf map (assoc-pair map (%name :symbol key) value)))))
+      (when (and (eq table *namespace-refers*) (not (equal name "clojure.core")))
+        (map-namespace-vars "clojure.core" t
+          (lambda (key var)
+            (let ((local (qualified-name name key)))
+              (unless (or (find-var local) (gethash local table))
+                (add key var))))))
+      (loop for key being the hash-keys of table using (hash-value target)
+            when (and (stringp target) (> (length key) size) (string= prefix key :end2 size)) do
+              (if (eq table *namespace-aliases*)
+                  (add (subseq key size) (gethash target *namespaces*))
+                  (unless (find-var key) (add (subseq key size) (find-var target))))))
+    map))
+
+(defcore "ns-aliases" (1 1) (ns) (namespace-mappings ns *namespace-aliases*))
+(defcore "ns-refers" (1 1) (ns) (namespace-mappings ns *namespace-refers*))
+(defcore "ns-map" (1 1) (ns)
+  (conj-one (namespace-mappings ns *namespace-refers*) (namespace-vars ns nil)))
+(defun local-symbol-name (symbol)
+  (let ((name (require-symbol-text symbol)))
+    (when (or (zerop (length name)) (namespace-separator name))
+      (raise-clj :argument "Expected an unqualified symbol, got ~A" name))
+    name))
+
+(defcore "alias" (2 2) (alias ns)
+  (let* ((key (qualified-name *current-namespace* (local-symbol-name alias)))
+         (name (namespace-binding-name (namespace-object ns))) (old (gethash key *namespace-aliases*)))
+    (when (and old (not (equal name old))) (raise-clj :state "Alias ~A already denotes ~A" key old))
+    (setf (gethash key *namespace-aliases*) name))
+  nil)
+
+(defcore "ns-unalias" (2 2) (ns alias)
+  (remhash (qualified-name (namespace-binding-name (namespace-object ns)) (local-symbol-name alias))
+           *namespace-aliases*)
+  nil)
+
+(defcore "ns-unmap" (2 2) (ns symbol)
+  (let* ((owner (namespace-binding-name (namespace-object ns))) (name (local-symbol-name symbol))
+         (key (qualified-name owner name)) (index (gethash key *vars*)))
+    (when index (remhash index *vars*) (remhash key *vars*))
+    ;; An implicit clojure.core referral must not reappear after removal.
+    (setf (gethash key *namespace-refers*) :unmapped))
+  nil)
+
+(defun detach-namespace (name)
+  (let ((size (length name)))
+    (when (equal name "clojure.core")
+      (raise-clj :state "Cannot remove clojure.core"))
+    (flet ((owned (key)
+             (and (stringp key) (eql size (position #\/ key)) (string= name key :end2 size))))
+      (with-registry-lock
+        (let ((ns (gethash name *namespaces*)))
+          (when ns
+            (when (member (clj-namespace-load-state ns) '(:loading :declared))
+              (raise-clj :state "Cannot remove ~A while loading it" name))
+            ;; Existing Var references keep their roots and original owner.
+            ;; Detach both indexes and the name-based mappings together so
+            ;; a later require of the same name creates fresh identities.
+            (let ((keys (loop for key being the hash-keys of *vars* when (owned key) collect key)))
+              (dolist (key keys)
+                (remhash (gethash key *vars*) *vars*)
+                (remhash key *vars*)))
+            (loop for key being the hash-keys of *namespace-aliases* using (hash-value target)
+                  when (or (owned key) (equal target name)) do (remhash key *namespace-aliases*))
+            (loop for key being the hash-keys of *namespace-refers* using (hash-value target)
+                  do (cond ((owned key) (remhash key *namespace-refers*))
+                           ((owned target) (setf (gethash key *namespace-refers*) :unmapped))))
+            (remhash name *namespaces*))
+          ns)))))
+
+(defcore "remove-ns" (1 1) (symbol)
+  (let* ((name (local-symbol-name symbol)) (ns (detach-namespace name)))
+    ;; The next submission must not recreate the namespace just removed.
+    ;; Do not change a conveyed binding owned by another thread.
+    (when (and ns (equal name *current-namespace*))
+      (let* ((var (var-at "clojure.core/*ns*")) (cell (assoc var *var-bindings*)))
+        (if (and cell (not (member cell *conveyed-bindings* :test #'eq)))
+            (set-bound-var var (intern-namespace "user"))
+            (setf *current-namespace* "user"))))
+    ns))
+
+(defcore "in-ns" (1 1) (symbol)
+  (let ((ns (intern-namespace (local-symbol-name symbol))))
+    (set-bound-var (var-at "clojure.core/*ns*") ns)))
+
+(defcore "find-keyword" (1 2) (name &optional (local nil supplied))
+  (let* ((sym (cond (supplied (construct-name :symbol name local t))
+                    ((or (stringp name) (named-value-p name)) (construct-name :symbol name nil nil))))
+         (text (and sym (named-value-text sym))) (split (and sym (named-value-separator sym))))
+    (when text
+      (gethash (if (eql split (namespace-separator text)) text (cons split text)) *keywords*))))
+
+(defun qualified-symbol-text (symbol)
+  (let ((name (require-symbol-text symbol)))
+    (unless (and (named-value-separator symbol)
+                 (eql (named-value-separator symbol) (namespace-separator name)))
+      (raise-clj :argument "Expected a namespace-qualified symbol, got ~A" name))
+    name))
+
+(defcore "find-var" (1 1) (symbol)
+  (let* ((name (qualified-symbol-text symbol)) (owner (subseq name 0 (position #\/ name))))
+    (unless (gethash owner *namespaces*) (raise-clj :resolution "No such namespace ~A" owner))
+    (find-var name)))
+
+(defcore "requiring-resolve" (1 1) (symbol)
+  (let ((name (qualified-symbol-text symbol)))
+    ;; A failed initializer can already have interned this Var.
+    (require-namespace (subseq name 0 (position #\/ name)))
+    (find-var name)))
 (defcore "var?" (1 1) (value) (clj-bool (clj-var-p value)))
 (defcore "var-get" (1 1) (var) (var-value (require-var var)))
 
 (defcore "intern" (2 3) (ns name &optional (value nil supplied))
-  (let* ((owner (clj-namespace-name (namespace-object ns))) (text (require-symbol-text name)))
+  (let* ((owner (namespace-binding-name (namespace-object ns))) (text (require-symbol-text name)))
     (when (named-value-separator name) (raise-clj :argument "Cannot intern a namespace-qualified symbol"))
-    (let ((var (intern-var (qualified-name (named-value-text owner) text))))
+    (let ((var (intern-var (qualified-name owner text))))
       (when supplied (bind-var-root var value nil))
       (when (value-meta name) (setf (reference-state-meta (clj-var-state var)) (value-meta name)))
       var)))
@@ -338,13 +498,15 @@
   (resolved-var *current-namespace* (when supplied arg) (if supplied symbol arg)))
 
 (defcore "ns-resolve" (2 3) (ns arg &optional (symbol nil supplied))
-  (resolved-var (named-value-text (clj-namespace-name (namespace-object ns)))
+  (resolved-var (namespace-binding-name (namespace-object ns))
                 (when supplied arg) (if supplied symbol arg)))
 
 (defun var-metadata (var)
+  (unless (clj-var-namespace var)
+    (return-from var-metadata (reference-state-meta (clj-var-state var))))
   (let* ((qualified (clj-var-qualified-name var)) (slash (position #\/ qualified))
          (meta (assoc-pair (reference-state-meta (clj-var-state var)) (keyword-value "ns")
-                           (intern-namespace (subseq qualified 0 slash)))))
+                           (clj-var-namespace var))))
     (setf meta (assoc-pair meta (keyword-value "name") (%name :symbol (subseq qualified (1+ slash)))))
     (if (clj-var-macro-p var) (assoc-pair meta (keyword-value "macro") t) meta)))
 
@@ -383,16 +545,7 @@
   (loop for cursor = (seq-value map) then (seq-next cursor) while cursor
         for entry = (seq-first cursor) collect (cons (require-var (entry-part entry 0)) (entry-part entry 1))))
 
-(defun call-with-binding-cells (pairs thunk)
-  ;; A resumed binding brings its existing cells above the caller's live
-  ;; bindings. Use the current *ns* cell, which SET! may have changed.
-  (let ((*var-bindings* (append pairs *var-bindings*))
-        (ns (assoc (gethash 'miriclj.user::|clojure.core/*ns*| *vars*) pairs)))
-    (if ns
-        (let ((*current-namespace* (namespace-binding-name (cdr ns)))) (invoke-value-0 thunk))
-        (invoke-value-0 thunk))))
-
-(defun call-with-var-bindings (pairs thunk)
+(defun validate-bindings (pairs)
   ;; Each entry is a fresh mutable cell. Outer cells stay live through nested
   ;; bindings of other Vars. Validators run in the calling environment.
   (dolist (pair pairs)
@@ -401,7 +554,46 @@
         (raise-clj :state "Cannot dynamically bind non-dynamic Var ~A" (clj-var-qualified-name var)))
       (validate-reference (reference-state-validator (clj-var-state var)) (cdr pair))))
   (dolist (pair pairs) (mark-var-bound (car pair)))
-  (call-with-binding-cells pairs thunk))
+  pairs)
+
+(defcore "push-thread-bindings" (1 1) (map)
+  (let* ((pairs (validate-bindings (binding-pairs map)))
+         (ns (assoc (gethash 'miriclj.user::|clojure.core/*ns*| *vars*) pairs))
+         (name (when ns (namespace-binding-name (cdr ns))))
+         (bindings (append pairs *var-bindings*)))
+    (push (cons *var-bindings* (when ns *current-namespace*)) *pushed-bindings*)
+    (setf *var-bindings* bindings)
+    (when ns (setf *current-namespace* name)))
+  nil)
+
+(defun pop-binding-frame ()
+  (unless *pushed-bindings* (raise-clj :state "No matching push-thread-bindings"))
+  (let ((frame (pop *pushed-bindings*)))
+    (setf *var-bindings* (car frame))
+    (when (cdr frame) (setf *current-namespace* (cdr frame))))
+  nil)
+
+(defcore-forward "pop-thread-bindings" (0 0) pop-binding-frame)
+
+(defmacro with-binding-scope (&body body)
+  ;; A low-level pop cannot remove a caller's scoped BINDING. Also unwind
+  ;; a forgotten push on error, including the compiler's namespace cursor.
+  `(let ((*pushed-bindings* nil))
+     (unwind-protect (progn ,@body)
+       (loop while *pushed-bindings* do (pop-binding-frame)))))
+
+(defun call-with-binding-cells (pairs thunk)
+  ;; A resumed binding brings its existing cells above the caller's live
+  ;; bindings. Use the current *ns* cell, which SET! may have changed.
+  (let ((*var-bindings* (append pairs *var-bindings*))
+        (ns (assoc (gethash 'miriclj.user::|clojure.core/*ns*| *vars*) pairs)))
+    (flet ((run () (with-binding-scope (invoke-value-0 thunk))))
+      (if ns
+          (let ((*current-namespace* (namespace-binding-name (cdr ns)))) (run))
+          (run)))))
+
+(defun call-with-var-bindings (pairs thunk)
+  (call-with-binding-cells (validate-bindings pairs) thunk))
 
 (defun invoke-with-bindings (map thunk)
   (call-with-var-bindings (binding-pairs map) thunk))
@@ -1420,21 +1612,107 @@
             (miriclj.hir::closure nil nil (lambda () (lower-body (cdr (form-value cleanup)) environment nil))) nil)
           (with-handlers)))))
 
-(defun install-requires (namespace aliases refers modules runtime)
+(defun refer-filters (options)
+  ;; Parse the same values for REFER and literal :REFER-CLOJURE clauses.
+  ;; Keep just names in the initializer. Resolve Vars on the receiving VM.
+  (let ((only :all) (exclude nil) (rename nil) (seen nil))
+    (loop for (option value) on options by #'cddr
+          for key = (and (named-value-p option) (eq :keyword (named-value-kind option))
+                         (named-value-text option)) do
+      (unless (member key '("only" "exclude" "rename") :test #'equal)
+        (raise-clj :argument "Expected :only, :exclude or :rename in refer"))
+      (when (member key seen :test #'equal)
+        (raise-clj :argument "Duplicate refer filter :~A" key))
+      (push key seen)
+      (cond ((equal key "rename")
+             (unless (map-value-p value) (raise-clj :argument "Expected a symbol map for :rename"))
+             (loop for s = (seq-value value) then (seq-next s) while s
+                   for pair = (seq-first s) do
+                     (push (cons (local-symbol-name (entry-part pair 0))
+                                 (local-symbol-name (entry-part pair 1))) rename)))
+            (t
+             (unless (or (seq-value-p value) (and (equal key "exclude") (kindp value :set)))
+               (raise-clj :argument "Expected a sequence of symbols for :~A" key))
+             (let ((names (loop for s = (seq-value value) then (seq-next s) while s
+                                collect (local-symbol-name (seq-first s)))))
+               (if (equal key "only") (setf only names) (setf exclude names))))))
+    (list only exclude rename)))
+
+(defun refer-mappings (namespace owner filters &optional implicit)
+  ;; A direct REFER adds mappings. An NS clause also controls the implicit
+  ;; core fallback, so renamed and omitted names must stay hidden there.
+  (destructuring-bind (only exclude rename) filters
+    (let ((selected (make-hash-table :test 'equal)) (entries nil) (hidden nil))
+      (labels ((offer (name)
+                 (unless (member name exclude :test #'equal)
+                   (let* ((local (or (cdr (assoc name rename :test #'equal)) name))
+                          (key (qualified-name namespace local))
+                          (target (qualified-name owner name))
+                          (previous (gethash local selected))
+                          (existing (or previous (and (find-var key) key)
+                                        (gethash key *namespace-refers*))))
+                     (when (and (stringp existing) (not (equal existing target)))
+                       (raise-clj :state "Cannot refer ~A as ~A, already mapped to ~A" target local existing))
+                     (unless previous
+                       (setf (gethash local selected) target)
+                       (push (cons local target) entries))))))
+        (cond ((not (eq only :all))
+               (mapc #'offer only)
+               (when implicit
+                 (map-namespace-vars owner nil
+                   (lambda (name var)
+                     (declare (ignore var))
+                     (unless (gethash name selected) (push name hidden))))))
+              (implicit
+               (setf hidden (append exclude (mapcar #'car rename)))
+               (dolist (pair rename) (offer (car pair))))
+              (t
+               (map-namespace-vars owner t
+                 (lambda (name var) (declare (ignore var)) (offer name))))))
+      (values entries hidden))))
+
+(defun install-requires (namespace aliases refers modules runtime libraries &optional hidden)
   ;; Verify all requests before installing any mappings. FASL initializers
   ;; perform the same checks against the receiving instance's registry.
+  (loop for (owner . filters) in libraries do
+    (require-namespace owner)
+    (when filters
+      (setf refers (nconc (refer-mappings namespace owner filters) refers))))
+  (loop with selected = (and refers (make-hash-table :test 'equal))
+        for (local . qualified) in refers
+        for owner = (and (stringp qualified) (subseq qualified 0 (position #\/ qualified)))
+        when (and owner (not (assoc owner modules :test #'equal))) do
+          (let ((var (find-var qualified)) (previous (gethash local selected)))
+            (when (and previous (not (equal previous qualified)))
+              (raise-clj :state "Conflicting referrals for ~A from ~A and ~A" local previous qualified))
+            (setf (gethash local selected) qualified)
+            (unless var (raise-clj :resolution "Cannot refer ~A, no such Var" qualified))
+            (when (truthy-p (value-get (reference-state-meta (clj-var-state var)) (keyword-value "private")))
+              (raise-clj :resolution "Cannot refer private Var ~A" qualified))))
   (when modules
     (check-module-requires modules refers runtime)
     (dolist (entry modules)
       (setf (gethash (car entry) *module-specifiers*) (cdr entry))))
   (dolist (pair aliases)
     (setf (gethash (qualified-name namespace (car pair)) *namespace-aliases*) (cdr pair)))
+  (dolist (name hidden)
+    (setf (gethash (qualified-name namespace name) *namespace-refers*) :unmapped))
   (dolist (pair refers)
-    (setf (gethash (qualified-name namespace (car pair)) *namespace-refers*) (cdr pair))))
+    (setf (gethash (qualified-name namespace (car pair)) *namespace-refers*) (cdr pair)))
+  nil)
 
-(defun enter-namespace (namespace aliases refers meta modules)
-  (install-requires namespace aliases refers modules nil)
-  (let ((owner (intern-namespace namespace)))
+(defcore "refer" (1 nil) (ns &rest filters)
+  (let* ((owner (namespace-binding-name (namespace-object ns)))
+         (entries (refer-mappings *current-namespace* owner (refer-filters filters))))
+    (install-requires *current-namespace* nil entries nil t nil)))
+
+(defun enter-namespace (namespace aliases refers meta modules &optional libraries core-filters)
+  (multiple-value-bind (core hidden)
+      (when core-filters (refer-mappings namespace "clojure.core" core-filters t))
+    (install-requires namespace aliases (append core refers) modules nil libraries hidden))
+  (let ((owner (installed-namespace namespace)))
+    (when (equal namespace (first *loading-namespaces*))
+      (setf (clj-namespace-load-state owner) :declared))
     (when meta (setf (reference-state-meta (clj-namespace-state owner)) meta))
     (let ((ns (gethash 'miriclj.user::|clojure.core/*ns*| *vars*)))
       ;; EVAL-SOURCE binds *ns* for a submission. Compiled file initializers
@@ -1446,8 +1724,11 @@
   nil)
 
 (defun parse-requires (specs)
-  (let ((aliases nil) (refers nil) (modules nil))
-    (dolist (spec specs)
+  ;; Parsing is also used by syntax-only module discovery. Keep all I/O
+  ;; and namespace lookups in the executable initializer. Keep USE and
+  ;; REQUIRE specs in source order so their initializers run in order.
+  (let ((aliases nil) (refers nil) (modules nil) (libraries nil))
+    (loop for (use-p . spec) in specs do
       (let ((parts (case (form-kind spec)
                      ((:symbol :literal) (list spec))
                      (:vector (form-value spec)))))
@@ -1457,43 +1738,51 @@
                                             (plusp (length (form-value (car parts))))))
                      (evenp (length (cdr parts))))
           (compile-error-at spec "Malformed namespace require"))
-        (let* ((name (form-value (car parts))) (seen nil)
+        (let* ((name (form-value (car parts))) (seen nil) (filters nil)
                (module (eq (form-kind (car parts)) :literal))
                (owner (if module (module-owner name) name)))
-          (when module (pushnew (cons owner name) modules :test #'equal))
+          (when (and use-p module) (compile-error-at spec "Expected a Clojure namespace for use"))
+          (if module (pushnew (cons owner name) modules :test #'equal)
+              (push (cons owner nil) libraries))
           (flet ((refer (item &optional key)
                    (unless (and (eq (form-kind item) :symbol)
-                                (not (and module (or (zerop (length (form-value item)))
-                                                     (find #\/ (form-value item))))))
+                                (plusp (length (form-value item)))
+                                (not (namespace-separator (form-value item))))
                      (compile-error-at item "Expected an unqualified referred name"))
                    (push (cons (form-value item) (qualified-name owner (or key (form-value item)))) refers)))
             (loop for (option operand) on (cdr parts) by #'cddr do
-              (when (and module (eq :keyword (form-kind option)))
+              (when (and (or module use-p) (eq :keyword (form-kind option)))
                 (when (member (form-value option) seen :test #'equal)
-                  (compile-error-at option "Duplicate JavaScript require option :~A" (form-value option)))
+                  (compile-error-at option "Duplicate ~A option :~A"
+                                    (if module "JavaScript require" "use") (form-value option)))
                 (push (form-value option) seen))
               (cond ((and (token-is option :keyword "as") (eq (form-kind operand) :symbol))
-                     (when (and module (or (zerop (length (form-value operand))) (find #\/ (form-value operand))
-                                           (token-is operand :symbol "js")))
-                       (compile-error-at operand "Expected a module alias other than js without a slash"))
+                     (when (or (zerop (length (form-value operand))) (find #\/ (form-value operand))
+                               (and module (token-is operand :symbol "js")))
+                       (compile-error-at operand "Expected an unqualified alias other than js for a module"))
                      (push (cons (form-value operand) owner) aliases))
+                    (use-p
+                     (push (quoted-value option) filters)
+                     (push (quoted-value operand) filters))
                     ((and (token-is option :keyword "refer")
                           (or (eq (form-kind operand) :vector) (and (not module) (eq (form-kind operand) :list))))
                      (mapc #'refer (form-value operand)))
                     ((and (not module) (token-is option :keyword "refer") (token-is operand :keyword "all"))
-                     (map-namespace-vars owner t
-                       (lambda (name var) (push (cons name (clj-var-qualified-name var)) refers))))
+                     (setf (cdar libraries) '(:all nil nil)))
                     ((and module (token-is option :keyword "default")) (refer operand "default"))
-                    (t (compile-error-at option "Unsupported :require option"))))))))
-    (values aliases refers (nreverse modules))))
+                    (t (compile-error-at option "Unsupported :require option"))))
+            (when use-p (setf (cdar libraries) (refer-filters (nreverse filters))))))))
+    (values aliases refers (nreverse modules) (nreverse libraries))))
 
-(defcore "require" (1 nil) (&rest specs)
-  ;; A runtime require receives values (usually quoted libspecs). Only this
-  ;; explicit operation can ask a Node host to load an unregistered module.
-  (let ((origin (make-form :file "<require>" :line 1 :column 1)))
-    (multiple-value-bind (aliases refers modules)
-        (parse-requires (mapcar (lambda (item) (value-form item origin)) specs))
-      (install-requires *current-namespace* aliases refers modules t))))
+(defun request-libraries (specs use-p)
+  ;; Runtime requests receive values, usually quoted libspecs.
+  (let ((origin (make-form :file (if use-p "<use>" "<require>") :line 1 :column 1)))
+    (multiple-value-bind (aliases refers modules libraries)
+        (parse-requires (loop for spec in specs collect (cons use-p (value-form spec origin))))
+      (install-requires *current-namespace* aliases refers modules t libraries))))
+
+(defcore "require" (1 nil) (&rest specs) (request-libraries specs nil))
+(defcore "use" (1 nil) (&rest specs) (request-libraries specs t))
 
 (defun parse-namespace (form args)
   (check-arity form args 1 nil)
@@ -1506,18 +1795,24 @@
     (region-option namespace meta "miriclj/debug" nil)
     (region-option namespace meta "miriclj/native-disassembly" nil)
     (region-option namespace meta "miriclj/direct-linking" nil)
-    (multiple-value-bind (aliases refers modules)
-        (parse-requires
-          (loop for clause in args do
-            (unless (and (eq (form-kind clause) :list) (token-is (first (form-value clause)) :keyword "require"))
-              (compile-error-at clause "Expected :require clause"))
-            append (cdr (form-value clause))))
-      (values (form-value namespace) aliases refers meta modules))))
+    (let ((filters nil))
+      (multiple-value-bind (aliases refers modules libraries)
+          (parse-requires
+            (loop for clause in args for parts = (and (eq (form-kind clause) :list) (form-value clause))
+                  for use-p = (token-is (first parts) :keyword "use")
+                  append (cond ((or use-p (token-is (first parts) :keyword "require"))
+                                (loop for spec in (rest parts) collect (cons use-p spec)))
+                               ((token-is (first parts) :keyword "refer-clojure")
+                                (setf filters (append (rest parts) filters)) nil)
+                               (t (compile-error-at clause "Expected :require, :use or :refer-clojure clause")))))
+        (values (form-value namespace) aliases refers meta modules libraries
+                (when filters (refer-filters (mapcar #'quoted-value filters))))))))
 
 (defun lower-ns (form args)
-  (multiple-value-bind (namespace aliases refers meta modules) (parse-namespace form args)
+  (multiple-value-bind (namespace aliases refers meta modules libraries filters) (parse-namespace form args)
     (named-hir 'enter-namespace (constant-hir namespace)
-               (constant-hir aliases) (constant-hir refers) (constant-hir meta) (constant-hir modules))))
+               (constant-hir aliases) (constant-hir refers) (constant-hir meta) (constant-hir modules)
+               (constant-hir libraries) (constant-hir filters))))
 
 (defun function-declaration (form name body)
   (let* ((meta (form-meta name))
@@ -1555,6 +1850,10 @@
                    (keyword-value "column") (form-column form)
                    (keyword-value "miriclj/start") (form-start form)
                    (keyword-value "miriclj/end") (form-end form)))
+      ;; An absolute editor filename names the client filesystem. Nested
+      ;; requires have their own readers and still name guest files.
+      (when (source-reader-editor-file-p reader)
+        (setf meta (assoc-pair meta (keyword-value "miriclj/editor-file") t)))
       (when (source-reader-revision reader)
         (setf meta (assoc-pair meta (keyword-value "miriclj/revision")
                                (source-reader-revision reader)))))
@@ -2303,7 +2602,7 @@
           (otherwise (compile-error-at expanded "Unsupported form ~S" kind))))
       restarts)))
 
-(defun form-payload (form expanded debug &optional local-names)
+(defun form-payload (form expanded debug &optional local-names source-file required batch)
   (let ((*direct-linking* (direct-linking-option form)) (*binding-origins* nil)
         (*diagnostic-form* form) (*diagnostic-phase* :compile-syntax-check)
         (*diagnostic-name* nil) (*diagnostic-arity* nil) (*diagnostic-role* :toplevel)
@@ -2322,7 +2621,13 @@
                       (loop for name in local-names for index from 0 do
                         (setf environment (miriclj.hir::bind-value name
                                            (named-hir 'svref locals (constant-hir index)) environment)))))
-                  (lower-expression form environment t expanded))))
+                  (flet ((body () (lower-expression form environment t expanded)))
+                    (if source-file
+                        (named-hir 'execute-source-initializer
+                                   (constant-hir batch) (constant-hir source-file)
+                                   (constant-hir required)
+                                   (miriclj.hir::closure nil nil #'body))
+                        (body))))))
             *predeclared-vars* *debug-requested*)))
 
 (defun process-top-level (source action &optional sequence-hook)
@@ -2412,9 +2717,33 @@
 
 (defcore-forward "eval" (1 1) eval-code-value)
 
-(defun eval-source (source &key (mode (default-evaluation-mode)) (file "<repl>")
+(defvar *repl-namespace* nil)
+
+(defun live-repl-namespace (previous)
+  ;; A new command-line namespace can supersede the saved selection.
+  ;; For an unchanged name, a replacement in another session is not ours.
+  (let ((owner (gethash *current-namespace* *namespaces*)))
+    (if (and owner (or (null previous) (eq previous owner)
+                       (not (equal *current-namespace* (named-value-text (clj-namespace-name previous))))))
+        owner
+        (progn (setf *current-namespace* "user") (intern-namespace "user")))))
+
+(defun submission-bindings (&optional interactive)
+  ;; A submission binds *ns* and the compiler switch around reading and
+  ;; evaluating successive forms. Nested eval sees the caller's cells.
+  (let ((ns (gethash 'miriclj.user::|clojure.core/*ns*| *vars*))
+        (assert (gethash 'miriclj.user::|clojure.core/*assert*| *vars*))
+        (bindings *var-bindings*))
+    (when (and ns (not (assoc ns bindings)))
+      (push (cons (mark-var-bound ns) (if interactive (live-repl-namespace *repl-namespace*)
+                                         (intern-namespace *current-namespace*))) bindings))
+    (when (and assert (not (assoc assert bindings)))
+      (push (cons (mark-var-bound assert) (clj-var-root assert)) bindings))
+    bindings))
+
+(defun eval-source (source &key (mode (default-evaluation-mode)) (file "<repl>") editor-file
                                 revision (start 0) (line 1) (column 1) print-result
-                                consume (read-cond :allow))
+                                consume interactive (read-cond :allow))
   "Read and evaluate Clojure SOURCE in order and return the last result.
 MODE selects :NATIVE or :HIR. PRINT-RESULT returns the result as text.
 When supplied, CONSUME receives each form and a thunk that evaluates it."
@@ -2427,28 +2756,23 @@ When supplied, CONSUME receives each form and a thunk that evaluates it."
     (raise-clj :reader "Invalid Clojure source position or revision"))
   (unless (member mode '(:hir :native)) (raise-clj :compile "Unknown evaluation mode"))
   (unless (member read-cond '(:allow :preserve)) (raise-clj :reader "Unknown reader conditional mode"))
-  (let* ((reader (make-source-reader source (copy-seq file))) (result nil)
-         ;; A submission, like clojure.main, binds the compiler switch around
-         ;; reading and evaluating successive forms. Nested eval sees its cell.
-         (ns-var (gethash 'miriclj.user::|clojure.core/*ns*| *vars*))
-         (*var-bindings* (if (and ns-var (not (assoc ns-var *var-bindings*)))
-                             (acons (mark-var-bound ns-var) (intern-namespace *current-namespace*) *var-bindings*) *var-bindings*))
-         (assert-var (gethash 'miriclj.user::|clojure.core/*assert*| *vars*))
-         (*var-bindings* (if (and assert-var (not (assoc assert-var *var-bindings*)))
-                             (acons (mark-var-bound assert-var) (clj-var-root assert-var) *var-bindings*) *var-bindings*)))
-    (setf (source-reader-base reader) start (source-reader-line reader) line
+  (let ((reader (make-source-reader source (copy-seq file))) (result nil)
+        (*var-bindings* (submission-bindings interactive)))
+    (setf (source-reader-editor-file-p reader) editor-file
+          (source-reader-base reader) start (source-reader-line reader) line
           (source-reader-column reader) column
           (source-reader-revision reader) (if (stringp revision) (copy-seq revision) revision))
     (with-clojure-diagnostics (reader :eval)
       ;; A consumer can report each result or recover from an evaluation
       ;; error. Reading stays here so changes of namespace, macros and Vars
       ;; are visible when the next form is read.
-      (loop for form = (read-form reader read-cond) while form do
-        (setf *diagnostic-form* form
-              result (if consume
-                         (let ((current form))
-                           (funcall consume current (lambda () (eval-form current mode))))
-                         (eval-form form mode))))
+      (with-binding-scope
+        (loop for form = (read-form reader read-cond) while form do
+          (setf *diagnostic-form* form
+                result (if consume
+                           (let ((current form))
+                             (funcall consume current (lambda () (eval-form current mode))))
+                           (eval-form form mode)))))
       (if print-result
           (let ((*diagnostic-phase* :print-eval-result))
             (if *print-pretty*

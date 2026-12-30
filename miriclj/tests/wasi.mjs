@@ -4,6 +4,7 @@ import {once} from 'node:events';
 import {closeSync, openSync, readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {readForms} from './nrepl/wire.mjs';
+import {portable} from './portable.mjs';
 
 const image = process.argv[2] ?? fileURLToPath(new URL('../../build/miriclj/miriclj-repl.wasm', import.meta.url));
 const examples = new URL('../../repl/miriclj/examples/', import.meta.url);
@@ -38,6 +39,9 @@ const input = [
   '(try (throw (ex-info "missing" {})) (restart :supply [v] [:resumed v]) (handle ExceptionInfo e (invoke-restart :supply 42)))',
   '(post-transfer {:cash 20 :rail 1} [:cash :rail 3])',
   '(miriclj/load-library "/tests/wasi-packaged.lisp")',
+  ...portable.map(name => '(load-file "/tests/core-' + name + '.clj")'),
+  '(load-file "/main.clj")',
+  readFileSync(new URL('repl-bindings.clj', import.meta.url), 'utf8'),
   '(inc',
 ].join('\n');
 async function runTerminal(stdin, text, expectedStatus = 0, options = []) {
@@ -53,7 +57,11 @@ async function runTerminal(stdin, text, expectedStatus = 0, options = []) {
   return output;
 }
 
-const output = await runTerminal('pipe', input, 0, ['--dir', import.meta.dirname + '::/tests']);
+const output = await runTerminal('pipe', input, 0, ['--dir', import.meta.dirname + '::/tests',
+  '--dir', fileURLToPath(new URL('project/', import.meta.url)) + '::/']);
+for (const name of [...portable, 'project']) assert.ok(output.includes(':' + name + '-passed'), name + '\n' + output);
+assert.match(output, /user=> :repl-bindings-passed/u);
+assert.doesNotMatch(output, /No thread binding|Assert failed/iu);
 assert.match(output, /user=>/u);
 assert.match(output, /\[\[100 72 27 37\] \[100 100 100 100\]\]/u);
 assert.match(output, /\[8 \[8 12 15\]\]/u);

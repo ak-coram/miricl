@@ -10,7 +10,7 @@ evaluator. It works offline. The input stays above a scrolling transcript.
 |-----+--------|
 | Ctrl+Enter or Command+Enter | Evaluate the selection or the full input |
 | Ctrl+Space | Show completions and the selected item's documentation |
-| F12 | Jump to a definition in the input |
+| F12 | Jump to a definition in the input or open its project source |
 | Alt+Up or Alt+Down | Recall a previous input or return to the draft |
 | Ctrl+A or Ctrl+E | Move to the beginning or end of the line |
 | Ctrl+P or Ctrl+N | Move up or down a line |
@@ -40,6 +40,44 @@ the text into the editor and runs the linter. If there is a transcript,
 from this list shares only the recorded transcript. Deleting the
 recording of a live session pauses recording and keeps your definitions
 available. *Examples* fills the editor without running the example.
+
+* Local projects
+
+Serve the worksheet on localhost with the development server. Appending
+=?dev= connects the development bridge. To use another WebSocket port,
+append ~?dev=4007~. CodeMirror talks to the worker directly.
+
+With =?dev=, the directory served by the development server is the
+project root. Common Lisp uses the current input and definitions in
+the running image. It can verify a loaded function, macro or setter
+in its saved file without scanning the directory.
+
+Clojure follows literal =:require= and =:use= clauses and top-level
+=require= and =use= forms in the input and its dependencies. The
+language server checks =:paths= in =deps.edn= and prepared Git sources
+before live source metadata from CIDER. With ~{:paths ["src"]}~,
+requiring =lint.provider= can open =src/lint/provider.clj=. Without
+=deps.edn=, lookup starts at =lint/provider.clj= in the served directory.
+
+The worksheet shares live definitions with nREPL when both run in
+the same browser guest. A standalone =miriclj --lsp= process has its
+own image. CIDER sends the absolute filename for local file buffers
+by default. The worksheet maps =file:///project/= to the served directory,
+so a path such as =/home/me/app/src/lint/provider.clj= lets Emacs visit
+the file but falls outside that mount. F12 can still find the source
+through =:paths=. If an nREPL client sends a relative filename, it
+starts in the served directory, just like a relative path passed to
+=load-file=.
+
+Both languages can open JavaScript modules using the =deps/= files
+written by =--prepare-deps=.
+
+F12 opens a read-only view of the source and selects the definition.
+JavaScript and TypeScript open as plain text. If an export has no
+recorded location or its source has changed since preparation, the
+view opens at the start of the module. Press Escape or choose *Close*
+to return to the input. The scratch text and transcript stay separate
+from the project files. Without =?dev=, F12 searches the worksheet input.
 
 * Build from this directory
 
@@ -75,10 +113,7 @@ editor, the worker and the chess example separately.
 
 The Clojure build also writes =build/miriclj/= for hosting with a
 separately cached runtime. To offer the terminal download there, add
-=miriclj-repl.wasm= from the same distribution. To connect a worksheet to
-a local development bridge, serve its page on localhost and append
-=?dev= or a port override such as ~?dev=4007~. Development
-connections are optional. CodeMirror talks to the worker directly.
+=miriclj-repl.wasm= from the same distribution.
 
 * Other application editors
 

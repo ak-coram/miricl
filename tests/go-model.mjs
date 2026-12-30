@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
+import {HostFilesystem} from '../scripts/host-filesystem.mjs';
 import {loadMiricl} from '../scripts/miricl-loader.mjs';
 import {checkPosition, fork, navigation, rules} from './go-study.mjs';
 
@@ -118,13 +119,41 @@ function sgf(act) {
   checkPosition(step('play', 'D5'), {turn: 'B', stones: {D5: 'W', J1: 'B'}});
 }
 
+function promote(act) {
+  const step = (action, arg = null) => act(action, arg);
+  // The cursor is in the middle variation at two forks. The A9 branch
+  // has an independent Redo choice which must survive the edit.
+  const selected = step('import', '(;SZ[9](;B[aa](;W[ab])(;W[ac]XP[]))' +
+    '(;B[ba](;W[bb])(;W[bc]XC[];B[bf])(;W[bd]))(;B[ca]))');
+  checkPosition(selected, {id: 6, move: 'B7', count: 10, children: [7]});
+  assert.deepEqual(step('promote'), selected);
+  checkPosition(step('undo'), {id: 4, children: [6, 5, 8]});
+  checkPosition(step('undo'), {id: 0, children: [4, 1, 9]});
+  checkPosition(step('redo'), {id: 4});
+  assert.deepEqual(step('redo'), selected);
+
+  const saved = step('export');
+  assert.ok(saved.endsWith('(;B[ba](;W[bc]XC[];B[bf])(;W[bb])(;W[bd]))' +
+    '(;B[aa](;W[ab])(;W[ac]XP[]))(;B[ca]))'), saved);
+  checkPosition(step('import', saved), {move: 'B7', board: selected.board});
+  checkPosition(step('next'), {move: 'B8'});
+  checkPosition(step('next'), {move: 'B6'});
+  checkPosition(step('undo'), {move: 'B9'});
+  checkPosition(step('next'), {move: 'A9'});
+  checkPosition(step('redo'), {move: 'A7'});
+  // Plain SGF readers follow the new main line through the cursor.
+  checkPosition(step('import', saved.replaceAll('XC[]', '').replaceAll('XP[]', '')), {move: 'B4'});
+}
+
 async function connect(app, vm, mode, fresh, callback) {
   if (app === 'goclj') {
     if (fresh) {
-      for (const file of ['goclj/model.clj', 'goclj/sgf.clj', 'tests/goclj-model.clj']) {
+      const mount = new HostFilesystem(vm, 'goclj');
+      try {
+        const file = 'tests/goclj-model.clj';
         const result = await vm.evaluateClojure(await readFile(file, 'utf8'), {file, mode});
         assert.ok(!result.aborted, result.output);
-      }
+      } finally {mount.close();}
       assert.equal(vm.clojureFunction('goclj.test/check-persistence!')(), true);
     }
     return vm.clojureFunction('goclj.test/act!');
@@ -143,8 +172,8 @@ async function connect(app, vm, mode, fresh, callback) {
 
 async function test(app, mode, directory) {
   const image = app === 'goclj'
-    ? 'build/miriclj/site/miriclj-image.wasm.gz'
-    : path.join(directory, 'miricl.wasm');
+    ? path.join(directory ?? 'build/miriclj/site', 'miriclj-image.wasm.gz')
+    : path.join(directory ?? process.env.MIRICL_BUILD_DIR ?? '.', 'miricl.wasm');
   const callback = {register(fn) {callback.act = fn;}};
   const options = {imports: {goTest: callback}};
   let saved, branch;
@@ -164,6 +193,7 @@ async function test(app, mode, directory) {
     assert.deepEqual(through(act, navigation), branch);
     variations(act);
     sgf(act);
+    if (app === 'goclj') promote(act);
     for (const steps of rules) {
       assert.deepEqual(act('reset', null), start);
       through(act, steps);
@@ -172,7 +202,7 @@ async function test(app, mode, directory) {
   } finally {restored.close();}
 }
 
-const [study, directory = process.env.MIRICL_BUILD_DIR ?? '.'] = process.argv.slice(2);
+const [study, directory] = process.argv.slice(2);
 for (const app of study ? [study] : ['gocl', 'goclj']) {
   if (!['gocl', 'goclj'].includes(app)) throw Error(`Unknown Go study ${app}.`);
   for (const mode of ['native', 'hir']) await test(app, mode, directory);

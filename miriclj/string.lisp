@@ -104,25 +104,67 @@
         (unless (zerop index) (write-string separator out))
         (write-string (scalar-text-value (seq-first cursor)) out)))))
 
-(defmacro define-string-var (name (min max) parameters &body body)
-  `(install-var "clojure.string" ,name
+(defmacro define-string-var (name arglists doc parameters &body body)
+  `(install-extension ,(concatenate 'string "clojure.string/" name) ',arglists ,doc
      (lambda (&rest args)
-       (unless (<= ,min (length args) ,max)
+       (unless (<= ,(length (first arglists)) (length args) ,(length (car (last arglists))))
          (raise-clj :arity "~A called with ~D arguments" ,name (length args)))
        (apply (lambda ,parameters ,@body) args))))
 
-(define-string-var "reverse" (1 1) (s) (reverse (require-text s)))
-(define-string-var "trim" (1 1) (s)
-  (let ((start (position-if-not #'java-whitespace-p (require-text s))))
-    (if start (subseq s start (1+ (position-if-not #'java-whitespace-p s :from-end t))) "")))
-(define-string-var "split-lines" (1 1) (s) (split-text-lines s))
-(define-string-var "escape" (2 2) (s cmap) (escape-text s cmap))
-(define-string-var "join" (1 2) (&rest args) (apply #'join-text args))
-(define-string-var "blank?" (1 1) (s)
+(defun text-index (s value from reverse)
+  ;; FROM constrains the start of the match, including for overlapping
+  ;; matches. An empty string also has a position after the last scalar.
+  (let* ((text (receiver-text s)) (n (length text))
+         (needle (if (characterp value) (string value) (require-text value)))
+         (size (length needle)) (i (checked-int-argument from)))
+    (if reverse
+        (when (>= i 0)
+          (if (zerop size) (min i n)
+              (search needle text :from-end t :end2 (min n (+ i size)))))
+        (if (zerop size) (min n (max i 0))
+            (when (< i n) (search needle text :start2 (max 0 i)))))))
+
+(define-string-var "index-of" ((s value) (s value from-index))
+  "Find the first occurrence of a character or string starting at or after from-index. Return a scalar index or nil."
+  (s value &optional (from 0)) (text-index s value from nil))
+(define-string-var "last-index-of" ((s value) (s value from-index))
+  "Find the last occurrence starting at or before from-index. Return a scalar index or nil."
+  (s value &optional (from nil supplied))
+  (let ((text (receiver-text s)))
+    (text-index text value (if supplied from (length text)) t)))
+
+(defun trim-text (s left right)
+  (require-text s)
+  (let ((start (if left (position-if-not #'java-whitespace-p s) 0)))
+    (if start
+        (subseq s start (if right (1+ (or (position-if-not #'java-whitespace-p s :from-end t) -1))
+                            (length s)))
+        "")))
+
+(define-string-var "reverse" ((s)) "Reverse the Unicode scalars in s."
+  (s) (reverse (require-text s)))
+(define-string-var "trim" ((s)) "Remove whitespace from both ends of s."
+  (s) (trim-text s t t))
+(define-string-var "triml" ((s)) "Remove leading whitespace."
+  (s) (trim-text s t nil))
+(define-string-var "trimr" ((s)) "Remove trailing whitespace."
+  (s) (trim-text s nil t))
+(define-string-var "trim-newline" ((s)) "Remove trailing carriage returns and line feeds."
+  (s) (string-right-trim '(#\Return #\Linefeed) (require-text s)))
+(define-string-var "split-lines" ((s)) "Split on LF or CRLF and discard trailing empty lines."
+  (s) (split-text-lines s))
+(define-string-var "escape" ((s cmap)) "Replace characters using cmap. Keep characters that map to nil or false."
+  (s cmap) (escape-text s cmap))
+(define-string-var "join" ((coll) (separator coll)) "Join the string values in coll with an optional separator."
+  (&rest args) (apply #'join-text args))
+(define-string-var "blank?" ((s)) "Test whether s is nil, empty or entirely whitespace." (s)
   (clj-bool (or (not (truthy-p s)) (every #'java-whitespace-p (require-text s)))))
-(define-string-var "starts-with?" (2 2) (s needle) (string-predicate s needle :prefix))
-(define-string-var "ends-with?" (2 2) (s needle) (string-predicate s needle :suffix))
-(define-string-var "includes?" (2 2) (s needle) (string-predicate s needle :contains))
+(define-string-var "starts-with?" ((s substr)) "Test whether s starts with substr."
+  (s needle) (string-predicate s needle :prefix))
+(define-string-var "ends-with?" ((s substr)) "Test whether s ends with substr."
+  (s needle) (string-predicate s needle :suffix))
+(define-string-var "includes?" ((s substr)) "Test whether s contains substr."
+  (s needle) (string-predicate s needle :contains))
 
 ;; Unicode SpecialCasing.txt unconditional multi-character uppercase mappings.
 (defparameter *upper-expansions*
@@ -163,9 +205,11 @@
                   (not (cased-neighbor text i 1))) (write-char (code-char #x3c2) s))
             (t (write-char (simple-case-character c upper) s))))))
 
-(define-string-var "upper-case" (1 1) (s) (change-case (receiver-text s) t))
-(define-string-var "lower-case" (1 1) (s) (change-case (receiver-text s) nil))
-(define-string-var "capitalize" (1 1) (s)
+(define-string-var "upper-case" ((s)) "Convert s to uppercase."
+  (s) (change-case (receiver-text s) t))
+(define-string-var "lower-case" ((s)) "Convert s to lowercase."
+  (s) (change-case (receiver-text s) nil))
+(define-string-var "capitalize" ((s)) "Uppercase the first scalar and lowercase the rest." (s)
   (let ((text (receiver-text s)))
     (if (< (length text) 2) (change-case text t)
         (concatenate 'string (change-case (subseq text 0 1) t)

@@ -457,24 +457,11 @@
          (if (identical? reader entry)
            (recur)
            ;; conj is more efficient here than into because it doesn't perform
-@@ -173,6 +175,11 @@
-           (if (= 1 n) "" "s")))
-       vs)))
-
-+(defn- slash-at [s]
-+  (loop [i 0]
-+    (when (< i (count s))
-+      (if (= \/ (nth s i)) i (recur (inc i))))))
-+
- (defn- parse-symbol
-   "Parses a string into an unqualified or namespaced symbol.
-   Supports array class symbols such as `foobar/3`."
-@@ -180,17 +187,17 @@
+@@ -180,17 +182,17 @@
    (when-not (or (= token "")
                  (str/ends-with? token ":")
                  (str/starts-with? token "::"))
--    (if-let [ns-idx (str/index-of token "/")]
-+    (if-let [ns-idx (slash-at token)]
+     (if-let [ns-idx (str/index-of token "/")]
        (let [ns (subs token 0 ns-idx)
              ns-idx (inc ns-idx)]
          (when-not (== ns-idx (count token))
@@ -485,12 +472,11 @@
                             (not (= "" sym))
                             (not (str/ends-with? ns ":"))
                             (or (= sym "/")
--                               (nil? (str/index-of sym "/")))))
-+                               (nil? (slash-at sym)))))
+                                (nil? (str/index-of sym "/")))))
                (symbol ns sym)))))
        (symbol token))))
 
-@@ -206,22 +213,4 @@
+@@ -206,22 +208,4 @@
 
      (or (parse-symbol token)
          ;; Match tools.reader exceptions because clojure-lsp parses their messages.

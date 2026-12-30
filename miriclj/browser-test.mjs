@@ -374,6 +374,16 @@ try {
   await click('restart');
   await until('!document.querySelector("#evaluate").disabled');
   assert.equal(await submit(quit.keyword), ':quit');
+  // Run the self-contained portable fixtures in the restarted worksheet.
+  // Each changes the active namespace. Collections exercises chunked
+  // sequences and seque on the browser's green-thread scheduler.
+  for (const name of ['stream', 'format', 'collections', 'info', 'bindings', 'structs', 'printers', 'protocols', 'vectors']) {
+    const file = 'core-' + name + '.clj';
+    const source = await fs.readFile(new URL('tests/' + file, import.meta.url), 'utf8');
+    assert.equal(await submit(source), ':' + name + '-passed', file);
+  }
+  const bindings = await fs.readFile(new URL('tests/repl-bindings.clj', import.meta.url), 'utf8');
+  assert.equal(await submit(bindings), ':repl-bindings-passed');
   if (server) for (const runtime of ['wasmtime', 'node']) {
     // Separate origins keep one worksheet's saved session out of the other.
     const http = testPorts.http + (runtime === 'node' ? 1 : 0);

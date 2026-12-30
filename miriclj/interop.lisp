@@ -325,7 +325,7 @@
       (flet ((run (this)
                (declare (ignore this))
                (let ((*pending-receiver* receiver)
-                     (*var-bindings* bindings) (*conveyed-bindings* bindings)
+                     (*var-bindings* bindings) (*conveyed-bindings* bindings) (*pushed-bindings* nil)
                      (*current-namespace* namespace) (*evaluation-mode* mode))
                  (handler-case (foreign-operand (apply worker arguments))
                    (clj-error (condition)

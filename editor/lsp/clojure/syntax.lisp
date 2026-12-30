@@ -260,7 +260,7 @@
            (and (= point (node-end node))
                 (or (node-incomplete node) (member (node-kind node) '(:atom :function :prefix)))))))
 
-(defun path-at (doc point &optional completing)
+(defun path-at (doc point)
   ;; Quoted data and discarded forms must never become enclosing calls.
   (let ((comment (find-if (lambda (item) (at-point-p item point)) (document-comments doc)))
         (path nil))
@@ -268,13 +268,14 @@
     (loop with items = (document-forms doc)
           for node = (find-if (lambda (item) (at-point-p item point)) items)
           while node do
-            ;; A top-level (require '["module" ...]) quotes the
-            ;; libspec. Only completion needs its literal import slots.
-            (unless (and completing (eq (node-kind node) :quoted)
+            ;; Top-level require and use quote their literal libspecs.
+            ;; The import slots still denote bindings.
+            (unless (and (eq (node-kind node) :quoted)
                          (char= (char (document-text doc) (node-start node)) #\')
-                         (null (rest path)) (equal (operator-name (first path)) "require")
+                         (null (rest path))
+                         (member (operator-name (first path)) '("require" "use") :test #'equal)
                          (let ((spec (first (parts node))))
-                           (and spec (member (node-kind spec) '(:string :vector)))))
+                           (and spec (member (node-kind spec) '(:atom :string :vector)))))
               (push node path)
               (when (member (node-kind node) '(:quoted :opaque)) (return)))
             (setf items (parts node))
@@ -302,36 +303,90 @@
               (miriclj::read-string-body reader)))
           (subseq text 1 (1- (length text)))))))
 
-(defun import-names (specs context budget)
+(defun library-spec (doc spec op)
+  ;; USE only accepts Clojure libraries. Never interpret a computed
+  ;; argument as a path or turn an unknown filter into a wildcard.
+  (unless (member op '("use" ":use") :test #'equal)
+    (return-from library-spec (unquote-node spec)))
+  (let ((lib (if (equal op ":use") spec
+                 (when (and (eq (node-kind spec) :quoted)
+                            (char= (char (document-text doc) (node-start spec)) #\'))
+                   (unquote-node spec))))
+        (seen nil) (exclude nil) (names nil))
+    (flet ((symbol-site-p (node)
+             (let ((s (atom-text node)))
+               (and s (miriclj::valid-name-p s) (not (numeric-token-p s))
+                    (not (miriclj::namespace-separator s))
+                    (not (member s '("true" "false" "nil") :test #'equal))))))
+      (unless (and lib (member (node-kind lib) '(:atom :vector))
+                   (symbol-site-p (or (first (parts lib)) lib)))
+        (return-from library-spec nil))
+      (loop for (key value) on (cdr (parts lib)) by #'cddr for option = (atom-text key) do
+        (unless (and value (not (member option seen :test #'equal))
+                     (cond ((equal option ":as") (and (symbol-site-p value) (not (find #\/ (atom-text value)))))
+                           ((equal option ":rename")
+                            (and (eq (node-kind value) :map) (evenp (length (parts value)))
+                                 (every #'symbol-site-p (parts value))))
+                           ((member option '(":only" ":exclude") :test #'equal)
+                            (and (or (member (node-kind value) '(:list :vector))
+                                     (and (equal option ":exclude") (eq (node-kind value) :set)))
+                                 (every #'symbol-site-p (parts value))))))
+          (return-from library-spec nil))
+        (push option seen)
+        (cond ((equal option ":exclude") (setf exclude (parts value)))
+              ((equal option ":rename")
+               (setf names (make-hash-table :test 'equal))
+               (loop for (from to) on (parts value) by #'cddr
+                     do (when (gethash (atom-text from) names) (return-from library-spec nil))
+                        (setf (gethash (atom-text from) names) (atom-text to))))))
+      ;; Each provider name gets one lookup, even for large wildcard
+      ;; imports. Exclusions take precedence regardless of option order.
+      (when exclude
+        (unless names (setf names (make-hash-table :test 'equal)))
+        (dolist (node exclude) (setf (gethash (atom-text node) names) nil)))
+      (values lib (cons (if (member ":only" seen :test #'equal) :only :all) names)))))
+
+(defun import-local-name (source filters)
+  (if (cdr filters) (gethash source (cdr filters) source) source))
+
+(defun import-names (doc op specs context budget)
   (let ((aliases (context-aliases context)) (refers (context-refers context))
+        (refer-all (context-refer-all context))
         (requires (context-requires context)) (modules (context-modules context)))
     (dolist (spec specs)
       (unless (plusp budget) (return))
-      (let* ((lib (unquote-node spec)) (items (parts lib)) (head (or (first items) lib))
-             (module (source-string head))
-             ;; Compute a key only. No module is loaded.
-             (owner (or (atom-text head) (when (and module (< 0 (length module) 1024))
-                                           (miriclj::module-owner module)))))
-        (when (and owner (< 0 (length owner) 1024))
-          ;; The runtime installs *MODULE-SPECIFIERS* only after a
-          ;; successful require. Keep unsaved imports in this snapshot.
-          (if module
-              (progn (push (cons owner module) modules)
-                     (decf budget (+ 64 (length owner) (length module))))
-              (progn (push owner requires) (decf budget 64)))
-          (loop for (key value) on (cdr items) by #'cddr while (and value (plusp budget)) do
-            (cond ((and (member (atom-text key) '(":as" ":as-alias") :test #'equal) (atom-text value))
-                   (decf budget 64)
-                   (push (cons (atom-text value) owner) aliases))
-                  ((and (equal (atom-text key) ":default") (atom-text value))
-                   (decf budget (+ 64 (length owner)))
-                   (push (cons (atom-text value) (concatenate 'string owner "/default")) refers))
-                  ((equal (atom-text key) ":refer")
-                   (loop for site in (parts value) for name = (atom-text site)
-                         while (plusp budget) when name do
-                           (decf budget (+ 64 (length owner) (length name)))
-                           (push (cons name (concatenate 'string owner "/" name)) refers))))))))
-    (values (make-context :namespace (context-namespace context) :aliases aliases :refers refers
+      (multiple-value-bind (lib filters) (library-spec doc spec op)
+        (let* ((items (parts lib)) (head (or (first items) lib))
+               (module (source-string head))
+               ;; Compute a key only. No module is loaded.
+               (owner (or (atom-text head) (when (and module (< 0 (length module) 1024))
+                                             (miriclj::module-owner module)))))
+          (when (and owner (< 0 (length owner) 1024))
+            ;; The runtime installs *MODULE-SPECIFIERS* only after a
+            ;; successful require. Keep unsaved imports in this snapshot.
+            (if module
+                (progn (push (cons owner module) modules)
+                       (decf budget (+ 64 (length owner) (length module))))
+                (progn (push owner requires) (decf budget 64)))
+            (when (eq (first filters) :all)
+              (pushnew (cons owner filters) refer-all :test #'equal))
+            (loop for (key value) on (cdr items) by #'cddr while (and value (plusp budget)) do
+              (cond ((and (member (atom-text key) '(":as" ":as-alias") :test #'equal) (atom-text value))
+                     (decf budget 64)
+                     (push (cons (atom-text value) owner) aliases))
+                    ((and (equal (atom-text key) ":default") (atom-text value))
+                     (decf budget (+ 64 (length owner)))
+                     (push (cons (atom-text value) (concatenate 'string owner "/default")) refers))
+                    ((and (not module) (equal (atom-text key) ":refer") (equal (atom-text value) ":all"))
+                     (decf budget 64)
+                     (pushnew (list owner) refer-all :test #'equal))
+                    ((equal (atom-text key) (if filters ":only" ":refer"))
+                     (loop for site in (parts value) for name = (atom-text site)
+                           for local = (and name (import-local-name name filters))
+                           while (plusp budget) when local do
+                             (decf budget (+ 64 (length owner) (length name)))
+                             (push (cons local (concatenate 'string owner "/" name)) refers)))))))))
+    (values (make-context :namespace (context-namespace context) :aliases aliases :refers refers :refer-all refer-all
                           :requires requires :modules modules :excluded (context-excluded context))
             budget)))
 
@@ -405,8 +460,13 @@
         (budget (* 64 (length (document-text doc))))
         (definitions nil))
     (push (cons 0 context) (document-contexts doc))
-    (labels ((imports (items base)
-               (multiple-value-bind (next left) (import-names items base budget)
+    (labels ((imports (op items base)
+               (multiple-value-bind (next left) (import-names doc op items base budget)
+                 ;; Contexts share the previous clause's tail. Keep only the
+                 ;; new namespace names when detaching a saved document.
+                 (loop for tail on (context-requires next)
+                       until (eq tail (context-requires base))
+                       do (push (car tail) (document-requires doc)))
                  (setf budget left)
                  (unless (plusp left) (setf (document-incomplete-index doc) t))
                  next))
@@ -446,8 +506,8 @@
                     (let ((name (atom-text (unquote-node site))))
                       (when (and name (< 0 (length name) 1024))
                         (switch (node-end form) (or (gethash name namespaces) (make-context :namespace name))))))
-                   ((equal op "require")
-                    (switch (node-end form) (imports args context)))
+                   ((member op '("require" "use") :test #'equal)
+                    (switch (node-end form) (imports op args context)))
                    (kind
                     (let ((binding (definition doc context form op kind)))
                       (when binding
@@ -455,8 +515,8 @@
                           (let* ((name (binding-name binding))
                                  (next (make-context :namespace name)))
                             (dolist (clause (rest args))
-                              (cond ((equal (operator-name clause) ":require")
-                                     (setf next (imports (rest (parts clause)) next)))
+                              (cond ((member (operator-name clause) '(":require" ":use") :test #'equal)
+                                     (setf next (imports (operator-name clause) (rest (parts clause)) next)))
                                     ((equal (operator-name clause) ":refer-clojure")
                                      (dolist (site (excluded-core-sites (rest (parts clause))))
                                        (unless (context-excluded next)
@@ -478,7 +538,7 @@
 (defun ensure-analyzed (doc)
   ;; Changes only have to synchronize text and positions. The first
   ;; query for a version (including a push) builds its syntax and index.
-  (when (and (document-text doc) (null (document-contexts doc)))
+  (when (and (document-version doc) (document-text doc) (null (document-contexts doc)))
     (analyze-document doc)))
 
 (defun destructuring-names (pattern add)

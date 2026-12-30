@@ -36,7 +36,7 @@ export function setup(config, examples, syntax, {inspector, debuggerOptions, lsp
       if (data.namespace !== undefined) namespace.textContent = data.namespace;
       if (data.type === 'ready') {
         release();
-        if (data.lsp) source.connect(worker);
+        if (data.lsp) source.connect(worker, data.projectUri);
       }
       if (data.type === 'lsp-error' || data.quit) source.disconnect(data.message);
     });

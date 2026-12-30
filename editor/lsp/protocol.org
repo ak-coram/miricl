@@ -10,27 +10,29 @@ Microsoft's [[https://microsoft.github.io/language-server-protocol/specification
 
 The [[file:common-lisp/protocol.lisp][Common Lisp]] and [[file:clojure/protocol.lisp][Clojure]] servers negotiate capabilities at
 initialization. The [[file:common-lisp/queries.lisp][Common Lisp queries]] and [[file:clojure/queries.lisp][Clojure queries]] use open
-documents and the live image. The table describes client requests.
+documents and the live image. Clojure also indexes required source
+files. The table describes client requests.
 Some features use several requests. A server may also send notifications
 such as push diagnostics.
 
 | Workflow | Common Lisp | Clojure | Worksheet |
 |----------+-------------+---------+-----------|
 | Completion, hover, signature help | Yes | Yes | Both |
-| Go to definition | Open documents | Open documents | F12 |
+| Go to definition | Open and loaded source | Open, required and loaded source | F12 in input and development sources |
+| References, document highlights, workspace symbols | Yes | Yes | No LSP commands |
+| Workspace folders | No | No | No |
 | Document symbols | Yes | Yes | No outline command |
 | Document diagnostics | Push and pull | Push and pull | Both |
 | Indent document, range, multiple ranges, newline | Yes | No | Common Lisp uses LSP. Clojure uses its local mode. |
-| Selection ranges, folding, document highlights | No | No | No LSP commands |
-| References, rename, workspace symbols | No | No | No LSP commands |
+| Selection ranges, folding, rename | No | No | No LSP commands |
 | Declaration, implementation, type definition, call and type hierarchies | No | No | No LSP commands |
 | Code actions, quick fixes, lenses, command execution | No | No | No LSP commands |
 | Semantic tokens, inlay hints, inline values and inline completion | No | No | Local syntax highlighting |
-| Workspace diagnostics and file watching | No | No | Open buffers only |
+| Workspace diagnostics | No | No | Input diagnostics only |
 
-For navigation, selection and folding can use existing source ranges.
-Find references and rename need identities for all occurrences, including
-shadowed names and definitions outside the open buffers. A diagnostic
+Selection and folding can use existing source ranges. Rename would need
+to check that the replacement preserves binding identity at every use,
+including in files outside the open buffers. A diagnostic
 can support a quick fix once the server can prove which source edit
 preserves the intended binding. The sections below also cover optional
 protocol features such as notebook sync, file events and save hooks.
@@ -135,6 +137,32 @@ hierarchical results.
 | textDocument/signatureHelp | C → S | SignatureHelpParams | (SignatureHelp or null) | textDocument.signatureHelp | signatureHelpProvider |
 | textDocument/definition | C → S | DefinitionParams | (Definition or DefinitionLink[] or null) | textDocument.definition | definitionProvider |
 | textDocument/documentSymbol | C → S | DocumentSymbolParams | (SymbolInformation[] or DocumentSymbol[] or null) | textDocument.documentSymbol | documentSymbolProvider |
+| textDocument/references | C → S | ReferenceParams | (Location[] or null) | textDocument.references | referencesProvider |
+| textDocument/documentHighlight | C → S | DocumentHighlightParams | (DocumentHighlight[] or null) | textDocument.documentHighlight | documentHighlightProvider |
+| workspace/symbol | C → S | WorkspaceSymbolParams | (SymbolInformation[] or WorkspaceSymbol[] or null) | workspace.symbol | workspaceSymbolProvider |
+
+Both servers honor =context.includeDeclaration= in references.
+Highlights are local to the current document. References and workspace
+symbols cover open documents. Clojure also searches files reached by
+following literal =require= and =use= forms and their namespace clauses
+transitively.
+Looking up a live definition does not index its file.
+Workspace symbols include each declaration's name range and URI.
+
+** Clojure file notifications
+
+The launcher or browser mount selects one project. Neither server uses
+=rootUri=, negotiates folder changes or registers watchers. The
+[[file:clojure/project.lisp][Clojure server]] refreshes required files on queries and accepts
+=workspace/didChangeWatchedFiles= notifications. For a required namespace,
+it checks =:paths= and prepared Git sources before live CIDER metadata.
+Explicit relative filenames start in the project directory.
+The [[file:sources.lisp][shared source lookup]] maps recorded filenames and prepared JavaScript
+entries to editor locations.
+
+| Method | Direction | Parameters | Result | Client capability | Server capability |
+|--------+-----------+------------+--------+-------------------+-------------------|
+| workspace/didChangeWatchedFiles | C → S | DidChangeWatchedFilesParams | – | workspace.didChangeWatchedFiles | – |
 
 ** Document diagnostics
 
@@ -179,16 +207,13 @@ refresh only helps if ranges can change independently of text.
 
 ** Index and navigation
 
-Add bounded workspace indexing and exact occurrence ranges first. Preserve
-reference identity through shadowing and redefinition. Declaration,
-implementation and type definition need distinct evidence for each language.
+Lazy symbol resolution would need stable identities across source edits.
+Declaration, implementation and type definition need distinct evidence
+for each language.
 
 | Method | Direction | Parameters | Result | Client capability | Server capability |
 |--------+-----------+------------+--------+-------------------+-------------------|
-| workspace/symbol | C → S | WorkspaceSymbolParams | (SymbolInformation[] or WorkspaceSymbol[] or null) | workspace.symbol | workspaceSymbolProvider |
 | workspaceSymbol/resolve | C → S | WorkspaceSymbol | WorkspaceSymbol | workspace.symbol.resolveSupport | workspaceSymbolProvider.resolveProvider |
-| textDocument/references | C → S | ReferenceParams | (Location[] or null) | textDocument.references | referencesProvider |
-| textDocument/documentHighlight | C → S | DocumentHighlightParams | (DocumentHighlight[] or null) | textDocument.documentHighlight | documentHighlightProvider |
 | textDocument/declaration | C → S | DeclarationParams | (Declaration or DeclarationLink[] or null) | textDocument.declaration | declarationProvider |
 | textDocument/implementation | C → S | ImplementationParams | (Definition or DefinitionLink[] or null) | textDocument.implementation | implementationProvider |
 | textDocument/typeDefinition | C → S | TypeDefinitionParams | (Definition or DefinitionLink[] or null) | textDocument.typeDefinition | typeDefinitionProvider |
@@ -219,16 +244,14 @@ into readable files.
 | workspace/textDocumentContent | C → S | TextDocumentContentParams | TextDocumentContentResult | workspace.textDocumentContent | workspace.textDocumentContent |
 | workspace/textDocumentContent/refresh | S → C | TextDocumentContentRefreshParams | null | – | – |
 
-** Workspace changes and diagnostics
+** Workspace diagnostics
 
-Require an explicit root policy, file invalidation, bounded scanning and
-cache ownership. Only request refresh when supported by the client.
+Document diagnostics already consult other indexed sources. Reporting
+all workspace diagnostics would require tracking which reports the
+client holds and clearing withdrawn files.
 
 | Method | Direction | Parameters | Result | Client capability | Server capability |
 |--------+-----------+------------+--------+-------------------+-------------------|
-| workspace/workspaceFolders | S → C | – | (WorkspaceFolder[] or null) | workspace.workspaceFolders | workspace.workspaceFolders |
-| workspace/didChangeWorkspaceFolders | C → S | DidChangeWorkspaceFoldersParams | – | – | workspace.workspaceFolders.changeNotifications |
-| workspace/didChangeWatchedFiles | C → S | DidChangeWatchedFilesParams | – | workspace.didChangeWatchedFiles | – |
 | workspace/diagnostic | C → S | WorkspaceDiagnosticParams | WorkspaceDiagnosticReport | workspace.diagnostics | diagnosticProvider.workspaceDiagnostics |
 | workspace/diagnostic/refresh | S → C | – | null | workspace.diagnostics.refreshSupport | – |
 
@@ -298,7 +321,7 @@ Saving synchronizes state. Neither server currently supplies a pre-save edit.
 
 ** File operations
 
-Defer until the workspace model can update references consistently across
+Defer until the servers can update references consistently across
 file operations.
 
 | Method | Direction | Parameters | Result | Client capability | Server capability |
@@ -338,15 +361,17 @@ data and extra resolve requests.
 | workspace/codeLens/refresh | S → C | – | null | workspace.codeLens | – |
 | textDocument/moniker | C → S | MonikerParams | (Moniker[] or null) | textDocument.moniker | monikerProvider |
 
-** Configuration and dynamic registration
+** Configuration and workspace folders
 
-Static negotiation is sufficient initially. No server-to-client requests are
-required for the current feature set.
+Neither server requests editor settings, changes project directories
+or registers capabilities dynamically.
 
 | Method | Direction | Parameters | Result | Client capability | Server capability |
 |--------+-----------+------------+--------+-------------------+-------------------|
 | workspace/configuration | S → C | ConfigurationParams | LSPAny[] | workspace.configuration | – |
 | workspace/didChangeConfiguration | C → S | DidChangeConfigurationParams | – | workspace.didChangeConfiguration | – |
+| workspace/workspaceFolders | S → C | – | (WorkspaceFolder[] or null) | workspace.workspaceFolders | workspace.workspaceFolders |
+| workspace/didChangeWorkspaceFolders | C → S | DidChangeWorkspaceFoldersParams | – | – | workspace.workspaceFolders.changeNotifications |
 | client/registerCapability | S → C | RegistrationParams | null | – | – |
 | client/unregisterCapability | S → C | UnregistrationParams | null | – | – |
 

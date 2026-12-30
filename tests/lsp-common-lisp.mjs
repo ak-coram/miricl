@@ -6,13 +6,14 @@ import analysis from './lsp-cl-analysis.mjs';
 import clauses from './lsp-cl-clauses.mjs';
 import completion from './lsp-cl-completion.mjs';
 import indent from './lsp-cl-indent.mjs';
-import project from './lsp-cl-project.mjs';
+import project, {testLiveDefinitions} from './lsp-cl-project.mjs';
 import resolution, {assertWarnings} from './lsp-cl-resolution.mjs';
 import rules from './lsp-cl-rules.mjs';
 import callCompletion from './lsp-cl-call-completion.mjs';
 import objects from './lsp-cl-objects.mjs';
 import packages from './lsp-cl-packages.mjs';
 import syntaxCompletion from './lsp-cl-syntax-completion.mjs';
+import references from './lsp-cl-references.mjs';
 
 const [directory = '.'] = process.argv.slice(2);
 const image = readFileSync(directory + '/miricl.wasm');
@@ -20,8 +21,11 @@ const lsp = readFileSync(directory + '/miricl-lsp.wasm');
 const connect = readFileSync(new URL('../repl/connect.lisp', import.meta.url), 'utf8');
 const run = (encoding, push, test) => withSession(loadMiricl, image, lsp, connect, encoding, push, test);
 
+await testLiveDefinitions(directory + '/miricl.wasm', directory + '/miricl-lsp.wasm');
+
 await run('utf-16', false, async client => {
   assert.equal(client.capabilities.diagnosticProvider.interFileDependencies, true);
+  await references(client);
   await resolution(client);
   await analysis(client);
   await rules(client);
@@ -60,6 +64,7 @@ const helper = '(in-package :utilities)\n(defun convert (x) x)';
 
 async function exercise(client) {
   const {open, change, close, pull, request, send, vm, capabilities} = client;
+  await references(client);
   await indent(client);
   await clauses(client);
   await completion(client);

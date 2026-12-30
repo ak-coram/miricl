@@ -1,8 +1,0 @@
-{
-  "name": "goclj",
-  "private": true,
-  "dependencies": {
-    "react": "^19",
-    "react-dom": "^19"
-  }
-}

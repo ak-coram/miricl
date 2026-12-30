@@ -1,12 +1,13 @@
 // Real project-local installs. Run on each supported Node platform.
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import fs from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {gunzipSync} from 'node:zlib';
-import {clojureEntries, runPreparation, readPreparedJs} from '../scripts/js-project.mjs';
+import {clojureEntries, prepareClojureProject, runPreparation, readPreparedJs} from '../scripts/js-project.mjs';
 import {npmWorker} from '../scripts/build-launcher.mjs';
 import {windowsRolldownBindings} from '../scripts/prepare-js.mjs';
 
@@ -73,14 +74,30 @@ async function check(root) {
   const direct = await manifest(plain);
   assert.ok(direct.standalone);
   assert.deepEqual(direct.modules, [[local.specifier, ['default', 'n', 'then']]]);
+  const index = 'deps/@entries-sources.json';
+  const directSources = await json(plain, index);
+  assert.equal(directSources.system, null);
+  assert.deepEqual(directSources.modules, [[local.specifier, local.specifier.slice(2), false, [], null]]);
+  const scopedLocal = entries => runPreparation(() => worker, plain, entries,
+    {key: 'local@widget', system: 'local/widget', definition: true});
+  await scopedLocal([{...local, private: true}]);
+  const privateSources = await json(plain, 'deps/local@widget-sources.json');
+  assert.equal(privateSources.system, 'local/widget');
+  assert.equal(privateSources.modules[0][2], true);
+  await scopedLocal([{...local, private: true}, local]);
+  assert.equal((await json(plain, 'deps/local@widget-sources.json')).modules[0][2], false);
+  await scopedLocal([]);
+  await absent(path.join(plain, 'deps/local@widget-sources.json'));
   await absent(path.join(plain, 'package.json'));
   await absent(path.join(plain, 'package-lock.json'));
   await absent(path.join(plain, 'build'));
   await save(plain, local.specifier, 'export const bad = ;');
   await assert.rejects(prepareJs(plain, [local]), /Cannot prepare.*données/u);
   assert.deepEqual(await manifest(plain), direct);
+  assert.deepEqual(await json(plain, index), directSources);
   await prepareJs(plain);
   assert.equal(await readPreparedJs(plain), undefined);
+  await absent(path.join(plain, index));
 
   for (const specifier of ['@scope', '--global', '../outside', './a/../outside', 'x;exec', 'foo@1', 'node:fs', 'x\0y'])
     await assert.rejects(prepareJs(plain, [entry(specifier, '^1')]), /specifier/u);
@@ -95,6 +112,7 @@ async function check(root) {
   const app = await project('app & data');
   await save(app, 'miricl-entry.mjs', 'export const message = "local file";');
   await save(app, 'bridge.mjs', `
+    // UTF-16 offsets after 😀
     import React, {useState} from 'react';
     export {message} from './miricl-entry.mjs';
     export function require() { return 7; }
@@ -113,6 +131,21 @@ async function check(root) {
   assert.ok(pkg.devDependencies.rolldown);
   assert.ok(pkg.dependencies.react && pkg.dependencies['react-dom']);
   const initial = await manifest(app);
+  const sourceIndex = await json(app, index);
+  const sources = new Map(sourceIndex.modules.map(([name, ...info]) => [name, info]));
+  const [filename, hidden, locations, digest] = sources.get('./bridge.mjs');
+  assert.equal(filename, 'bridge.mjs');
+  assert.equal(hidden, false);
+  const source = await fs.readFile(path.join(app, filename), 'utf8');
+  assert.equal(createHash('sha256').update(source).digest('hex'), digest);
+  for (const name of ['message', 'increment', 'default', 'tick', 'hook']) {
+    const [, start, end] = locations.find(row => row[0] === name);
+    assert.equal(source.slice(start, end), name);
+  }
+  const client = sources.get('react-dom/client')[0];
+  assert.ok(client.startsWith('deps/@entries-npm-modules/node_modules/react-dom/'));
+  assert.ok((await fs.stat(path.join(app, client))).isFile());
+  assert.ok(!JSON.stringify(initial).includes(digest));
   assert.match(initial.code, /@license/u);
   assert.match(initial.code, /Permission is hereby granted/u);
   const namespaces = (await import('data:text/javascript;base64,' + Buffer.from(initial.code).toString('base64'))).default;
@@ -153,6 +186,7 @@ async function check(root) {
   await save(app, 'deps/@entries-npm-modules/package.json', '{"devDependencies":');
   await prepareJs(app, versions);
   assert.deepEqual(await json(app, 'deps/@entries-npm-modules/package.json'), pkg);
+  assert.deepEqual(await json(app, index), sourceIndex);
   assert.deepEqual(await readPreparedJs(app), previous);
   assert.deepEqual(await fs.readFile(path.join(app, 'deps/@entries-npm-modules/package-lock.json')), locked);
   // Only an imported local file changes. It is not a declared entry.
@@ -228,12 +262,33 @@ async function check(root) {
   await prepareJs(overridden, [...react, tools(version)]);
   assert.equal((await json(overridden, 'deps/@entries-npm-modules/node_modules/rolldown/package.json')).version, version);
   await save(overridden, 'test.clj', '(ns test)');
-  for (const folder of ['build', '.git', 'node_modules', 'deps', 'src']) {
+  for (const folder of ['build', '.git', '.git-cache', 'node_modules', 'deps', 'deps/git', 'src']) {
     await fs.mkdir(path.join(overridden, folder), {recursive: true});
     await save(overridden, folder + '/source.cljc', '(ns source)');
   }
   const found = await clojureEntries({clojureFunction: () => (text, source) => [source]}, overridden);
   assert.deepEqual(found.map(row => row.specifier).sort(), ['src/source.cljc', 'test.clj']);
+  const projectSettings = {paths: ['src/', 'src/nested/', 'optional/'], git: [],
+    packages: [['react', '^19'], ['react-dom', '^19']]};
+  const vm = {clojureFunction(name) {
+    if (name === 'miriclj.internal/project-module-settings') return JSON.parse;
+    return (_text, file) => file.endsWith('.cljs') ? ['react-dom/client'] : [];
+  }};
+  await save(overridden, 'deps.edn', JSON.stringify(projectSettings));
+  await fs.mkdir(path.join(overridden, 'src/nested'));
+  await save(overridden, 'src/nested/main.cljs', '(ns example)');
+  const plan = await prepareClojureProject(vm, overridden);
+  assert.deepEqual(plan.entries.filter(row => row.source.endsWith('.cljs')).map(row => row.specifier),
+    ['react-dom/client']);
+  await prepareJs(overridden, [...plan.entries, tools(version)]);
+  await plan.commit();
+  const bundled = new Set((await manifest(overridden)).modules.map(([name]) => name));
+  assert.ok(bundled.has('react') && bundled.has('react-dom/client') && !bundled.has('react-dom'));
+  await assert.rejects(prepareJs(overridden, [...plan.entries, entry('react-dom/client', '^18')]),
+    /react-dom.*deps\.edn.*ASDF system example/u);
+  await assert.rejects(prepareJs(overridden, [{...entry('react-dom/client', '^19'), constraint: true}]),
+    /package name for :npm\/version/u);
+  await absent(path.join(overridden, 'deps/@classpath.edn'));
   await checkBinding(await fs.realpath(root), await fs.realpath(path.join(overridden, 'deps/@entries-npm-modules')));
   console.log(`Verified local and npm module preparation, conflicts, restoration and offline bundling on ${process.platform}/${process.arch}.`);
 }

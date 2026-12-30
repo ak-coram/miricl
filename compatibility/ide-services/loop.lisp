@@ -24,11 +24,13 @@
       (setf (gethash (symbol-name key) table) key))
     table))
 
-(defun parse-clauses (args text-of kind-of &key cursor report checkpoint)
+(defun parse-clauses (args text-of kind-of &key cursor report checkpoint bindings)
   ;; A lint pass returns expression positions only after recognizing the
   ;; whole syntax. For cursor queries stop before the current operand and
   ;; return the possible next keywords, spelling and preceding bindings.
-  (let ((forms nil) (previous nil) (lookahead nil) (steps 0)
+  ;; BINDINGS asks for groups of binding sites between expressions.
+  ;; Each group is visible to the following expressions, including THEN.
+  (let ((forms nil) (previous nil) (lookahead nil) (steps 0) (updates nil)
         (implicit nil) (destinations nil) (prologue t)
         (choices nil) (style nil) (variables nil) (group nil))
     (labels
@@ -135,20 +137,23 @@
                     (unless (or (accept :in) (accept :of))
                       (issue site "Expected IN or OF and a hash table."))
                     (expression)
-                    (when (accept :using) (take)))
+                    (when (accept :using)
+                      (let ((spec (take))) (when bindings (push (cons :using spec) group)))))
                    ((member kind '(:symbol :symbols :present-symbol :present-symbols
                                    :external-symbol :external-symbols))
                     (when (or (accept :in) (accept :of)) (expression)))
                    (t (return-from parse-clauses nil)))))
          (driver (with)
-           (let ((site (take))) (when cursor (binding site)))
+           (let ((site (take)))
+             (cond (cursor (binding site)) (bindings (push site group))))
            (optional-type)
            (when (and cursor (not with) (not args))
              (offer '(:from :upfrom :downfrom :to :upto :below :downto :above :by)))
            (cond (with (when (accept :=) (expression)))
                  ((or (accept :in) (accept :on)) (expression) (when (accept :by) (expression)))
                  ((accept :across) (expression))
-                 ((accept :=) (expression) (when (accept :then) (expression)))
+                 ((accept :=) (expression)
+                  (when (accept :then) (if bindings (push (take) updates) (expression))))
                  ((accept :being) (iterator))
                  ((member (word) '(:from :upfrom :downfrom :to :upto :below :downto :above :by))
                   (arithmetic))
@@ -162,6 +167,7 @@
                             (string-upcase name)))
                   (old (if dest (and key destinations (gethash key destinations)) implicit)))
              (when (and cursor dest) (binding dest))
+             (when (and bindings dest (not old)) (push dest group))
              (when (and old (not (eq old kind)))
                (issue site "Use separate INTO variables for incompatible LOOP results." "loop-result"))
              (cond ((not dest) (setf implicit kind))
@@ -210,7 +216,13 @@
                    (action 0)))
         ;; Parallel drivers become visible together. Do not offer their
         ;; names in their own initializer expressions.
-        (when group (setf variables (nconc group variables) group nil)))
+        (when group
+          (if bindings
+              (progn
+                (push (cons :bindings (nreverse group)) forms)
+                (setf forms (nconc updates forms) updates nil))
+              (setf variables (nconc group variables)))
+          (setf group nil)))
       (when cursor
         (when prologue (offer '(:for :as :with :repeat)))
         (offer '(:initially :finally :while :until))

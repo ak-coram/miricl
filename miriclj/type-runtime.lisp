@@ -38,6 +38,10 @@
 (defvar *counted-interface*
   (make-clj-protocol :name "clojure.lang.Counted"
     :methods (list (make-protocol-method :name "count" :arities '(1)))))
+(defvar *indexed-interface*
+  (make-clj-protocol :name "clojure.lang.Indexed"
+    :methods (list (make-protocol-method :name "nth" :arities '(2 3))
+                   (make-protocol-method :name "count" :arities '(1)))))
 (defvar *seqable-interface*
   (make-clj-protocol :name "clojure.lang.Seqable"
     :methods (list (make-protocol-method :name "seq" :arities '(1)))))
@@ -47,6 +51,9 @@
 (defvar *kv-reduce-interface*
   (make-clj-protocol :name "clojure.lang.IKVReduce"
     :methods (list (make-protocol-method :name "kvreduce" :arities '(3)))))
+(defvar *reduce-init-interface*
+  (make-clj-protocol :name "clojure.lang.IReduceInit"
+    :methods (list (make-protocol-method :name "reduce" :arities '(3)))))
 (defvar *comparator-interface*
   (make-clj-protocol :name "clojure.lang.Comparator"
     :methods (list (make-protocol-method :name "compare" :arities '(3)))))
@@ -67,9 +74,11 @@
         ((equal owner "clojure.lang.IBlockingDeref") *blocking-deref-interface*)
         ((equal owner "clojure.lang.IPending") *pending-interface*)
         ((equal owner "clojure.lang.Counted") *counted-interface*)
+        ((equal owner "clojure.lang.Indexed") *indexed-interface*)
         ((equal owner "clojure.lang.Seqable") *seqable-interface*)
         ((equal owner "clojure.lang.Reversible") *reversible-interface*)
         ((equal owner "clojure.lang.IKVReduce") *kv-reduce-interface*)
+        ((equal owner "clojure.lang.IReduceInit") *reduce-init-interface*)
         ((equal owner "clojure.lang.Comparator") *comparator-interface*)
         ((equal owner "clojure.lang.Closeable") *closeable-interface*)
         ((equal owner "clojure.lang.Comparable") *comparable-interface*)
@@ -153,8 +162,8 @@
                                        (qualified-name (definition-namespace (clj-protocol-name protocol))
                                                        (protocol-method-name method))))))
            (fn (if (truthy-p from-meta) from-meta
-                   (cdr (assoc (protocol-method-name method) (cdr (external-extension protocol receiver))
-                               :test #'equal)))))
+                   (value-get (cdr (external-extension protocol receiver))
+                              (keyword-value (protocol-method-name method))))))
       (when (truthy-p fn) (return-from dispatch-protocol-fallback (apply #'invoke-value fn args))))
     (let ((generic (cdr (assoc arity (protocol-method-entries method)))))
       (unless generic (missing-method protocol method arity))
@@ -439,6 +448,41 @@
         (setf (record-extensions copy) (and (plusp (value-count extensions)) extensions))
         copy)))
 
+(defun struct-template (basis)
+  (unless (struct-definition-p basis) (raise-clj :type "Expected a definition from create-struct"))
+  (struct-definition-template basis))
+
+(defcore "create-struct" (0 nil) (&rest keys)
+  (unless keys (raise-clj :argument "create-struct requires at least one key"))
+  (let ((pairs (loop for key in keys append (list key nil))))
+    (%struct-definition (collection-storage (array-map-from-even-pairs pairs (length pairs) t)))))
+
+(defcore "struct" (1 nil) (basis &rest values)
+  (let ((template (struct-template basis)))
+    (when (> (length values) (ash (length template) -1))
+      (raise-clj :argument "Too many values for the declared struct keys"))
+    (let ((pairs (if values (copy-seq template) template)))
+      (loop for value in values for i from 1 by 2 do (setf (svref pairs i) value))
+      (%struct-map pairs basis))))
+
+(defcore "struct-map" (1 nil) (basis &rest inits)
+  (let ((map (%struct-map (struct-template basis) basis)))
+    (when (oddp (length inits))
+      (raise-clj :argument "Missing value for struct key ~A" (pr-value (car (last inits)))))
+    (if inits (apply #'value-assoc map inits) map)))
+
+(defcore "accessor" (2 2) (basis key)
+  (let* ((template (struct-template basis)) (i (persistent-array-index template key)))
+    (unless i (raise-clj :argument "Undeclared struct key ~A" (pr-value key)))
+    (%struct-accessor basis (1+ i))))
+
+(flet ((describe-struct (name args doc)
+         (install-extension (qualified-name "clojure.core" name) args doc (core-function name))))
+  (describe-struct "create-struct" '((& keys)) "Define an ordered set of fixed keys for struct and struct-map.")
+  (describe-struct "struct" '((s & vals)) "Fill the keys of s in order. Missing values default to nil.")
+  (describe-struct "struct-map" '((s & inits)) "Create a struct from key/value pairs. Extra keys are allowed.")
+  (describe-struct "accessor" '((s key)) "Return a lookup function for a declared key of structs made with s."))
+
 (defcore "satisfies?" (2 2) (protocol receiver)
   (unless (clj-protocol-p protocol) (raise-clj :type "satisfies? requires a protocol"))
   (clj-bool (or (implements-protocol-p receiver protocol) (external-extension protocol receiver))))
@@ -537,19 +581,21 @@
     ("clojure.lang.ITransientAssociative" nil :transient-associative-interface :transient-interface :lookup-interface)
     ("clojure.lang.ITransientAssociative2" nil :transient-associative2-interface :transient-associative-interface)
     ("clojure.lang.ITransientMap" nil :transient-map-interface :transient-associative-interface)
-    ("clojure.lang.ITransientVector" nil :transient-vector-interface :transient-associative-interface)
+    ("clojure.lang.ITransientVector" nil :transient-vector-interface :transient-associative-interface :indexed-interface)
     ("clojure.lang.ITransientSet" nil :transient-set-interface :transient-interface)
     ("clojure.lang.IDeref" nil :deref-interface)
     ("clojure.lang.IBlockingDeref" nil :blocking-deref-interface)
     ("clojure.lang.IPending" nil :pending-interface)
     ("clojure.lang.Counted" nil :counted-interface)
+    ("clojure.lang.Indexed" nil :indexed-interface :counted-interface)
     ("clojure.lang.Future" ("java.util.concurrent.Future") :future-interface)
     ("clojure.lang.Seqable" nil :seqable-interface)
     ("clojure.lang.Reversible" nil :reversible-interface)
     ("clojure.lang.IKVReduce" nil :kv-reduce-interface)
+    ("clojure.lang.IReduceInit" nil :reduce-init-interface)
     ("clojure.lang.IPersistentCollection" nil :collection-interface :seqable-interface)
     ("clojure.lang.Associative" nil :associative-interface :collection-interface :lookup-interface)
-    ("clojure.lang.IPersistentVector" nil :vector-interface :associative-interface :reversible-interface :counted-interface)
+    ("clojure.lang.IPersistentVector" nil :vector-interface :associative-interface :reversible-interface :indexed-interface)
     ("clojure.lang.IPersistentMap" nil :map-interface :associative-interface :counted-interface)
     ("clojure.lang.IPersistentSet" nil :set-interface :collection-interface :counted-interface)
     ("clojure.lang.IRecord" nil :record-interface)
@@ -557,6 +603,7 @@
     ("clojure.lang.Keyword" nil :keyword-class :object-class :ifn-interface :comparable-interface)
     ("clojure.lang.Symbol" nil :symbol-class :object-class :ifn-interface :comparable-interface)
     ("clojure.lang.PersistentVector" nil :vector-class :object-class :vector-interface :ifn-interface :comparable-interface :editable-interface :kv-reduce-interface)
+    ("clojure.core.Vec" nil :primitive-vector-class :object-class :vector-interface :ifn-interface :comparable-interface :kv-reduce-interface)
     ("clojure.lang.APersistentVector$SubVector" nil :subvector-class :object-class :vector-interface :ifn-interface :comparable-interface :kv-reduce-interface)
     ("clojure.lang.PersistentVector$TransientVector" nil :transient-vector-class :object-class :transient-vector-interface :transient-associative2-interface :ifn-interface)
     ("clojure.lang.PersistentArrayMap$TransientArrayMap" nil :transient-array-map-class :object-class :transient-map-interface :transient-associative2-interface :ifn-interface)
@@ -564,6 +611,7 @@
     ("clojure.lang.PersistentHashSet$TransientHashSet" nil :transient-set-class :object-class :transient-set-interface :ifn-interface)
     ("clojure.lang.MapEntry" nil :entry-class :object-class :vector-interface :ifn-interface :comparable-interface)
     ("clojure.lang.PersistentArrayMap" nil :array-map-class :object-class :map-interface :ifn-interface :editable-interface :kv-reduce-interface)
+    ("clojure.lang.PersistentStructMap" nil :struct-map-class :object-class :map-interface :ifn-interface)
     ("clojure.lang.PersistentHashMap" nil :hash-map-class :object-class :map-interface :ifn-interface :editable-interface :kv-reduce-interface)
     ("clojure.lang.PersistentTreeMap" nil :tree-map-class :object-class :map-interface :ifn-interface :reversible-interface :kv-reduce-interface)
     ("clojure.lang.APersistentSet" nil :set-class :object-class :set-interface :ifn-interface)
@@ -636,6 +684,12 @@
     (raise-clj :type "Expected a Clojure protocol"))
   protocol)
 
+(install-var "miriclj.internal" "protocol-implementation"
+  (lambda (protocol receiver)
+    (checked-protocol protocol)
+    (if (implements-protocol-p receiver protocol) receiver
+        (cdr (external-extension protocol receiver)))))
+
 (defun extend-language-type (target &rest pairs)
   (unless (and (evenp (length pairs))
                (or (null target) (language-class-p target)))
@@ -646,13 +700,14 @@
       (when (directly-implements-p type protocol)
         (raise-clj :protocol "Type already directly implements ~A" (clj-protocol-name protocol)))
       (unless (map-value-p methods) (raise-clj :type "Expected a protocol method map"))
-      (push (cons protocol
-              (loop for entry in (data-items methods) for key = (entry-part entry 0) for fn = (entry-part entry 1)
-                    do (unless (and (named-value-p key) (eq :keyword (named-value-kind key))
-                                    (find-protocol-method protocol (named-value-text key))
-                                    (truthy-p (funcall (core-function "ifn?") fn)))
-                         (raise-clj :protocol "Invalid protocol method or implementation"))
-                    collect (cons (named-value-text key) fn))) updates))
+      (loop for entry in (data-items methods) for key = (entry-part entry 0) for fn = (entry-part entry 1)
+            unless (and (named-value-p key) (eq :keyword (named-value-kind key))
+                        (find-protocol-method protocol (named-value-text key))
+                        (truthy-p (funcall (core-function "ifn?") fn)))
+              do (raise-clj :protocol "Invalid protocol method or implementation"))
+      ;; Dispatch and find-protocol-impl share the validated persistent
+      ;; map. A retained protocol still sees its original extensions.
+      (push (cons protocol methods) updates))
     (dolist (update (nreverse updates))
       (let* ((qualified (clj-protocol-name (car update)))
              (protocol (copy-clj-protocol (checked-protocol (protocol-owner qualified))))

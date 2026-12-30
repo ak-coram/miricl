@@ -90,7 +90,7 @@ export async function stockCider(reload) {
 
 export async function exercise({runtime, host, plain, submit, reload}) {
   const local = terminalInput(host);
-  const terminal = plain ? source => plain.send(source, 'user=> ') : local;
+  const terminal = plain ? (source, prompt = 'user=> ') => plain.send(source, prompt) : local;
   if (plain) await terminal('(ns user)');
   assert.match(await terminal("(resolve 'nrepl.server/start-server)"), /nil/u);
   await absent();
@@ -113,6 +113,13 @@ export async function exercise({runtime, host, plain, submit, reload}) {
     if (submit) assert.equal(await submit('@live-count'), '42');
     assert.match(await terminal('@live-count'), /42/u);
     if (plain) assert.match(await local('@live-count'), /42/u);
+    await terminal("(in-ns 'terminal.external)", 'terminal.external=> ');
+    await run("(remove-ns 'terminal.external)");
+    assert.match(await terminal("[(ns-name *ns*) ::ready (find-ns 'terminal.external)]"), /\[user :user\/ready nil\]/u);
+    await terminal("(in-ns 'terminal.external)", 'terminal.external=> ');
+    await run("(remove-ns 'terminal.external) (create-ns 'terminal.external)");
+    assert.match(await terminal("[(ns-name *ns*) ::ready (some? (find-ns 'terminal.external))]"),
+      /\[user :user\/ready true\]/u);
     await terminal(':terminal-result');
     const waiting = first.send({op:'eval',session:legacy,code:'(read-line)'});
     await first.expect(waiting, r => r.status?.includes('need-input'));

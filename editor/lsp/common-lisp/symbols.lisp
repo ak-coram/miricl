@@ -17,13 +17,6 @@
   (and (> (length text) 7) (string-equal "(setf " text :end2 6)
        (char= (char text (1- (length text))) #\))))
 
-(defun external-name-p (session owner name)
-  (or (loop for doc being the hash-values of (session-documents session)
-            thereis (source-external-p doc owner name))
-      (let ((package (source-package owner)))
-        (when (setter-spelling-p name) (setf name (subseq name 6 (1- (length name)))))
-        (and package (eq (nth-value 1 (find-symbol name package)) :external)))))
-
 (defun resolve-name (context spelling)
   ;; Escaped colons are part of the name. Keep the original qualifier for
   ;; insertion and compare the unescaped names against the package tables.
@@ -122,7 +115,7 @@
          (kind (if setter (when (fboundp target) :function)
                    (symbol-kind symbol function-position)))
          (type (case kind ((:function :macro) 'function) (:class 'type) (t 'variable))))
-    (when kind
+    (when (and kind (not (and (eq type 'function) (source-hides-live-p target))))
       (let ((doc (miricl-editor-docs:lookup target type))
             (args (and (eq type 'function) (signature-text target))))
         (make-binding :name name :owner (package-name (or (symbol-package symbol) package))

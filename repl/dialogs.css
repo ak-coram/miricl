@@ -1,3 +1,8 @@
+    #project-definition {width:min(900px,94vw)}
+    #project-definition .cm-editor {max-height:65dvh}
+    #project-definition .cm-scroller {font:15px/1.55 "Lucida Console","Courier New",monospace;overflow:auto}
+    #project-definition .cm-line {padding:0 12px}
+    #definition-name {overflow-wrap:anywhere}
     #debugger { width: min(900px, calc(100vw - 32px)); max-height: 90dvh; padding: 0;
       border: 2px solid black; background: var(--paper); color: var(--ink); }
     #debugger::backdrop { background: rgb(0 0 0 / 35%); }

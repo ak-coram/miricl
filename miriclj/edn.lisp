@@ -125,24 +125,42 @@
                     (nth (1- month) '("Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug" "Sep" "Oct" "Nov" "Dec"))
                     day hour minute second year))))))
 
-(defcore "inst?" (1 1) (x) (clj-bool (clj-instant-p x)))
-(defcore "inst-ms" (1 1) (x)
-  (unless (clj-instant-p x) (raise-clj :type "Expected an instant"))
-  (clj-instant-millis x))
+(install-var "miriclj.internal" "instant-millis"
+  (lambda (x)
+    (unless (clj-instant-p x) (raise-clj :type "Expected a built-in instant"))
+    (clj-instant-millis x)))
+
+(defun read-uuid-tag (r body)
+  (or (and (stringp body) (parse-uuid-value body)) (reader-issue r :reader "Expected a UUID string")))
+
+;; The public map contains callable Vars. Use the same parsers directly
+;; for EDN so project manifests are independent of live Var bindings.
+(flet ((reader-var (name parser)
+         (install-var "miriclj.internal" name
+           (lambda (&rest args)
+             (unless (= (length args) 1) (core-arity-error name args))
+             (funcall parser (or *diagnostic-reader* (make-source-reader "")) (first args))))))
+  (define-var "clojure.core/default-data-readers"
+    (assoc-pair nil (keyword-value "doc") "Built-in reader Vars for UUIDs and instants, keyed by tag symbol.")
+    (make-data :map (list (%name :symbol "uuid") (reader-var "read-uuid" #'read-uuid-tag)
+                          (%name :symbol "inst") (reader-var "read-instant" #'parse-instant-value)))))
 
 (defun read-tagged-value (r name body)
   (let* ((opts (source-reader-options r))
          (tag (%name :symbol name))
-         (handler (value-get (value-get opts (keyword-value "readers")) tag)))
+         (code (eq (source-reader-mode r) :code))
+         (readers (if code (find-var "clojure.core/*data-readers*")))
+         (default (if code (find-var "clojure.core/*default-data-reader-fn*")))
+         (handler (or (value-get (if readers (var-value readers) (value-get opts (keyword-value "readers"))) tag)
+                      (and code (value-get (read-var "clojure.core/default-data-readers") tag)))))
     (cond (handler (invoke-value-1 handler body))
           ((string= name "queue")
            (unless (kindp body :vector) (reader-issue r :reader "#queue expects a vector"))
            (make-data :queue (data-items body)))
-          ((string= name "uuid")
-           (or (and (stringp body) (parse-uuid-value body)) (reader-issue r :reader "Expected a UUID string")))
-          ((string= name "inst") (parse-instant-value r body))
-          ((value-get opts (keyword-value "default"))
-           (invoke-value-2 (value-get opts (keyword-value "default")) tag body))
+          ((and (not code) (string= name "uuid")) (read-uuid-tag r body))
+          ((and (not code) (string= name "inst")) (parse-instant-value r body))
+          ((if default (var-value default) (value-get opts (keyword-value "default")))
+           (invoke-value-2 (if default (var-value default) (value-get opts (keyword-value "default"))) tag body))
           (t (reader-issue r :reader "No reader for tag ~A" name)))))
 
 (defun read-edn-meta (r)
@@ -201,3 +219,55 @@
       (1 (read-edn-string (first args) nil nil))
       (2 (read-edn-string (second args) (first args) t))
       (t (raise-clj :arity "read-string takes a string and an optional options map")))))
+
+(defun read-code-value (reader options)
+  (unless (or (null options) (map-value-p options))
+    (raise-clj :type "Reader options must be a map"))
+  (let* ((cond (value-get options (keyword-value "read-cond")))
+         (features (value-get options (keyword-value "features")))
+         (*reader-feature-predicate*
+           (when features
+             (unless (kindp features :set) (raise-clj :type "Expected a set of reader features"))
+             (lambda (origin name ordinary)
+               (declare (ignore origin))
+               (or ordinary (value-get features (keyword-value name))))))
+         (form (read-form reader (cond ((null cond) :reject)
+                                       ((eq cond (keyword-value "allow")) :allow)
+                                       ((eq cond (keyword-value "preserve")) :preserve)
+                                       (t (raise-clj :argument "Invalid :read-cond option"))))))
+    (if form (quoted-value form)
+        (multiple-value-bind (eof present) (value-lookup options (keyword-value "eof"))
+          (unless present (reader-issue reader :incomplete "End of input"))
+          eof))))
+
+(defcore "read-string" (1 2) (arg &optional (input nil supplied))
+  (read-code-value (make-source-reader (require-text (if supplied input arg)) "<string>")
+                   (when supplied arg)))
+
+(defcore "reader-conditional?" (1 1) (value)
+  (clj-bool (and (clj-reader-value-p value) (not (named-value-p (clj-reader-value-marker value))))))
+(defcore "reader-conditional" (2 2) (form splicing)
+  (unless (member splicing '(t :false)) (raise-clj :type "Expected a boolean splicing flag"))
+  (make-reader-value splicing form))
+(defcore "tagged-literal?" (1 1) (value)
+  (clj-bool (and (clj-reader-value-p value) (named-value-p (clj-reader-value-marker value)))))
+(defcore "tagged-literal" (2 2) (tag form)
+  (require-symbol-text tag)
+  (make-reader-value tag form))
+
+(flet ((describe-reader (name args doc)
+         (install-extension (qualified-name "clojure.core" name) args doc (core-function name))))
+  (describe-reader "reader-conditional?" '((value)) "True for a preserved or constructed reader conditional.")
+  (describe-reader "reader-conditional" '((form splicing?))
+                   "Keep the branch forms as data. A true splicing flag selects the #?@ spelling.")
+  (describe-reader "tagged-literal?" '((value)) "True for a tagged literal held as data.")
+  (describe-reader "tagged-literal" '((tag form)) "Pair a tag symbol with its form without invoking a reader."))
+
+(define-var "clojure.core/char-name-string"
+  (assoc-pair nil (keyword-value "doc") "Map characters to their names in Clojure character literals.")
+  (make-data :map (loop for (name . character) in *character-names* append (list character name))))
+(define-var "clojure.core/char-escape-string"
+  (assoc-pair nil (keyword-value "doc") "Map characters to their escape sequences in Clojure strings.")
+  (make-data :map
+    (loop for c in '(#\" #\\ #\Newline #\Tab #\Return #\Page #\Backspace)
+          append (list c (with-output-to-string (s) (write-escaped-character c s))))))

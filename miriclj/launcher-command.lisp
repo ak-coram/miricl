@@ -18,22 +18,14 @@
       ;; Treat an executable script's shebang as a comment, keeping line numbers.
       (when (and (>= (length source) 2) (string= "#!" source :end2 2))
         (setf (char source 0) #\;))
-      (call-with-var-bindings
-       (list (cons (var-at "clojure.core/*file*") file))
-       (lambda () (eval-source source :file file)))))
+      (call-with-source-bindings file *current-namespace*
+        (lambda () (eval-source source :file file)))))
 
   (defun command-main (namespace arguments)
     (let ((name (qualified-name namespace "-main")))
       (unless (find-var name)
-        ;; Search the project root using Clojure namespace-to-path conventions.
-        (when (or (zerop (length namespace))
-                  (find-if (lambda (c) (find c "/\\:*?[]")) namespace)
-                  (char= (char namespace 0) #\.) (search ".." namespace))
-          (raise-clj :argument "Invalid main namespace ~S" namespace))
-        (let ((base (substitute #\/ #\. (substitute #\_ #\- namespace))))
-          (dolist (extension '(".clj" ".cljc"))
-            (let ((file (concatenate 'string base extension)))
-              (when (probe-file file) (command-source file) (return))))))
+        (let ((file (namespace-source-file namespace)))
+          (when file (command-source file))))
       (let ((var (find-var name)))
         (unless var (raise-clj :resolution "Cannot find ~A" name))
         (apply #'invoke-value (var-value var) arguments))))

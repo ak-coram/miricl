@@ -1,10 +1,11 @@
-;;;; Optional project information. The standalone LSP has no ASDF, project
-;;;; mount or module graph. Treat absent metadata as unknown on every host.
+;;;; Optional project information. The standalone LSP skips application
+;;;; startup. Treat absent ASDF and module metadata as unknown on every host.
 (in-package #:miricl-lsp)
 
 ;; Only consult absolute guest filenames recorded on live definitions.
 ;; Never turn a buffer URI, package or system name into a file to open.
 (defvar *source-probes* nil)
+(defvar *lint-session* nil)
 (defstruct indexed-source stamp signatures size)
 
 (defun clear-source-cache (session)
@@ -13,7 +14,7 @@
 
 (defun guest-source-path-p (file)
   (and (stringp file) (<= 4 (length file) 1024) (char= (char file 0) #\/)
-       (not (find-if (lambda (c) (or (< (char-code c) 32) (find c ":*?[]\\#%"))) file))
+       (not (find-if (lambda (c) (or (< (char-code c) 32) (find c ":*?[]\\"))) file))
        (not (search "/../" file)) (not (search "/./" file)) (not (search "//" file))
        (let ((dot (position #\. file :from-end t)))
          (and dot (member (subseq file dot) '(".lisp" ".cl" ".lsp") :test #'string-equal)))))
@@ -31,14 +32,27 @@
              :signatures (unless (or (document-problems doc) (document-barrier doc))
                            (document-signatures doc)))))))))
 
+(defun source-document (session file)
+  ;; A guest filename under --directory or a browser mount need not
+  ;; resemble the host URI. Prefer the client's exact spelling.
+  (when (and session (stringp file))
+    (let* ((file (recorded-source-path session file))
+           (mapped (project-file-uri session file)) (docs (session-documents session)))
+      (cond (mapped (gethash mapped docs))
+            ;; A literal # or % belongs to the guest filename. Only a
+            ;; provider can map it without guessing an escape or fragment.
+            ((and (guest-source-path-p file) (not (find #\# file)) (not (find #\% file)))
+             (let ((uri (concatenate 'string "file://" file)))
+               (or (gethash uri docs)
+                   (gethash (js:from-js (js:call (js:global "encodeURI") uri)) docs))))))))
+
 (defun definition-source-index (session file)
-  (let* ((cache (session-sources session)) (old (gethash file cache))
-         (uri (concatenate 'string "file://" file))
-         (open (session-documents session)))
+  (let* ((cache (session-sources session)) (old (gethash file cache)))
     ;; An edit can remove the very name we are looking up. Suppress stale
     ;; live signatures even when no replacement binding was indexed.
-    (when (or (gethash uri open) (gethash (js:from-js (js:call (js:global "encodeURI") uri)) open))
+    (when (source-document session file)
       (return-from definition-source-index :open))
+    (unless (guest-source-path-p file) (return-from definition-source-index nil))
     (let ((stamp (ignore-errors (file-write-date file))))
       (when (and stamp old (eql stamp (indexed-source-stamp old)))
         (return-from definition-source-index old))
@@ -60,7 +74,16 @@
     ;; A buffer can shadow a symbol still inherited in the running image.
     (and symbol (eq (symbol-package symbol) package) (fboundp symbol) symbol)))
 
-(defun current-binding-p (item name &optional (live (installed-operator (binding-owner item) name)))
+(defun installed-binding (item name)
+  (let ((owner (binding-owner item)))
+    (if (and (setter-spelling-p (binding-name item)) (setter-spelling-p name))
+        (let* ((package (source-package owner))
+               (symbol (and package (find-symbol (subseq name 6 (1- (length name))) package)))
+               (target (and symbol (list 'setf symbol))))
+          (and target (eq (symbol-package symbol) package) (fboundp target) target))
+        (installed-operator owner name))))
+
+(defun current-binding-p (item name &optional (live (installed-binding item name)))
   ;; A global definition can be replaced without editing any buffer. The
   ;; debugger obtains coordinates from the current function object. A
   ;; replacement with no coordinates does not inherit the previous site.
@@ -73,14 +96,46 @@
                 (uri (document-uri (binding-document item))))
            (and file (eq (getf site :language) :common-lisp)
                 (or (equal file uri)
-                    (and (guest-source-path-p file)
-                         (let ((path (concatenate 'string "file://" file)))
-                           (or (equal uri path)
-                               (equal uri (js:from-js (js:call (js:global "encodeURI") path))))))))))))
+                    (eq (binding-document item) (source-document *lint-session* file))))))))
+
+(defun source-hides-live-p (function)
+  ;; A removed declaration must not reappear through live hover or
+  ;; signature fallback while its source is indexed on this connection.
+  (when *lint-session*
+    (let ((site (miricl-debugger:definition-source function)))
+      (and (eq (getf site :language) :common-lisp)
+           (source-document *lint-session* (getf site :source))))))
+
+(defun verified-live-definition (session item)
+  ;; Debug coordinates can outlive an edit to the saved file. Use the
+  ;; current function object to identify the file, then locate exactly
+  ;; one declaration in its current text without loading or indexing it.
+  (when (member (binding-kind item) '(:function :macro))
+    (let* ((name (binding-name item))
+           (operator (installed-binding item name))
+           (function (and operator (fdefinition operator)))
+           (site (and (functionp function) (miricl-debugger:definition-source function)))
+           (doc (and (eq (getf site :language) :common-lisp)
+                     (verified-source-document session (getf site :source))))
+           (match nil))
+      (when (and doc (not (document-barrier doc)))
+        (dolist (candidate (document-definitions doc))
+          (checkpoint)
+          (when (and (member (binding-kind candidate) '(:function :macro))
+                     (equal (binding-owner item) (binding-owner candidate))
+                     (equal name (canonical-name (binding-context candidate) candidate))
+                     (not (equal (operator-name (binding-form candidate)) "define-compiler-macro")))
+            (let ((parameters (third (parts (binding-form candidate)))))
+              (unless (and (not match) (eq (binding-kind item) (binding-kind candidate))
+                           parameters (eq (node-kind parameters) :list))
+                (return-from verified-live-definition nil)))
+            (setf match candidate)))
+        (when (and match (fboundp operator) (eq function (fdefinition operator))) match)))))
 
 (defun loaded-signature (session symbol function)
-  (let* ((site (miricl-debugger:definition-source function)) (file (getf site :source)))
-    (when (and (eq (getf site :language) :common-lisp) (guest-source-path-p file))
+  (let* ((site (miricl-debugger:definition-source function))
+         (file (recorded-source-path session (getf site :source))))
+    (when (and (eq (getf site :language) :common-lisp) (stringp file))
       ;; One freshness check per supplying file in this request, including
       ;; negative results.
       (unless *source-probes* (setf *source-probes* (make-hash-table :test 'equal)))

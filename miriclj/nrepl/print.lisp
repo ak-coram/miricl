@@ -129,12 +129,21 @@
                (t (write-char #\Space stream)))))
       (miriclj::write-clj-value value stream readably nil 0 (list* nil :events #'plain settings)))))
 
+(defun print-session-value (value stream &optional cider settings)
+  ;; Request-local options override the session's defaults. Diagnostic
+  ;; previews still use their own bounded, non-dispatching traversal.
+  (let* ((dup (miriclj::print-dup-p)) (readably (or dup (miriclj::print-readably-p)))
+         (layout (miriclj::print-layout readably dup)))
+    (if cider
+        (cider-print-plain value stream readably (append settings (cdr layout)))
+        (miriclj::write-clj-value value stream readably nil 0 layout))))
+
 (defun cider-print (request value stream pretty)
   (let ((settings (cider-print-options (field request "nrepl.middleware.print/options") pretty)))
     (if pretty
         (let ((events (cider-layout stream)))
           (miriclj::write-pprint value (make-instance 'layout-stream :events events) settings events))
-        (cider-print-plain value stream (miriclj::print-readably-p) settings))))
+        (print-session-value value stream t settings))))
 
 (defun print-to-stream (request value stream)
   (let ((default (miriclj::read-var "nrepl.middleware.print/*print-fn*")))
@@ -144,7 +153,7 @@
            (let ((options (field request "nrepl.middleware.print/options")))
              (miriclj::invoke-value-3 *print-function* value stream (and options (option-value options)))))
           (default (miriclj::invoke-value-2 default value stream))
-          (t (miriclj::write-clj-value value stream (miriclj::print-readably-p))))))
+          (t (print-session-value value stream)))))
 
 (defun print-field (request response key)
   (let* ((streaming (miriclj::truthy-p (print-setting request "stream?")))

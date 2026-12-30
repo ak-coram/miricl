@@ -1,5 +1,5 @@
 // The same in-process transport and JSON messages in Node and Chromium.
-export async function roundtrip(loadMiricl, image, library, files, pull, encoding, testAnalysis) {
+export async function roundtrip(loadMiricl, image, library, files, pull, encoding, testAnalysis, testReferences) {
   function check(condition, detail) {
     if (!condition) throw Error('Unexpected LSP response ' + JSON.stringify(detail));
   }
@@ -339,6 +339,14 @@ export async function roundtrip(loadMiricl, image, library, files, pull, encodin
     const afterMacro = await diagnostics(1);
     check(!afterMacro.length, afterMacro);
     await close(uri);
+    async function connectAnother() {
+      const primary = handle;
+      await vm.evaluateAsync(files.secondClient, {source: '/second-client.lisp', eof: true});
+      const other = handle;
+      return first => {handle = first ? primary : other;};
+    }
+    await testReferences({send, receive, open, close, check, files, encoding, pull, connectAnother,
+      capabilities: init.result.capabilities});
     await vm.evaluateAsync(files.check, {source: '/check.lisp', eof: true});
     send('shutdown', {}, 99);
     check((await receive()).id === 99, 'shutdown');

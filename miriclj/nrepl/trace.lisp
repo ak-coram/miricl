@@ -81,7 +81,8 @@
   (miricl-threads:without-interrupts
     (let ((pair (gethash var *traced-vars*)))
       (when pair
-        (if (eq (car pair) (miriclj::clj-var-root var)) pair
+        (if (and (eq (car pair) (miriclj::clj-var-root var))
+                 (eq var (miriclj::find-var (miriclj::clj-var-qualified-name var)))) pair
             (progn (forget-var-trace var) nil))))))
 
 (defun swap-trace-root (var old new tracing)
@@ -128,12 +129,22 @@
   (miricl-threads:without-interrupts
     (loop for var being the hash-keys of *traced-vars* when (active-var-trace var) collect var)))
 
+(defun traced-namespaces ()
+  ;; Removing and recreating a namespace can happen between two requests.
+  ;; Only the original namespace owns its trace.
+  (miricl-threads:without-interrupts
+    (loop for owner in *traced-namespaces*
+          for name = (miriclj::named-value-text (miriclj::clj-namespace-name owner))
+          if (eq owner (gethash name miriclj::*namespaces*)) collect name
+          else do (setf *traced-namespaces* (remove owner *traced-namespaces*)))))
+
 (defun trace-operation (job)
-  (let ((op (field job "op")) (ns (field job "ns")) (sym (field job "sym")))
+  (let* ((op (field job "op")) (ns (field job "ns")) (sym (field job "sym"))
+         (owner (gethash ns miriclj::*namespaces*)))
     (cond
       ((equal op "cider/list-traced")
        (dict "traced-vars" (mapcar #'miriclj::clj-var-qualified-name (traced-vars))
-             "traced-nses" *traced-namespaces*))
+             "traced-nses" (traced-namespaces)))
       ((equal op "cider/untrace-all")
        (let ((vars (traced-vars)))
          (dolist (var vars) (set-var-trace var :off))
@@ -141,17 +152,17 @@
          (dict "untraced-count" (length vars))))
       ((equal op "cider/toggle-trace-var")
        (unless (and (stringp ns) (stringp sym)) (error "Expected namespace and symbol strings."))
-       (let ((var (and (gethash ns miriclj::*namespaces*)
+       (let ((var (and owner
                        (miriclj::resolved-var ns nil (miriclj::%name :symbol sym)))))
          (dict "var-name" (if var (miriclj::clj-var-qualified-name var) sym)
                "var-status" (if var (set-var-trace var :toggle) "not-found"))))
-      ((not (gethash ns miriclj::*namespaces*)) (dict "ns-status" "not-found"))
+      ((not owner) (dict "ns-status" "not-found"))
       (t
-       (let ((off (member ns *traced-namespaces* :test #'equal)))
+       (let ((off (member owner *traced-namespaces*)))
          (dolist (var (registry-vars ns)) (set-var-trace var (if off :off :on)))
          (miricl-threads:without-interrupts
-           (if off (setf *traced-namespaces* (remove ns *traced-namespaces* :test #'equal))
-               (pushnew ns *traced-namespaces* :test #'equal)))
+           (if off (setf *traced-namespaces* (remove owner *traced-namespaces*))
+               (pushnew owner *traced-namespaces*)))
          (dict "ns-status" (if off "untraced" "traced")))))))
 
 (defun queue-trace (request)

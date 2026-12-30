@@ -63,6 +63,13 @@
 (defstruct (clj-decimal (:constructor make-decimal (unscaled scale))) unscaled scale)
 (defstruct (clj-uuid (:constructor make-clj-uuid (text))) text)
 (defstruct (clj-instant (:constructor make-clj-instant (nanos))) nanos)
+;; A symbol identifies a tagged literal. A boolean records whether a
+;; conditional splices. Preserve original spelling independently of value.
+(defstruct (clj-reader-value (:constructor make-reader-value (marker form &optional source)))
+  marker form source)
+
+(defmethod make-load-form ((value clj-reader-value) &optional environment)
+  (make-load-form-saving-slots value :environment environment))
 
 (defun instant-nanos-p (n)
   (typep n '(integer -8640000000000000000000 8640000000000000000000)))
@@ -178,11 +185,23 @@
                                (:constructor %ordered-collection (kind storage meta comparator)))
   comparator)
 
+;; Structs keep the declared pairs at the front of an array map. Every
+;; version shares its definition, so accessors can use a fixed value slot.
+(defstruct (struct-definition (:constructor %struct-definition (template))) template)
+(defstruct (struct-map (:include collection (kind :map))
+                       (:constructor %struct-map (storage basis &optional meta)))
+  basis)
+(defstruct (struct-accessor (:constructor %struct-accessor (basis slot))) basis slot)
+
+(defmethod make-load-form ((value struct-definition) &optional environment)
+  (make-load-form-saving-slots value :environment environment))
+(defmethod make-load-form ((value struct-accessor) &optional environment)
+  (make-load-form-saving-slots value :environment environment))
+
 (defun map-or-set-with-storage (collection storage)
-  ;; Preserve the kind, metadata and any comparator on the new version.
-  (let ((copy (if (ordered-collection-p collection)
-                  (copy-ordered-collection collection)
-                  (copy-collection collection))))
+  (let ((copy (cond ((ordered-collection-p collection) (copy-ordered-collection collection))
+                    ((struct-map-p collection) (copy-struct-map collection))
+                    (t (copy-collection collection)))))
     (setf (collection-storage copy) storage)
     copy))
 
@@ -259,6 +278,7 @@
         ((ordered-collection-p value)
          (%ordered-collection (collection-kind value) (collection-storage value) meta
                               (ordered-collection-comparator value)))
+        ((struct-map-p value) (%struct-map (collection-storage value) (struct-map-basis value) meta))
         ((collection-p value)
          (%collection (collection-kind value) (collection-storage value) meta))
         ((and (named-value-p value) (eq (named-value-kind value) :symbol))
@@ -417,6 +437,14 @@
 (defstruct (vector-tree (:constructor %vector-tree (size shift root tail)))
   size shift root tail)
 
+;; VECTOR-OF uses the existing persistent vector storage for its block
+;; directory. Each directory entry owns one immutable primitive array.
+(defstruct (primitive-vector (:constructor %primitive-vector (kind size blocks)))
+  kind size blocks)
+
+(defmethod make-load-form ((value primitive-vector) &optional environment)
+  (make-load-form-saving-slots value :environment environment))
+
 (defun vector-tree-from-array (array)
   ;; Build whole blocks directly, detaching even the first one. VEC can
   ;; supply a live object array of any length as the source of an edit.
@@ -470,16 +498,20 @@
   node)
 
 (defun vector-block (tree index)
+  (when (primitive-vector-p tree) (return-from vector-block (primitive-vector-items tree index)))
   (multiple-value-bind (shift root tail) (checked-vector-shift tree)
     (if (>= index (- (vector-tree-size tree) (length tail))) tail
         (vector-branch root shift index))))
 
 (defun vector-item (storage index)
-  (if (simple-vector-p storage) (svref storage index)
-      (svref (vector-block storage index) (logand 31 index))))
+  (cond ((simple-vector-p storage) (svref storage index))
+        ((primitive-vector-p storage)
+         (array-language-value (primitive-vector-leaf storage index) (logand 31 index)))
+        (t (svref (vector-block storage index) (logand 31 index)))))
 
 (defun vector-storage-size (storage)
   (cond ((simple-vector-p storage) (length storage))
+        ((primitive-vector-p storage) (checked-primitive-vector-size storage))
         ((and (vector-tree-p storage) (typep (vector-tree-size storage) '(integer 33 *)))
          (vector-tree-size storage))
         (t (raise-clj :bounds "Invalid vector storage"))))
@@ -541,6 +573,8 @@
 
 (defun vector-storage-with (storage index item)
   ;; NIL as the index denotes CONJ. ASSOC may also append at the end.
+  (when (primitive-vector-p storage)
+    (return-from vector-storage-with (primitive-vector-with storage index item)))
   (if (simple-vector-p storage)
       (let ((i (or index (length storage))))
         (if (= i 32)
@@ -558,6 +592,11 @@
                                (vector-node-with tail (- i start) item)))))))
 
 (defun vector-storage-pop (storage)
+  (when (primitive-vector-p storage)
+    (let ((size (1- (checked-primitive-vector-size storage))) (blocks (primitive-vector-blocks storage)))
+      (return-from vector-storage-pop
+        (%primitive-vector (primitive-vector-kind storage) size
+                           (if (zerop (logand size 31)) (vector-storage-pop blocks) blocks)))))
   (if (simple-vector-p storage) (subseq storage 0 (1- (length storage)))
       (let ((shift (checked-vector-shift storage)) (size (1- (vector-tree-size storage)))
             (tail (vector-tree-tail storage)) (root (vector-tree-root storage)))
@@ -1160,6 +1199,7 @@
         ((clj-transient-p value) (transient-count value))
         ((record-value-p value) (+ (length (record-fields value)) (value-count (record-extensions value))))
         ((implements-owner-p value "clojure.lang.Counted") (call-interface "clojure.lang.Counted" "count" value))
+        ((implements-owner-p value "clojure.lang.Indexed") (call-interface "clojure.lang.Indexed" "count" value))
         (t (raise-clj :type "count requires a collection"))))
 
 (defun decimal64-ratio (value)
@@ -1560,6 +1600,12 @@
            (otherwise (values nil nil))))
         ((and (vectorp value) (clj-number-p key))
          (array-index-lookup value (number-int-value key)))
+        ((clj-reader-value-p value)
+         (let ((marker (clj-reader-value-marker value)))
+           (cond ((eq key (keyword-value "form")) (values (clj-reader-value-form value) t))
+                 ((eq key (keyword-value (if (named-value-p marker) "tag" "splicing?")))
+                  (values marker t))
+                 (t (values nil nil)))))
         ((record-value-p value) (record-lookup value key))
         (t (values nil nil))))
 
@@ -1696,6 +1742,10 @@
         ((and (stringp left) (stringp right)) (string= left right))
         ((clj-uuid-p left) (and (clj-uuid-p right) (string= (clj-uuid-text left) (clj-uuid-text right))))
         ((clj-instant-p left) (and (clj-instant-p right) (= (clj-instant-nanos left) (clj-instant-nanos right))))
+        ((clj-reader-value-p left)
+         (and (clj-reader-value-p right)
+              (value-equal (clj-reader-value-marker left) (clj-reader-value-marker right))
+              (value-equal (clj-reader-value-form left) (clj-reader-value-form right))))
         ((and (named-value-p left) (named-value-p right)) (same-name-p left right))
         ((and (seq-value-p left) (seq-value-p right)) (seq-equal left right))
         ((record-value-p left)
@@ -1726,6 +1776,31 @@
   (loop with h = 0 for c across text do (setf h (mix-hash h (char-code c)))
         finally (return h)))
 
+(defun collection-hash (value ordered)
+  ;; A map is an unordered collection of ordered [key value] pairs.
+  ;; Hash each pair as a two-element vector without allocating an entry.
+  (let* ((ordered (truthy-p ordered))
+         (items (and ordered (flat-vector-items value)))
+         (hash (if ordered 1 0)) (size 0))
+    (cond (items
+           (setf size (length items))
+           (dotimes (i size)
+             (setf hash (mix-hash hash (value-hash (svref items i))))))
+          ((and (not ordered) (or (kindp value :map) (kindp value :set)))
+           (let ((iterator (unordered-iterator value)) (map-p (kindp value :map)))
+             (loop while (funcall iterator :more?) do
+               (multiple-value-bind (k v) (funcall iterator :get)
+                 (let* ((key (value-hash k))
+                        (item (if map-p (mix-hash (mix-hash (mix-hash 1 key) (value-hash v)) 2) key)))
+                   (setf hash (logand #x1fffffff (+ hash item)))
+                   (incf size))))))
+          (t
+           (loop for s = (seq-value value) then (seq-next s) while s do
+             (let ((item (value-hash (seq-first s))))
+               (setf hash (if ordered (mix-hash hash item) (logand #x1fffffff (+ hash item))))
+               (incf size)))))
+    (mix-hash hash size)))
+
 (defun value-hash (value)
   (cond ((integerp value) (logand #x1fffffff value))
         ((stringp value) (hash-text value))
@@ -1751,21 +1826,11 @@
          (let ((n (clj-instant-nanos value)))
            (unless (instant-nanos-p n) (raise-clj :bounds "Invalid instant in hash"))
            (logand #x1fffffff n)))
-        ((seq-value-p value)
-         (let ((items (flat-vector-items value)) (h 1))
-           (if items
-               (loop for i below (length items) do (setf h (mix-hash h (value-hash (svref items i)))))
-               (loop for s = (seq-value value) then (seq-next s) while s
-                     do (setf h (mix-hash h (value-hash (seq-first s))))))
-           h))
-        ((collection-p value)
-         (let ((iterator (unordered-iterator value)) (hash 0))
-           (loop while (funcall iterator :more?) do
-             (multiple-value-bind (k v) (funcall iterator :get)
-               (setf hash (logand #x1fffffff
-                                  (+ hash (if (kindp value :map)
-                                              (logxor (value-hash k) (value-hash v)) (value-hash k)))))))
-           hash))
+        ((clj-reader-value-p value)
+         (mix-hash (value-hash (clj-reader-value-marker value))
+                   (value-hash (clj-reader-value-form value))))
+        ((seq-value-p value) (collection-hash value t))
+        ((collection-p value) (collection-hash value nil))
         ((clj-bigint-p value)
          (let ((n (clj-bigint-integer value)))
            (unless (integerp n) (raise-clj :bounds "Invalid BigInt in hash"))
@@ -2036,12 +2101,14 @@
                            (replace-hash-leaf (cddr storage) hash 0 (cons next (unless i 2))))))))))))
   (hash-assoc-spill storage key value mode))
 
-(defun array-map-assoc (pairs key val)
+(defun array-map-assoc (pairs key val owner)
   (let ((i (persistent-array-index pairs key)))
     (cond (i (let ((slot (1+ i)))
                (when (eq val (svref pairs slot)) (return-from array-map-assoc pairs))
                (let ((copy (copy-seq pairs))) (setf (svref copy slot) val) copy)))
           ((< (length pairs) +array-map-slots+) (append-hash-pair pairs key val))
+          ;; Promotion would reorder the declared slots of a struct.
+          ((struct-map-p owner) (concatenate 'simple-vector pairs (vector key val)))
           ((flat-hash-prefix-p pairs (length pairs) key)
            (list* (+ 2 (length pairs)) nil (append-hash-pair pairs key val)))
           (t (fset2:with (hash-map-from-slots pairs (length pairs) nil)
@@ -2109,14 +2176,14 @@
   (let ((kind (and (collection-p value) (collection-kind value))))
     (cond ((eq kind :map)
            (let* ((old (collection-storage value))
-                  (new (cond ((simple-vector-p old) (array-map-assoc old key element))
+                  (new (cond ((simple-vector-p old) (array-map-assoc old key element value))
                              ((consp old) (hash-assoc old key element :replace))
                              ((typep old 'fset:ch-map)
                               (fset2:with old (hash-map-key-for-update old key) (storage-object element)))
                              (t (sorted-with value old key element)))))
              (when (eq old new) (return-from assoc-pair value))
              (map-or-set-with-storage value new)))
-          ((null value) (map-wrapper (array-map-assoc #() key element)))
+          ((null value) (map-wrapper (array-map-assoc #() key element nil)))
           ((eq kind :vector)
            (multiple-value-bind (i size) (vector-assoc-position value key)
              (when (subvector-p value)
@@ -2233,6 +2300,12 @@
 
 (defun invoke-other-value (callable args)
   (cond ((foreign-value-p callable) (foreign-call-list callable :js-undefined args))
+        ((struct-accessor-p callable)
+         (unless (= (length args) 1) (raise-clj :arity "A struct accessor takes one argument"))
+         (let ((map (first args)))
+           (unless (and (struct-map-p map) (eq (struct-map-basis map) (struct-accessor-basis callable)))
+             (raise-clj :type "Accessor requires a struct from the same definition"))
+           (svref (collection-storage map) (struct-accessor-slot callable))))
         ((clj-promise-p callable)
          (unless (= (length args) 1) (raise-clj :arity "A promise takes one argument"))
          (complete-pending callable :value (car args)))
@@ -2511,6 +2584,10 @@
               ((clj-matcher-p value) (return-from nth-item (regex-group-at value n default supplied)))
               ((and (clj-transient-p value) (eq :vector (clj-transient-kind value)))
                (transient-lookup value n))
+              ((implements-owner-p value "clojure.lang.Indexed")
+               (return-from nth-item
+                 (if supplied (call-interface "clojure.lang.Indexed" "nth" value n default)
+                     (call-interface "clojure.lang.Indexed" "nth" value n))))
               (t (raise-clj :type "nth requires an indexed or sequential value")))
       (cond (found item) (supplied default) (t (raise-clj :bounds "Invalid index ~D" n))))))
 
@@ -2809,7 +2886,8 @@
                  (or (not (kindp v :seq))
                      (let ((state (collection-storage v)))
                        (cursor-count state))))
-                (implements-owner-p v "clojure.lang.Counted"))))
+                (implements-owner-p v "clojure.lang.Counted")
+                (implements-owner-p v "clojure.lang.Indexed"))))
 (defcore "coll?" (1 1) (v) (clj-bool (or (collection-p v) (record-value-p v))))
 (defcore "associative?" (1 1) (v) (clj-bool (or (map-value-p v) (kindp v :vector))))
 (defcore "map?" (1 1) (v) (clj-bool (map-value-p v)))
@@ -2923,6 +3001,26 @@
     (clj-bool (and state (cursor-chunked state)))))
 (defcore-forward "chunked-seq?" (1 1) clj-chunked-seq-test)
 
+(defun checked-chunk (s)
+  (let ((state (concrete-cursor-state s)))
+    (multiple-value-bind (block start count more) (when state (cursor-chunk state))
+      (unless block (raise-clj :type "Expected a chunked sequence"))
+      (values block start count more))))
+
+(defun chunk-items (s)
+  ;; Preserve the boundary of this cursor, including partially consumed
+  ;; blocks. Never expose a vector's backing storage as a mutable array.
+  (multiple-value-bind (block start count) (checked-chunk s)
+    (if (integerp block) (map-block #'identity block start count)
+        (subseq block start (+ start count)))))
+
+(defun chunk-tail (s)
+  (or (nth-value 3 (checked-chunk s)) *empty-list*))
+
+(defun chunk-sequence (items more)
+  (unless (simple-vector-p items) (raise-clj :type "Expected chunk storage"))
+  (if (zerop (length items)) more (sequence-chunk items 0 (sequence-tail more))))
+
 (defun filter-block (step source start count)
   ;; Only the selected part is visible to downstream chunk operations.
   (let* ((items (make-array count)) (size 0)
@@ -2938,16 +3036,14 @@
 (defun mapped-chunk (f s recur &optional filtering)
   ;; The source body has already read its live SEQ Var. Only concrete
   ;; chunked cursors bypass the scalar FIRST, REST and CONS branch.
-  (let ((state (concrete-cursor-state s)))
-    (multiple-value-bind (block start count more) (when state (cursor-chunk state))
-      (unless block (raise-clj :type "Expected a chunked sequence"))
-      (let* ((step (unary-callable f))
-             (items (if (truthy-p filtering)
-                        (filter-block step block start count)
-                        (map-block step block start count)))
-             (tail (invoke-value-1 recur more)))
-        ;; Skip an empty result without forcing the tail recursively.
-        (if items (sequence-chunk items 0 (sequence-tail tail)) tail)))))
+  (multiple-value-bind (block start count more) (checked-chunk s)
+    (let* ((step (unary-callable f))
+           (items (if (truthy-p filtering)
+                      (filter-block step block start count)
+                      (map-block step block start count)))
+           (tail (invoke-value-1 recur more)))
+      ;; Skip an empty result without forcing the tail recursively.
+      (if items (sequence-chunk items 0 (sequence-tail tail)) tail))))
 
 (defun mapped-sequence (f input)
   ;; Select a positional entry once, but read held Vars at each invocation.
@@ -3019,12 +3115,16 @@
     (let ((data (collection-storage v)) (meta (value-meta v)))
       (ecase (collection-kind v)
         ((:map :set)
-         (map-or-set-with-storage v
-           (cond ((simple-vector-p data) #())
-                 ((or (consp data) (typep data 'fset:ch-map)) (empty-hash-storage))
-                 ((kindp v :map) (fset2:empty-map-like data))
-                 (t (fset2:empty-set-like data)))))
-        (:vector (%collection :vector #() meta))
+         (if (struct-map-p v)
+             (let ((basis (struct-map-basis v))) (%struct-map (struct-definition-template basis) basis))
+             (map-or-set-with-storage v
+               (cond ((simple-vector-p data) #())
+                     ((or (consp data) (typep data 'fset:ch-map)) (empty-hash-storage))
+                     ((kindp v :map) (fset2:empty-map-like data))
+                     (t (fset2:empty-set-like data))))))
+        (:vector (if (primitive-vector-p data)
+                     (%collection :vector (%primitive-vector (primitive-vector-kind data) 0 #()))
+                     (%collection :vector #() meta)))
         (:queue (%collection :queue nil meta))
         (:list (with-value-meta *empty-list* meta))
         (:seq *empty-list*)))))
@@ -3077,6 +3177,9 @@
     (let* ((data (collection-storage v))
            (new (cond ((simple-vector-p data)
                        (let ((i (persistent-array-index data k)))
+                         (when (and i (struct-map-p v)
+                                    (< i (length (struct-definition-template (struct-map-basis v)))))
+                           (raise-clj :argument "Cannot remove declared struct key ~A" (pr-value k)))
                          (if i (remove-map-pair data i) data)))
                       ((consp data) (hash-without data k))
                       (t (stored-without v data k)))))
@@ -3216,6 +3319,27 @@
                     (if supplied (minusp (comparator-result first x y))
                         (eq :less (sorted-key-order x y)))))))
 (defcore "sorted?" (1 1) (v) (clj-bool (sorted-collection-p v)))
+
+(defun sorted-slice (collection test key)
+  ;; Split the persistent tree at a key, preserving its comparator and
+  ;; sharing the unaffected subtrees. Both iteration orders use this cut.
+  (unless (sorted-collection-p collection) (raise-clj :type "Expected a sorted map or set"))
+  (let ((storage (collection-storage collection)) (bound (storage-object key)))
+    (with-tree-order collection
+      ;; Inclusive FSet splits use the supplied key at equality. Keep the
+      ;; stored representative even if the comparator equates distinct keys.
+      (when (or (eq test (core-function ">=")) (eq test (core-function "<=")))
+        (multiple-value-bind (first second third) (fset2:lookup storage bound)
+          (if (kindp collection :map)
+              (when second (setf bound third))
+              (when first (setf bound second)))))
+      (map-or-set-with-storage collection
+        (cond ((eq test (core-function ">")) (fset2:split-above storage bound))
+              ((eq test (core-function ">=")) (fset2:split-from storage bound))
+              ((eq test (core-function "<")) (fset2:split-below storage bound))
+              ((eq test (core-function "<=")) (fset2:split-through storage bound))
+              (t (raise-clj :argument "Expected <, <=, > or >= as a sorted collection bound")))))))
+
 (defcore-forward "meta" (1 1) value-meta)
 (defcore-forward "with-meta" (2 2) with-value-meta)
 (defun clj-equal (left right) (clj-bool (value-equal left right)))
@@ -3224,12 +3348,16 @@
 (defun clj-identical (x y) (clj-bool (reference-eq x y)))
 (defcore-forward "identical?" (2 2) clj-identical)
 (defcore-forward "hash" (1 1) value-hash)
+(defun mix-collection-hash (basis count)
+  (mix-hash (checked-int-argument basis) (checked-int-argument count)))
+
 (defcore "not" (1 1) (x) (clj-bool (not (truthy-p x))))
 (defcore "fn?" (1 1) (v)
   (clj-bool (or (clj-function-p v) (and (functionp v) (not (implements-owner-p v "clojure.lang.IFn")))
                 (foreign-function-p v))))
 (defcore "ifn?" (1 1) (v)
   (clj-bool (or (clj-function-p v) (clj-multifn-p v) (clj-ref-p v) (clj-promise-p v) (functionp v) (named-value-p v) (clj-var-p v)
+                (struct-accessor-p v)
                 (kindp v :map) (kindp v :vector) (kindp v :set) (clj-transient-p v) (foreign-function-p v))))
 (defun clj-nil-test (x) (clj-bool (clj-nil-p x)))
 (defcore-forward "nil?" (1 1) clj-nil-test)

@@ -30,7 +30,8 @@
                                    (miriclj::reference-state-meta (miriclj::clj-var-state var))))))
                  miriclj::*vars*)
         (maphash (lambda (key ns) (record :alias key ns)) miriclj::*namespace-aliases*)
-        (maphash (lambda (key name) (record :refer key name)) miriclj::*namespace-refers*)))
+        (maphash (lambda (key name) (when (stringp name) (record :refer key name)))
+                 miriclj::*namespace-refers*)))
     snapshot))
 
 (defun state-metadata (entry)
@@ -64,6 +65,12 @@
                             (equal entries (gethash ns previous :missing)))
                  (setf (gethash ns changed) (namespace-state entries))))
              snapshot)
+    ;; CIDER merges these entries into its cache even for cider/get-state.
+    ;; An empty bencode list decodes to nil, clearing the cached namespace.
+    ;; A namespace with no mappings still needs its ordinary dictionary.
+    (when (hash-table-p previous)
+      (loop for ns being the hash-keys of previous
+            unless (nth-value 1 (gethash ns snapshot)) do (setf (gethash ns changed) nil)))
     (when (or full (plusp (hash-table-count changed)))
       (respond request "status" '("state") "repl-type" "clj" "changed-namespaces" changed))
     (setf (session-cider-state session) snapshot)
@@ -73,6 +80,7 @@
   ;; Release displaced traced and instrumented functions even if this
   ;; session skips metadata or never opens the list of instrumented Vars.
   (when (plusp (hash-table-count *traced-vars*)) (traced-vars))
+  (when *traced-namespaces* (traced-namespaces))
   (when (plusp (hash-table-count *instrumented-vars*)) (instrumented-vars))
   ;; A failed optional snapshot (e.g. excessive metadata) must not turn a
   ;; successful evaluation into an error. Retry on the next update.
@@ -106,7 +114,8 @@
         (dolist (table (list miriclj::*namespace-refers* miriclj::*namespace-aliases*))
           (maphash (lambda (key value) (declare (ignore value))
                      (when (matches key) (remhash key table))) table))
-        (unless sym (setf *traced-namespaces* (remove ns *traced-namespaces* :test #'equal)))))))
+        (unless sym
+          (setf *traced-namespaces* (remove (gethash ns miriclj::*namespaces*) *traced-namespaces*)))))))
 
 (defun state-operation (job)
   (if (equal (field job "op") "cider/get-state")

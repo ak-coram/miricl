@@ -10,6 +10,7 @@ import './suite-report-check.mjs';
 import {enableCompilationStatistics, disableCompilationStatistics, readCompilationStatistics} from '../../scripts/compilation-statistics.mjs';
 import {TerminalDebugger} from '../../scripts/terminal-debugger.mjs';
 import {openNodeSession} from '../node.mjs';
+import {checkPortable} from './portable.mjs';
 import {readForms} from './nrepl/wire.mjs';
 
 const site = process.env.MIRICLJ_TEST_SITE ? pathToFileURL(path.resolve(process.env.MIRICLJ_TEST_SITE) + path.sep)
@@ -426,6 +427,7 @@ async function checkPackaged(mode) {
     const arithmetic = 'arithmetic.clj';
     const result = await session.evaluate((await fixture(arithmetic)).toString('utf8'), {file: arithmetic, mode});
     assert.equal(result.value, ':arithmetic-passed', mode + ' arithmetic');
+    await checkPortable(session, mode);
   } finally {session.close();}
 }
 

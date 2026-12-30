@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {gunzipSync} from 'node:zlib';
 import {readMiriclFile} from '../scripts/miricl-loader.mjs';
+import {testLauncherLsp} from './launcher-lsp.mjs';
 import {connectTerminal, testPorts, waitFor} from './repl-bridge-fixture.mjs';
 
 export const launcherTimeouts = {ready: 60000, exit: 90000};
@@ -39,6 +40,8 @@ export async function testLint(launch, cwd, help, module, suffix, {status, colum
   const malformed = path.join(cwd, dir, 'broken' + suffix);
   await fs.writeFile(malformed, ')');
   assert.match(await launch(['--lint', malformed], undefined, 3, {stdout: true}), /:1:1: error:/u);
+  await fs.unlink(malformed);
+  await testLauncherLsp(launch, path.join(cwd, dir), suffix);
   // Later dependency discovery walks this same temporary project.
   await fs.rm(path.join(cwd, dir), {recursive: true});
 }
@@ -46,7 +49,9 @@ export async function testLint(launch, cwd, help, module, suffix, {status, colum
 // Exercise either a single download or the command installed by npm.
 export async function withLauncher(name, exercise) {
   const [directory = 'build/launchers', shell = 'sh'] = process.argv.slice(2);
-  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), name + ' launcher '));
+  // Windows can return an 8.3 alias for TEMP. Match the directory
+  // spelling the launcher sees in process.cwd() and its source URIs.
+  const cwd = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), name + ' launcher '));
   const file = shell === 'pwsh' ? name + '.ps1' : name;
   const command = shell === 'npm' ? path.resolve(directory, name) : shell;
   const args = shell === 'npm' ? [] : shell === 'sh' ? [file] : ['-NoProfile', '-File', file];
@@ -64,13 +69,19 @@ export async function withLauncher(name, exercise) {
       }, text, launcherTimeouts.ready);
       return errors;
     }
+    let result;
     try {
-      await check(child.stdin, ready);
+      await check(child.stdin, ready, child.stdout);
+    } finally {
+      // On a failed request, give Node EOF and wait for its shell to
+      // release the working directory before removing the fixture.
       child.stdin.end();
-      assert.deepEqual(await exit, [status, null], output + errors);
-      return status && !stdout ? errors : output;
-    } finally {child.kill();}
+      result = await exit;
+    }
+    assert.deepEqual(result, [status, null], output + errors);
+    return status && !stdout ? errors : output;
   }
+  let failure;
   try {
     if (shell !== 'npm') await fs.copyFile(path.join(directory, name), path.join(cwd, file));
     const help = await launch(['--help']);
@@ -130,5 +141,14 @@ export async function withLauncher(name, exercise) {
       }
     });
     console.log(`Verified ${file} terminal, editor integration and development server under ${shell}.`);
-  } finally {await fs.rm(cwd, {force: true, recursive: true});}
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    try { await fs.rm(cwd, {force: true, recursive: true, maxRetries: 3}); }
+    catch (error) {
+      if (failure) throw new AggregateError([failure, error], 'Launcher test and cleanup both failed');
+      throw error;
+    }
+  }
 }
