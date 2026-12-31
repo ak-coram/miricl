@@ -19,6 +19,55 @@
     (el-library-definitions (editor-expand "subr.el" *editor-root*)
                             '("start-file-process-shell-command" "process-file-shell-command"
                               "multiple-command-partition-arguments"))
+    ;; Callers can bind these controls before the first byte-compile
+    ;; autoload. Native CLOS dispatch doesn't load the byte compiler.
+    (el-library-definitions (editor-expand "emacs-lisp/bytecomp.el" *editor-root*)
+                            '("byte-compile-debug" "byte-compile-error-on-warn")
+                            '("defcustom"))
+    (el-finish-definitions)
+    ;; Run GNU's macro declarations to install the Edebug specs before
+    ;; replacing both expanders with miriel's CLOS versions. The method
+    ;; name builder uses cl--generic-split-args, defined inside the
+    ;; eval-and-compile form. Leave GNU's dispatch machinery unloaded.
+    (let ((file (editor-expand "emacs-lisp/cl-generic.el" *editor-root*)))
+      (el-library-section file nil
+        (lambda (form) (el-guest-form-p form "cl-defstruct")))
+      (el-library-definitions
+       file '("cl-generic-define-generalizer" "cl--generic-t-generalizer"
+              "cl--generic-eql-used" "cl--generic-eql-generalizer"
+              "cl-generic-define-context-rewriter" "major-mode"
+              "cl--generic" "cl-generic-p" "cl-generic-ensure-function"
+              "cl-defgeneric" "cl-defmethod" "cl--defmethod-doc-pos"
+              "cl--generic-edebug-name" "cl--generic-edebug-remember-name"
+              "cl--generic-edebug-make-name" "cl-generic--method-qualifier-p" "cl--generic-split-args"
+              "cl-generic-function-options" "cl--generic-member-method"
+              "cl--generic-load-hist-format" "cl-method-qualifiers" "cl-find-method"
+              "cl--generic-nnm" "cl--generic-isnot-nnm-p" "cl-generic-call-method"
+              "cl--generic-method-files" "cl--generic-method-info" "cl--generic-upcase-formal-args"
+              "cl--generic-describe" "cl--map-methods-documentation"
+              "cl--generic-specializers-apply-to-type-p" "cl-generic-all-functions"
+              "cl--generic-method-documentation" "cl-no-method" "cl-no-next-method"
+              "cl-no-primary-method" "cl-no-applicable-method")
+       '("cl-generic-define-generalizer" "cl-generic-define-context-rewriter"
+         "eval-and-compile" "oclosure-define")))
+    (let ((file (editor-expand "emacs-lisp/eieio-core.el" *editor-root*)))
+      (el-bootstrap-eieio-slots file)
+      ;; The editor uses GNU cl-typep. Standalone miriel recognizes
+      ;; list-of directly in el-typep.
+      (el-library-definitions file '("list-of") '("cl-deftype")))
+    (dolist (path '("/miriel/cl-generic.el" "/miriel/eieio.el"))
+      (el-load path)
+      (delete-file path))
+    ;; These names also designate the conditions declared above. Install
+    ;; GNU's default error methods using the CLOS-backed cl-defgeneric.
+    (let* ((names '("cl-no-next-method" "cl-no-primary-method" "cl-no-applicable-method"))
+           (hooks (mapcar #'el-intern names)))
+      (el-library-section (editor-expand "emacs-lisp/cl-generic.el" *editor-root*) names
+        (lambda (form)
+          (and (el-guest-form-p form "cl-defgeneric") (member (second form) hooks)))))
+    (el-library-definitions (editor-expand "emacs-lisp/eieio.el" *editor-root*)
+                            '("with-slots" "object-assoc-list"
+                              "object-assoc-list-safe" "object-add-to-list" "object-remove-from-list"))
     (el-finish-definitions)
     (editor-preload "minibuffer" "case-table")
     (el-finish-definitions)

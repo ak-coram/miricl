@@ -9,8 +9,41 @@
   (and (not (or (symbolp object) (numberp object) (consp object) (vectorp object)))
        (or (typep object 'el-record-instance) (not (null (el-object-class object nil))))))
 
+;; GNU cl-defstruct and oclosure-define install cl--class descriptors.
+;; Mirror their parent relations in CLOS once, retaining the indexed
+;; record data and the actual function as the arguments of the method.
+(defvar *el-oclosure-classes* (make-hash-table :test 'eq))
+
+(defun el-descriptor-class (name tag table base &optional path)
+  (or (gethash name table)
+      (let ((desc (and (symbolp name) (el-get name (el-intern "cl--class")))))
+        (when (and (typep desc 'el-record-instance)
+                   (> (el-record-length desc) 3)
+                   (eq tag (el-record-type desc))
+                   (eq name (el-record-aref desc 1)))
+          (when (member name path) (el-error "Circular class hierarchy at ~A" name))
+          (let ((parents (el-record-aref desc 3)) supers)
+            (el-list-length parents)
+            (dolist (parent parents)
+              (when (and (typep parent 'el-record-instance) (eq tag (el-record-type parent)))
+                (let ((class (el-descriptor-class (el-check-symbol (el-record-aref parent 1))
+                                                  tag table base (cons name path))))
+                  (when class (pushnew class supers)))))
+            (setf (gethash name table)
+                  (miricl-mop:ensure-class (gensym (el-symbol-name name))
+                                           :direct-superclasses (or (nreverse supers)
+                                                                    (list (find-class base))))))))))
+
+(defun el-structure-class (type)
+  (or (gethash type *el-structure-classes*)
+      (el-descriptor-class type (el-intern "cl-structure-class") *el-structure-classes*
+                           'el-record-instance)))
+
+(defun el-oclosure-class (type)
+  (el-descriptor-class type (el-intern "oclosure--class") *el-oclosure-classes* 'standard-object))
+
 (defun el-record-class (type)
-  (or (gethash type *el-structure-classes*) (find-class 'el-record-instance)))
+  (or (el-structure-class type) (find-class 'el-record-instance)))
 
 (defun el-record (type &rest fields)
   (make-instance (el-record-class type) :components (coerce (cons type fields) 'vector)))
@@ -24,7 +57,8 @@
         (loop for slot in slots for i from 1
               for key = (miricl-mop:slot-definition-name slot) do
           (setf (aref result i)
-                (if (slot-boundp object key) (slot-value object key) (el-intern "eieio--unbound"))))
+                (if (slot-boundp object key) (slot-value object key)
+                    (el-value (el-intern "eieio--unbound")))))
         result)))
 
 (defun el-record-length (object) (length (el-record-components object)))
@@ -222,6 +256,35 @@
     (if (eq (first (el-structure name)) (el-intern "list"))
         (progn (el-list-length object) (setf (nth index object) value))
         (el-aset object index value))))
+
+(defun el-nonclass-slot (object name &optional (value nil writep))
+  ;; Both versions of cl-defstruct describe record slots in index order,
+  ;; including a tag at index zero.  GNU gv uses EIEIO's own errors.
+  (when (and (functionp object) (el-fboundp (el-intern "oclosure-type"))
+             (el-funcall (el-intern "oclosure-type") object))
+    (return-from el-nonclass-slot
+      (if writep (el-funcall (el-intern "oclosure--set-slot-value") object name value)
+          (el-funcall (el-intern "oclosure--slot-value") object name))))
+  (let* ((type (and (el-record-object-p object) (el-record-type object)))
+         (layout (gethash type *el-structures*))
+         (slots (cond ((and layout (eq (first layout) (el-intern "record"))) (third layout))
+                      ((and type (el-fboundp (el-intern "cl-struct-p"))
+                            (el-funcall (el-intern "cl-struct-p") object))
+                       (el-funcall (el-intern "cl-struct-slot-info") type))
+                      (t (el-wrong-type "eieio-object-p" object)))))
+    (el-list-length slots)
+    (let ((index (position name slots :key #'car :start 1)))
+      (unless index
+        (return-from el-nonclass-slot
+          (if writep (el-funcall (el-intern "slot-missing") object name (el-intern "oset") value)
+              (el-funcall (el-intern "slot-missing") object name (el-intern "oref")))))
+      (if (not writep) (el-aref object index)
+          (let ((options (cddr (nth index slots))))
+            (unless (el-value (el-intern "eieio-skip-typecheck"))
+              (el-check-slot-value type name (or (el-class-option ":type" options) t) value)
+              (when (el-class-option ":read-only" options)
+                (el-signal "eieio-read-only" (list type name))))
+            (el-aset object index value))))))
 
 (el-primitives
  ("miriel--struct-p" (name object) el-struct-p)

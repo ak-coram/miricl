@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
+import {testEieioAutoload} from '../../miriel/tests/eieio.mjs';
 import {exercise} from './exercise.mjs';
 import {reportHistory} from './history.mjs';
 
@@ -38,11 +39,14 @@ const vm = await loadMiricl(path.join(site, 'mirimacs-node.wasm'), {imports: edi
   },
 })});
 try {
+  await testEieioAutoload(vm);
   for (const mode of ['hir', 'native']) {
     for (const lexical of [false, true]) {
       for (const [file, expected] of Object.entries({
         '../../miriel/tests/hooks.el': 'hooks-ok', 'invisible.el': 'invisible-ok',
         '../../miriel/tests/arity.el': 'arity-ok',
+        '../../miriel/tests/cl-lib.el': 't', '../../miriel/tests/cl-seq.el': 't',
+        '../../miriel/tests/cl-generic.el': 't',
         '../../miriel/tests/error-message.el': 'error-message-ok',
         '../../miriel/tests/shorthands.el': 'shorthands-ok', '../../miriel/tests/time.el': 'time-ok',
         '../../miriel/tests/char-table.el': 'char-table-ok',
@@ -92,6 +96,14 @@ try {
   for (const file of ['../library-literals.lisp', '../compile-library.lisp', 'native-entry.lisp', 'library-functions.lisp']) {
     const result = await vm.evaluateAsync(await read(file), {source: '/mirimacs/tests/' + file, eof: true});
     assert.ok(!result.incomplete && !result.quit, file);
+  }
+  // Use the packaged file's exact name for a user submission. Do this
+  // last because the submission deliberately replaces a cl-lib function.
+  for (const lexical of [false, true]) {
+    const {value} = await vm.evaluateElisp(await read('cl-submission.el'), {
+      file: '/.mirimacs/31.1/lisp/emacs-lisp/cl-lib.el', mode: 'native', lexical, load: true,
+    });
+    assert.equal(value, '(mine (a b))');
   }
   assert.deepEqual([...sourceReads], [], 'Guest tests fetched library source');
   console.log('Generated CEDET libraries and Unicode text tables passed after restore.');

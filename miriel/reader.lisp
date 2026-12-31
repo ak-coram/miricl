@@ -134,44 +134,73 @@
   ;; integer part of the significand.  The quiet bit is implicit.
   (let ((sign (if (char= (char word 0) #\-) #x8000000000000000 0)))
     (cond
-      ((string= word "+INF" :start1 end)
+      ((string= word "+INF" :start1 end :end1 (+ end 4))
        (miricl:bits-float (logior sign #x7ff0000000000000) 0d0))
-      ((string= word "+NaN" :start1 end)
+      ((string= word "+NaN" :start1 end :end1 (+ end 4))
        (let* ((start (if (find (char word 0) "+-") 1 0))
-              (n (if (= start mantissa-end) 0 (parse-integer word :start start :end mantissa-end))))
+              ;; With no leading integer, lread.c uses the initial
+              ;; non-digit result of digit_to_number as the payload.
+              (n (if (= start mantissa-end) -2 (parse-integer word :start start :end mantissa-end))))
          (miricl:bits-float (logior sign #x7ff8000000000000 (ldb (byte 51 0) n)) 0d0))))))
 
-(defun el-decimal (word)
-  ;; First admit only the grammar of an Elisp decimal.  In particular, text
-  ;; such as 1/2, 1d0 and 1+ denotes symbols. No host reader syntax is active.
-  (let* ((n (length word)) (i (if (and (plusp n) (find (char word 0) "+-")) 1 0))
-         (start i))
-    (loop while (and (< i n) (digit-char-p (char word i))) do (incf i))
-    (when (and (> i start)
-               (or (= i n) (and (= i (1- n)) (char= (char word i) #\.))))
-      (return-from el-decimal (values (parse-integer word :end i))))
-    (let ((digits (- i start)) (mantissa-end i))
+(defun el-decimal-end (word start)
+  ;; Elisp only admits ASCII digits here. DIGIT-CHAR-P accepts other
+  ;; Unicode decimal digits as well.
+  (loop for i from start below (length word)
+        unless (char<= #\0 (char word i) #\9) return i
+        finally (return (length word))))
+
+(defun el-decimal-float (word start dot mantissa-end end)
+  ;; Convert the exact decimal once. The exponent in an Elisp token can
+  ;; be much larger than the one the CL reader accepts in a float literal.
+  (let* ((digits (remove #\. (subseq word start mantissa-end)))
+         (fraction (max 0 (- mantissa-end dot 1)))
+         (negative (char= (char word 0) #\-))
+         (first (position-if-not (lambda (c) (char= c #\0)) digits))
+         (power 0))
+    (unless first (return-from el-decimal-float (if negative -0d0 0d0)))
+    (when (< mantissa-end end)
+      (let* ((i (1+ mantissa-end)) (sign (char word i)))
+        ;; Once the exponent exceeds the entire significand plus the
+        ;; binary64 decimal range, further digits cannot change rounding.
+        (loop for j from (if (find sign "+-") (1+ i) i) below end
+              while (<= power (+ (length digits) 324))
+              do (setq power (+ (* power 10) (digit-char-p (char word j)))))
+        (when (char= sign #\-) (setq power (- power)))))
+    (let* ((scale (- power fraction))
+           (order (+ scale (- (length digits) first 1)))
+           (miricl:*trap-floating-point-overflow* nil)
+           (magnitude
+             (cond ((< order -324) 0d0)
+                   ((> order 308) (miricl:bits-float #x7ff0000000000000 0d0))
+                   (t (float (* (parse-integer digits :start first) (expt 10 scale)) 0d0)))))
+      (if negative (- magnitude) magnitude))))
+
+(defun el-decimal (word &optional prefix)
+  ;; READ needs a complete token. STRING-TO-NUMBER consumes the longest
+  ;; numeric prefix, so an incomplete exponent leaves the mantissa intact.
+  (let* ((n (length word)) (start (if (and (plusp n) (find (char word 0) "+-")) 1 0))
+         (integer-end (el-decimal-end word start)))
+    (let ((i integer-end) (floating nil) mantissa-end)
       (when (and (< i n) (char= (char word i) #\.))
         (let ((frac (incf i)))
-          (loop while (and (< i n) (digit-char-p (char word i))) do (incf i))
-          (incf digits (- i frac))))
-      (when (zerop digits) (return-from el-decimal nil))
+          (setq i (el-decimal-end word frac))
+          (setq floating (> i frac))))
+      (unless (or floating (> integer-end start)) (return-from el-decimal nil))
+      (setq mantissa-end i)
       (when (and (< i n) (find (char word i) "eE"))
-        (incf i)
-        (when (and (= (- n i) 4) (char= (char word i) #\+)
-                   (not (digit-char-p (char word (1+ i)))))
-          (return-from el-decimal (el-nonfinite-literal word i mantissa-end)))
-        (when (and (< i n) (find (char word i) "+-")) (incf i))
-        (when (= i n) (return-from el-decimal nil))
-        (loop while (and (< i n) (digit-char-p (char word i))) do (incf i))))
-    (when (= i n)
-      ;; The decimal reader already rounds subnormals and preserves signed
-      ;; zero. Emacs also accepts overflow as signed infinity.
-      (let ((*read-eval* nil) (*read-default-float-format* 'double-float)
-            (miricl:*trap-floating-point-overflow* nil))
-        (handler-case
-            (let ((value (read-from-string word))) (and (floatp value) value))
-          (error () (el-signal "range-error" (list word))))))))
+        (let ((j (1+ i)))
+          (when (and (>= (- n j) 4) (or prefix (= (- n j) 4))
+                     (char= (char word j) #\+) (find (char word (1+ j)) "IN"))
+            (let ((value (el-nonfinite-literal word j integer-end)))
+              (when value (return-from el-decimal value))))
+          (when (and (< j n) (find (char word j) "+-")) (incf j))
+          (let ((end (el-decimal-end word j)))
+            (when (> end j) (setq floating t i end)))))
+      (when (or prefix (= i n))
+        (unless floating
+          (return-from el-decimal (values (parse-integer word :end integer-end))))
+        (el-decimal-float word start integer-end mantissa-end i)))))
 
 (defun el-read-word (s start end shorthands origin &optional prefix)
   (let ((i start) (escaped nil))

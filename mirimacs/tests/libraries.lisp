@@ -43,7 +43,7 @@
             (push (format nil "Non-native function ~A" name) gaps))
           (unless (test-mirimacs-native-arguments-p (el-lambda-info fn))
             (push (format nil "Non-native interactive arguments for ~A" name) gaps))
-          ;; The editor uses GNU cl-generic.el's method tables.
+          ;; The editor exposes GNU method records to Help and inspection.
           (let ((generic (el-get name (el-intern "cl--generic"))))
             (when generic
               (loop for method in (el-funcall (el-intern "cl--generic-method-table") generic)
@@ -54,11 +54,22 @@
          ((el-guest-form-p fn "lambda")
           (push (format nil "Uncompiled lambda in ~A" name) gaps)))))
    *el-functions*)
-  (el-maphash
-   (lambda (dispatch fn)
-     (unless (test-mirimacs-callable-p fn)
-       (push (format nil "Non-native dispatcher for ~A" (print-elisp dispatch)) gaps)))
-   (editor-variable "cl--generic-dispatchers"))
+  (maphash
+   (lambda (fn generic)
+     (let ((name (el-generic-name generic)) (gf (el-generic-function generic)))
+       (unless (test-mirimacs-callable-p fn)
+         (push (format nil "Non-native dispatcher for ~A" name) gaps))
+       (dolist (method (miricl-mop:generic-function-methods gf))
+         (unless (test-mirimacs-native-p (miricl-mop:method-function method))
+           (push (format nil "Non-native CLOS method for ~A" name) gaps)))
+       (dolist (method (el-generic-methods generic))
+         (unless (test-mirimacs-callable-p (el-method-body method))
+           (push (format nil "Non-native method body for ~A" name) gaps)))
+       (loop for (source . kind) in (el-generic-keys generic)
+             when (and (consp source) (not (eq kind :extra))
+                       (not (test-mirimacs-callable-p (cdr source))))
+               do (push (format nil "Non-native context for ~A" name) gaps))))
+   *el-generics*)
   (maphash
    (lambda (fn info)
      (unless (test-mirimacs-native-arguments-p info)

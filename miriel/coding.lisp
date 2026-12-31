@@ -348,14 +348,16 @@
               ((eq base (el-intern "iso-latin-9"))
                (values "iso-8859-15" #(164 166 168 180 184 188 189 190) #(8364 352 353 381 382 338 339 376)))
               (t (el-error "Unsupported string coding system: ~A" (el-symbol-name base))))
-      (values (if encode
-                  (lambda (c)
-                    (let ((i (position c chars)))
-                      (cond (i (aref bytes i))
-                            ((and (< c 256) (not (find c bytes))) c))))
-                  (lambda (byte)
-                    (let ((i (position byte bytes))) (if i (aref chars i) byte))))
-              (el-intern name)))))
+      (if encode
+          (lambda (c)
+            (let ((i (position c chars)))
+              (cond (i (aref bytes i))
+                    ((and (< c 256) (not (find c bytes))) c))))
+          (let ((charset (el-intern name)))
+            (lambda (byte source index)
+              (declare (ignore source index))
+              (let ((i (position byte bytes)))
+                (values (if i (aref chars i) byte) 1 charset))))))))
 
 (defvar *el-charset-codec* #'el-latin-codec)
 
@@ -546,21 +548,17 @@
     (otherwise text)))
 
 (defun el-byte-eol (bytes)
-  ;; CR and LF are single-byte characters in the ASCII-compatible
-  ;; encodings here. Mixed endings are preserved as Unix text.
+  ;; A stray CR in DOS text is data. A bare LF mixed with CRLF
+  ;; instead makes decode_eol preserve the original endings.
   (let ((cr (position 13 bytes)) (lf (position 10 bytes)))
     (cond ((null cr) (and lf 0))
           ((null lf) 2)
-          ((and (= lf (1+ cr))
-                (loop for i from cr below (length bytes) for c = (aref bytes i)
-                      always (case c
-                               (13 (and (< (1+ i) (length bytes)) (= (aref bytes (1+ i)) 10)))
-                               (10 (= (aref bytes (1- i)) 13))
-                               (otherwise t))))
+          ((loop for i = lf then (position 10 bytes :start (1+ i))
+                 while i always (and (plusp i) (= (aref bytes (1- i)) 13)))
            1)
           (t 0))))
 
-(defun el-convert-unit-eol (units eol encode)
+(defun el-convert-unit-eol (units eol encode &optional charset-runs)
   ;; A decoded charset can contain raw bytes outside the host character
   ;; range. Keep both bytes and decoded characters in their own vectors.
   (case eol
@@ -568,8 +566,12 @@
      (let* ((size (length units))
             (out (make-array (if encode (+ size (count 10 units)) size)
                              :element-type (array-element-type units)))
-            (end 0))
+            (pending (reverse charset-runs)) (end 0))
        (dotimes (i size)
+         ;; Relocate freshly decoded charset boundaries as CRLF shrinks.
+         (when (and pending (= i (caar pending)))
+           (setf (caar pending) end)
+           (pop pending))
          (let ((c (aref units i)))
            (when (and encode (= c 10))
              (setf (aref out end) 13)
@@ -585,36 +587,61 @@
   (let ((variants (el-coding-eol (el-coding name))))
     (if (and (integerp ending) (vectorp variants)) (aref variants ending) name)))
 
+(defun el-encode-charset-string (string spec convert eol)
+  ;; consume_chars recognizes valid internal sequences even in a
+  ;; unibyte source. Other high bytes pass through verbatim.
+  (when (el-byte-string-p string)
+    (setq string (el-decode-emacs-utf8 string 0 (length string) :encode)))
+  (let* ((default (or (el-plist-get (el-coding-plist spec) (el-intern ":default-char")) 32))
+         (fallback (logand 255 (el-check-char-code default)))
+         (bytes (make-array (length string) :element-type '(unsigned-byte 8)
+                            :adjustable t :fill-pointer 0)))
+    (flet ((emit (c)
+             (multiple-value-bind (code width)
+                 (if (>= c #x3fff80) (- c #x3fff00) (funcall convert c))
+               (loop for i downfrom (1- (or width 1)) to 0
+                     do (vector-push-extend (ldb (byte 8 (* i 8)) (or code fallback)) bytes)))))
+      (dotimes (i (length string))
+        (let ((c (el-string-code string i)))
+          ;; Only a newline character is subject to EOL conversion.
+          (when (= c 10) (case eol (1 (emit 13)) (2 (setq c 13))))
+          (emit c))))
+    (subseq bytes 0)))
+
+(defun el-decode-charset-string (string coding convert eol)
+  (let* ((size (length string)) (units (make-array size :element-type '(unsigned-byte 32)))
+         (i 0) (out 0) last runs)
+    (loop while (< i size) for byte = (el-data-octet string i) do
+      (multiple-value-bind (c width charset)
+          ;; The DOS decoder needs one byte of lookahead after CR.
+          (cond ((and (eql eol 1) (eql byte 13) (= (1+ i) size)) :incomplete)
+                (byte (funcall convert byte string i)))
+        ;; A truncated final code stays raw and outside the last annotation.
+        (when (eq c :incomplete)
+          (when runs (push (list out) runs))
+          (loop for j from i below size do
+            (setf (aref units out) (el-multibyte-code string j))
+            (incf out))
+          (return))
+        ;; ASCII and invalid bytes don't start a new charset run.
+        (when (and charset (not (eq charset last)))
+          (when (and (null runs) (plusp out)) (push (list 0) runs))
+          (push (list out (el-intern "charset") charset) runs)
+          (setq last charset))
+        (setf (aref units out) (or c (el-multibyte-code string i)))
+        (incf out)
+        (incf i (or width 1))))
+    (when (< out size) (setq units (subseq units 0 out)))
+    (when (vectorp eol)
+      (setq eol (el-byte-eol units) coding (el-coding-ending coding eol)))
+    (setq units (el-convert-unit-eol units eol nil runs))
+    (when runs (el-store-string-runs units runs))
+    (values units coding)))
+
 (defun el-convert-charset-string (string coding spec encode eol)
-  (multiple-value-bind (convert charset) (funcall *el-charset-codec* spec encode)
-    ;; consume_chars recognizes valid internal sequences even in a
-    ;; unibyte source. Other high bytes pass through verbatim.
-    (when (and encode (el-byte-string-p string))
-      (setq string (el-decode-emacs-utf8 string 0 (length string) :encode)))
-    (let ((units (make-array (length string) :element-type
-                             (if encode '(unsigned-byte 8) '(unsigned-byte 32))))
-          (default (or (el-plist-get (el-coding-plist spec) (el-intern ":default-char")) 32))
-          start)
-      (if encode
-          (progn
-            (setq default (logand 255 (el-check-char-code default)))
-            (dotimes (i (length string))
-              (let ((c (el-string-code string i)))
-                (setf (aref units i)
-                      (if (>= c #x3fff80) (- c #x3fff00) (or (funcall convert c) default))))))
-          ;; decode_coding_charset starts its annotation at the first
-          ;; valid code. Preserve unmapped bytes and already decoded text.
-          (dotimes (i (length string))
-            (let* ((byte (el-data-octet string i)) (char (and byte (funcall convert byte))))
-              (when (and char (not start)) (setq start i))
-              (setf (aref units i) (or char (el-multibyte-code string i))))))
-      (when (and (not encode) (vectorp eol))
-        (setq eol (el-byte-eol units) coding (el-coding-ending coding eol)))
-      (setq units (el-convert-unit-eol units eol encode))
-      (when (and charset start)
-        (el-store-string-runs units (cons (list start (el-intern "charset") charset)
-                                          (when (plusp start) (list (list 0))))))
-      (values units coding))))
+  (let ((convert (funcall *el-charset-codec* spec encode)))
+    (if encode (values (el-encode-charset-string string spec convert eol) coding)
+        (el-decode-charset-string string coding convert eol))))
 
 (defun el-detect-byte-codings (bytes)
   ;; Only nominate decoders available in this runtime. In particular,

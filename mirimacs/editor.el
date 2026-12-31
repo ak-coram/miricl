@@ -5,14 +5,31 @@
 (setq visual-order-cursor-movement nil)
 (setq display-buffer-base-action '(display-buffer-same-window))
 
-(defun mirimacs--compiled-closure (form)
-  ;; A function object is already executable. A bare lambda such as a
+(defun mirimacs--compiled-closure (compiler form)
+  ;; A function object is already executable, including when a library
+  ;; asks to compile its own definitions by name. As in byte-compile,
+  ;; inspect only the direct function cell. A bare lambda such as a
   ;; generated CC Mode matcher belongs to the caller's Lisp dialect.
-  (cond ((interpreted-function-p form) form)
-        ((eq (car-safe form) 'lambda) (eval form lexical-binding))))
+  (cond ((let ((fn (if (symbolp form) (symbol-function form) form)))
+           (and (interpreted-function-p fn) fn)))
+        ((eq (car-safe form) 'lambda)
+         (bytecomp--displaying-warnings
+          (lambda ()
+            ;; Run GNU's capture checks on the same expansion we lower.
+            ;; Its converted form uses bytecode-only closure operations.
+            (defvar byte-compile-lexical-variables)
+            (let ((byte-compile-lexical-variables nil)
+                  (expanded (macroexpand-all form)))
+              (cconv-closure-convert expanded)
+              (eval expanded lexical-binding)))))
+        (t (funcall compiler form))))
 
-(with-eval-after-load 'bytecomp
-  (advice-add 'byte-compile :before-until #'mirimacs--compiled-closure))
+;; bytecomp may compile its own definitions between providing the feature
+;; and returning from load. Install the advice when the feature is provided.
+(let ((install (lambda ()
+                 (advice-add 'byte-compile :around #'mirimacs--compiled-closure))))
+  (push install (alist-get 'bytecomp after-load-alist))
+  (when (featurep 'bytecomp) (funcall install)))
 
 (defvar quail-current-translations)
 (defvar quail-guidance-translations-starting-column)
@@ -72,7 +89,7 @@
       t)))
  (:browser
   ;; The browser supplies already decoded text only for the current
-  ;; middle click.  Defer macro expansion until loadup loads cl-generic.
+  ;; middle click.  Install the methods when select has loaded.
   (defvar mirimacs--primary-selection nil)
   (with-eval-after-load 'select
     (eval '(cl-defmethod gui-backend-get-selection

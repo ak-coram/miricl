@@ -35,7 +35,10 @@ const fixtures = {
   [eieio]: ['(defclass class-a ', '(defclass class-b ', '(defclass class-ab ',
     '(defclass abstract-class ', '(defvar eitest-ab ', '(defvar eitest-a ', '(defvar eitest-b ',
     '(defvar eieio-test-permuting-value ', '(defvar eitest-pvinit ', '(eval-and-compile\n',
-    '(defclass inittest '],
+    '(defclass inittest ', '(defclass slotattr-base ', '(defclass slotattr-ok ',
+    '(with-no-warnings ; FIXME: Make more specific.\n  (defclass slotattr-class-base ',
+    '(defclass slotattr-class-ok ', '(defvar eitest-CLONETEST1 ', '(defvar eitest-CLONETEST2 ',
+    '(cl-defstruct eieio-test--struct '],
 };
 const suites = {
   'src/process': ['process-num-processors'],
@@ -56,7 +59,7 @@ const suites = {
     'lread-circle', 'lread-record-1', 'lread-lread--substitute-object-in-subtree',
     'lread-char-modifiers', 'lread-char-escape-eof', 'lread-char-surrogate-1',
     'lread-char-surrogate-2', 'lread-char-surrogate-3', 'lread-char-surrogate-4',
-    'lread-many-modifiers'],
+    'lread-many-modifiers', 'lread-string-to-number-trailing-dot', 'lread-float'],
   'src/editfns': ['format-with-field', 'format-properties', 'propertize/error-even-number-of-args',
     'format-c-float', 'format-binary-zero', 'format-binary-floats', 'format-binary-nonzero-integers',
     'format-sharp-0-x', 'format-%d-large-float', 'format-%x-large-float', 'read-large-integer',
@@ -199,12 +202,16 @@ const suites = {
     'cl-generic-test-02-struct', 'cl-generic-test-03-setf',
     'cl-generic-test-04-overlapping-tagcodes', 'cl-generic-test-05-alias',
     'cl-generic-test-06-multiple-dispatch', 'cl-generic-test-07-apo',
-    'cl-generic-test-08-after/before', 'cl-generic-test-11-next-method-p'],
+    'cl-generic-test-08-after/before', 'cl-generic-test-10-weird',
+    'cl-generic-test-11-next-method-p', 'cl-generic-test-12-context', 'cl-generic-test-13-head'],
   [eieio]: ['eieio-test-02-abstract-class', 'eieio-test-06-allocate-objects',
     'eieio-test-07-make-instance', 'eieio-test-14-slots', 'eieio-test-16-slot-makeunbound',
     'eieio-test-19-slot-type-checking', 'eieio-test-20-class-allocated-slots',
-    'eieio-test-21-eval-at-construction-time', 'eieio-test-23-inheritance-check',
-    'eieio-test-24-object-predicates'],
+    'eieio-test-21-eval-at-construction-time', 'eieio-test-22-init-forms-dont-match-runnable',
+    'eieio-test-23-inheritance-check', 'eieio-test-24-object-predicates',
+    'eieio-test-30-slot-attribute-override', 'eieio-test-31-slot-attribute-override-class-allocation',
+    'eieio-test-32-slot-attribute-override-2',
+    'eieio-test-32-test-clone-boring-objects', 'eieio-test-defstruct-slot-value'],
 };
 
 // A column-zero opening parenthesis can also occur in a multiline
@@ -294,7 +301,7 @@ async function run(image, {cases, setup}, mode, app, preload, imports, runner) {
 
 export async function runSelectedTests(image, tests, {app, emacs, preload = [], imports, runner}) {
   if (emacs) reference(tests);
-  for (const mode of ['hir', 'native']) await run(image, tests, mode, app, preload, imports, runner);
+  for (const mode of ['native', 'hir']) await run(image, tests, mode, app, preload, imports, runner);
 }
 
 if (import.meta.main) {

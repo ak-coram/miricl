@@ -65,7 +65,9 @@ for (const file of git('ls-files', '-z', '--', 'etc/').split('\0').filter(Boolea
   const bytes = await readFile(path.join(upstream, file));
   data.set(file.slice('etc/'.length), bytes);
 }
-data.set('DOC', await packageDoc(upstream, new Set(git('ls-files', '-z', '--', 'src/*.c', 'src/*.m').split('\0'))));
+const declarations = new Set(git('ls-files', '-z', '--', 'src/*.c', 'src/*.m').split('\0'));
+const {doc, globals} = await packageDoc(upstream, declarations);
+data.set('DOC', doc);
 const generated = await packageCharsets(upstream, sources, data);
 const leim = 'leim/leim-list.el', emoji = 'international/emoji-labels.el';
 const quail = dictionaries.map(([, file]) => 'leim/quail/' + file);
@@ -96,7 +98,7 @@ function build(target) {
   return new Promise((resolve, reject) => {
     const start = performance.now();
     const worker = new Worker(new URL('./mirimacs-image.mjs', import.meta.url), {
-      workerData: {base, site, target, parallel, dictionaries, grammars, outputs, dataRoot, data,
+      workerData: {base, site, target, parallel, dictionaries, grammars, outputs, dataRoot, data, globals,
         sources, catalog, autoloadInputs, autoloadOutputs},
     });
     workers.set(target, worker);

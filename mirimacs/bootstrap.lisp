@@ -2,8 +2,25 @@
 (in-package #:miriel)
 (setq *el-compiling-library* t)
 (editor-initialize)
+;; Pair GNU's global declarations with the variables this target actually
+;; supplies, before loading any Lisp libraries. The private kind survives
+;; localization and cannot be changed through the guest plist.
+(el-defvar (el-intern "byte-boolean-vars") nil)
+(with-open-file (in "/mirimacs/globals")
+  (let (booleans)
+    (loop for kind = (read-line in nil) while kind
+          for sym = (find-symbol (read-line in) *el-standard-obarray*)
+          when (and sym (el-special-p sym) (nth-value 1 (gethash sym *el-globals*))) do
+            (setf (get sym 'el-forwarded)
+                  (cond ((equal kind "BOOL") (pushnew sym booleans) :boolean)
+                        ((equal kind "INT") :integer)
+                        ((equal kind "LISP") :any)
+                        (t (error "Unknown variable kind ~A" kind)))))
+    (editor-set "byte-boolean-vars" booleans)))
+(delete-file "/mirimacs/globals")
 (editor-enable-data)
 (editor-enable-libraries)
+(setq *el-cl-library-files* (el-cl-library-files (concatenate 'string *editor-root* "/emacs-lisp/")))
 
 (defun editor-loadup (include)
   (let ((path (editor-expand "loadup.el" *editor-root*)))
@@ -17,10 +34,17 @@
        (lambda (form)
          (when (equal last through) (return-from preload))
          (when (equal last after) (setq active t))
-         (when (el-guest-form-p form "load")
-           (setq last (second form))
-           (when active (format t "Loading ~A~%" last)))
-         active)))
+         (if (el-guest-form-p form "load")
+             (progn
+               (setq last (second form))
+               ;; LOAD bypasses REQUIRE's feature check. Keep Miriel's
+               ;; CLOS definitions here without changing ordinary LOAD.
+               (when (and active
+                          (not (and (equal last "emacs-lisp/cl-generic")
+                                    (el-feature-p (el-intern "cl-generic")))))
+                 (format t "Loading ~A~%" last)
+                 t))
+             active))))
     (unless (and active (equal last through)) (error "Missing loadup.el milestone ~A" through))))
 
 (defun editor-bindings (library)
@@ -103,6 +127,38 @@
     (editor-bindings source))
   (format t "Compiling deferred Elisp definitions~%")
   (el-finish-definitions)
+  ;; Capture exactly the clean preload. Keep both public GNU closures and
+  ;; their raw native entries so ordinary advice, saved references and later
+  ;; definitions retain their usual behavior.
+  (labels ((definition (sym fn file)
+             (let ((info (el-lambda-info fn)))
+               (unless (and (eq (getf info :name) sym) (eq (getf info :mode) :native)
+                            (getf info :lexical) (functionp (getf info :entry))
+                            (equal (getf info :file) (editor-expand file *editor-root*))
+                            (not (getf info :positioned-arguments)) (not (getf info :interactive-spec)))
+                 (error "Expected native ~A from ~A" sym file))
+               info))
+           (helper (name)
+             (let* ((sym (el-intern name)) (fn (el-symbol-function sym))
+                    (info (cond ((member name '("split-string" "string-match-p" "number-sequence")
+                                         :test #'equal)
+                                 (definition sym fn "subr.el"))
+                                ((or (eq (car (gethash fn *el-primitives*)) sym)
+                                     (and (equal name "not") (eq fn (el-intern "null")))) nil)
+                                (t (error "Unexpected key parser dependency ~A" name)))))
+               (list sym fn info (getf info :entry))))
+           (install (name parse calls)
+             (let* ((sym (el-intern name)) (info (definition sym (el-symbol-function sym) "keymap.el"))
+                    (common '("match-data" "set-match-data" "string-match" "match-end" "substring"
+                              "stringp" "not" "null" "car" "cdr" "length" "=" "<" "aref")))
+               (unless (equal (getf info :args) (list (el-intern "keys")))
+                 (error "Unexpected arguments for ~A" name))
+               (el-install-prepared-definition
+                info (el-key-parser-entry (getf info :entry) parse (mapcar #'helper (append common calls)))))))
+    (install "key-valid-p" nil '("string-match-p" "split-string" "cons" "nreverse" "concat"
+                                 "multibyte-string-p" "<="))
+    (install "key-parse" t '("match-beginning" "equal" "assoc" "assq" "number-sequence"
+                             "vconcat" "list" "+" "-" "logand" "/=" "mapcar" "append")))
   (editor-autoloads))
 
 (el-funcall (el-intern "make-local-variable") (el-intern "lexical-binding"))

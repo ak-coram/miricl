@@ -256,6 +256,60 @@
     ("double" 4 "double") ("triple" 5 "triple") ("up" 0 "up")
     ("down" 1 "down") ("drag" 2 "drag") ("click" 3 nil)))
 
+(defun el-key-character-event (text)
+  ;; One complete character stroke in keymap.el syntax. The six keyboard
+  ;; modifiers appear at most once in the canonical event order.
+  (let ((i 0) (bits 0) (n (length text)))
+    (loop for (name bit prefix) in *el-event-modifiers*
+          while (and (>= bit 22) (< (1+ i) n) (= (el-string-code text (1+ i)) 45))
+          when (= (el-string-code text i) (char-code (char prefix 0)))
+            do (incf i 2) (setq bits (logior bits (ash 1 bit))))
+    (let ((code (case (- n i)
+                  (1 (let ((c (el-string-code text i))) (and (<= 33 c 126) c)))
+                  (3 (cdr (assoc (subseq text i)
+                                 '(("NUL" . 0) ("RET" . 13) ("LFD" . 10) ("TAB" . 9)
+                                   ("ESC" . 27) ("SPC" . 32) ("DEL" . 127))
+                                 :test #'el-string-equal))))))
+      (when code
+        ;; Unlike event-convert-list, key-parse absorbs both cases of an
+        ;; ASCII control letter and preserves precisely the written Shift.
+        (when (and (logbitp 26 bits) (or (<= 64 code 95) (<= 97 code 122)))
+          (decf bits (ash 1 26))
+          (setq code (logand code 31)))
+        (logior bits code)))))
+
+(defun el-key-parser-state-p (helpers fold spaces inhibit)
+  ;; Inspected calls, buffer markers and watched LETs need the GNU body.
+  ;; Leave arbitrary chains of local bindings to it too.
+  (flet ((ordinary (sym)
+           (and (eq (symbol-package sym) *el-standard-obarray*)
+                (not (gethash sym *el-aliases*))
+                (not (and (boundp sym) (el-local-binding-p (symbol-value sym)))))))
+    (and (eq (caar *el-frames*) t) (not *el-match-buffer*)
+         (ordinary fold) (ordinary spaces) (ordinary inhibit)
+         (not (and *el-watchers* (gethash fold *el-watchers*)))
+         (not (el-cell spaces)) (not (el-cell inhibit))
+         (loop for (sym fn info entry) in helpers
+               always (and (eq (symbol-package sym) *el-standard-obarray*)
+                           (eq (gethash sym *el-functions*) fn)
+                           (or (not info) (eq (getf info :entry) entry)))))))
+
+(defun el-key-parser-entry (original parse helpers)
+  (let ((fold (el-intern "case-fold-search")) (spaces (el-intern "search-spaces-regexp"))
+        (inhibit (el-intern "inhibit-changing-match-data")))
+    (lambda (&rest args)
+      ;; Check mutable input and live definitions together. Only the bounded
+      ;; recognition runs here. Arity errors and all other syntax go through
+      ;; the original native entry with interrupts restored.
+      (let ((text (car args)))
+        (or (and (not (cdr args)) (el-string-p text)
+                 (miricl-threads:without-interrupts
+                   (let ((event (el-key-character-event text)))
+                     (and event (not (el-string-runs text))
+                          (el-key-parser-state-p helpers fold spaces inhibit)
+                          (if parse (vector event) t)))))
+            (apply original args))))))
+
 (defun el-event-modifier (name)
   (when name
     (loop for (long bit . aliases) in *el-event-modifiers*

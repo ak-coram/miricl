@@ -53,15 +53,41 @@
            (error "Missing native library callback at ~S" ',reference)))
        fn)))
 
+(defun editor-library-factory-source (info)
+  ;; Testing a compiler macro's result must not force a deferred
+  ;; definition or replay expansion of its body.
+  (cond ((getf info :entry) (gethash info *el-file-factories*))
+        ((not (eq (getf info :body *el-void*) *el-void*)) :deferred)))
+
+(defun editor-expansion-captures-function-p (form)
+  ;; GNU list-of, for example, can put a closure over its element type
+  ;; inside a quoted SATISFIES. Keep the original native call in that case.
+  (let ((work (list form)) (seen (make-hash-table :test 'eq)))
+    (loop while work for node = (pop work)
+          unless (or (symbolp node) (numberp node) (gethash node seen)) do
+      (setf (gethash node seen) t)
+      (cond ((consp node) (push (cdr node) work) (push (car node) work))
+            ((functionp node)
+             (unless (or (gethash node *editor-library-callbacks*)
+                         (editor-library-factory-source (el-lambda-info node)))
+               (return t)))
+            ((el-vector-p node) (loop for element across node do (push element work)))
+            ((el-string-p node) (push (el-string-runs node) work))
+            ((el-record-object-p node) (push (el-record-components node) work))
+            ((hash-table-p node)
+             (el-maphash (lambda (k v) (push k work) (push v work)) node))
+            ((el-char-table-p node)
+             (dolist (slot (miricl-mop:class-slots (class-of node)))
+               (push (slot-value node (miricl-mop:slot-definition-name slot)) work)))))))
+
 (defun editor-library-function (object batch)
   ;; A closed lambda returned by eval-when-compile can still be waiting
   ;; for its first call. Compile its factory into this file's module, even
   ;; when expansion already forced the function in the build VM.
   (let* ((info (el-lambda-info object))
          (*el-file-expander* #'editor-expand-library-form)
-         (wire (cond ((getf info :entry) (gethash info *el-file-factories*))
-                     ((not (eq (getf info :body *el-void*) *el-void*))
-                      (el-prepare-definition info))))
+         (source (editor-library-factory-source info))
+         (wire (if (eq source :deferred) (el-prepare-definition info) source))
          (factory (and wire (miricl-compiler::queue-native-file-entry
                              batch (miricl-compiler::hir-code-to-unit wire) nil nil))))
     (unless factory
@@ -105,12 +131,14 @@
          (multiple-value-bind (metadata factory) (editor-library-function object batch)
            (push metadata work)
            (push factory work)
-           (setf (gethash object recipes) (list `(el-install-lambda ',metadata)))
-           ;; Link through the saved graph. Final emission replaces the
-           ;; factory's record with a native descriptor at the same index.
-           (push `(let ((link ',(cons metadata factory)))
+           ;; The FASL compactor can share equal constant list tails.
+           ;; Each wrapper needs its own mutable slots for linking.
+           (setf (gethash object recipes) (list `(el-install-lambda (copy-list ',metadata))))
+           ;; Link through the installed wrapper. Final emission replaces
+           ;; the factory's record with a native descriptor at the same index.
+           (push `(let ((link ',(cons object factory)))
                     (el-install-prepared-definition
-                     (car link)
+                     (el-lambda-info (car link))
                      (,(miricl-compiler::compiler-primitive 10 1 "%EXECUTE-FASL-INITIALIZER")
                       (cdr link))))
                  initialize)))

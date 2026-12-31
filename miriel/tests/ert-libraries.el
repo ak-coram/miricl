@@ -7,3 +7,6 @@
 (require 'pcase)
 (require 'seq)
 (require 'map)
+
+;; The editor declares this special variable for the context methods.
+(defvar overwrite-mode nil)

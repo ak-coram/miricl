@@ -288,7 +288,8 @@
   (declare (ignore all-frames))
   (car (last (editor-windows window minibuf))))
 (def-el "selected-frame" () *editor-frame*)
-;; The sole text frame is always visible on its terminal.
+;; GNU reports the initial batch frame as visible even though no text
+;; positions on it are displayed.
 (def-el "frame-visible-p" (frame)
   (unless (eq frame *editor-frame*) (el-wrong-type "frame-live-p" frame))
   t)
@@ -310,13 +311,23 @@
   *editor-terminal*)
 (def-el "terminal-live-p" (object) (editor-terminal-live-p object))
 (def-el "terminal-list" () (list *editor-terminal*))
-(def-el "tty-top-frame" (&optional terminal) (editor-terminal terminal) *editor-frame*)
+(defun editor-initial-frame-p ()
+  ;; The batch launcher uses the initial terminal. A temporary binding
+  ;; of noninteractive leaves the terminal unchanged.
+  (not (null (editor-variable "mirimacs--batch-output"))))
+(def-el "frame-initial-p" (&optional frame)
+  (and (editor-terminal-live-p frame) (editor-initial-frame-p)))
+(def-el "tty-top-frame" (&optional terminal)
+  (editor-terminal terminal)
+  (unless (editor-initial-frame-p) *editor-frame*))
 (el-defvar (el-intern "mirimacs--tty-type") nil)
 (def-el "tty-type" (&optional terminal)
   (editor-terminal terminal)
   (let ((type (editor-variable "mirimacs--tty-type")))
     (when (el-string-p type) (copy-seq type))))
-(def-el "terminal-name" (&optional terminal) (el-terminal-name (editor-terminal terminal)))
+(def-el "terminal-name" (&optional terminal)
+  (let ((device (editor-terminal terminal)))
+    (copy-seq (if (editor-initial-frame-p) "initial_terminal" (el-terminal-name device)))))
 (def-el "terminal-parameters" (&optional terminal)
   (copy-alist (el-terminal-parameters (editor-terminal terminal))))
 (def-el "terminal-parameter" (terminal parameter)
@@ -330,8 +341,6 @@
 ;; Both adapters exchange Unicode text. The Node terminal uses UTF-8.
 (def-el "terminal-coding-system" (&optional terminal) (editor-terminal terminal) (el-intern "utf-8-unix"))
 (def-el "keyboard-coding-system" (&optional terminal) (editor-terminal terminal) (el-intern "utf-8-unix"))
-;; The sole frame is the visible editor, never a hidden daemon frame.
-(def-el "frame-initial-p" (&optional frame) (editor-frame-for frame) nil)
 (def-el "last-nonminibuffer-frame" () *editor-frame*)
 (def-el "frame-list" () (list *editor-frame*))
 (defvar *editor-frame-state* nil)
@@ -891,7 +900,9 @@
          (pos (cond ((null position) (editor-window-point win))
                     ((eq position t) (el-line-bound (+ top height -1) nil))
                     (t (el-position position)))))
-    (when (<= (el-point-min) start pos (el-point-max))
+    ;; xdisp.c's pos_visible_p rejects the initial frame after the
+    ;; caller has validated the window and position.
+    (when (and (not (editor-initial-frame-p)) (<= (el-point-min) start pos (el-point-max)))
       (let* ((line (el-line-index (el-current-text) (1- pos))) (y (- line top))
              (left (editor-line-hscroll win line)))
         (when (< y height)

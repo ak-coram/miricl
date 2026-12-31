@@ -12,6 +12,18 @@
              (= 1.0 (mod 1 1.0e+INF))
              (= -1.0e+INF (mod 1 -1.0e+INF)))
   (error "Floating-point modulo limits changed"))
+;; Calc multiplies its integer mantissa by a negative power of ten.
+(unless (and (= (* 72684125 (expt 10 -2)) 726841.25)
+             (= (expt 10.0 -2.0) 0.01)
+             (eql (expt -0.0 2) 0.0)
+             (eql (expt -0.0 3.0) -0.0)
+             (= (expt -0.0 -0.5) 1.0e+INF)
+             (eql (expt -2 -1075) -0.0)
+             (> (expt -2 -1074) 0.0)
+             (= (expt -1 -9007199254740993) 1.0)
+             (= (expt -1 9007199254740993) -1)
+             (isnan (expt -2 -0.5)))
+  (error "Floating-point exponentiation changed"))
 (unwind-protect
     (let ((a (list (random "seed") (random 20) (random (ash 1 98)) (random)))
           (b (list (random (concat (make-string 1 ?s) "eed"))

@@ -231,6 +231,14 @@
         (insert-file-contents crlf)
         (unless (equal (buffer-string) "åλ")
           (error "Saving raw multibyte input did not preserve the original UTF-8 bytes"))))
+    (dolist (entry '((raw-text "åλ\n") (raw-text-dos "åλ\r\n") (raw-text-mac "åλ\r")))
+      (let ((coding-system-for-write (car entry)))
+        (write-region "åλ\n" nil crlf nil 'silent))
+      (let ((coding-system-for-read 'utf-8-unix))
+        (with-temp-buffer
+          (insert-file-contents crlf)
+          (unless (equal (buffer-string) (cadr entry))
+            (error "Raw text write lost bytes or line endings for %S" (car entry))))))
     (when (and (string-suffix-p "-node" system-configuration)
                (not (file-name-case-insensitive-p temporary-file-directory)))
       (dolist (path (list file dir))
@@ -239,6 +247,41 @@
 
 (defun mirimacs-test-written (file)
   (with-temp-buffer (insert-file-contents file) (buffer-string)))
+
+;; An edit made after the write still needs to reach the recovery file.
+(let ((file (make-temp-file (expand-file-name "recover-"))))
+  (unwind-protect
+      (with-temp-buffer
+        (setq buffer-auto-save-file-name file)
+        (insert "α")
+        (let ((write-region-post-annotation-function (lambda () (insert "β"))))
+          (do-auto-save t t))
+        (unless (and (eq (buffer-modified-p) t) (= buffer-saved-size (length "α"))
+                     (equal (mirimacs-test-written file) "α"))
+          (error "Auto-save marked a post-write edit as saved"))
+        (do-auto-save t t)
+        (unless (and (eq (buffer-modified-p) 'autosaved)
+                     (= buffer-saved-size (buffer-size))
+                     (equal (mirimacs-test-written file) "αβ"))
+          (error "Auto-save missed a post-write edit on retry"))
+        ;; A file name handler may switch buffers while expanding FILE.
+        (let ((other (current-buffer)) switched)
+          (with-temp-buffer
+            (setq buffer-auto-save-file-name file)
+            (insert "next")
+            (let ((file-name-handler-alist
+                   (list (cons (regexp-quote file)
+                               (lambda (operation &rest args)
+                                 (when (eq operation 'expand-file-name)
+                                   (setq switched t)
+                                   (set-buffer other))
+                                 (let ((file-name-handler-alist nil))
+                                   (apply operation args)))))))
+              (do-auto-save t t))
+            (unless (and switched (eq (buffer-modified-p) 'autosaved)
+                         (equal (mirimacs-test-written file) "next"))
+              (error "A file name handler redirected auto-save to another buffer")))))
+    (delete-file file)))
 
 (let* ((temporary-file-directory (expand-file-name "mirimacs-private-directory/child/"))
        (coding-system-for-write 'emacs-internal)

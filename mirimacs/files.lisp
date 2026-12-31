@@ -10,15 +10,13 @@
 (el-defvar (el-intern "file-name-coding-system") nil)
 (el-defvar (el-intern "coding-system-for-read") nil)
 (el-make-variable-buffer-local (el-intern "buffer-file-coding-system"))
-(el-defvar (el-intern "buffer-auto-save-file-name") nil)
-(el-make-variable-buffer-local (el-intern "buffer-auto-save-file-name"))
+(el-defvar (el-intern "auto-save-include-big-deletions") nil)
 ;; No idle auto-save timer and no user init file in the -Q editor.
 (el-defvar (el-intern "auto-save-timeout") nil)
 (el-defvar (el-intern "user-init-file") nil)
 (el-defvar (el-intern "write-region-inhibit-fsync") t)
-;; No automatic saves have been made by the editor.
-(def-el "recent-auto-save-p" () nil)
 (dolist (name '("file-name-handler-alist" "inhibit-file-name-handlers" "inhibit-file-name-operation"
+                "file-coding-system-alist" "process-coding-system-alist" "network-coding-system-alist"
                 "save-buffer-coding-system" "last-coding-system-used" "delete-by-moving-to-trash"
                 "write-region-annotate-functions" "write-region-post-annotation-function"
                 "write-region-annotations-so-far"
@@ -273,6 +271,59 @@
                   (editor-host-accessible-directory-p path)))
        (:browser (and (editor-directory-p path) (editor-file-access-p path 5)))))))
 
+(dolist (entry '(("insert-file-contents" . 0) ("write-region" . 2) ("call-process" . 0)
+                 ("call-process-region" . 2) ("start-process" . 2) ("open-network-stream" . 3)))
+  (el-put (el-intern (car entry)) (el-intern "target-idx") (cdr entry)))
+
+(defun editor-coding-association (target alist)
+  ;; GNU fast_string_match is case sensitive and leaves match data alone.
+  ;; Restore case-fold-search before invoking a coding function.
+  (let ((fold (el-intern "case-fold-search")))
+    (progv (list fold) (list (el-binding-value fold nil))
+      (car (el-matching-tail
+            alist
+            (lambda (entry)
+              (and (consp entry)
+                   (if (el-string-p target)
+                       (and (el-string-p (car entry))
+                            (el-match-string-indices (car entry) target 0))
+                       (and (typep target 'fixnum) (eql target (car entry))))))
+            t)))))
+
+(defun editor-coding-pair (value)
+  (cond ((consp value) value)
+        ((and (el-symbol-p value) (or (null value) (gethash (el-remove-pos value) *el-codings*)))
+         (cons value value))))
+
+(def-el "find-operation-coding-system" (operation &rest arguments)
+  (unless arguments (el-error "Too few arguments"))
+  (let ((index (and (el-symbol-p operation) (el-get operation (el-intern "target-idx")))))
+    (unless (and (typep index 'fixnum) (not (minusp index))) (el-error "Invalid first argument"))
+    (when (>= index (length arguments))
+      (el-error "Too few arguments for operation `~A'" (el-symbol-name (el-remove-pos operation))))
+    (let* ((insertp (el-eq operation (el-intern "insert-file-contents")))
+           (networkp (el-eq operation (el-intern "open-network-stream")))
+           (target (nth index arguments)))
+      ;; Match the file name only. The callback also needs the undecoded buffer.
+      (cond ((el-string-p target))
+            ((and insertp (consp target) (el-string-p (car target)) (el-buffer-p (cdr target)))
+             (setq target (car target)))
+            ((and networkp (or (typep target 'fixnum) (eq target t))))
+            (t (el-error "Invalid argument ~D of operation `~A'"
+                         (1+ index) (el-symbol-name (el-remove-pos operation)))))
+      (let* ((alist (editor-variable
+                     (cond ((or insertp (el-eq operation (el-intern "write-region")))
+                            "file-coding-system-alist")
+                           (networkp "network-coding-system-alist")
+                           (t "process-coding-system-alist"))))
+             (entry (editor-coding-association target alist)))
+        (when entry
+          (let ((value (cdr entry)))
+            (or (editor-coding-pair value)
+                (and (el-symbol-p value) (el-fboundp value)
+                     (editor-coding-pair
+                      (el-funcall value (cons operation (copy-list arguments))))))))))))
+
 (defun editor-coded-text (result)
   ;; In a unibyte destination the decoder inserts the bytes of a
   ;; character, whereas ordinary insertion would keep only its low byte.
@@ -368,7 +419,7 @@
     ;; For Unicode text these all have the same bytes before EOL conversion.
     (unless (or signature (eq base (el-intern "utf-8"))
                 (eq base (el-intern "utf-8-emacs")) (eq base (el-intern "no-conversion"))
-                (eq base (el-intern "no-conversion-multibyte")))
+                (eq base (el-intern "no-conversion-multibyte")) (eq base (el-intern "raw-text")))
       (el-error "Unsupported file coding system ~A" (el-symbol-name coding)))
     (let ((body (if (editor-variable "inhibit-eol-conversion")
                     text (el-convert-eol text (el-coding-eol spec) t))))
@@ -861,7 +912,7 @@
   ;; GNU fileio.c records the entire buffer length, even when narrowed
   ;; or writing a different string through a file name handler.
   (setf (el-buffer-modified *el-buffer*) nil)
-  (editor-set "buffer-saved-size" (el-text-size (el-current-text))))
+  (el-update-saved-size (el-text-size (el-current-text))))
 
 (defun editor-record-visit (path true original)
   ;; Only the high-level visit and save operations maintain these fields.
@@ -1382,7 +1433,11 @@
                 (setq at pos))))
           (write-string (editor-output-string (el-buffer-value at end)) out)))))
 
-(defun editor-write-annotations (start end writer)
+(defun editor-write-formats (auto-save)
+  (let ((formats (if auto-save (editor-variable "buffer-auto-save-file-format") t)))
+    (if (eq formats t) (editor-variable "buffer-file-format") formats)))
+
+(defun editor-write-annotations (start end writer auto-save)
   (let* ((original *el-buffer*) (buffers (list original)) annotations
          (saved (el-funcall (el-intern "mirimacs--save-restriction"))))
     (labels ((annotate (fn &optional format count)
@@ -1411,7 +1466,7 @@
                     (unless start (el-widen))
                     (unless (el-string-p start)
                       (el-run-hook (el-intern "write-region-annotate-functions") nil nil #'annotate)
-                      (let ((formats (editor-variable "buffer-file-format")))
+                      (let ((formats (editor-write-formats auto-save)))
                         (el-list-length formats)
                         (loop for fmt in (copy-list formats) for i from 0
                               do (annotate (el-intern "format-annotate-function") fmt i))))
@@ -1442,8 +1497,12 @@
              (handler-case (miricl-utf8:decode out)
                (error () (editor-file-error path "Invalid UTF-8 after write"))))))))
 
-(def-el "write-region" (start end filename &optional append visit lockname mustbenew)
-  (let ((visiting (or (eq visit t) (el-string-p visit)))
+(defvar *editor-auto-saving* nil)
+
+(defun editor-write-region (start end filename &optional append visit lockname mustbenew)
+  ;; A file name handler may delegate the same write back to write-region.
+  (let ((auto-save (eq *editor-auto-saving* *el-buffer*))
+        (visiting (or (eq visit t) (el-string-p visit)))
         (op (el-intern "write-region")))
     (when (and visiting (el-buffer-base *el-buffer*))
       (el-error "Cannot do file visiting in an indirect buffer"))
@@ -1453,36 +1512,155 @@
            (target (if (el-string-p visit) (editor-expand-file-name visit) path))
            (handler (or (editor-file-handler path op)
                         (and (el-string-p visit) (editor-file-handler visit op)))))
+      ;; An expand-file-name handler can leave a different buffer
+      ;; current. Never write its contents to this recovery file.
+      (when auto-save (el-set-buffer *editor-auto-saving*))
       (if handler
           (prog1 (el-funcall handler op start end path append visit (or lockname target) mustbenew)
-            (when visiting
+            (when (and visiting (not auto-save))
               (setf (el-buffer-file *el-buffer*) target)
               (editor-note-saved)))
           (let* ((file (editor-file-path path))
-                 (previous (unless (eq mustbenew (el-intern "excl")) (editor-read-file file)))
+                 (previous (cond ((eq mustbenew (el-intern "excl")) nil)
+                                 ((and auto-save visiting) (el-buffer-visited-text *el-buffer*))
+                                 (t (editor-read-file file))))
                  coding contents)
             (when (and mustbenew previous) (editor-query-overwrite file))
             (flet ((output (text)
-                     (setq coding (or (editor-variable "coding-system-for-write") (editor-file-coding))
+                     (setq coding (if (and auto-save (not visiting)) (el-intern "utf-8-emacs-unix")
+                                      (or (editor-variable "coding-system-for-write") (editor-file-coding)))
                            contents (editor-write-at file previous (editor-encode-text text coding) append))
                      (editor-write-file file contents previous (and append (not (realp append))))))
               (cond ((or (editor-variable "write-region-post-annotation-function")
                          (and (not (el-string-p start))
-                              (or (editor-variable "buffer-file-format")
+                              (or (editor-write-formats auto-save)
                                   (editor-variable "write-region-annotate-functions"))))
-                     (editor-write-annotations start end #'output))
+                     (editor-write-annotations start end #'output auto-save))
                     ((null start) (output (editor-output-string (el-buffer-string))))
                     ((el-string-p start) (output (editor-output-string start)))
                     (t (output (editor-output-string (el-buffer-value start end))))))
             (editor-set "last-coding-system-used" coding)
-            (when visiting
+            (when (and visiting (or (not auto-save)
+                                    (and (eq *editor-auto-saving* *el-buffer*)
+                                         (equal target (el-buffer-file *el-buffer*)))))
               (setf (el-buffer-file *el-buffer*) target
                     (el-buffer-visited-text *el-buffer*) contents
                     (el-buffer-visited-date *el-buffer*) (editor-visited-date file))
-              (editor-note-saved))
-            (when (and (or (null visit) visiting) (not (editor-variable "noninteractive")))
+              ;; An auto-save must check for edits made by post-write hooks.
+              (unless auto-save (editor-note-saved)))
+            (when (and (not auto-save) (or (null visit) visiting) (not (editor-variable "noninteractive")))
               (el-funcall (el-intern "message") "Wrote %s" target))
             nil)))))
+
+(el-primitives ("write-region" (start end filename &optional append visit lockname mustbenew)
+                editor-write-region))
+
+(def-el "recent-auto-save-p" ()
+  (not (null (el-buffer-auto-save-tick *el-buffer*))))
+
+(defun editor-note-auto-save ()
+  (let ((text (el-current-text)))
+    (setf (el-buffer-auto-save-tick *el-buffer*)
+          (and (el-text-modified text) (el-text-tick text)))
+    (el-update-saved-size (el-text-size text)))
+  nil)
+
+(el-primitives ("set-buffer-auto-saved" () editor-note-auto-save))
+
+(defun editor-query-delete-auto-save ()
+  (let ((buffer *el-buffer*) (file (editor-variable "buffer-file-name"))
+        (name (editor-variable "buffer-auto-save-file-name")))
+    (when (and (editor-variable "kill-buffer-delete-auto-save-files")
+               (editor-variable "delete-auto-save-files")
+               (el-string-p file) (el-string-p name) (not (el-string-equal file name))
+               (el-funcall (el-intern "file-exists-p") name)
+               (el-funcall (el-intern "yes-or-no-p") "Delete auto-save file? ")
+               (eq *el-buffer* buffer) (el-buffer-name buffer)
+               (eq file (editor-variable "buffer-file-name"))
+               (eq name (editor-variable "buffer-auto-save-file-name")))
+      (el-funcall (el-intern "delete-auto-save-file-if-necessary")))))
+
+(defun editor-auto-save-target (quiet)
+  (let ((name (editor-variable "buffer-auto-save-file-name"))
+        (size (editor-variable "buffer-saved-size")))
+    (when (and (el-string-p name) (typep size 'fixnum) (not (minusp size)))
+      ;; GNU 31.1 fileio.c pauses normal auto-saving after a large deletion.
+      (if (and (not quiet) (not (editor-variable "auto-save-include-big-deletions"))
+               (editor-variable "buffer-file-name") (> size 5000)
+               (< (* 4 (el-text-size (el-current-text))) (* 3 size)))
+          (progn
+            (el-update-saved-size -1)
+            (el-funcall (el-intern "message")
+                        "Buffer %s has shrunk a lot; auto save disabled in that buffer until next real save"
+                        (el-buffer-name *el-buffer*))
+            nil)
+          name))))
+
+(defun editor-auto-save-warning (buffer condition)
+  (unless (el-condition-p (el-error-symbol condition) (el-intern "error")) (error condition))
+  (el-funcall (el-intern "display-warning") (el-intern "auto-save")
+              (el-format-message "Auto-saving %s: %s" (el-buffer-name buffer)
+                                 (el-error-message-string (el-error-descriptor condition)))
+              (el-intern ":error")))
+
+(defun editor-auto-save-buffer (buffer name)
+  ;; simple.el chooses the destination when auto-save-mode is enabled.
+  (let* ((file (editor-variable "buffer-file-name"))
+         (visiting (and (el-string-p file) (el-string-equal file name)))
+         (text (el-buffer-text buffer)) (tick (el-text-tick text)) (size (el-text-size text))
+         written)
+    ;; Even the file-modes handler can switch buffers or replace the visit.
+    (flet ((reselect ()
+             (when (and (el-buffer-name buffer) (eq text (el-buffer-text buffer)))
+               (el-set-buffer buffer)
+               (and (equal file (editor-variable "buffer-file-name"))
+                    (eq name (editor-variable "buffer-auto-save-file-name"))))))
+      (handler-case
+          (let* ((mode (and file (el-funcall (el-intern "file-modes") file)))
+                 (*editor-file-modes* (logand (editor-file-modes)
+                                             (if (typep mode 'fixnum) (logior #o600 mode) #o666)))
+                 (*editor-auto-saving* buffer))
+            (when (and (reselect) (= tick (el-text-tick text)))
+              (editor-write-region nil nil name nil (if visiting t (el-intern "lambda")))
+              (setq written t)))
+        (elisp-error (c) (editor-auto-save-warning buffer c)))
+      ;; GNU fileio.c records the attempt even on a warning, so an unchanged
+      ;; buffer won't warn repeatedly. Never clear edits made by a callback.
+      (when (reselect)
+        (cond ((= tick (el-text-tick text))
+               (if (and written visiting) (editor-note-saved) (editor-note-auto-save)))
+              ((and written (el-text-modified text) (not (el-buffer-auto-saved-p buffer)))
+               (setf (el-buffer-auto-save-tick buffer) (unless visiting tick))
+               (el-update-saved-size size)))))
+    written))
+
+(def-el "do-auto-save" (&optional no-message current-only)
+  "Auto-save changed buffers.  NO-MESSAGE suppresses progress messages.
+If CURRENT-ONLY is non-nil, save only the current buffer."
+  (let ((current *el-buffer*)
+        (quiet (or no-message (plusp (el-funcall (el-intern "minibuffer-depth")))))
+        saved failed deferred)
+    (el-with-thread-buffer (current)
+      (handler-case (el-run-hook (el-intern "auto-save-hook") nil)
+        (elisp-error (c) (editor-auto-save-warning current c))))
+    ;; Save ordinary files before invoking potentially slow handlers.
+    (labels ((save (buffer defer)
+               (when (and (el-buffer-name buffer) (not (el-buffer-base buffer))
+                          (el-buffer-modified buffer) (not (el-buffer-auto-saved-p buffer)))
+                 (el-with-thread-buffer (buffer)
+                   (let ((name (editor-auto-save-target quiet)))
+                     (when name
+                       (if (and defer (editor-file-handler name (el-intern "write-region")))
+                           (push buffer deferred)
+                           (progn
+                             (unless (or quiet saved) (el-funcall (el-intern "message") "Auto-saving..."))
+                             (setq saved t)
+                             (unless (editor-auto-save-buffer buffer name) (setq failed t))))))))))
+      (if current-only (save current nil)
+          (dolist (buffer (copy-list *el-buffers*)) (save buffer t)))
+      (dolist (buffer (nreverse deferred)) (save buffer nil)))
+    (when (and saved (not failed) (not quiet)) (el-funcall (el-intern "message") "Auto-saving...done")))
+  nil)
 
 (defun editor-save (&optional name)
   (let ((buffer (or (el-buffer-base *el-buffer*) *el-buffer*)))
@@ -1502,7 +1680,9 @@
     (when (or name (null previous) (el-buffer-modified buffer))
       (el-run-hook (el-intern "before-save-hook") nil)
       (el-set-buffer buffer)
-      (let ((true (editor-visit-truename path))
+      (let ((recent (and (el-buffer-auto-save-tick buffer)
+                         (editor-variable "buffer-auto-save-file-name")))
+            (true (editor-visit-truename path))
             (text (editor-export-text)))
         (editor-write-file path text previous)
         ;; Commit the new file identity only after a successful close.
@@ -1514,6 +1694,11 @@
           (editor-set "default-directory" (editor-directory path)))
         (editor-record-visit path true text)
         (editor-set "last-coding-system-used" (editor-file-coding))
+        (when (and recent (not (equal file recent))
+                   (eq recent (editor-variable "buffer-auto-save-file-name")))
+          (el-funcall (el-intern "delete-auto-save-file-if-necessary") t))
+        (when (and (not same) (editor-variable "buffer-auto-save-file-name"))
+          (el-funcall (el-intern "auto-save-mode") 1))
         (el-run-hook (el-intern "after-save-hook") nil)))
     path))
 

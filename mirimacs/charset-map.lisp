@@ -261,28 +261,48 @@
           (t (el-list-length names)
              (mapcar #'el-charset names)))))
 
-(defun el-encodable-code-p (code tables charsets)
+(defun el-encodable-code-p (code tables charsets &optional ascii)
   (dolist (table tables) (setq code (el-translated-char code table)))
-  (loop for cs in charsets thereis (el-encode-charset cs code)))
+  ;; An ASCII-compatible coding can list only its non-ASCII charsets.
+  (if (and ascii (< code 128)) (values code 1)
+      (loop for cs in charsets for value = (el-encode-charset cs code)
+            when value return (values value (el-charset-dimension cs)))))
+
+(defun editor-decode-charset-code (byte source index sets tables)
+  ;; Try the shortest code first. Charsets of equal width retain the
+  ;; order given by the coding system and share the same lookahead.
+  (let ((code byte) (width 1))
+    (dolist (cs sets)
+      (let* ((dim (el-charset-dimension cs)) (lead (* 2 (1- dim)))
+             (space (el-charset-space cs)))
+        (when (<= (aref space lead) byte (aref space (1+ lead)))
+          (loop while (< width dim) do
+            (when (>= (+ index width) (length source))
+              (return-from editor-decode-charset-code :incomplete))
+            (let ((next (el-data-octet source (+ index width))))
+              (unless next (return-from editor-decode-charset-code nil))
+              (setq code (+ (ash code 8) next))
+              (incf width)))
+          (let ((c (el-decode-charset cs code)))
+            (when c
+              (dolist (table tables) (setq c (el-translated-char c table)))
+              (let ((name (el-plist-get (el-charset-plist cs) (el-intern ":name"))))
+                (return (values c width (unless (eq name (el-intern "ascii")) name)))))))))))
 
 (defun editor-charset-codec (spec encode)
-  ;; A single map suffices for one ASCII-compatible byte per character.
-  ;; Other encodings require their own parsers or conversion functions.
   (let* ((attrs (el-coding-plist spec))
-         (sets (el-encoding-charsets attrs)) (cs (first sets))
+         (sets (el-encoding-charsets attrs))
          (tables (el-encoding-tables attrs (not encode))))
-    (unless (and cs (null (rest sets)) (= (el-charset-dimension cs) 1)
-                 (el-charset-ascii cs) (<= (el-charset-hi cs) 255)
+    (unless (and sets
                  (not (el-plist-get attrs (el-intern (if encode ":pre-write-conversion"
                                                          ":post-read-conversion")))))
       (el-error "Unsupported string coding system: ~A" (el-symbol-name (el-coding-base spec))))
-    (let ((name (el-plist-get (el-charset-plist cs) (el-intern ":name"))))
-      (values (if encode
-                  (lambda (c) (el-encodable-code-p c tables sets))
-                  (lambda (byte)
-                    (let ((c (el-decode-charset cs byte)))
-                      (when c (dolist (table tables c) (setq c (el-translated-char c table)))))))
-              (unless (eq name (el-intern "ascii")) name)))))
+    (if encode
+        (let ((ascii (el-plist-get attrs (el-intern ":ascii-compatible-p"))))
+          (lambda (c) (el-encodable-code-p c tables sets ascii)))
+        (let ((ordered (stable-sort sets #'< :key #'el-charset-dimension)))
+          (lambda (byte source index)
+            (editor-decode-charset-code byte source index ordered tables))))))
 
 (setq *el-charset-codec* #'editor-charset-codec)
 

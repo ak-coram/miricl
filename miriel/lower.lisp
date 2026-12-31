@@ -166,17 +166,11 @@
     (if handler (funcall handler value) value)))
 
 (defun el-frame-binding (name value special)
+  (when special (setq value (el-forwarded-value name value)))
   ;; A lambda reached via FUNCALL or as a callback already has a frame
   ;; from its entry wrapper. Allocate inspection state only as needed.
   (let* ((state (el-frame-state *el-frames*))
-         (binding
-           (cons name
-                 (if special
-                     (let ((table (when (el-local-p name) *el-locals*)))
-                       (make-el-local-binding :table table
-                                              :value (if table (el-checked-buffer-value name value) value)
-                                              :outer (el-outer-binding name)))
-                     value))))
+         (binding (cons name (if special (el-binding-cell name value t) value))))
     (when state (push binding (el-live-frame-bindings state)))
     (if special (cdr binding) binding)))
 
@@ -198,9 +192,14 @@
         (el-hir-call 'el-check-symbol (el-hir-constant name))
         (el-bare-symbol name))))
 
-(defun el-hir-bind (name value environment &optional open)
+(defun el-hir-bind (name value environment &optional kind)
   (when (not (symbolp name)) (setq name (el-writable-symbol (el-hir-name name))))
-  (let* ((special (or (not *el-lexical*) (member name *el-local-specials*) (el-special-p name)))
+  ;; GNU funcall_lambda binds every parameter of a lexical closure
+  ;; lexically. Special declarations still govern LETs in the body.
+  (let* ((open (eq kind :open))
+         (special (or (not *el-lexical*)
+                      (and (not (eq kind :parameter))
+                           (or (member name *el-local-specials*) (el-special-p name)))))
          (target (if special (el-variable-target name) name))
          (stored (cond (*el-inspect-source*
                         (el-hir-call 'el-frame-binding (el-hir-constant target) value
@@ -273,8 +272,9 @@
      (lambda ()
        ;; The upstream oclosure--lambda macro marks the slot LET with
        ;; oclosure--fix-type. Only these bindings need Lisp-visible pairs.
-       (let* ((open (and *el-lexical* (not sequential)
-                         (el-guest-form-p (third form) "oclosure--fix-type")))
+       (let* ((kind (when (and *el-lexical* (not sequential)
+                               (el-guest-form-p (third form) "oclosure--fix-type"))
+                      :open))
               (*el-open-bindings* *el-open-bindings*)
               (local environment) (pending nil))
          (dolist (binding (copy-list bindings))
@@ -285,7 +285,7 @@
                  (setq local (el-hir-bind name value local))
                  (push (cons name value) pending))))
          (dolist (pair (nreverse pending))
-           (setq local (el-hir-bind (car pair) (cdr pair) local open)))
+           (setq local (el-hir-bind (car pair) (cdr pair) local kind)))
          (el-body (cddr form) local))))))
 
 (defun el-lower-cond (clauses environment)
@@ -349,7 +349,7 @@
        (dolist (parameter parameters)
          (cond ((eq parameter '&rest) (setq rest t))
                ((not (eq parameter '&optional))
-                (setq local (el-hir-bind parameter (el-hir-argument index rest) local))
+                (setq local (el-hir-bind parameter (el-hir-argument index rest) local :parameter))
                 (incf index))))
        (el-body (copy-list body) local))) t))
 
@@ -376,6 +376,11 @@
 
 (defvar *el-native-parameters* nil)
 (defvar *el-generics*)
+;; FUNC-ARITY describes the public Elisp arguments. The private CLOS
+;; lambda list contains just the values needed for method selection.
+;; PRIMARY records a real :default, a private fallback method, or NIL
+;; if we must distinguish no applicable method from no primary method.
+(defstruct el-generic name parameters arity order function keys methods primary)
 
 (defun el-note-native-parameters (fn parameters)
   ;; Preserve the direct call path of ordinary closures. Only native
@@ -391,7 +396,7 @@
         (gf (gethash fn *el-generics*)))
     (when subr (return-from el-function-parameters (cdr subr)))
     (when info (return-from el-function-parameters (getf info :args)))
-    (when gf (return-from el-function-parameters (miricl-mop:generic-function-lambda-list gf))))
+    (when gf (return-from el-function-parameters (el-generic-parameters gf))))
   (when *el-native-parameters*
     (multiple-value-bind (args present) (gethash fn *el-native-parameters*)
       (when present (return-from el-function-parameters args))))
@@ -870,6 +875,10 @@
                                (second interactive)))
            (info (when (or doc computed defer literal source *el-inspect-source* (eq parameters :invalid)
                            positioned
+                           ;; The HIR signature alone loses repeated names
+                           ;; when el-emit-lambda splits their argument slots.
+                           (and (eq *el-evaluation-mode* :hir)
+                                (loop for tail on parameters thereis (member (car tail) (cdr tail))))
                            (miricl:target-case (:wasi (eq *el-evaluation-mode* :native)) (t nil))
                            (and *el-compiling-library* interactive)
                            (and *el-lambda-metadata* (or closed interactive)))
@@ -1549,8 +1558,6 @@
          (rest (position '&rest (remove '&optional parameters)))
          (count (length names))
          (minimum (or (position '&optional parameters) rest count)))
-    (when (and lexical (some #'el-special-p names))
-      (return-from el-native-parameter-entry nil))
     (lambda (&rest args)
       (let ((n (length args)))
         (unless (and (>= n minimum) (or rest (<= n count)))
@@ -1623,9 +1630,20 @@
                      (el-macroexpand form nil t))))
     (el-run-expanded form expanded cells nil t :pending)))
 
+(defun el-check-primitive-arity (operator fn count)
+  ;; A primitive checks arity before even a bare variable can signal.
+  (let ((signature (gethash fn *el-primitives*)))
+    (when (and signature (not (gethash fn *el-list-entries*))
+               (not (case count
+                      (1 (gethash fn *el-unary-entries*))
+                      (2 (gethash fn *el-binary-entries*)))))
+      (let ((arity (el-argument-arity fn (cdr signature))))
+        (when (or (< count (car arity)) (and (integerp (cdr arity)) (> count (cdr arity))))
+          (el-signal "wrong-number-of-arguments" (list operator count))))))
+  fn)
+
 (defun el-native-command-target (operator count)
-  ;; A replacement macro needs its unevaluated operands. A primitive
-  ;; checks its argument count before a nested call can take effect.
+  ;; A replacement macro needs its unevaluated operands.
   (multiple-value-bind (op fn) (el-operator operator)
     (unless (functionp fn)
       ;; An after-load hook can change the kind of the definition.
@@ -1636,15 +1654,7 @@
       (when (or op (el-guest-form-p fn "macro"))
         (return-from el-native-command-target (values nil op)))
       (setq fn (el-function operator)))
-    (let ((signature (gethash fn *el-primitives*)))
-      (when (and signature (not (gethash fn *el-list-entries*))
-                 (not (case count
-                        (1 (gethash fn *el-unary-entries*))
-                        (2 (gethash fn *el-binary-entries*)))))
-        (let ((arity (el-argument-arity fn (cdr signature))))
-          (when (or (< count (car arity)) (and (integerp (cdr arity)) (> count (cdr arity))))
-            (el-signal "wrong-number-of-arguments" (list operator count))))))
-    fn))
+    (el-check-primitive-arity operator fn count)))
 
 (defun el-native-literal-assignment (form parameters)
   ;; Recheck even a SETQ alias at invocation. If it became an ordinary
@@ -1772,7 +1782,17 @@
         ((and (not op) (or (el-symbol-p (car form)) (functionp (car form))))
          (let ((fn (el-indirect (car form))) args)
            (when (functionp fn)
-             (el-list-length form)
+             ;; EVAL with no lexical cells can pass live bindings alongside
+             ;; constants. Check all operands before reading any binding.
+             (let ((count (1- (el-list-length form))))
+               (when (every (lambda (x) (or (symbolp x) (el-literal-form-p x))) (cdr form))
+                 (let ((*el-frames* (el-enter-form form (when *el-lexical* '(t)) nil)))
+                   (el-check-primitive-arity (car form) fn count)
+                   (dolist (operand (cdr form))
+                     (push (if (el-literal-form-p operand) (el-literal-value operand)
+                               (el-value (el-check-symbol operand)))
+                           args))
+                   (return-from el-native-call-form (values (el-apply-in-frame fn (nreverse args)) t)))))
              (dolist (operand (cdr form))
                (push (if (el-literal-form-p operand) (el-literal-value operand)
                          (or (el-native-call-lambda operand factory) (return-from el-native-call-form nil)))

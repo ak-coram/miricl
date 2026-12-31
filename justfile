@@ -42,6 +42,7 @@ serve-mirimacs:
 
 # CI runs these same checks against a single downloaded build.
 test-mirimacs: _test-mirimacs-editor _test-mirimacs-ert _test-mirimacs-browser (_test-mirimacs-applications "node") (_test-mirimacs-applications "browser")
+    {{ quote(node) }} mirimacs/tests/ert-suite.mjs {{ quote(mirimacs_site) }}
 
 _test-mirimacs-editor:
     {{ quote(node) }} mirimacs/tests/launcher.mjs {{ quote(mirimacs_site / 'node.mjs') }}

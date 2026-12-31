@@ -162,7 +162,7 @@
 (defstruct el-marker buffer position advance owner (detached 0))
 (defstruct el-buffer
   name last-name inhibit-hooks base (text (make-el-text)) (point 1) restriction labeled-restrictions
-  (last-window-start 1) goal visited-text visited-date
+  (last-window-start 1) goal visited-text visited-date auto-save-tick
   (cases (el-default-cases))
   (locals (make-hash-table :test 'eq)) (mark (make-el-marker)) pending-undo)
 
@@ -264,9 +264,32 @@
 (defun (setf el-buffer-file) (file buffer)
   (setf (gethash (el-intern "buffer-file-name") (el-buffer-locals buffer)) file))
 (defun el-buffer-modified (buffer) (el-text-modified (el-buffer-text buffer)))
-(defun (setf el-buffer-modified) (value buffer)
+(defun el-buffer-auto-saved-p (buffer)
+  (eql (el-buffer-auto-save-tick buffer) (el-text-tick (el-buffer-text buffer))))
+
+(defun el-restore-buffer-modified (buffer flag)
+  ;; Indirect buffers share a modification flag. Each buffer keeps its
+  ;; own last auto-save tick, even across subsequent edits, until clean.
   (let ((text (el-buffer-text buffer)))
-    (setf (el-text-clean-entry text) nil (el-text-modified text) value)))
+    (cond (flag
+           (unless (el-text-modified text) (incf (el-text-tick text)))
+           (when (el-eq flag (el-intern "autosaved"))
+             (setf (el-buffer-auto-save-tick (or (el-buffer-base buffer) buffer))
+                   (el-text-tick text))))
+          ((el-text-modified text)
+           (dolist (item (el-text-buffers text))
+             (setf (el-buffer-auto-save-tick item) nil))))
+    (setf (el-text-modified text) (not (null flag))))
+  flag)
+
+(defun (setf el-buffer-modified) (value buffer)
+  (setf (el-text-clean-entry (el-buffer-text buffer)) nil)
+  (el-restore-buffer-modified buffer value))
+
+(defun el-update-saved-size (size)
+  ;; GNU updates this field directly. A watcher must not redirect
+  ;; the bookkeeping for a completed write to a different buffer.
+  (el-set (el-intern "buffer-saved-size") size nil))
 
 (defun el-check-buffer (buffer)
   (unless (el-buffer-p buffer) (el-wrong-type "bufferp" buffer))
@@ -328,8 +351,15 @@
 
 (defun el-unique-buffer-name (name &optional ignore)
   (unless (el-string-p name) (el-wrong-type "stringp" name))
-  (loop for n from 1
-        for candidate = (if (= n 1) name (el-concat name (format nil "<~D>" n)))
+  (when (or (and ignore (el-string-equal name ignore)) (not (el-get-buffer name)))
+    (return-from el-unique-buffer-name name))
+  ;; GNU Emacs randomizes a colliding hidden name before trying <2>, <3>, ...
+  (when (= (el-string-code name 0) 32)
+    (let ((number (random 1000000 (or *el-random-state* *random-state*))))
+      (setq name (el-concat name (format nil "-~D" number))))
+    (unless (el-get-buffer name) (return-from el-unique-buffer-name name)))
+  (loop for n from 2
+        for candidate = (el-concat name (format nil "<~D>" n))
         when (or (and ignore (el-string-equal candidate ignore)) (not (el-get-buffer candidate))) return candidate))
 
 (defun el-notify-buffer-list (buffer)
@@ -468,7 +498,8 @@
         (setf (el-buffer-cases buffer) (el-buffer-cases base))
         (maphash (lambda (key value) (setf (gethash key (el-buffer-locals buffer)) value))
                  (el-buffer-locals base))
-        (setf (el-buffer-file buffer) nil)
+        (setf (el-buffer-file buffer) nil
+              (gethash (el-intern "buffer-auto-save-file-name") (el-buffer-locals buffer)) nil)
         ;; Built-in markers and overlays belong to the clone. Mode
         ;; hooks handle any deeper copies of Lisp-level local values.
         (let ((mark (el-buffer-mark base)))
@@ -484,16 +515,22 @@
   (let ((buffer (if name (el-get-buffer name) *el-buffer*)))
     (when (and buffer (el-buffer-name buffer)
                (or (not *el-children*) (el-threads-before-kill buffer t)))
-      (unless (el-buffer-inhibit-hooks buffer)
+      (when (or (not (el-buffer-inhibit-hooks buffer)) (el-buffer-auto-save-tick buffer))
         ;; Like save-excursion, restore point even if a query vetoes the
         ;; kill or a hook signals an error.
         (let ((point (el-copy-marker (el-point))))
           (unwind-protect
                (progn
                  (el-set-buffer buffer)
-                 (unless (el-run-hook (el-intern "kill-buffer-query-functions") nil :failure)
+                 (unless (or (el-buffer-inhibit-hooks buffer)
+                             (el-run-hook (el-intern "kill-buffer-query-functions") nil :failure))
                    (return-from el-kill-buffer nil))
-                 (when (el-buffer-name buffer) (el-run-hook (el-intern "kill-buffer-hook") nil)))
+                 (when (and (el-buffer-name buffer) (el-buffer-auto-save-tick buffer))
+                   (el-set-buffer buffer)
+                   (editor-query-delete-auto-save))
+                 (when (and (el-buffer-name buffer) (not (el-buffer-inhibit-hooks buffer)))
+                   (unless (eq buffer *el-buffer*) (el-set-buffer buffer))
+                   (el-run-hook (el-intern "kill-buffer-hook") nil)))
             (el-funcall (el-intern "mirimacs--restore-excursion") point)))
         (unless (el-buffer-name buffer) (return-from el-kill-buffer t)))
       (let ((text (el-buffer-text buffer)))
@@ -572,9 +609,12 @@
 (def-el "buffer-base-buffer" (&optional buffer) (el-buffer-base (el-check-buffer (or buffer *el-buffer*))))
 (def-el "buffer-file-name" (&optional buffer) (el-buffer-file (el-check-buffer (or buffer *el-buffer*))))
 (def-el "buffer-size" (&optional buffer) (el-text-size (el-buffer-text (el-check-buffer (or buffer *el-buffer*)))))
-(def-el "buffer-modified-p" (&optional buffer) (el-buffer-modified (el-check-buffer (or buffer *el-buffer*))))
-(def-el "set-buffer-modified-p" (flag) (setf (el-buffer-modified *el-buffer*) (not (null flag))) nil)
-(def-el "restore-buffer-modified-p" (flag) (setf (el-text-modified (el-current-text)) flag) nil)
+(def-el "buffer-modified-p" (&optional buffer)
+  (let ((buf (el-check-buffer (or buffer *el-buffer*))))
+    (when (el-buffer-modified buf)
+      (if (el-buffer-auto-saved-p buf) (el-intern "autosaved") t))))
+(def-el "set-buffer-modified-p" (flag) (setf (el-buffer-modified *el-buffer*) flag) nil)
+(def-el "restore-buffer-modified-p" (flag) (el-restore-buffer-modified *el-buffer* flag))
 (def-el "buffer-modified-tick" (&optional buffer)
   (el-text-tick (el-buffer-text (el-check-buffer (or buffer *el-buffer*)))))
 (def-el "buffer-chars-modified-tick" (&optional buffer)
@@ -1131,6 +1171,7 @@
       (setf (el-buffer-text buffer) text (el-buffer-point buffer) 1
             (el-buffer-restriction buffer) nil
             (el-buffer-last-window-start buffer) 1 (el-buffer-goal buffer) nil
+            (el-buffer-auto-save-tick buffer) nil
             (el-buffer-pending-undo buffer) nil
             (gethash (el-intern "buffer-undo-list") (el-buffer-locals buffer)) nil)
       (el-set-marker (el-buffer-mark buffer) nil))
@@ -1444,6 +1485,9 @@
           (el-buffer-goal buffer) nil)
     (incf (el-text-tick text))
     (incf (el-text-chars-tick text))
+    ;; A swapped-in text can have the same tick as our last auto-save.
+    (when (el-buffer-auto-save-tick buffer)
+      (setf (el-buffer-auto-save-tick buffer) (1- (el-text-tick text))))
     (dolist (marker (el-text-markers text)) (setf (el-marker-buffer marker) buffer))
     (el-end-scroll)))
 
@@ -2081,7 +2125,7 @@
   (el-widen)
   (el-delete-region 1 (el-point-max))
   (setf (el-buffer-last-window-start *el-buffer*) 1)
-  (el-set (el-intern "buffer-saved-size") 0)
+  (el-update-saved-size 0)
   nil)
 (def-el "delete-backward-char" (count &optional killp) (el-delete-char (- count) killp))
 (def-el "backward-delete-char-untabify" (arg &optional killp) (el-delete-char (- arg) killp))
@@ -2107,7 +2151,7 @@
              ((not (consp item)) (el-error "Invalid undo record"))
              ((eq (car item) t)
               (when (eq item (el-text-clean-entry (el-current-text)))
-                (setf (el-text-modified (el-current-text)) nil)))
+                (el-restore-buffer-modified *el-buffer* nil)))
              ((null (car item)) (el-undo-property-change item))
              ((and (integerp (car item)) (integerp (cdr item)))
               (el-goto (car item))

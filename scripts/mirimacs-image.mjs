@@ -6,7 +6,7 @@ import {parentPort, workerData} from 'node:worker_threads';
 import {extendImageAdapter} from './build-adapter.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
 
-const {base, site, target, parallel, dictionaries, grammars, outputs, dataRoot, data,
+const {base, site, target, parallel, dictionaries, grammars, outputs, dataRoot, data, globals,
   sources, catalog, autoloadInputs, autoloadOutputs} = workerData;
 const root = path.resolve(import.meta.dirname, '..');
 const upstream = path.join(root, 'miriel/upstream');
@@ -56,7 +56,7 @@ async function build() {
   try {
     if (vm.evaluateClojure || vm.evaluateElisp) throw Error('Build mirimacs from plain miricl.');
     for (const file of [
-      ...['packages', 'reader', 'runtime', 'numbers', 'builder', 'lower', 'library-loader',
+      ...['packages', 'reader', 'runtime', 'numbers', 'builder', 'lower', 'cl-seq', 'cl-lib', 'library-loader',
         'eieio', 'struct', 'terminal', 'coding', 'char-table', 'case-table',
         'category', 'syntax', 'regexp', 'completion', 'threads',
         'process', 'pipe', 'interop', 'time', 'session'].map(name => 'miriel/' + name + '.lisp'),
@@ -65,7 +65,8 @@ async function build() {
         'comments', 'scan', 'platform', 'window', 'configuration', 'bidi', 'files', 'process', 'pipe',
         'evaluation', 'faces', 'commands']
         .map(name => 'mirimacs/' + name + '.lisp'),
-      'miriel/target.el', 'miriel/interop.el', 'mirimacs/editor.el',
+      'miriel/target.el', 'miriel/interop.el', 'miriel/cl-generic.el', 'miriel/eieio.el',
+      'mirimacs/editor.el',
       'mirimacs/cua.el',
       ...(target === 'node' ? ['mirimacs/command-line.el'] : []),
     ]) vm.mountFile('/' + file, await read(file));
@@ -98,6 +99,7 @@ async function build() {
     await stage('compile');
     for (const [file, bytes] of data) vm.mountFile(dataRoot + file, bytes);
     vm.mountFile('/mirimacs/data', lines(data.keys()));
+    vm.mountFile('/mirimacs/globals', lines(globals));
     await pending.unicode?.promise;
     vm.mountFile('/mirimacs/libraries', lines(catalog));
     await stage('bootstrap');

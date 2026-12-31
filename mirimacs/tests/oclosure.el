@@ -25,6 +25,46 @@
              (= (map-elt '((a . 1) (b . 2)) 'b) 2))
   (error "Abbreviation, generic method, sequence or map failed"))
 
+;; help-fns uses major-mode contexts with ordinary argument specializers.
+;; Install the child first and introduce the parent relation afterwards.
+(defun mirimacs-child-mode ())
+(cl-defmethod mirimacs-increment ((x integer) &context (major-mode mirimacs-child-mode))
+  (+ 2 (cl-call-next-method)))
+(cl-defmethod mirimacs-increment ((x integer) &context (major-mode text-mode))
+  (+ 3 (cl-call-next-method)))
+(derived-mode-set-parent 'mirimacs-child-mode 'text-mode)
+(unless (and (= 42 (let ((major-mode 'mirimacs-child-mode)) (mirimacs-increment 36)))
+             (= 42 (let ((major-mode 'text-mode)) (mirimacs-increment 38)))
+             (= 42 (let ((major-mode 'fundamental-mode)) (mirimacs-increment 41))))
+  (error "A derived mode lost a parent method or leaked its context"))
+
+(defun mirimacs-test-around (fn arg) (list 'advised (funcall fn arg)))
+(advice-add 'mirimacs-increment :around #'mirimacs-test-around)
+(unwind-protect
+    (progn
+      (cl-defmethod mirimacs-increment ((x float)) (+ x 2))
+      (unless (and (equal (mirimacs-increment 40.0) '(advised 42.0))
+                   (let ((major-mode 'fundamental-mode))
+                     (equal (mirimacs-increment 41) '(advised 42))))
+        (error "Adding a method displaced advice or an earlier method")))
+  (advice-remove 'mirimacs-increment #'mirimacs-test-around))
+
+;; Missing-method hooks receive the original GNU descriptors, including
+;; the actual terminal method when replacement arguments are supplied.
+(cl-defgeneric mirimacs-test-terminal (x))
+(cl-defmethod mirimacs-test-terminal ((x integer))
+  (if (= x 1) (cl-call-next-method) (cl-call-next-method 7)))
+(cl-defmethod cl-no-next-method
+  ((generic (eql (get 'mirimacs-test-terminal 'cl--generic))) method &rest args)
+  (list (cl--generic-method-specializers method) args))
+(cl-defmethod cl-no-applicable-method
+  ((generic (eql (get 'mirimacs-test-terminal 'cl--generic))) &rest args)
+  (cons 'absent args))
+(unless (and (equal (mirimacs-test-terminal 1) '((integer) (1)))
+             (equal (mirimacs-test-terminal 2) '((integer) (7)))
+             (equal (mirimacs-test-terminal "s") '(absent "s")))
+  (error "Missing method hooks lost their generic, method or arguments"))
+
 (oclosure-define (mirimacs-meter (:copier mirimacs-meter-start (count)))
   "Accumulator for the editor test."
   unit (count :mutable t))
@@ -62,8 +102,13 @@
                (condition-case nil (progn (funcall compiled 1 2 3) nil)
                  (wrong-number-of-arguments t))
                (= 42 (funcall compiled 41)) (= 42 (funcall compiled 40 2))
-               (not (mirimacs--compiled-closure 'mirimacs-reuse-function))
-               (not (mirimacs--compiled-closure '(macro lambda (x) x))))
+               (let ((named (byte-compile 'mirimacs-reuse-function)))
+                 (and (eq named (symbol-function 'mirimacs-reuse-function))
+                      (= 42 (funcall named 41))
+                      (equal (interactive-form named) '(interactive "nValue: "))))
+               (eq (mirimacs--compiled-closure #'identity 'car) 'car)
+               (equal (mirimacs--compiled-closure #'identity '(macro lambda (x) x))
+                      '(macro lambda (x) x)))
     (error "Compiling a function value lost metadata or argument checks")))
 (let ((form '(let* ((outer 1) (f (lambda (x) (setq outer (+ outer x))))
                     (compiled (byte-compile f)))

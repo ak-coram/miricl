@@ -25,9 +25,17 @@
       (with-output-to-string (out)
         (loop for ch = (read-char stream nil) while ch do (write-char ch out))))))
 
+;; A submission can have the same source name as a packaged library.
+;; Only the actual LOAD frame can supply native replacements, once.
+(defvar *el-cl-load-frame* nil)
+
 (defun el-provide (feature &optional subfeatures)
   (el-check-symbol feature)
   (el-list-length subfeatures)
+  (when (and *el-cl-load-frame* (eq *el-loading* *el-cl-load-frame*)
+             (equal (car *el-loading*) (cdr (assoc feature *el-cl-library-files*))))
+    (setq *el-cl-load-frame* nil)
+    (el-install-cl-bodies feature (car *el-loading*)))
   (when *el-undo-load*
     (push (cons :features (el-value (el-intern "features"))) (car *el-undo-load*)))
   (when *el-loading* (el-note-load (cons (el-intern "provide") feature)))
@@ -240,8 +248,11 @@
         (if missing-ok (return-from el-load nil) (el-signal "file-missing" (list "Cannot open load file" file))))
       (when (> (count path *el-loading* :test #'equal) 3)
         (el-error "Recursive load of ~A" path))
-      (let ((*el-loading* (cons path *el-loading*))
-            (unescaped (el-intern "lread--unescaped-character-literals")))
+      (let* ((*el-loading* (cons path *el-loading*))
+             (*el-cl-load-frame* (and (el-private-library-p path)
+                                      (rassoc path *el-cl-library-files* :test #'equal)
+                                      *el-loading*))
+             (unescaped (el-intern "lread--unescaped-character-literals")))
         (progv (list (el-intern "load-file-name") (el-intern "load-in-progress")
                      (el-intern "current-load-list") unescaped)
                (list path t (list path) (el-binding-value unescaped nil))
@@ -408,7 +419,7 @@
      "ignore-errors" "ignore-error" "ignore" "always" "apply-partially" "gensym" "with-mutex"
      "error" "user-error" "define-error" "error-type-p" "error--p" "error-type"
      "error-has-type-p" "error-slot-value" "last" "butlast" "nbutlast" "delete-dups"
-     "number-sequence" "string-to-list" "string-to-vector"
+     "add-to-list" "number-sequence" "string-to-list" "string-to-vector"
      "string-prefix-p" "string-suffix-p" "string-equal-ignore-case"
      "zerop" "plusp" "minusp" "oddp" "evenp" "fixnump" "bignump" "lsh"
      "caar" "cadr" "cdar" "cddr" "caaar" "caadr" "cadar" "caddr" "cdaar" "cdadr" "cddar" "cdddr"
@@ -419,7 +430,7 @@
    '("cl--defalias" "cl-values" "cl-values-list" "cl-multiple-value-list"
      "cl-multiple-value-apply" "cl-multiple-value-call" "cl-nth-value"
      "cl-incf" "cl-decf" "cl-plusp" "cl-minusp" "cl-evenp" "cl-oddp"
-     "cl-copy-seq" "cl-svref" "cl-first" "cl-second" "cl-rest" "cl-third" "cl-fourth"
+     "cl-mapcar" "cl-copy-seq" "cl-svref" "cl-first" "cl-second" "cl-rest" "cl-third" "cl-fourth"
      "cl-fifth" "cl-sixth" "cl-seventh" "cl-eighth" "cl-ninth" "cl-tenth"
      "cl-caaar" "cl-caadr" "cl-cadar" "cl-caddr" "cl-cdaar" "cl-cdadr" "cl-cddar" "cl-cdddr"
      "cl-caaaar" "cl-caaadr" "cl-caadar" "cl-caaddr" "cl-cadaar" "cl-cadadr" "cl-caddar" "cl-cadddr"
@@ -439,7 +450,8 @@
      "define-symbol-prop" "plistp" "process-lines" "process-lines-ignore-status"
      "start-process" "process-live-p" "process-get" "process-put"))
   (el-library-definitions
-   "/miriel/upstream/lisp/emacs-lisp/cl-lib.el" '("cl-copy-list" "cl-ldiff"))
+   "/miriel/upstream/lisp/emacs-lisp/cl-lib.el"
+   '("cl-copy-list" "cl-ldiff" "cl--proclaims-deferred" "cl-proclaim" "cl-declaim"))
   (el-library-definitions
    "/miriel/upstream/lisp/emacs-lisp/macroexp.el"
    '("macroexpand-all-environment" "macroexp-compiling-p" "macroexp-parse-body" "macroexp--fgrep"
@@ -463,7 +475,32 @@
      "cl--loop-result-explicit" "cl--loop-result-var" "cl--loop-steps" "cl--loop-symbol-macs"
      "cl--parse-loop-clause" "cl--unused-var-p" "cl--loop-let" "cl--loop-handle-accum"
      "cl--loop-build-ands" "cl-do" "cl-do*" "cl--expand-do-loop" "cl-dolist" "cl-dotimes"
-     "cl-assert" "cl-with-gensyms" "cl--gensym-counter" "cl-gensym" "cl-progv" "cl-the")))
+     "cl-assert" "cl-with-gensyms" "cl--gensym-counter" "cl-gensym" "cl-progv" "cl-the"
+     "cl--find-class")))
+
+(defun el-bootstrap-eieio-slots (file)
+  ;; The class descriptor is inside a PROGN with two CL-DECLAIMs.
+  ;; Miriel runs EVAL-WHEN-COMPILE during load. Confine both the editor's
+  ;; compiler settings and the standalone library's deferred declarations.
+  (let ((controls (mapcar #'el-intern '("cl--optimize-safety" "byte-compile-delete-errors"
+                                        "cl--proclaim-history" "cl--proclaims-deferred"))))
+    (progv controls (mapcar #'el-cell controls)
+      (el-library-section file '("eieio--class")
+        (lambda (form)
+          (and (el-guest-form-p form "progn")
+               (some (lambda (part)
+                       (and (el-guest-form-p part "cl-defstruct")
+                            (el-guest-form-p (second part) "eieio--class")))
+                     (cdr form)))))))
+  (el-library-definitions
+   file '("eieio--known-slot-names" "eieio--known-class-slot-names"
+          "eieio--known-slot-name-p" "eieio-declare-slots"
+          "eieio-error-unsupported-class-tags" "eieio--class-option-assoc"
+          "eieio--eval-default-p" "eieio--unbound" "eieio--unbound-form"
+          "eieio-skip-typecheck" "eieio--class-object" "eieio--object-class-tag"
+          "eieio--object-class" "eieio--class-option"
+          "eieio--perform-slot-validation-for-default" "eieio--perform-slot-validation"
+          "eieio--slot-override" "eieio--add-new-slot" "eieio-copy-parents-into-subclass")))
 
 (defun el-bootstrap-collections ()
   (el-library-definitions "/miriel/upstream/lisp/emacs-lisp/cl-preloaded.el"
@@ -485,15 +522,10 @@
       (lambda (form)
         (and (member (first form) forms) (not (member (second form) omit))))))
   (el-require (el-intern "seq"))
-  ;; Leave out the obsolete alias and the Emacs-only head specializer.
-  ;; Its cons-dispatch equivalent lives in collections.el.
+  ;; The standalone runtime has no obsolete alias declaration macro.
   (el-library-section "/miriel/upstream/lisp/emacs-lisp/map.el" nil
     (lambda (form)
-      (not (or (el-guest-form-p form "define-obsolete-function-alias")
-               (and (el-guest-form-p form "cl-defmethod")
-                    (eq (second form) (el-intern "map-into"))
-                    (el-guest-form-p (second (second (third form))) "head"))))))
-  (el-load "/miriel/collections.el"))
+      (not (el-guest-form-p form "define-obsolete-function-alias")))))
 
 (defun install-host-queries ()
   (let ((node (el-intern ":node")) (browser (el-intern ":browser"))
@@ -517,6 +549,19 @@
   (when interop (el-load "/miriel/interop.el"))
   (el-bootstrap-extensions)
   (el-require (el-intern "cl-seq"))
+  (dolist (item (el-cl-library-files "/miriel/upstream/lisp/emacs-lisp/"))
+    (el-install-cl-bodies (car item) (cdr item)))
   (el-require (el-intern "cl-generic"))
   (el-bootstrap-structures)
+  ;; The editor already has these from GNU cl-preloaded and cl-extra.
+  (el-library-section "/miriel/upstream/lisp/emacs-lisp/cl-preloaded.el"
+                      '("cl-slot-descriptor" "cl--copy-slot-descriptor" "cl--class")
+    (lambda (form)
+      (or (and (el-guest-form-p form "cl-defstruct")
+               (or (el-guest-form-p (second form) "cl-slot-descriptor")
+                   (el-guest-form-p (second form) "cl--class")))
+          (and (el-guest-form-p form "defun")
+               (eq (second form) (el-intern "cl--copy-slot-descriptor"))))))
+  (el-library-definitions "/miriel/upstream/lisp/emacs-lisp/cl-extra.el" '("cl-find-class"))
+  (el-bootstrap-eieio-slots "/miriel/upstream/lisp/emacs-lisp/eieio-core.el")
   (el-bootstrap-collections))

@@ -38,10 +38,10 @@
   (setf (gethash path *el-native-libraries*) (list* lexical shorthands (nreverse entries)))
   (delete-file path))
 
-(dolist (file '("target.el" "boot.el" "interop.el" "cl-generic.el" "struct.el" "collections.el" "upstream/lisp/subr.el"))
+(dolist (file '("target.el" "boot.el" "interop.el" "cl-generic.el" "struct.el" "upstream/lisp/subr.el"))
   (delete-file (concatenate 'string "/miriel/" file)))
 (dolist (file '("cl-lib" "macroexp" "cl-extra" "cl-macs" "cl-seq" "cl-preloaded"
-                "pcase" "seq" "map"))
+                "eieio-core" "pcase" "seq" "map"))
   (delete-file (concatenate 'string "/miriel/upstream/lisp/emacs-lisp/" file ".el")))
 (in-package #:cl-user)
 (values)

@@ -217,8 +217,16 @@ The language reference is the [[https://www.gnu.org/software/emacs/manual/html_n
 [[file:upstream/][Emacs 31.1 source pin]] supplies the corresponding manual, library
 sources and ERT cases. [[file:library-loader.lisp][The loader]] reads complete portable files such
 as =cl-seq.el= and =seq.el= and selects definitions from mixed files
-such as =subr.el=, =cl-lib.el=, =cl-macs.el=, =pcase.el= and =map.el=.
+such as =subr.el=, =cl-lib.el=, =cl-macs.el=, =eieio-core.el=, =pcase.el=
+and =map.el=.
 See the [[https://www.gnu.org/software/emacs/manual/html_node/cl/index.html][CL extensions manual]] for their Elisp contracts.
+
+For selected [[file:cl-lib.lisp][CL operations]] and [[file:cl-seq.lisp][sequence functions]], miriel installs Common
+Lisp bodies in the original GNU function objects. This keeps aliases,
+documentation and generalized variable setters intact. Mixed sequences
+and some numeric operations still use the compiled GNU body where the
+Elisp rules differ. Redefining a function in a user file replaces it
+normally.
 
 Symbols are case-sensitive. Elisp owns the function and value cells,
 property lists, macroexpansion and error names. Dynamic binding uses

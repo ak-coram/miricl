@@ -66,10 +66,36 @@
 ;; GNU cl-typep quotes the predicate created by cl-deftype during
 ;; eval-and-compile. Keep the same literal for direct native checks.
 (cl-deftype mirimacs-test-small () '(integer 0 60))
+;; Same argument lists, distinct expanders and predicates.
+(cl-deftype mirimacs-test-smaller () '(integer 0 23))
 (defun mirimacs-test-small-p (value)
   (cl-typep value 'mirimacs-test-small))
 (defconst mirimacs-test-small-predicate
   (eval-when-compile (get 'mirimacs-test-small 'cl-deftype-satisfies)))
+
+;; As in semantic/db.el, EIEIO's list-of creates a predicate that
+;; captures its element type during expansion of cl-typep.
+(cl-deftype mirimacs-test-integers () '(list-of integer))
+(cl-deftype mirimacs-test-strings () '(list-of string))
+(defun mirimacs-test-list-types (value)
+  (list (cl-typep value 'mirimacs-test-integers)
+        (cl-typep value 'mirimacs-test-strings)))
+
+;; Install the child method first.  The same argument can match a
+;; different set of methods when the predicate's binding changes.
+(defvar mirimacs-test-selection nil)
+(defun mirimacs-test-selected-p (value)
+  (and (eql value mirimacs-test-selection) (mirimacs-test-small-p value)))
+(cl-deftype mirimacs-test-selected ()
+  (declare (parents mirimacs-test-small))
+  '(satisfies mirimacs-test-selected-p))
+(cl-defmethod mirimacs-test-score ((value mirimacs-test-selected))
+  (1+ (cl-call-next-method)))
+(cl-defmethod mirimacs-test-score ((value mirimacs-test-small)) value)
+(cl-defmethod mirimacs-test-score (_value) nil)
+(cl-deftype mirimacs-test-range (limit) (list 'integer 0 limit))
+(defun mirimacs-test-invalid-method ()
+  (cl-defmethod mirimacs-test-score ((_value mirimacs-test-range)) nil))
 
 (defconst mirimacs-test-positions
   (eval-when-compile

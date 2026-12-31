@@ -45,6 +45,16 @@
         (error "Raw byte and Unicode buffer names collided"))
     (kill-buffer a) (kill-buffer b)))
 
+(with-temp-buffer
+  (let* ((name (buffer-name))
+         (next (generate-new-buffer-name name)))
+    (mirimacs-check
+     (and (eq name (generate-new-buffer-name name name))
+          (not (get-buffer next))
+          (string-prefix-p (concat name "-") next)
+          (string-match-p "\\`[0-9]+\\'" (substring next (1+ (length name)))))
+     'hidden-buffer-name)))
+
 (let* ((a (generate-new-buffer "rename-a"))
        (b (generate-new-buffer "rename-b"))
        (old (buffer-name a)) (taken (buffer-name b))
@@ -299,6 +309,29 @@
     (mirimacs-check (and (local-variable-p fresh)
                           (not (buffer-local-boundp fresh (current-buffer)))
                           (default-boundp fresh)) 'automatic-void)))
+
+;; The innermost default is visible in all three buffers, but only
+;; buffers which established a LET can write it without localizing.
+(with-temp-buffer
+  (let ((origin (current-buffer))
+        (initial (default-value 'left-margin)))
+    (let ((left-margin 20))
+      (with-temp-buffer
+        (let ((left-margin 30))
+          (with-current-buffer origin
+            (setq left-margin 40)
+            (mirimacs-check (not (local-variable-p 'left-margin)) 'outer-owner))
+          (with-temp-buffer
+            (mirimacs-check
+             (and (condition-case nil (progn (setq left-margin 'bad) nil)
+                    (wrong-type-argument t))
+                  (local-variable-p 'left-margin) (= left-margin 40))
+             'rejected-local-write)
+            (setq left-margin 50)
+            (mirimacs-check (= (default-value 'left-margin) 40) 'shared-default))
+          (mirimacs-check (= left-margin 40) 'inner-owner))
+        (mirimacs-check (= left-margin 20) 'outer-default)))
+    (mirimacs-check (equal left-margin initial) 'top-level-default)))
 
 (with-temp-buffer
   (let ((alias (make-symbol "margin-alias"))

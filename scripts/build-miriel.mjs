@@ -10,7 +10,7 @@ const app = path.join(root, 'miriel');
 const upstream = path.join(app, 'upstream');
 const revision = 'a360712c9d272d950d8d8255ef74570f7e90b7d9';
 const inputs = ['lisp/subr.el', ...['cl-lib', 'macroexp', 'cl-extra', 'cl-macs', 'cl-seq',
-  'cl-preloaded', 'pcase', 'seq', 'map']
+  'cl-preloaded', 'eieio-core', 'pcase', 'seq', 'map']
   .map(name => 'lisp/emacs-lisp/' + name + '.el')];
 const [base = 'miricl.wasm', site = 'build/miriel/site', option] = process.argv.slice(2);
 if (option !== undefined && option !== '--wasi') throw Error('Expected --wasi.');
@@ -24,10 +24,10 @@ try {
   const platform = wasi ? ['wasi-repl.lisp'] : ['interop.lisp', 'session.lisp', 'interop.el'];
   vm.mountFile('/compatibility/utf8.lisp', await readFile(path.join(root, 'compatibility/utf8.lisp')));
   for (const file of ['packages.lisp', 'reader.lisp', 'runtime.lisp', 'numbers.lisp', 'builder.lisp', 'lower.lisp',
-    'library-loader.lisp', 'eieio.lisp', 'struct.lisp', 'terminal.lisp',
+    'cl-seq.lisp', 'cl-lib.lisp', 'library-loader.lisp', 'eieio.lisp', 'struct.lisp', 'terminal.lisp',
     'coding.lisp', 'char-table.lisp', 'case-table.lisp', 'category.lisp', 'syntax.lisp', 'regexp.lisp',
     'completion.lisp', 'threads.lisp', 'process.lisp', 'pipe.lisp', 'time.lisp', ...platform,
-    'target.el', 'boot.el', 'cl-generic.el', 'struct.el', 'collections.el', 'eieio.el',
+    'target.el', 'boot.el', 'cl-generic.el', 'struct.el', 'eieio.el',
     ...inputs.map(name => 'upstream/' + name)])
     vm.mountFile('/miriel/' + file, await readFile(path.join(app, file)));
   const driver = await readFile(path.join(app, 'build.lisp'), 'utf8');

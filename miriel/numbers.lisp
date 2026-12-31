@@ -81,8 +81,33 @@
           ;; Use log10(e) directly to avoid dividing by a rounded log(10).
           ((= b 10) (* (log x) 0.43429448190325182765d0))
           (t (/ (log x) (log b))))))
+
+(defun el-float-power (base exponent)
+  ;; GNU converts both operands to binary64 before testing parity.
+  (cond
+    ((or (zerop exponent) (= base 1d0)) 1d0)
+    ((el-nan-p base) base)
+    ((el-nan-p exponent) exponent)
+    ((el-infinite-p exponent) (expt base exponent))
+    (t
+     (let* ((n (rational exponent))
+            (b (and (integerp n) (minusp n) (>= (abs base) 2)
+                    (not (el-infinite-p base)) (rational base))))
+       (cond
+         ;; Round the exact reciprocal power once. The lower bound on
+         ;; the denominator also bounds the size of the exact computation.
+         ((integerp b)
+          (if (< (* n (1- (integer-length (abs b)))) -1074)
+              ;; Half the least binary64 subnormal rounds to signed zero.
+              (if (and (minusp b) (oddp n)) -0d0 0d0)
+              (el-double (expt b n))))
+         ;; Only odd integer powers retain the sign of -0 or -infinity.
+         ((integerp n) (expt base n))
+         ((or (zerop base) (el-infinite-p base)) (expt (abs base) exponent))
+         ((minusp base) (el-nan))
+         (t (expt base exponent)))))))
+
 (def-el "expt" (arg1 arg2)
   (if (and (integerp arg1) (integerp arg2) (not (minusp arg2)))
       (expt arg1 arg2)
-      (let ((value (expt (el-double arg1) (if (integerp arg2) arg2 (el-double arg2)))))
-        (if (complexp value) (el-nan) value))))
+      (el-float-power (el-double arg1) (el-double arg2))))

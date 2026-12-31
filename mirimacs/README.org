@@ -65,6 +65,11 @@ The build uses miriel to expand [[file:unicode.el][Lisp macros]] and generate Un
 from the pinned GNU data. Both images include GNU help strings extracted
 from the same checkout into =etc/DOC=.
 
+Mirimacs uses [[file:../miriel/eieio.lisp][miriel's CLOS implementation]] for =cl-generic= and EIEIO.
+[[file:preload.lisp][Preload]] keeps GNU method records for Help and Edebug and supplies
+these features before continuing =loadup.el=. The [[file:compile-library.lisp][library compiler]]
+still compiles the original files in a separate editor.
+
 Keep =lisp.tar= beside =host.mjs= so programs can read the original and
 generated Lisp files, for example with =insert-file-contents=. The first
 member is =index.json=, followed by the sources under =lisp/=. Use
@@ -170,6 +175,13 @@ The build restores each image and checks the installed native initializers
 against the complete library inventory. It exercises first use with
 compilation disabled. The test output reports initialization separately
 using =load-history=.
+
+=just test-mirimacs= also runs the [[file:tests/ert-suite.mjs][GNU ERT suites]] one file at a time
+in fresh browser-target VMs. To run just those suites against a built
+site, use =node mirimacs/tests/ert-suite.mjs build/mirimacs=. Each
+shard runs native tests first, then HIR. Its report in
+=build/mirimacs-ert-<shard>.jsonl= includes the file inventory, test
+names and outcomes, and failures during loading or execution.
 
 The browser tests use the repository's Chromium harness. Set =CHROMIUM=
 if necessary. The optional =--emacs= comparison uses GNU Emacs 31.1

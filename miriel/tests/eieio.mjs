@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 
+export async function testEieioAutoload(vm) {
+  const file = 'eieio-autoload.el';
+  vm.mountFile('/miriel-class.el', await readFile(new URL('miriel-class.el', import.meta.url)));
+  const source = await readFile(new URL(file, import.meta.url), 'utf8');
+  const {value} = await vm.evaluateElisp(source, {mode: 'native', file, lexical: true});
+  assert.equal(value, 't');
+}
+
 export async function testEieio(vm) {
+  await testEieioAutoload(vm);
   const file = 'eieio.el';
   const fixture = await readFile(new URL(file, import.meta.url), 'utf8');
   for (const mode of ['hir', 'native']) {

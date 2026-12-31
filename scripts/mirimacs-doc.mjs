@@ -14,6 +14,7 @@ export async function packageDoc(upstream, files) {
       if (name.endsWith('.o') || name.endsWith('.c')) objects.add(name);
   }
   let doc = '';
+  const globals = [];
   for (const object of objects) {
     const name = ['c', 'm'].map(ext => object.slice(0, -1) + ext)
       .find(file => files.has('src/' + file));
@@ -24,6 +25,10 @@ export async function packageDoc(upstream, files) {
     for (const [i, form] of forms.entries()) {
       const [, type, key] = form;
       const isFunction = type === 'DEFUN';
+      // Reuse the pinned declarations before discarding their storage
+      // classes in the DOC format. The target decides which names exist.
+      const global = /^ +DEFVAR_(BOOL|INT|LISP)$/u.exec(type);
+      if (global) globals.push(global[1], key);
       const tail = text.slice(form.index + form[0].length, forms[i + 1]?.index);
       // lib-src/make-docfile.c accepts the exact keyword doc: or a
       // quoted variable description. "doc :" isn't a doc keyword.
@@ -51,5 +56,5 @@ export async function packageDoc(upstream, files) {
       doc += '\x1f' + (isFunction ? 'F' : 'V') + key + '\n' + entry;
     }
   }
-  return Buffer.from(doc);
+  return {doc: Buffer.from(doc), globals};
 }

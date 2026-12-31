@@ -57,6 +57,27 @@
              (eq (read "1e999x") '1e999x)
              (eq (read (prin1-to-string (intern "1e999"))) (intern "1e999")))
   (error "Decimal exponent changed a finite value or symbol"))
+;; The reader takes a complete token, while string-to-number stops at
+;; the end of the last valid exponent or mantissa.
+(unless (and (equal (mapcar #'string-to-number
+                            '("-0.0e" "1e+1.1" "3e-" "3.e2s" "2.e+." ".25extra"
+                              "12/4" "\n12" "\t11" "１２" "12４" "1.5\0more"))
+                    '(-0.0 10.0 3 300.0 2 0.25 12 0 11 0 12 1.5))
+             (isnan (string-to-number "1e+NaN!"))
+             (= 1.0e+INF (string-to-number "1E+INF!"))
+             (eql -0.0 (string-to-number "-1.e-999999rest"))
+             (= 1.0e+INF (read "1e999999"))
+             (equal (mapcar (lambda (s) (symbolp (read s)))
+                            '("-0.0e" "1e+1.1" "3e-" "3.e2s" "2.e+." "１２"))
+                    '(t t t t t t))
+             (condition-case err (progn (string-to-number "1" 1.0) nil)
+               (wrong-type-argument (eq (cadr err) 'fixnump)))
+             (condition-case nil (progn (string-to-number "1" 17) nil)
+               (args-out-of-range t))
+             (= (string-to-number "-ff.xx" 16) -255)
+             (= (string-to-number "a" 16) 10)
+             (= (string-to-number "７0" 8) 0))
+  (error "Numeric prefix or radix changed"))
 ;; icalendar-macs.el reuses a numbered field before resuming the
 ;; unnumbered sequence. A literal percent consumes no argument.
 (unless (and (equal (format "%s %1$s %s" "a" "b") "a a b")

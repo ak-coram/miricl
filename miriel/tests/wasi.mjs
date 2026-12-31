@@ -35,7 +35,7 @@ for (const part of ['(:wasi :wasi t nil)', 'standalone-wasi', 'More than one sex
 // An unmarked file is lexical when submitted as terminal input.
 const fd = openSync(new URL('scope.el', import.meta.url), 'r');
 try {
-  // The tests directory contains a different collections.el. It must
+  // The tests directory contains a different eieio.el. It must
   // never replace the native library during startup.
   const redirected = await terminal(fd, 0, ['--dir', import.meta.dirname + '::/miriel']);
   assert.match(redirected, /\(11 11\)/u);

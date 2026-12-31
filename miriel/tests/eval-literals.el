@@ -23,9 +23,32 @@
                  (wrong-number-of-arguments t)))
     (error "Literal call ignored a new binding, closure environment or invalid operand")))
 
+(defvar miriel-test-mark 7)
+
+;; The callee can edit the call and replace itself. Nested operands
+;; can replace the operator too, after it was selected for this call.
+(let* ((op (make-symbol "read-mark"))
+       (form (list op 'miriel-test-mark 'miriel-test-mark))
+       (miriel-test-mark 41))
+  (fset op (lambda (x y)
+             (setcar (cdr form) :edited)
+             (fset op #'list)
+             (setq miriel-test-mark (1+ x))
+             (cons x y)))
+  (unless (and (equal (eval form lexical-binding) '(41 . 41))
+               (equal (eval form lexical-binding) '(:edited 42))
+               (equal (eval form '((miriel-test-mark . 9))) '(:edited 9))
+               (equal (eval `(,op miriel-test-mark
+                                 (progn (fset ',op 'vector)
+                                        (setq miriel-test-mark (1+ miriel-test-mark)))
+                                 miriel-test-mark)
+                            lexical-binding)
+                      '(42 43 43))
+               (equal (eval form lexical-binding) [:edited 43]))
+    (error "EVAL lost a binding, operand order or a change to the live call")))
+
 ;; Generated call wrappers must bind parameters for the duration of a
 ;; callback, preserve free reads and keep explicit eval cells live.
-(defvar miriel-test-mark 7)
 (defun miriel-test-observe (arg option rest mark)
   (list arg option rest mark (boundp 'miriel-test-parameter)))
 (let* ((fn (eval '(lambda (miriel-test-parameter &optional b &rest tail)
@@ -41,6 +64,24 @@
                (equal (funcall captured 12) '(12 11))
                (progn (setcdr cell 13) (equal (funcall captured 14) '(14 13))))
     (error "Generated call lost a binding or used a stale value")))
+
+;; A lexical parameter shadows an explicit cell even when declared special.
+;; The inner LET still binds the dynamic value seen by symbol-value.
+(let* ((miriel-test-mark 9)
+       (closed (eval '(lambda (&optional miriel-test-mark)
+                        (symbol-value 'miriel-test-mark))
+                     lexical-binding))
+       (cell (cons 'miriel-test-formal 10))
+       (open (make-interpreted-closure
+              '(miriel-test-formal)
+              '((let ((miriel-test-formal 20))
+                  (setq miriel-test-formal (1+ miriel-test-formal))
+                  (list miriel-test-formal (symbol-value 'miriel-test-formal))))
+              (and lexical-binding (list 'miriel-test-formal cell t)))))
+  (unless (and (= (funcall closed 3) (if lexical-binding 9 3))
+               (equal (funcall open 30) (if lexical-binding '(31 20) '(21 21)))
+               (= (cdr cell) 10))
+    (error "Closure confused a parameter with a dynamic or captured binding")))
 
 ;; The operator may still be a macro when first used. Its operand is
 ;; syntax, even if it happens to be the name of a parameter.

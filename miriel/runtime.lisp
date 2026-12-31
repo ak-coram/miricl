@@ -96,6 +96,12 @@
 ;; HIR unwinds dynamic bindings. When a LET shadows a buffer-local
 ;; binding it must follow that buffer, including across nested switches.
 (defstruct el-local-binding table value outer)
+;; A default is visible in every buffer without a local. Only its origin
+;; suppresses automatic localization by an ordinary SET.
+(defstruct (el-buffer-default-binding
+             (:include el-local-binding)
+             (:constructor make-el-buffer-default-binding (table value outer origin)))
+  origin)
 
 ;; The first slot of a compiled call starts at T. A single dynamic binding
 ;; only needs its name, or (name . holder) when it hides another binding.
@@ -135,6 +141,21 @@
 
 (defun el-buffer-field-p (sym)
   (keywordp (gethash sym *el-automatic-locals*)))
+
+(defun el-built-in-variable-p (sym)
+  (or (get sym 'el-forwarded) (el-buffer-field-p sym)))
+
+;; Unlike per-buffer fields, a forwarded global also checks its default
+;; and every dynamic binding. Localizing the symbol preserves that rule.
+(defun el-forwarded-value (sym value)
+  (case (get sym 'el-forwarded)
+    (:boolean (not (null value)))
+    (:integer
+     (unless (integerp value) (el-wrong-type "integerp" value))
+     ;; GNU's DEFVAR_INT stores an intmax_t, including boxed integers.
+     (unless (typep value '(signed-byte 64)) (el-signal "overflow-error" (list value)))
+     value)
+    (otherwise value)))
 
 (defun el-check-buffer-choice (sym value)
   (let ((choices (el-get sym (el-intern "choice"))))
@@ -177,7 +198,18 @@
       (:fraction (el-check-buffer-fraction value))))
   value)
 
+(defun el-binding-cell (sym value inspect)
+  (cond ((el-local-p sym)
+         (make-el-local-binding :table *el-locals* :value (el-checked-buffer-value sym value)
+                                :outer (el-outer-binding sym)))
+        ;; A manually localized symbol may become automatic inside LET.
+        ((and *el-locals* (or (gethash sym *el-automatic-locals*) (get sym 'el-explicit-local)))
+         (make-el-buffer-default-binding nil value (el-outer-binding sym) *el-locals*))
+        (inspect (make-el-local-binding :value value :outer (el-outer-binding sym)))
+        (t value)))
+
 (defun el-binding-value (sym value)
+  (setq value (el-forwarded-value sym value))
   ;; A compiled caller can be inspected without an enclosing EVAL.
   ;; Only the first binding of a name matters at the call boundary.
   (let* ((frame (car *el-frames*)) (state (car frame)))
@@ -188,29 +220,31 @@
            (let ((live (el-frame-state *el-frames*)))
              (unless (assoc sym (el-live-frame-displaced live))
                (push (cons sym (el-outer-binding sym)) (el-live-frame-displaced live)))))))
-  (if (el-local-p sym)
-      (make-el-local-binding :table *el-locals* :value (el-checked-buffer-value sym value)
-                             :outer (el-outer-binding sym))
-      value))
+  (el-binding-cell sym value nil))
 
-(defun el-dynamic-cell (sym)
+(defun el-dynamic-cell (sym &optional (table (when (el-local-p sym) *el-locals*)))
   (loop for cell = (symbol-value sym) then (el-local-binding-outer cell)
         while (el-local-binding-p cell)
-        when (if (el-local-binding-table cell)
-                 (eq *el-locals* (el-local-binding-table cell))
-                 (not (el-local-p sym)))
-          return cell
+        when (eq table (el-local-binding-table cell)) return cell
         finally (return cell)))
+
+(defun el-default-bound-here-p (cell)
+  ;; A LET made here still counts beneath a newer default LET in
+  ;; another buffer. In that case SET writes the innermost default.
+  (loop for binding = cell then (el-local-binding-outer binding)
+        while (el-local-binding-p binding)
+        thereis (and (el-buffer-default-binding-p binding)
+                     (eq *el-locals* (el-buffer-default-binding-origin binding)))))
 
 (defun el-cell (sym)
   (setq sym (el-variable-target sym))
   (cond ((el-keyword-p sym) sym)
         ((el-local-p sym)
-         (let ((cell (and (boundp sym) (el-dynamic-cell sym))))
+         (let ((cell (and (boundp sym) (el-dynamic-cell sym *el-locals*))))
            (if (el-local-binding-p cell) (el-local-binding-value cell)
                (values (gethash sym *el-locals*)))))
         ((boundp sym)
-         (let ((cell (el-dynamic-cell sym)))
+         (let ((cell (el-dynamic-cell sym nil)))
            (cond ((el-local-binding-p cell) (el-local-binding-value cell))
                  ((and (eq cell *el-void*) (el-local-binding-p (symbol-value sym)))
                   (values (gethash sym *el-globals* *el-void*)))
@@ -232,29 +266,35 @@
         (dolist (fn (copy-list watchers))
           (el-funcall fn sym value (el-intern operation) where))))))
 
-(defun el-store-variable (sym value)
-  (let* ((cell (and (boundp sym) (el-dynamic-cell sym)))
-         (local (el-local-p sym))
-         (kind (and *el-locals* (gethash sym *el-automatic-locals*))))
-    (cond ((and (not local)
-                (or (el-local-binding-p cell)
-                    (and (boundp sym) (not (el-local-binding-p (symbol-value sym))))))
-           ;; SET under a default LET changes the temporary default before
-           ;; checking the field. SET-DEFAULT has no current local table.
-           (if (el-local-binding-p cell) (setf (el-local-binding-value cell) value)
-               (set sym value))
-           (when (and value (keywordp kind) (not (eq kind :any)))
-             (el-checked-buffer-value sym value kind)))
-          ((or local kind)
-           (when (and value (keywordp kind) (not (eq kind :any)))
-             ;; A rejected first write still establishes a local binding
-             ;; containing the previous inherited value.
-             (unless local (setf (gethash sym *el-locals*) (gethash sym *el-globals*)))
-             (el-checked-buffer-value sym value kind))
-           (if (el-local-binding-p cell) (setf (el-local-binding-value cell) value)
-               (setf (gethash sym *el-locals*) value)))
-          (t (setf (gethash sym *el-globals*) value)))
-    value))
+(defun el-store-variable (sym input)
+  ;; SET and SET-DEFAULT return the original input even if a boolean
+  ;; cell stores T. Watchers have already seen the proposed value.
+  (let* ((local (el-local-p sym))
+         (cell (and (boundp sym) (el-dynamic-cell sym (and local *el-locals*))))
+         (kind (and *el-locals* (gethash sym *el-automatic-locals*)))
+         (check-field (and kind input (keywordp kind) (not (eq kind :any))))
+         (temporary (and (not local)
+                         (if kind (and cell (el-default-bound-here-p cell))
+                             (or (el-local-binding-p cell)
+                                 (and (boundp sym) (not (el-local-binding-p (symbol-value sym)))))))))
+    ;; Even a rejected first SET establishes an automatic local with the
+    ;; old value, unless the write goes to an intervening default LET.
+    (when (and kind (not local) (not temporary)
+               (or check-field (eq (get sym 'el-forwarded) :integer)))
+      (setf (gethash sym *el-locals*) (el-cell sym)))
+    (let ((value (el-forwarded-value sym input)))
+      (cond (temporary
+             ;; SET under a default LET changes the temporary default before
+             ;; checking a per-buffer field. SET-DEFAULT has no local table.
+             (if (el-local-binding-p cell) (setf (el-local-binding-value cell) value)
+                 (set sym value))
+             (when check-field (el-checked-buffer-value sym value kind)))
+            ((or local kind)
+             (when check-field (el-checked-buffer-value sym value kind))
+             (if (and local (el-local-binding-p cell)) (setf (el-local-binding-value cell) value)
+                 (setf (gethash sym *el-locals*) value)))
+            (t (setf (gethash sym *el-globals*) value))))
+    input))
 
 (defun el-set (name value &optional (notify t))
   (setq name (el-writable-symbol name value))
@@ -278,10 +318,10 @@
   (unless name (return-from el-set-default value))
   (let ((sym (el-variable-target name)))
     (when (and *el-watchers* (gethash sym *el-watchers*))
-      ;; GNU notifies for an alias or localized variable before resolving
-      ;; the live target. A plain target then uses SET on the original
-      ;; name, including any watcher installed by the first callback.
-      (when (or (not (eq name sym)) (el-localized-variable-p sym))
+      ;; GNU notifies for an alias, forwarded or localized variable before
+      ;; resolving the live target. Non-localized globals then use SET,
+      ;; including any watcher installed by the first callback.
+      (when (or (not (eq name sym)) (get sym 'el-forwarded) (el-localized-variable-p sym))
         (el-notify-variable sym value "set")
         (setq sym (el-variable-target name)))
       (unless (el-localized-variable-p sym)
@@ -326,7 +366,10 @@
   sym)
 
 (defun el-defconst (sym value &optional doc)
-  (setf (gethash (el-variable-target (el-writable-symbol sym)) *el-globals*) value)
+  (let ((target (el-variable-target (el-writable-symbol sym))))
+    (if (get target 'el-forwarded)
+        (el-set-default sym value)
+        (setf (gethash target *el-globals*) value)))
   (el-defvar sym value doc))
 
 (defun el-symbol-function (sym)
@@ -653,30 +696,32 @@
                    (list sym (el-intern "range-error") (el-intern "arith-error") (el-intern "error")))
                   (t (list sym (el-intern "error")))))))
 
+(defun el-primitive-entry (sym args fn)
+  ;; Native bodies share argument checks and Elisp condition translation
+  ;; whether installed as primitives or attached to a library definition.
+  (let ((minimum (or (position-if (lambda (x) (member x '(&optional &rest))) args)
+                     (length args)))
+        (maximum (unless (member '&rest args) (- (length args) (if (member '&optional args) 1 0)))))
+    (lambda (&rest values)
+      (let ((n (length values)))
+        (unless (and (>= n minimum) (or (null maximum) (<= n maximum)))
+          (el-signal "wrong-number-of-arguments" (list sym n))))
+      (handler-case (values (apply fn values))
+        (arithmetic-error () (el-signal "arith-error" nil))
+        (type-error (c)
+          (let ((expected (type-error-expected-type c)))
+            (el-wrong-type
+             (case expected
+               (integer "integerp") ((number real) "numberp")
+               (cons "consp") (list "listp") (symbol "symbolp")
+               (string "stringp") (vector "arrayp") (hash-table "hash-table-p")
+               (otherwise (princ-to-string expected)))
+             (type-error-datum c))))))))
+
 (defun el-register (name args fn &optional doc)
-  ;; Keep callable arity and the editor's signature in one place. Translate
-  ;; primitive domain failures before control returns to condition-case.
   (let* ((sym (el-intern name))
-         (minimum (or (position-if (lambda (x) (member x '(&optional &rest))) args)
-                      (length args)))
-         (maximum (unless (member '&rest args) (- (length args) (if (member '&optional args) 1 0))))
          (signature (mapcar (lambda (x) (el-intern (string-downcase (symbol-name x)))) args))
-         (function
-           (lambda (&rest values)
-             (let ((n (length values)))
-               (unless (and (>= n minimum) (or (null maximum) (<= n maximum)))
-                 (el-signal "wrong-number-of-arguments" (list sym n))))
-             (handler-case (values (apply fn values))
-               (arithmetic-error () (el-signal "arith-error" nil))
-               (type-error (c)
-                 (let ((expected (type-error-expected-type c)))
-                   (el-wrong-type
-                    (case expected
-                      (integer "integerp") ((number real) "numberp")
-                      (cons "consp") (list "listp") (symbol "symbolp")
-                      (string "stringp") (vector "arrayp") (hash-table "hash-table-p")
-                      (otherwise (princ-to-string expected)))
-                    (type-error-datum c))))))))
+         (function (el-primitive-entry sym args fn)))
     (el-fset sym function doc signature)
     (setf (gethash function *el-primitives*) (cons sym signature))
     (when doc (setf (gethash function *el-documents*) doc))
@@ -926,7 +971,7 @@
 (def-el "makunbound" (symbol)
   (let* ((name (el-writable-symbol symbol)) (sym (el-variable-target name)))
     (cond ((gethash name *el-aliases*) (el-detach-variable-alias name))
-          ((el-buffer-field-p sym)
+          ((el-built-in-variable-p sym)
            (el-notify-variable sym nil "makunbound")
            (el-error "Built-in variable may not be unbound : ~A" (el-symbol-name sym)))
           ((or (boundp sym) (el-local-p sym) (and *el-locals* (gethash sym *el-automatic-locals*)))
@@ -938,7 +983,7 @@
   (flet ((checked-base ()
            (el-writable-symbol new-alias)
            (let ((base (el-variable-target (el-writable-symbol base-variable) new-alias)))
-             (when (el-buffer-field-p new-alias)
+             (when (el-built-in-variable-p new-alias)
                (el-error "Cannot make a built-in variable an alias: ~A" (el-symbol-name new-alias)))
              (when (or (boundp new-alias) (el-local-p new-alias))
                (el-error "Cannot alias a bound local variable: ~A" new-alias))
@@ -976,7 +1021,7 @@
 (defun el-default-let-p (name)
   (and (boundp name)
        (or (not (el-local-binding-p (symbol-value name)))
-           (let ((*el-locals* nil)) (not (eq (el-dynamic-cell name) *el-void*))))))
+           (not (eq (el-dynamic-cell name nil) *el-void*)))))
 
 (def-el "default-toplevel-value" (symbol)
   (let ((name (el-check-symbol symbol)))
@@ -1890,7 +1935,16 @@
     ;; Source is retained for inspectable closures. Do not invent the
     ;; source or expose a compiler-private capture vector for other code.
     (case index
-      (0 (if info (getf info :args) (el-error "Closure argument list unavailable")))
+      (0 (if info (getf info :args)
+             ;; Anonymous callbacks and generic dispatchers can have a
+             ;; public signature without a retained source body. Keep
+             ;; the private parameter list and CL markers out of Elisp.
+             (mapcar (lambda (arg)
+                       (case arg
+                         (&optional (el-intern "&optional"))
+                         (&rest (el-intern "&rest"))
+                         (otherwise arg)))
+                     (el-function-parameters function))))
       (1 (or (getf info :source-body) (el-error "Closure body unavailable")))
       (2 (if (getf info :source-body) (el-reflect-environment (getf info :env))
              (el-error "Closure environment unavailable")))
@@ -2045,17 +2099,35 @@
   (apply #'map type (lambda (&rest args) (apply #'el-funcall fn args))
          (el-sequence seq) (mapcar #'el-sequence more)))
 
-(defun el-matching-tail (list predicate &optional allow-dotted)
+(defun el-repeated-tail-p (tail span)
+  ;; A callback may have broken the loop or redirected it to new cells.
+  ;; Confirm that this very cursor still repeats within the observed span.
+  ;; Stop silently at a dotted tail. The caller may find a match before it.
+  (let ((cursor tail))
+    (loop repeat span while (consp cursor)
+          do (setq cursor (cdr cursor))
+             (when (eq cursor tail) (return t)))))
+
+(defun el-matching-tail (list predicate &optional allow-dotted advance-first remaining)
   ;; Return a match immediately, even if a later tail is improper.
-  (let ((tail list) (slow list) (advance nil))
+  ;; cl-some pops the current item before the callback, cl-every reads
+  ;; its cdr afterwards. Recheck live links only at a repeated anchor.
+  (let ((tail list) (anchor list) (distance 0) (power 1))
     (loop while (consp tail)
-          do (when (funcall predicate (car tail)) (return-from el-matching-tail tail))
-             (setf tail (cdr tail))
-             (when advance
-               (setf slow (cdr slow))
-               (when (eq slow tail) (el-signal "circular-list" (list list))))
-             (setf advance (not advance)))
-    (when (and tail (not allow-dotted)) (el-wrong-type "listp" tail))))
+          do (let ((next (and advance-first (cdr tail))))
+               (when (funcall predicate (car tail)) (return-from el-matching-tail tail))
+               (setq tail (if advance-first next (cdr tail))))
+             ;; An explicit finite slice can revisit a cell. Callers
+             ;; supply a positive count only when an integer end is known.
+             (cond (remaining
+                    (when (zerop (decf remaining))
+                      (return-from el-matching-tail (values nil tail))))
+                   ((and (eq anchor tail) (el-repeated-tail-p tail (1+ distance)))
+                    (el-signal "circular-list" (list list)))
+                   ((= (incf distance) power)
+                    (setq anchor tail distance 0 power (* 2 power)))))
+    (when (and tail (not allow-dotted)) (el-wrong-type "listp" tail))
+    (values nil tail)))
 
 (defun el-assoc (key list test inverse)
   (car (el-matching-tail list (lambda (item)
@@ -2180,11 +2252,13 @@
                    (replace sequence result))
                   (t (coerce result 'list))))))))
 
+(defun el-public-length (sequence)
+  (cond ((el-record-object-p sequence) (el-record-length sequence))
+        ((el-closure-p sequence) (el-closure-length (el-lambda-info sequence)))
+        (t (el-length sequence))))
+
 (el-guarded-entries
- (def-el "length" (sequence)
-   (cond ((el-record-object-p sequence) (el-record-length sequence))
-         ((el-closure-p sequence) (el-closure-length (el-lambda-info sequence)))
-         (t (el-length sequence))))
+ (el-register "length" '(sequence) #'el-public-length)
  ((seq) (vectorp seq) (length seq)))
 (el-guarded-entries
  (el-register "aref" '(array index) #'el-aref)
@@ -2250,12 +2324,19 @@
 (def-el "copy-sequence" (seq)
   (cond ((el-record-object-p seq) (el-record-copy seq))
         ((el-char-table-p seq) (el-copy-char-table seq))
-        ((and (el-string-p seq) (el-string-runs seq))
-         (el-store-string-runs
-          (copy-seq seq)
-          (loop for (at . plist) in (el-string-runs seq)
-                do (el-check-property-list plist)
-                collect (cons at (copy-list plist)))))
+        ((el-string-p seq)
+         ;; A mutable copy of ASCII text must stay unibyte even after
+         ;; aset stores a high byte. CL characters would turn it into Unicode.
+         (let ((copy (if (and (stringp seq) (not (el-multibyte-string-p seq)))
+                         (map '(vector (unsigned-byte 8)) #'char-code seq)
+                         (copy-seq seq)))
+               (runs (el-string-runs seq)))
+           (if runs
+               (el-store-string-runs
+                copy (loop for (at . plist) in runs
+                           do (el-check-property-list plist)
+                           collect (cons at (copy-list plist))))
+               copy)))
         (t (el-length seq) (copy-seq seq))))
 
 (def-el "copy-alist" (alist)
@@ -2287,8 +2368,6 @@
 (def-el "mapcar" (function sequence)
   "Apply FUNCTION to each element of SEQUENCE, collecting the results into a list."
   (el-map 'list function sequence))
-(def-el "cl-mapcar" (function sequence &rest sequences)
-  (apply #'el-map 'list function sequence sequences))
 (def-el "mapc" (function sequence) (el-map nil function sequence) sequence)
 (def-el "mapcan" (function sequence)
   (let ((results (el-map 'list function sequence)))
@@ -2555,9 +2634,15 @@
   (unless (el-string-p string) (el-wrong-type "stringp" string))
   (let ((s (string-left-trim '(#\Space #\Tab) (el-string-punctuation string)))
         (radix (or base 10)))
-    (unless (and (integerp radix) (<= 2 radix 36)) (el-signal "args-out-of-range" (list base)))
-    (or (and (= radix 10) (el-decimal s))
-        (parse-integer s :radix radix :junk-allowed t) 0)))
+    (unless (typep radix 'fixnum) (el-wrong-type "fixnump" radix))
+    (unless (<= 2 radix 16) (el-signal "args-out-of-range" (list base)))
+    (or (if (= radix 10) (el-decimal s t)
+            (let* ((start (if (and (plusp (length s)) (find (char s 0) "+-")) 1 0))
+                   (end (loop for i from start below (length s) for c = (char s i)
+                              unless (and (< (char-code c) 128) (digit-char-p c radix)) return i
+                              finally (return (length s)))))
+              (when (> end start) (parse-integer s :radix radix :end end))))
+        0)))
 
 (defun el-format-fixed (magnitude digits sharp)
   ;; Unlike CL ~F, printf rounds ties to even. A reduced binary rational

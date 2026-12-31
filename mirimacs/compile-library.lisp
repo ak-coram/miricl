@@ -79,6 +79,7 @@
             (push form seen)
             (when (member next seen :test #'el-equal)
               (el-error "Recursive compiler macro expansion of ~A" name))
+            (when (editor-expansion-captures-function-p next) (return form))
             (setq form next)))))))
 
 (defun editor-static-defalias-p (form)
@@ -301,7 +302,28 @@
                                (setf (gethash form entries)
                                      (miricl-compiler::hir-bind-value (gensym) entry nil nil)))))))))))))
 
+(defun editor-prepare-generic-compilation (path)
+  ;; GNU's eval-when-compile macro calls these helpers while emitting
+  ;; cl-generic itself. Only the detached compiler needs them. Use
+  ;; miriel's CLOS methods to answer the macro's generalizer queries.
+  (let ((*el-evaluation-mode* :native) (*el-deferred-functions* (list nil))
+        (name (el-intern "cl-generic-generalizers")))
+    (el-library-definitions
+     path '("cl--generic-dispatchers" "cl--generic-compiler" "cl--generic-get-dispatcher"
+            "cl--generic-head-used" "cl--generic-head-generalizer"
+            "cl--generic-type-specializers" "cl--generic-typeof-generalizer"
+            "cl--generic-derived-mode-specializers" "cl--generic-derived-mode-generalizer"
+            "cl--generic-oclosure-tag" "cl--generic-oclosure-generalizer")
+     '("cl-generic-define-generalizer"))
+    (el-library-section path '("cl-generic-generalizers")
+      (lambda (form)
+        (and (or (el-guest-form-p form "cl-defgeneric") (el-guest-form-p form "cl-defmethod"))
+             (eq (second form) name))))
+    (el-finish-definitions)))
+
 (defun editor-compile-library (path output)
+  (when (equal path (editor-expand "emacs-lisp/cl-generic.el" *editor-root*))
+    (editor-prepare-generic-compilation path))
   (multiple-value-bind (source codes) (el-read-library path)
     (unless source (error "Missing source for ~A" path))
     (let* ((*el-source-codes* (and codes (cons source codes)))

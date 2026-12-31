@@ -1,4 +1,30 @@
 ;;; Keyboard lookup and remapping using keymap.el  -*- lexical-binding: t; -*-
+;; The preloaded parsers still read mutable strings and call live helpers.
+(let* ((key (copy-sequence "C-A"))
+       (parse (symbol-function 'key-parse))
+       (split (symbol-function 'split-string))
+       (twice (lambda (xs) (append xs xs)))
+       (first (key-parse key)))
+  (unless (and (key-valid-p key) (equal first [1]) (not (eq first (key-parse key))))
+    (error "Unexpected control key or shared parse result"))
+  (aset first 0 ?x)
+  (aset key 2 ?b)
+  (unwind-protect
+      (progn
+        (fset 'split-string (lambda (&rest _) (list "bogus")))
+        (when (key-valid-p key) (error "Ignored split-string replacement")))
+    (fset 'split-string split))
+  (unwind-protect
+      (progn
+        (advice-add 'number-sequence :filter-return twice)
+        (unless (equal (funcall parse key) [2 2]) (error "Ignored number-sequence advice")))
+    (advice-remove 'number-sequence twice))
+  (save-match-data
+    (set-match-data '(2 3))
+    (unless (and (let ((inhibit-changing-match-data t))
+                   (and (not (key-valid-p key)) (equal (key-parse key) [98])))
+                 (key-valid-p key) (equal (key-parse key) [2]) (equal (match-data) '(2 3)))
+      (error "Lost parser bindings or match data"))))
 ;; message.el passes a symbol to make-sparse-keymap.
 (dolist (map (list (make-sparse-keymap 'example-map) (make-keymap 'example-map)))
   (unless (and (memq 'example-map (cdr map)) (null (keymap-prompt map)))

@@ -65,6 +65,16 @@
                (equal (encode-coding-string text 'latin-0-dos) data)
                (equal (encode-coding-string "½¤€" 'iso-8859-15) (unibyte-string 32 32 164)))
     (error "Latin-9 changed replacement characters or raw bytes")))
+;; With explicit DOS decoding, a trailing CR is an incomplete newline.
+;; With EOL detection, it is decoded as part of the last charset run.
+(let* ((data (unibyte-string #xa4 13 10 #xa6 13))
+       (text (decode-coding-string data 'latin-9-dos)))
+  (unless (and (equal-including-properties text #("€\nŠ\r" 0 3 (charset iso-8859-15)))
+               (equal-including-properties (decode-coding-string data 'latin-9)
+                                           #("€\nŠ\r" 0 4 (charset iso-8859-15)))
+               (eq last-coding-system-used 'iso-latin-9-dos)
+               (equal (encode-coding-string text 'latin-9-dos) data))
+    (error "Latin-9 decoding lost a trailing byte or its charset boundary")))
 (let* ((bytes (unibyte-string 65 195 164 255 13 10))
        (text (decode-coding-string bytes 'no-conversion-multibyte)))
   (unless (and (multibyte-string-p text)

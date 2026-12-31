@@ -290,7 +290,7 @@
                    ("^P" "scroll-up" "scroll-down")
                    (,(format nil "^P~%p") "scroll-left" "scroll-right")
                    ("" "undo" "newline" "kill-line" "yank" "beginning-of-buffer" "end-of-buffer" "eval-buffer"
-                    "widen")
+                    "widen" "do-auto-save")
                    ("r" "kill-region" "kill-ring-save" "copy-region-as-kill" "delete-region" "eval-region"
                     "narrow-to-region" "base64-encode-region" "base64url-encode-region" "base64-decode-region")
                    (,(read-elisp "(if (< (length mark-ring) 2)
@@ -655,7 +655,8 @@
 (el-defvar (el-intern "message-log-max") 1000)
 (el-defvar (el-intern "messages-buffer-name") "*Messages*")
 (def-el "current-message" ()
-  (when (plusp (length *editor-echo*)) *editor-echo*))
+  (unless (editor-variable "mirimacs--batch-output")
+    (when (plusp (length *editor-echo*)) *editor-echo*)))
 (def-el "message" (string &rest args)
   (let ((message (when string (apply #'el-format-message string args))))
     ;; Start the log with the editor session, after building the image.
@@ -663,12 +664,14 @@
                (editor-variable "before-init-time"))
       (el-funcall (el-intern "mirimacs--log-message") message))
     (unless (editor-variable "inhibit-message")
-      (setq *editor-echo* (or message ""))
-      (miricl:target-case
-        (:node (when (and message (editor-variable "noninteractive")
-                          (editor-variable "mirimacs--batch-output"))
-                 (js:invoke (js:global "console") "error" (js:to-js "%s") (js:to-js (el-display-string message)))))
-        (:browser nil)))
+      ;; Like DING, use the session's output destination. Interactive
+      ;; commands can temporarily bind noninteractive to display warnings.
+      (if (editor-variable "mirimacs--batch-output")
+          (miricl:target-case
+            (:node (js:invoke (js:global "console") "error" (js:to-js "%s")
+                              (js:to-js (if message (el-display-string message) ""))))
+            (:browser nil))
+          (setq *editor-echo* (or message ""))))
     message))
 
 (defun editor-scroll (arg direction)
