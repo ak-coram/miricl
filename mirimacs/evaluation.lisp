@@ -4,7 +4,7 @@
 (el-defvar (el-intern "eval-buffer-list") nil)
 (el-defvar (el-intern "load-read-function") (el-intern "read"))
 
-(defun editor-read-stream (input)
+(defun editor-read-stream (input positioning)
   ;; A marker has its own cursor, independent of point and of narrowing
   ;; at the start of the buffer. Both readers stop at the accessible end.
   (let* ((marker (el-marker-p input))
@@ -39,7 +39,10 @@
                        (t
                         (el-buffer-output (el-text-slice text (el-byte-offset text (1- start))
                                                          (el-byte-offset text (1- end)) t) buffer))))
-                   (pair (el-read-from-string source skip)))
+                   ;; Buffer positions are absolute. Marker offsets start
+                   ;; at zero, even when the marker is away from point.
+                   (origin (when positioning (- (if marker 0 start) skip)))
+                   (pair (el-read-from-string source skip nil origin)))
               (advance (+ start (- (cdr pair) skip)))
               (car pair))
           (incomplete-input ()
@@ -161,7 +164,7 @@
 (setq *el-output-receiver* #'editor-output)
 
 (defun el-evaluate-buffer-form (form stream)
-  (let ((value (el-run-form form nil nil)))
+  (let ((value (el-run-form form nil nil t)))
     (when stream
       (let ((key (el-intern "values")))
         (el-set key (cons value (el-value key))))

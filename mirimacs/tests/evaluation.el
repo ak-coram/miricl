@@ -47,6 +47,25 @@
 (let ((standard-input "42"))
   (mirimacs-evaluation-check (= (read) (read nil) 42) 'string-input))
 
+(let ((text (read-positioning-symbols "#(\"x\" 0 1 (p q))")))
+  (mirimacs-evaluation-check (eq (get-text-property 0 'p text) 'q) 'bare-property-symbols))
+
+(with-temp-buffer
+  (insert "αβγ  (f αβ)  next  trailing")
+  (goto-char 4)
+  (let ((cursor (point-marker)))
+    (narrow-to-region 4 18)
+    (let ((from-buffer (read-positioning-symbols (current-buffer)))
+          (from-marker (read-positioning-symbols cursor)))
+      (mirimacs-evaluation-check
+       (and (equal (mapcar #'symbol-with-pos-pos from-buffer) '(7 9))
+            (equal (mapcar #'symbol-with-pos-pos from-marker) '(3 5))
+            (= (point) (marker-position cursor) 12)
+            (= (symbol-with-pos-pos (read-positioning-symbols (current-buffer))) 14)
+            (= (point) (point-max))
+            (condition-case nil (read-positioning-symbols (current-buffer)) (end-of-file t)))
+       'positioned-input))))
+
 (with-temp-buffer
   (insert " (λ 2) 3 ) 4 (5)")
   (goto-char 1)
@@ -70,6 +89,10 @@
      (and (= (read cursor) 3) (= (marker-position cursor) 9))
      'resume-reading)))
 
+;; Selecting a dialect in one buffer must leave a new file unmarked.
+(with-temp-buffer
+  (setq lexical-binding t)
+  (mirimacs-evaluation-check (local-variable-p 'lexical-binding) 'local-dialect))
 (with-temp-buffer
   ;; An unmarked file is dynamic even if its caller is lexical.
   (setq buffer-file-name "/mirimacs-unmarked.el")
@@ -209,6 +232,121 @@
 (defalias 'mirimacs-test-stack-alias 'mirimacs-test-stack-inner)
 (defun mirimacs-test-stack-outer () (mirimacs-test-stack-inner 7))
 (mirimacs-test-stack-outer)
+
+;; Inspect both a pending call and the same call after argument evaluation.
+;; Assignment through the debugger must update the caller's live cells.
+(defvar mirimacs-stack-special 'global)
+(defun mirimacs-test-inspect (before)
+  (let ((x 'inner) (mirimacs-stack-special 'inner))
+    (list (car before) (cadr before) (cadr (backtrace-frame 0 'mirimacs-test-inspect))
+          (backtrace-eval '(list arg x mirimacs-stack-special) 0 'mirimacs-test-inspect)
+          (backtrace-eval '(progn (setq arg 8 x 9 mirimacs-stack-special 10) (funcall get-x))
+                          0 'mirimacs-test-inspect-alias)
+          (cdr (assq 'x (backtrace--locals 2 'mirimacs-test-inspect)))
+          x mirimacs-stack-special)))
+(defalias 'mirimacs-test-inspect-alias 'mirimacs-test-inspect)
+(eval '(defun mirimacs-test-inspect-caller (arg)
+         (let* ((x 2) (mirimacs-stack-special 3) (get-x (lambda () x)))
+           (list (mirimacs-test-inspect-alias (backtrace-frame 0 'mirimacs-test-inspect))
+                 arg x mirimacs-stack-special (funcall get-x))))
+      lexical-binding)
+(mirimacs-evaluation-check
+ (and (condition-case err (backtrace-eval nil -1)
+        (wrong-type-argument (eq (cadr err) 'wholenump)))
+      (condition-case err (backtrace--locals 0 'mirimacs-test-absent)
+        (wrong-type-argument (equal (cdr err) '(wholenump -1))))
+      (condition-case nil (backtrace-eval nil 0 'mirimacs-test-absent) (error t))
+      (equal (mirimacs-test-inspect-caller 1)
+             '((nil mirimacs-test-inspect-alias mirimacs-test-inspect-alias
+                    (1 2 3) 9 9 inner inner) 8 9 10 9))
+      (eq mirimacs-stack-special 'global))
+ 'inspect-caller)
+
+;; These callers were defined outside EVAL. A debugger can still write
+;; the dynamic binding hidden by the middle call and resume after an error.
+(defun mirimacs-test-hidden ()
+  (condition-case nil
+      (backtrace-eval '(progn (setq mirimacs-stack-special 'changed) (error "restore"))
+                      0 'mirimacs-test-shadow)
+    (error mirimacs-stack-special)))
+(defun mirimacs-test-shadow ()
+  (let ((mirimacs-stack-special 'inner)) (mirimacs-test-hidden)))
+(defun mirimacs-test-outer ()
+  (let ((mirimacs-stack-special 'outer))
+    (list (mirimacs-test-shadow) mirimacs-stack-special)))
+(mirimacs-evaluation-check
+ (and (equal (mirimacs-test-outer) '(inner changed))
+      (eq mirimacs-stack-special 'global))
+ 'inspect-hidden)
+
+;; No surrounding EVAL or LET supplies a debugger frame for this excursion.
+(defun mirimacs-test-resume-point ()
+  (list (backtrace-eval '(prog1 (point) (goto-char 3)) 0 'mirimacs-test-save-point)
+        (point)))
+(defun mirimacs-test-save-point ()
+  (save-excursion (goto-char 5) (mirimacs-test-resume-point)))
+(with-temp-buffer
+  (insert "abcdef")
+  (goto-char 2)
+  (mirimacs-evaluation-check
+   (and (equal (mirimacs-test-save-point) '(2 5)) (= (point) 3)) 'resume-point))
+
+;; Resolve a forward reference once. Each invocation has one call frame
+;; and sees the current caller's bindings, including writes on resumption.
+(fmakunbound 'mirimacs-test-forward)
+(eval '(defun mirimacs-test-before (x)
+         (let ((y 5)) (list (mirimacs-test-forward) x y))) lexical-binding)
+(defun mirimacs-test-forward ()
+  (list (cadr (backtrace-frame 1 'mirimacs-test-forward))
+        (backtrace-eval '(prog1 (list x y) (setq x 9 y 10)) 0 'mirimacs-test-forward)))
+(mirimacs-evaluation-check
+ (and (equal (mirimacs-test-before 4) '((list (4 5)) 9 10))
+      (equal (mirimacs-test-before 8) '((list (8 5)) 9 10)))
+ 'inspect-forward)
+
+(defun mirimacs-test-excursion-inner ()
+  (let ((here (current-buffer)))
+    (list (cadr (backtrace-frame 1 'mirimacs-test-excursion-inner))
+          (backtrace--locals 1 'mirimacs-test-excursion-inner)
+          (backtrace-eval '(prog1 (point) (goto-char 3)) 0 'mirimacs-test-excursion)
+          (condition-case err
+              (backtrace-eval '(progn (goto-char 4) (error "restore")) 0 'mirimacs-test-excursion)
+            (error err))
+          (eq here (current-buffer)))))
+(eval '(defun mirimacs-test-excursion (other)
+         (save-excursion
+           (goto-char 5)
+           (list (save-current-buffer (set-buffer other) (mirimacs-test-excursion-inner))
+                 (point))))
+      lexical-binding)
+(with-temp-buffer
+  (insert "abcdef")
+  (goto-char 2)
+  (let ((other (generate-new-buffer " *inspect*")))
+    (unwind-protect
+        (mirimacs-evaluation-check
+         (and (equal (mirimacs-test-excursion other)
+                     '((save-current-buffer nil 2 (error "restore") t) 5))
+              (= (point) 4))
+         'inspect-excursion)
+      (kill-buffer other))))
+
+;; The interactive argument reader can change the command's definition.
+(defun mirimacs-test-command-frame (arg)
+  (interactive (list 41))
+  (list (backtrace-frame 0 'funcall-interactively)
+        (backtrace-frame 0 'mirimacs-test-command-frame) arg))
+(defalias 'mirimacs-test-command-alias 'mirimacs-test-command-frame)
+(defun mirimacs-test-command-change (arg)
+  (interactive (progn (fset 'mirimacs-test-command-change 'mirimacs-test-command-frame)
+                      (list 42)))
+  (error "Called replaced command with %s" arg))
+(dolist (command '(mirimacs-test-command-alias mirimacs-test-command-change))
+  (let ((arg (if (eq command 'mirimacs-test-command-alias) 41 42)))
+    (mirimacs-evaluation-check
+     (equal (call-interactively command)
+            (list (list t 'funcall-interactively command arg) (list t command arg) arg))
+     'interactive-command-frame)))
 
 (defun mirimacs-test-declared-modes ()
   (declare (modes dired-mode)) (interactive))

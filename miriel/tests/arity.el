@@ -1,4 +1,9 @@
 ;;; Callable arities and indirect definitions.  -*- lexical-binding: t; -*-
+;; Wasm compilation does not provide GNU Emacs's .eln support.
+(unless (and (equal (func-arity #'native-comp-available-p) '(0 . 0))
+             (not (native-comp-available-p))
+             (not (featurep 'native-compile)))
+  (error "Incorrect native compilation capability"))
 (defmacro miriel-test-arity-m (_ &optional x &rest y) (list 'quote y))
 (let ((alias (make-symbol "arity-alias"))
       (closure (let ((n 5)) (lambda (_ _ &optional x) (+ n (or x 0))))))

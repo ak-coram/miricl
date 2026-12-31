@@ -37,18 +37,20 @@
   (let ((hooks (el-cell (el-intern "after-load-alist"))))
     (unless (eq hooks *el-void*)
       (el-list-length hooks)
-      (let ((calls (cdr (assoc feature hooks))))
+      (let ((calls (cdr (assoc feature hooks :test #'el-eq))))
         (el-list-length calls)
         (dolist (fn (copy-list calls)) (el-funcall fn)))))
   feature)
 
 (defun el-feature-p (feature &optional subfeature)
-  (let ((features (el-value (el-intern "features"))))
+  (let ((features (el-value (el-intern "features"))) (name (el-check-symbol feature)))
     (el-list-length features)
-    (and (member (el-check-symbol feature) features)
+    ;; Ordinary successful REQUIREs need only the bare identity lookup.
+    (and (or (member name features)
+             (and (el-positions-enabled-p) (member name features :key #'el-remove-pos)))
          (or (not subfeature)
              (let ((subs (el-get feature (el-intern "subfeatures"))))
-               (el-list-length subs) (not (null (member subfeature subs))))))))
+               (el-list-length subs) (not (null (member subfeature subs :test #'el-equal))))))))
 
 ;; In a saved application an absent private library must never resolve to
 ;; the user's filesystem, even if a directory with that name exists there.
@@ -264,43 +266,46 @@
         (el-funcall (el-intern "do-after-load-evaluation") path))
       t)))
 
-(defun el-transactional-load (file verify &optional missing-ok must-suffix)
+(defun el-undo-load ()
   ;; A completed nested require keeps its own definitions, including
   ;; hooks used by subsequent libraries. Undo only this load's entries
   ;; in reverse order, restoring features as of each provide.
+  (dolist (entry (car *el-undo-load*))
+    (if (eq (car entry) :features)
+        (el-set (el-intern "features") (cdr entry))
+        (destructuring-bind (sym fn doc args) entry
+          ;; A plain fset in the library can change the alias chain.
+          ;; Check it again before restoring the previous binding.
+          (if (second args)
+              (el-store-function sym fn nil doc (first args))
+              (el-store-function sym fn nil doc))))))
+
+(defun el-transactional-load (file verify &optional missing-ok must-suffix)
   (let ((*el-undo-load* (list nil)) (success nil))
     (unwind-protect
          (when (el-load file missing-ok t nil must-suffix)
            (funcall verify)
            (setf success t))
-      (unless success
-        (dolist (entry (car *el-undo-load*))
-          (if (eq (car entry) :features)
-              (el-set (el-intern "features") (cdr entry))
-              (destructuring-bind (sym fn doc args) entry
-                ;; A plain fset in the library can change the alias chain.
-                ;; Check it again before restoring the previous binding.
-                (if (second args)
-                    (el-store-function sym fn nil doc (first args))
-                    (el-store-function sym fn nil doc)))))))))
+      (unless success (el-undo-load)))))
 
 (defun el-require (feature &optional filename noerror)
   (el-check-symbol feature)
   (when *el-loading* (el-note-load (cons (el-intern "require") feature)))
   (when (el-feature-p feature) (return-from el-require feature))
-  (when (> (count feature *el-requiring*) 3)
-    (el-error "Recursive require for feature ~A" (el-symbol-name feature)))
-  (let ((*el-requiring* (cons feature *el-requiring*)))
+  (let ((name (el-symbol-name (el-remove-pos feature)))
+        (*el-requiring* (cons feature *el-requiring*)))
+    (when (> (count feature (cdr *el-requiring*) :test #'el-eq) 3)
+      (el-error "Recursive require for feature ~A" name))
     (when (el-transactional-load
-           (or filename (el-symbol-name feature))
+           (or filename name)
            (lambda ()
              (unless (el-feature-p feature)
-               (el-error "Loading ~A failed to provide feature ~A" filename (el-symbol-name feature))))
+               (el-error "Loading ~A failed to provide feature ~A" filename name)))
            noerror (not filename))
       feature)))
 
 (defun el-autoload-p (x)
-  (and (consp x) (eq (car x) (el-intern "autoload"))))
+  (and (consp x) (el-eq (car x) (el-intern "autoload"))))
 
 (defun el-load-autoload (name definition)
   (el-list-length definition)

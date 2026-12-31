@@ -23,6 +23,45 @@
                  (wrong-number-of-arguments t)))
     (error "Literal call ignored a new binding, closure environment or invalid operand")))
 
+;; Generated call wrappers must bind parameters for the duration of a
+;; callback, preserve free reads and keep explicit eval cells live.
+(defvar miriel-test-mark 7)
+(defun miriel-test-observe (arg option rest mark)
+  (list arg option rest mark (boundp 'miriel-test-parameter)))
+(let* ((fn (eval '(lambda (miriel-test-parameter &optional b &rest tail)
+                    (miriel-test-observe miriel-test-parameter b tail miriel-test-mark))
+                 lexical-binding))
+       (cell (cons 'outer 11))
+       (captured (eval '(lambda (x) (list x outer)) (list cell))))
+  (unless (and (equal (func-arity fn) '(1 . many))
+               (equal (funcall fn 1) (list 1 nil nil 7 (not lexical-binding)))
+               (let ((miriel-test-mark 9))
+                 (equal (funcall fn 2 3 4 5) (list 2 3 '(4 5) 9 (not lexical-binding))))
+               (not (boundp 'miriel-test-parameter))
+               (equal (funcall captured 12) '(12 11))
+               (progn (setcdr cell 13) (equal (funcall captured 14) '(14 13))))
+    (error "Generated call lost a binding or used a stale value")))
+
+;; The operator may still be a macro when first used. Its operand is
+;; syntax, even if it happens to be the name of a parameter.
+(let* ((op (make-symbol "later"))
+       (fn (eval `(lambda (x) (,op x)) lexical-binding)))
+  (fset op (cons 'macro (lambda (form) (list 'quote form))))
+  (unless (eq 'x (funcall fn 42))
+    (error "Generated call evaluated a macro operand")))
+
+;; Validate the call inside FUNCTION, including after a failed attempt.
+(let* ((call (list 'list 42))
+       (form (list 'function (list 'lambda nil call))))
+  (setcdr (cdr call) call)
+  (unwind-protect
+      (unless (condition-case nil (progn (funcall (eval form lexical-binding)) nil)
+                (circular-list t))
+        (error "Accepted a circular call in a generated function"))
+    (setcdr (cdr call) nil))
+  (unless (equal (funcall (eval form lexical-binding)) '(42))
+    (error "Failed to evaluate a repaired generated function")))
+
 ;; The first expansion splices a cycle into the parent. Undo it on a
 ;; second visit so a regression reports duplicate expansion without hanging.
 (defvar miriel-test-forms nil)

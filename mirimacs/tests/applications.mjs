@@ -9,7 +9,7 @@ import {serve} from '../serve.mjs';
 import {reportHistory} from './history.mjs';
 import {runWorker} from './worker.mjs';
 
-async function exerciseApps({base, target, directory, historySource, nativeSource, hostSource}) {
+async function exerciseApps({base, target, directory, historySource, nativeSource, hostSource, orgSource}) {
   const {openEditor} = await import(new URL('host.mjs', base));
   const image = new URL('mirimacs-' + target + '.wasm', base);
   const started = performance.now();
@@ -97,6 +97,7 @@ async function exerciseApps({base, target, directory, historySource, nativeSourc
     await app.dispatch('key', 'C-a');
     frame = await app.dispatch('key', 'C-d');
     check(frame.lines[1] === '* Second' && color(1, 2) === level, 'Refontify an edited Org heading');
+    await app.vm.evaluateAsync(orgSource, {source: '/tests/org-commands.lisp', eof: true});
     check(!sources.size, 'Unexpected source reads ' + [...sources].join(', '));
     return {target, history, times};
   } catch (error) {
@@ -107,6 +108,7 @@ async function exerciseApps({base, target, directory, historySource, nativeSourc
 const site = path.resolve(process.argv[2] ?? 'build/mirimacs');
 const read = file => readFile(new URL(file, import.meta.url), 'utf8');
 const sources = {historySource: await read('history.lisp'), hostSource: await read('host.el'),
+  orgSource: await read('org-commands.lisp'),
   nativeSource: await read('native-entry.lisp') + await read('applications.lisp')};
 for (const target of process.argv[3] ? [process.argv[3]] : ['node', 'browser']) {
   let result;

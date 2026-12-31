@@ -201,6 +201,7 @@
 (el-defvar (el-intern "tab-width") 8)
 (el-make-variable-buffer-local (el-intern "tab-width"))
 (el-defvar (el-intern "indent-tabs-mode") t)
+(el-make-variable-buffer-local (el-intern "lexical-binding"))
 (dolist (name '("abbrev-mode" "local-abbrev-table" "auto-fill-function"
                 "overwrite-mode" "truncate-lines" "display-line-numbers"))
   (el-defvar (el-intern name) nil)
@@ -1005,29 +1006,41 @@
       (setf (el-buffer-labeled-restrictions buffer) stack)))
   nil)
 
-;; Share the same LET and UNWIND-PROTECT expansion for all three forms.
-(defun el-excursion-expansion (body save &optional (restore "mirimacs--restore-excursion"))
-  (let ((saved (gensym)))
-    (list (el-intern "let")
-          (list (list saved (list (el-intern save))))
-          (list (el-intern "unwind-protect") (cons (el-intern "progn") body)
-                (list (el-intern restore) saved)))))
-
-(def-el "mirimacs--restore-excursion" (saved)
+(defun el-restore-excursion (saved)
   (let ((buffer (if (el-marker-p saved) (el-marker-buffer saved) (el-check-buffer saved))))
     (when (and buffer (el-buffer-name buffer))
       (el-set-buffer buffer)
       (when (el-marker-p saved) (el-goto saved) (el-set-marker saved nil)))))
 
-;; The editor implements these unevaluated primitives by expansion.
-(el-register-special :save-current-buffer 0
-                     (lambda (&rest body) (el-excursion-expansion body "current-buffer")))
-(el-register-special :save-excursion 0
-                     (lambda (&rest body) (el-excursion-expansion body "point-marker")))
-(el-register-special :save-restriction 0
-                     (lambda (&rest body)
-                       (el-excursion-expansion body "mirimacs--save-restriction"
-                                               "mirimacs--restore-restriction")))
+(def-el "mirimacs--restore-excursion" (saved)
+  (el-restore-excursion saved))
+
+(defun el-swap-excursion (saved)
+  ;; A debugger can move point while the body is suspended. Keep a live
+  ;; marker for the suspended position until we resume, even on an error.
+  (prog1 (if (el-marker-p saved) (el-copy-marker (el-point)) *el-buffer*)
+    (el-restore-excursion saved)))
+
+(defun el-call-with-excursion (operator thunk)
+  (if (eq operator :save-restriction)
+      (let ((saved (el-funcall (el-intern "mirimacs--save-restriction"))))
+        (unwind-protect (funcall thunk)
+          (el-funcall (el-intern "mirimacs--restore-restriction") saved)))
+      (let ((saved (cons #'el-swap-excursion
+                         (if (eq operator :save-excursion) (el-copy-marker (el-point)) *el-buffer*)))
+            (owner (el-frame-state *el-frames*)))
+        (when owner (push saved (el-live-frame-saves owner)))
+        (unwind-protect (funcall thunk)
+          (when owner (pop (el-live-frame-saves owner)))
+          (el-restore-excursion (cdr saved))))))
+
+;; Keep the save state out of guest locals and escaping closures.
+(defun el-lower-excursion (operator body environment)
+  (el-hir-call 'el-call-with-excursion (el-hir-constant operator)
+               (el-hir-closure nil nil (lambda () (el-body body environment)))))
+
+(dolist (op '(:save-current-buffer :save-excursion :save-restriction))
+  (el-register-special op 0 #'el-lower-excursion))
 
 ;;; Text modification
 (defun el-buffer-reset (string &optional file)

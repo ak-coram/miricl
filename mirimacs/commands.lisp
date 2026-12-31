@@ -499,7 +499,12 @@
                (el-list-length args)
                (when record (editor-record-command command args (nreverse kinds)))
                (let ((*editor-keys* (or keys *editor-keys*)))
-                 (prog1 (apply #'el-funcall (el-intern "funcall-interactively") fn args)
+                 ;; callint.c passes the designator through argument
+                 ;; reading. Keep the alias in the backtrace and honor a
+                 ;; definition installed by the interactive form.
+                 (prog1 (apply #'el-funcall (el-intern "funcall-interactively")
+                               (if (and adapter (eq original (el-indirect command))) adapter command)
+                               args)
                    (when (and primitive (member command (mapcar #'el-intern '("save-buffer" "write-file"))))
                      (el-funcall (el-intern "mirimacs--save-message"))))))
              (finish (args)
@@ -619,8 +624,10 @@
  ("call-interactively" (command &optional record-flag keys) editor-call)
  ("prefix-numeric-value" (arg) editor-prefix-number))
 (def-el "funcall-interactively" (fn &rest args)
-  (let ((*el-frames* (cons (list* t (el-intern "funcall-interactively") fn args) *el-frames*)))
-    (apply #'el-funcall fn args)))
+  (let* ((marker (list* t (el-intern "funcall-interactively") fn args))
+         (frames (el-primitive-frames marker))
+         (*el-frames* (cons (list* t fn args) frames)))
+    (el-apply-frame-body (el-function fn) args)))
 (def-el "this-command-keys-vector" () (copy-seq *editor-keys*))
 (defun editor-event-array (keys)
   ;; Reserve the high bit for Meta in the compact string form.

@@ -103,6 +103,47 @@
         (remhash name *el-functions*)
         (remhash name *el-plists*)))))
 
+;; Generate commands through the installed Easy Menu helper and defun
+;; macro. Their bodies must run without a compiler on first use too.
+(let* ((*el-allow-compilation* nil) (*el-evaluation-mode* :native)
+       (callback (make-symbol "callback")) (menu nil)
+       (name (make-symbol "command")) (arg (make-symbol "argument"))
+       (mode (make-symbol "mode")) (object (list 42))
+       (prefix (el-intern "current-prefix-arg")) (invoke (el-intern "call-interactively")))
+  (unwind-protect
+       (progn
+         (el-store-function callback (el-intern "list"))
+         (setq menu (el-funcall (el-intern "easy-menu-make-symbol") (list callback (el-quote object))))
+         (assert (test-mirimacs-callable-p menu))
+         (let ((result (el-funcall invoke menu)))
+           (assert (eq object (car result)))
+           (setf (car result) nil)
+           (assert (eq object (car (el-funcall invoke menu)))))
+         (el-store-function callback (el-intern "identity"))
+         (assert (eq object (el-funcall invoke menu)))
+         (el-store-function callback (el-intern "list"))
+         (dolist (lexical '(nil t))
+           (el-funcall (el-intern "eval")
+                       (list (el-intern "defun") name (list arg) "Generated command."
+                             (list (el-intern "interactive") "p" mode)
+                             (list callback arg prefix (el-quote object) t))
+                       lexical)
+           (assert (test-mirimacs-callable-p name))
+           (assert (equal (list mode) (editor-interactive-form name t)))
+           (assert (equal "Generated command." (el-documentation name t)))
+           (assert (handler-case (progn (el-funcall name) nil)
+                     (elisp-error (c) (eq (el-error-symbol c) (el-intern "wrong-number-of-arguments")))))
+           (dolist (n '(3 5))
+             (let ((raw (list n)))
+               (progv (list prefix) (list (el-binding-value prefix raw))
+                 (let ((result (el-funcall invoke name)))
+                   (assert (equal (list n raw object t) result))
+                   (assert (eq object (third result)))))))))
+    (dolist (symbol (list callback menu name))
+      (when symbol
+        (dolist (table (list *el-functions* *el-plists* *el-parameters* *el-documents*))
+          (remhash symbol table))))))
+
 ;; No compilation during first use, including callbacks, branches that
 ;; remove a mapping and the command's dynamic interactive argument form.
 (let* ((*el-allow-compilation* nil)

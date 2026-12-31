@@ -1,5 +1,5 @@
-;;;; Elisp expansion, binding and control flow. Every executable form reaches
-;;;; the same HIR builder, including macros and calls back through eval.
+;;;; Elisp expansion, binding and control flow. EVAL shares the HIR builder
+;;;; and can also use existing native code for literals and simple calls.
 (in-package #:miriel)
 
 (defvar *el-evaluation-mode* :hir)
@@ -22,7 +22,8 @@
 (defvar *el-library-initializer* nil)
 (defvar *el-file-expander* nil)
 (defvar *el-file-factories* nil)
-(defvar *el-frames* nil)
+(defvar *el-inspect-source* nil)
+(defvar *el-eval-factory* nil)
 
 (defun el-arity (form minimum &optional maximum)
   (let ((n (el-list-length (cdr form))))
@@ -31,7 +32,7 @@
     n))
 
 (defun el-guest-form-p (form name)
-  (and (consp form) (eq (car form) (el-intern name))))
+  (and (consp form) (el-eq (car form) (el-intern name))))
 
 (defun el-quote (value) (list (el-intern "quote") value))
 
@@ -73,9 +74,9 @@
                  (t (cons (el-intern "append") (nreverse parts))))))))))
 
 (defun el-expand-once (form environment &optional lowering)
-  (when (and (consp form) (or (symbolp (car form)) (el-special-form-p (car form))))
-    (let* ((entry (assoc (car form) environment))
-           (function (if entry (cdr entry) (el-macro (car form) lowering))))
+  (when (and (consp form) (or (el-symbol-p (car form)) (el-special-form-p (car form))))
+    (let* ((entry (assoc (car form) environment :test #'el-eq))
+           (function (if entry (cdr entry) (el-macro (car form)))))
       (cond
         (function
          (el-list-length form)
@@ -99,7 +100,7 @@
 (defun el-check-macro-environment (environment)
   (el-list-length environment)
   (dolist (entry environment)
-    (unless (and (consp entry) (symbolp (car entry)))
+    (unless (and (consp entry) (el-symbol-p (car entry)))
       (el-error "Expected a macro binding, got ~S" entry))))
 
 (defun el-macroexpand-1 (form &optional environment)
@@ -127,7 +128,7 @@
 
 (defun el-condition-match-p (condition names)
   (let ((symbol (el-error-symbol condition)))
-    (some (lambda (name) (or (eq name t) (el-condition-p symbol name))) names)))
+    (some (lambda (name) (or (el-eq name t) (el-condition-p symbol name))) names)))
 
 (def-el "handler-bind-1" (body &rest handlers)
   ;; The upstream handler-bind macro evaluates all its handlers before
@@ -159,16 +160,56 @@
           (values success (funcall body))))
     (if handler (funcall handler value) value)))
 
+(defun el-frame-binding (name value special)
+  ;; A lambda reached via FUNCALL or as a callback already has a frame
+  ;; from its entry wrapper. Allocate inspection state only as needed.
+  (let* ((state (el-frame-state *el-frames*))
+         (binding
+           (cons name
+                 (if special
+                     (make-el-local-binding :table (when (el-local-p name) *el-locals*)
+                                            :value value :outer (el-outer-binding name))
+                     value))))
+    (when state (push binding (el-live-frame-bindings state)))
+    (if special (cdr binding) binding)))
+
+(defun el-hir-frame-environment (environment)
+  ;; Share the same list tail between nested calls. Each lexical binding
+  ;; extends it once, using the cell that SETQ and closures already use.
+  (cond ((not *el-lexical*) (el-hir-constant nil))
+        ((assoc '%el-frame-environment environment)
+         (miricl-compiler::hir-read-variable '%el-frame-environment environment))
+        (*el-eval-bindings*
+         (el-hir-call 'el-reflect-environment (el-hir-open-environment environment)))
+        (t (el-hir-constant '(t)))))
+
+(defun el-hir-name (name)
+  ;; A positioned name can change its status between lowering and use.
+  ;; Validate after evaluating a binding initializer or SETQ value.
+  (if (or (symbolp name) (not (el-symbol-with-pos-p name))) name
+      (progn
+        (el-hir-call 'el-check-symbol (el-hir-constant name))
+        (el-bare-symbol name))))
+
 (defun el-hir-bind (name value environment &optional open)
+  (when (not (symbolp name)) (setq name (el-writable-symbol (el-hir-name name))))
   (let* ((special (or (not *el-lexical*) (member name *el-local-specials*) (el-special-p name)))
          (target (if special (el-variable-target name) name))
-         (local (miricl-compiler::hir-bind-value
-                 (el-writable-symbol target)
-                 (cond (special (el-hir-call 'el-binding-value (el-hir-constant target) value))
+         (stored (cond (*el-inspect-source*
+                        (el-hir-call 'el-frame-binding (el-hir-constant target) value
+                                     (el-hir-constant (not (null special)))))
+                       (special (el-hir-call 'el-binding-value (el-hir-constant target) value))
                        (open (el-hir-call 'cons (el-hir-constant name) value))
-                       (t value))
-                 environment (when special (list target)))))
-    (when (and open (not special)) (push (car local) *el-open-bindings*))
+                       (t value)))
+         (local (miricl-compiler::hir-bind-value
+                 (el-writable-symbol target) stored environment (when special (list target)))))
+    (when (and (or open *el-inspect-source*) (not special))
+      (push (car local) *el-open-bindings*)
+      (when *el-inspect-source*
+        (setq local
+              (miricl-compiler::hir-bind-value
+               '%el-frame-environment
+               (el-hir-call 'cons stored (el-hir-frame-environment environment)) local nil))))
     ;; A local (defvar x) affects subsequent bindings but does not hide an
     ;; existing lexical variable.  symbol-value still sees the dynamic one.
     (if (and special
@@ -227,7 +268,7 @@
               (local environment) (pending nil))
          (dolist (binding (copy-list bindings))
            (when (consp binding) (el-arity binding 0 1))
-           (let* ((name (el-writable-symbol (if (consp binding) (car binding) binding)))
+           (let* ((name (if (consp binding) (car binding) binding))
                   (value (el-lower (and (consp binding) (second binding)) local)))
              (if sequential
                  (setq local (el-hir-bind name value local))
@@ -258,12 +299,15 @@
               (if and-p (el-hir-branch test #'more #'done)
                   (el-hir-branch test #'done #'more)))))))
 
-(defun el-lambda-parameters (parameters &optional invalid)
+(defun el-lambda-parameters (parameters &optional invalid closure)
   ;; Only closure construction can defer a bad signature until invocation.
   ;; Generic functions and methods need a usable parameter list immediately.
   (el-list-length parameters)
   (let ((state :required) (result nil))
     (dolist (parameter parameters)
+      (when (and (not (symbolp parameter)) (el-symbol-with-pos-p parameter)
+                 (or closure (el-positions-enabled-p)))
+        (setq parameter (el-symbol-with-pos-symbol parameter)))
       (cond
         ((not (symbolp parameter)) (return (setq state :invalid)))
         ((eq parameter (el-intern "&optional"))
@@ -289,7 +333,8 @@
    name (loop for tail on parameters for arg = (car tail)
               collect (if (member arg (cdr tail)) (make-symbol (symbol-name arg)) arg))
    (lambda ()
-     (let ((index 0) (rest nil) (local environment))
+     (let ((index 0) (rest nil) (local environment)
+           (*el-open-bindings* *el-open-bindings*))
        (dolist (parameter parameters)
          (cond ((eq parameter '&rest) (setq rest t))
                ((not (eq parameter '&optional))
@@ -360,40 +405,132 @@
 
 (defun el-apply-frame (function frame)
   (when frame
-    (el-funcall function (first frame) (second frame) (copy-list (cddr frame)) nil)))
+    (let ((state (first frame)))
+      (el-funcall function (if (el-live-frame-p state) (el-live-frame-evaluated state) t)
+                  (second frame) (copy-list (cddr frame)) nil))))
+
+(defun el-primitive-frames (frame)
+  ;; A primitive reached from evaluated source already has a frame.
+  ;; Compiled code calls it directly, without a pending argument frame.
+  (if (and *el-active-frame* (eq *el-active-frame* (caar *el-frames*))
+           (eq (el-indirect (cadar *el-frames*)) (el-indirect (second frame))))
+      *el-frames*
+      (cons frame *el-frames*)))
+
+(defun el-backtrace-site (number base)
+  (unless (and (typep number 'fixnum) (>= number 0)) (el-wrong-type "wholenump" number))
+  (or (car (el-nthcdr number (el-backtrace-from base)))
+      (el-error "Activation frame not found!")))
+
+(defun el-local-snapshot (binding)
+  (cons (car binding) (el-read-eval-cell (el-eval-cell binding))))
+
+(def-el "backtrace--locals" (number &optional base)
+  ;; GNU also selects the preceding frame before testing either for existence.
+  (when (eql number 0) (el-wrong-type "wholenump" -1))
+  (let* ((*el-frames* (el-primitive-frames (list t (el-intern "backtrace--locals") number base)))
+         (frame (el-backtrace-site number base))
+         (state (first frame)))
+    (when (el-live-frame-p state)
+      (let ((locals nil) (lexical nil) (after nil))
+        (dolist (binding (el-live-frame-bindings state))
+          (let ((cell (cdr binding)))
+            (if (el-local-binding-p cell)
+                (unless (eq (el-local-binding-table cell) *el-void*)
+                  (push (cons (car binding) (el-local-binding-value cell)) locals))
+                (progn
+                  (setq after locals)
+                  (push (el-local-snapshot binding) lexical)))))
+        ;; LET extends the environment after its dynamic bindings. LET*
+        ;; extends it at the first lexical binding. Each records the whole
+        ;; lexical environment, including outer variables, just once.
+        (when (and lexical (not (el-live-frame-evaluated state)))
+          (dolist (entry (el-live-frame-caller state))
+            (when (consp entry) (push (el-local-snapshot entry) lexical))))
+        (if (and after (eq (el-operator (second frame)) :let*))
+            (nconc (ldiff locals after) lexical after)
+            (nconc locals lexical))))))
+
+(defun el-swap-save (save)
+  ;; Each entry pairs a shared exchange function with its current value.
+  (setf (cdr save) (funcall (car save) (cdr save))))
+
+(defun el-eval-in-frame (expression selected)
+  ;; Visit the younger frames first. The oldest displaced binding of
+  ;; each name is the one visible to the selected frame's caller.
+  (let ((bindings (make-hash-table :test 'eq)) names cells unbound restore caller)
+    (unwind-protect
+         (progn
+           (loop for stack on *el-frames* for state = (el-frame-state stack) do
+             (dolist (save (el-live-frame-saves state))
+               (el-swap-save save)
+               (push save restore))
+             (dolist (pair (el-live-frame-displaced state))
+               (setf (gethash (car pair) bindings) (cdr pair)))
+             (dolist (pair (el-live-frame-bindings state))
+               (when (el-local-binding-p (cdr pair))
+                 (setf (gethash (car pair) bindings) (el-local-binding-outer (cdr pair)))))
+             (when (eq (car stack) selected)
+               (setq caller (el-frame-caller stack))
+               (return)))
+           (maphash (lambda (name cell)
+                      (if (eq cell *el-void*) (push name unbound)
+                          (progn (push name names) (push cell cells))))
+                    bindings)
+           ;; PROGV unwinds even on a signal or throw. Both environments hold
+           ;; live cells, so assignment in the debugger survives resumption.
+           (progv (nconc names unbound) cells (eval-form expression caller)))
+      (mapc #'el-swap-save restore))))
+
+(def-el "backtrace-eval" (expr number &optional base)
+  (let ((*el-frames* (el-primitive-frames (list t (el-intern "backtrace-eval") expr number base))))
+    (el-eval-in-frame expr (el-backtrace-site number base))))
 
 (def-el "backtrace-frame--internal" (function number base)
   (unless (and (typep number 'fixnum) (>= number 0)) (el-wrong-type "wholenump" number))
   (let* ((frame (list t (el-intern "backtrace-frame--internal") function number base))
-         (*el-frames* (cons frame *el-frames*)))
+         (*el-frames* (el-primitive-frames frame)))
     (el-apply-frame function (car (el-nthcdr number (el-backtrace-from base))))))
 
 (defun el-mapbacktrace (function &rest bases)
   ;; Leave out an omitted BASE in the argument list of the current frame.
   (let* ((frame (list* t (el-intern "mapbacktrace") function bases))
-         (*el-frames* (cons frame *el-frames*)))
+         (*el-frames* (el-primitive-frames frame)))
     (dolist (entry (el-backtrace-from (car bases)))
       (el-apply-frame function entry))))
 (el-primitives ("mapbacktrace" (function &optional base) el-mapbacktrace))
+
+(defun el-positioned-entry (function entry)
+  ;; GNU validates the signature at invocation. Both direct callers and
+  ;; the debugger's frame path enter through the installed body.
+  (lambda (&rest args)
+    (unless (el-positions-enabled-p) (el-signal "invalid-function" (list function)))
+    (apply entry args)))
 
 (defun el-install-lambda (info)
   ;; A named Lisp frame is visible even after compilation, including through
   ;; an existing reference after the definition has been replaced. The
   ;; native body remains a direct call, with no compiler on the hot path.
-  (let ((function
-           (lambda (&rest args)
-             (let ((*el-frames* (cons (list* t (getf info :name) args) *el-frames*)))
-               (apply (or (getf info :entry) (el-force-definition info)) args)))))
+  (let (function)
+    (setq function
+          (lambda (&rest args)
+            (let ((*el-frames* (cons (list* t (or (getf info :name) function) args) *el-frames*)))
+              (apply (or (getf info :entry) (el-force-definition info)) args))))
     (miricl:target-case
       (:wasi
        (let ((object (make-instance 'el-hir-lambda :info info)))
          (miricl-mop:set-funcallable-instance-function object function)
-         object))
+         (setq function object)))
       (t
        (unless *el-lambda-metadata*
          (setq *el-lambda-metadata* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
-       (setf (gethash function *el-lambda-metadata*) info)
-       function))))
+       (setf (gethash function *el-lambda-metadata*) info)))
+    (when (getf info :positioned-arguments)
+      (let ((entry (getf info :entry)))
+        (if entry
+            (setf (getf info :entry) (el-positioned-entry function entry))
+            (setf (getf info :positioned-arguments) function))))
+    function))
 
 (defun el-note-lambda (function info)
   (el-install-lambda (list* :entry function (copy-list info))))
@@ -479,6 +616,9 @@
   (when (getf info :interactive-spec)
     (setf (getf info :interactive-entry) (cdr entry))
     (setq entry (car entry)))
+  (when (getf info :positioned-arguments)
+    (setq entry (el-positioned-entry (getf info :positioned-arguments) entry))
+    (setf (getf info :positioned-arguments) t))
   (setf (getf info :entry) entry (getf info :body) nil)
   entry)
 
@@ -507,7 +647,7 @@
                          (el-hir-payload
                           nil
                           (lambda ()
-                            (el-emit-command (getf info :name) (el-lambda-parameters (getf info :args))
+                            (el-emit-command (getf info :name) (el-lambda-parameters (getf info :args) nil t)
                                              body nil spec))
                           nil))))
                (if loader
@@ -619,11 +759,12 @@
     saved))
 
 (defun el-open-syntax-current-p (saved)
+  ;; Guest EQ may ignore a change of position in quoted data.
   (loop for (object . old) in saved
         always (if (consp object)
-                   (and (el-eq (car object) (car old)) (el-eq (cdr object) (cdr old)))
+                   (and (el-object-eq (car object) (car old)) (el-object-eq (cdr object) (cdr old)))
                    (and (= (length object) (length old))
-                        (every (if (el-vector-p object) #'el-eq #'eql) object old)))))
+                        (every (if (el-vector-p object) #'el-object-eq #'eql) object old)))))
 
 (defun el-call-open-factory (factory env)
   ;; The final T marks lexical binding. Slot pairs pass through unchanged,
@@ -674,20 +815,33 @@
                    (apply #'el-hir-call 'el-open-environment (el-hir-constant names) cells)
                    (el-hir-constant (list info source ordered saved))))))
 
+(defun el-lambda-header (body &optional computed)
+  (let ((doc (when (and (not computed) (el-string-p (car body)) (cdr body)) (pop body)))
+        interactive declarations)
+    (loop while (or (el-guest-form-p (car body) "declare")
+                    (el-guest-form-p (car body) "interactive"))
+          do (el-list-length (car body))
+             (if (el-guest-form-p (car body) "interactive")
+                 (setq interactive (pop body))
+                 (push (pop body) declarations)))
+    (values body doc interactive (nreverse declarations))))
+
+(defun el-lambda-description (name arguments doc interactive declarations positioned)
+  (let ((info (list :name name :args arguments :doc doc :interactive interactive
+                    :declarations declarations :mode *el-evaluation-mode*
+                    :lexical *el-lexical* :file *el-source-file*)))
+    (if positioned (list* :positioned-arguments t info) info)))
+
 (defun el-lower-lambda (name arguments body environment)
-  (let* ((parameters (el-lambda-parameters arguments :invalid))
+  (let* ((parameters (el-lambda-parameters arguments :invalid t))
+         (positioned (and (not (eq parameters :invalid)) (some #'el-symbol-with-pos-p arguments)))
          (computed (when (el-guest-form-p (car body) ":documentation")
                      (el-arity (car body) 1 1)
                      ;; Protect the following declarations across expansion.
                      (setq body (copy-list body))
                      (el-lower (second (pop body)) environment)))
-         (doc (when (and (not computed) (el-string-p (car body)) (cdr body)) (pop body)))
-         interactive declarations)
-    (loop while (or (el-guest-form-p (car body) "declare")
-                    (el-guest-form-p (car body) "interactive"))
-          do (if (el-guest-form-p (car body) "interactive")
-                 (setq interactive (pop body))
-                 (push (pop body) declarations)))
+         doc interactive declarations)
+    (multiple-value-setq (body doc interactive declarations) (el-lambda-header body computed))
     ;; During source bootstrap, leave closed definitions unexpanded until
     ;; their macros are available. Lexical closures stay in the enclosing
     ;; HIR unit and share its ordinary capture cells.
@@ -695,15 +849,18 @@
                         (or (eq *el-library-initializer* miricl-compiler::*hir-function*)
                             (not (miricl-compiler::hir-function-parent miricl-compiler::*hir-function*)))))
            (defer (and *el-deferred-functions* closed))
+           ;; A top-level source lambda can occur directly in a backtrace.
+           ;; Keep its body for AREF without instrumenting calls or adding
+           ;; source to precompiled libraries.
+           (source (and closed (not name) *el-source-file* (not defer) (not *el-compiling-library*)))
            (argument-form (and (consp (cdr interactive)) (not (el-string-p (second interactive)))
                                (second interactive)))
-           (info (when (or doc computed defer (eq parameters :invalid)
+           (info (when (or doc computed defer source *el-inspect-source* (eq parameters :invalid)
+                           positioned
                            (miricl:target-case (:wasi (eq *el-evaluation-mode* :native)) (t nil))
                            (and *el-compiling-library* interactive)
                            (and *el-lambda-metadata* (or closed interactive)))
-                   (list :name name :args arguments :doc doc :interactive interactive
-                         :declarations (nreverse declarations) :mode *el-evaluation-mode*
-                         :lexical *el-lexical* :file *el-source-file*))))
+                   (el-lambda-description name arguments doc interactive declarations positioned))))
       ;; Keep the public declaration for interactive-form. A replacement
       ;; installed by the user may still need the original lexical scope.
       (when (and *el-compiling-library* argument-form)
@@ -712,7 +869,8 @@
         (setf (getf info :specials) *el-local-specials*))
       (cond ((eq parameters :invalid)
              (el-hir-call 'el-invalid-lambda (el-hir-lambda-info info environment)))
-            ((or computed (and *el-lexical* argument-form info (or environment *el-eval-bindings*)))
+            ((or computed source *el-inspect-source*
+                 (and *el-lexical* argument-form info (or environment *el-eval-bindings*)))
              (let ((doc (or computed (el-hir-constant doc))))
                (if (and *el-lexical* *el-compiling-library* (eq *el-evaluation-mode* :native)
                         (miricl:target-case (:wasi nil) (t t)))
@@ -733,9 +891,10 @@
 
 (defun el-lower-condition-case (form environment)
   (el-arity form 2)
-  (let ((var (and (second form) (el-writable-symbol (second form))))
-        (body (el-hir-closure nil nil (lambda () (el-lower (third form) environment))))
-        (success nil) (handlers nil))
+  (let* ((name (el-hir-name (second form)))
+         (var (and name (el-writable-symbol name)))
+         (body (el-hir-closure nil nil (lambda () (el-lower (third form) environment))))
+         (success nil) (handlers nil))
     (dolist (clause (cdddr form))
       (unless (and (consp clause) (el-list-length clause))
         (el-error "Malformed condition-case clause"))
@@ -743,17 +902,25 @@
              (handler
                (el-hir-closure nil (list (or var (gensym)))
                  (lambda ()
-                   (el-body (copy-list (cdr clause))
-                            (if var (el-hir-bind var (el-hir-argument 0) environment)
-                                environment))))))
+                   (let ((*el-open-bindings* *el-open-bindings*))
+                     (el-body (copy-list (cdr clause))
+                              (if var (el-hir-bind var (el-hir-argument 0) environment)
+                                  environment)))))))
+        (when (el-symbol-with-pos-p condition)
+          (el-hir-call 'el-check-positioned-handler (el-hir-constant condition))
+          (setq condition (el-bare-symbol condition)))
         (if (eq condition (el-intern ":success"))
             (setq success handler)
             (let ((names (if (symbolp condition) (list condition) condition)))
               (el-list-length names)
-              (unless (every #'symbolp names) (el-error "Expected condition names"))
+              (mapc #'el-bare-symbol names)
               (push (el-hir-constant (copy-list names)) handlers)
               (push handler handlers)))))
     (apply #'el-hir-call 'el-handle body (or success (el-hir-constant nil)) (nreverse handlers))))
+
+(defun el-check-positioned-handler (condition)
+  (unless (el-positions-enabled-p)
+    (el-error "Invalid condition handler: ~A" (print-elisp condition))))
 
 (defun el-record-definition (symbol info)
   ;; Install source metadata only after the definition has been executed.
@@ -768,7 +935,7 @@
 
 (defun el-lower-defun (form environment kind)
   (el-arity form 2)
-  (let* ((symbol (el-writable-symbol (second form)))
+  (let* ((symbol (el-writable-symbol (el-hir-name (second form))))
          (args (third form)) (body (cdddr form))
          (doc (when (and (el-string-p (car body)) (cdr body)) (car body)))
          (name (el-hir-constant symbol))
@@ -779,7 +946,7 @@
 
 (defun el-lower-defvar (form environment kind)
   (el-arity form (if (eq kind :defvar) 1 2) 3)
-  (let* ((symbol (el-writable-symbol (second form)))
+  (let* ((symbol (el-writable-symbol (el-hir-name (second form))))
          (name (el-hir-constant symbol)) (doc (fourth form)))
     (pushnew symbol *el-local-specials*)
     (when (cddr form)
@@ -809,17 +976,21 @@
   ;; Only a previously unbound operator takes this path. Its arguments
   ;; may be unevaluated macro syntax, including binding forms. Compile
   ;; once the operator exists, with live lexical cells as parameters.
-  (destructuring-bind (entry form names mode lexical specials) site
+  (destructuring-bind (entry form names mode lexical specials inspect) site
     (unless entry
       (el-list-length form)
       (unless (el-indirect (car form)) (el-signal "void-function" (list (car form))))
       (let ((*el-evaluation-mode* mode) (*el-lexical* lexical)
+            (*el-inspect-source* inspect) (*el-open-bindings* nil)
             (*el-local-specials* specials) (*el-current-range* nil)
             (*el-source-ranges* nil) (*el-lowering-path* nil) (*el-current-function* nil)
             (*el-eval-bindings* (loop for name in names collect (cons name (gensym)))))
         (progv (list (el-intern "lexical-binding"))
             (list (el-binding-value (el-intern "lexical-binding") lexical))
-          (setq entry (el-load-code (el-compile-form (el-macroexpand form nil t) nil)))
+          ;; A function takes over the pending call. A macro leaves it
+          ;; pending while running the expansion in its own frame.
+          (let ((expanded (el-macroexpand form nil t)))
+            (setq entry (el-load-code (el-compile-form expanded nil (and inspect (eq expanded form))))))
           (setf (car site) entry))))
     (values (apply entry cells))))
 
@@ -837,7 +1008,7 @@
   (let ((names nil) (cells nil))
     (dolist (entry environment)
       (let ((name (car entry)))
-        (when (and (eq (assoc name environment) entry)
+        (when (and (not (eq name '%el-frame-environment)) (eq (assoc name environment) entry)
                    (not (miricl-compiler::hir-binding-special-p (cdr entry)))
                    (not (rassoc name *el-eval-bindings*)))
           (push name names)
@@ -853,8 +1024,263 @@
 (defun el-lower-late-call (form environment)
   (multiple-value-bind (names cells) (el-hir-lexical-cells environment)
     (apply #'el-hir-call 'el-late-call
-           (el-hir-constant (list nil form names *el-evaluation-mode* *el-lexical* *el-local-specials*))
+           (el-hir-constant (list nil form names *el-evaluation-mode* *el-lexical*
+                                  *el-local-specials* *el-inspect-source*))
            cells)))
+
+(defun el-enter-form (form environment specials)
+  (let ((state (make-el-live-frame :caller (and environment
+                                               (append specials (el-reflect-environment environment))))))
+    (cons (list* state (car form) (cdr form)) *el-frames*)))
+
+(defun el-apply-frame-body (function arguments)
+  ;; A frame is already in place. Enter the selected definition without
+  ;; also pushing the definition's first installed name via its wrapper.
+  (let ((info (el-lambda-info function))
+        (list-entry (gethash function *el-list-entries*)))
+    (cond (info (apply (or (getf info :entry) (el-force-definition info)) arguments))
+          (list-entry (funcall list-entry arguments))
+          (t (apply function arguments)))))
+
+(defun el-invoke-in-frame (function &rest arguments)
+  ;; Keep the original operator, even if it is an alias or an operand
+  ;; replaced its definition. The pending frame becomes the call frame.
+  (let* ((frame (car *el-frames*)) (*el-active-frame* (first frame)))
+    (setf (el-live-frame-evaluated (first frame)) t (cddr frame) arguments)
+    (el-apply-frame-body function arguments)))
+
+(defun el-evaluated-call (operator function arguments environment)
+  ;; Native call templates and literal EVAL calls need no pending
+  ;; operand frame, but their callees can inspect the caller too.
+  (let* ((*el-active-frame* (make-el-live-frame :evaluated t :caller environment))
+         (*el-frames* (cons (list* *el-active-frame* operator arguments) *el-frames*)))
+    (el-apply-frame-body function arguments)))
+
+(defun el-constructor-length (form)
+  ;; Speculation must not signal on malformed data that EVAL might never see.
+  (when (listp form)
+    (let ((size (el-list-length form t)))
+      (when (null (nthcdr size form)) size))))
+
+(defun el-constructor-visit (form seen)
+  ;; Only speculate on tree-shaped syntax. Repeated edges in quoted data
+  ;; are fine. Expanding a shared executable subtree could multiply work.
+  (loop for tail on form do
+    (when (gethash tail seen) (throw 'el-decline-constructor nil))
+    (setf (gethash tail seen) t)))
+
+(defun el-constructor-shape (form seen)
+  ;; Inspect syntax only. A changed constructor is fine. Before accepting
+  ;; the native entry we will check the actual expansion, including all
+  ;; the spliced forms. A hole in expression position requires a literal.
+  (when (or (atom form) (not (el-constructor-length form)))
+    (return-from el-constructor-shape :literal))
+  (el-constructor-visit form seen)
+  (flet ((child (x) (el-constructor-shape x seen)))
+    (cond ((and (el-guest-form-p form "quote") (= (length form) 2)) (second form))
+          ((el-guest-form-p form "list") (mapcar #'child (cdr form)))
+          ((and (el-guest-form-p form "cons") (= (length form) 3))
+           (cons (child (second form)) (child (third form))))
+          ((el-guest-form-p form "append")
+           (let ((parts (mapcar #'child (cdr form))))
+             (if (every #'el-constructor-length parts)
+                 (loop for part in parts append (copy-list part))
+                 :literal)))
+          ((and (el-guest-form-p form "mapcar") (= (length form) 3))
+           (let ((fn (second form)))
+             (when (and (el-guest-form-p fn "function") (eql (el-constructor-length fn) 2))
+               (setq fn (second fn)))
+             (if (and (el-guest-form-p fn "lambda")
+                      (>= (or (el-constructor-length fn) 0) 3))
+                 (list (list :spread (child (car (last fn)))))
+                 :literal)))
+          (t :literal))))
+
+(defun el-constructor-pattern (form seen)
+  ;; This pattern is only for matching a constructor's result. The body
+  ;; itself is emitted as ordinary HIR in the producing file.
+  (cond ((or (eq form :literal) (el-self-evaluating-p form)) :literal)
+        ((symbolp form) form)
+        ((or (atom form) (not (symbolp (car form)))
+             (keywordp (car form)) (not (el-constructor-length form))) nil)
+        (t
+         ;; A replacement EVAL or a macro can discard these operands.
+         ;; Following an alias here could signal on unused syntax. Only
+         ;; classify direct special forms, then resolve the actual calls
+         ;; and check literal syntax when matching the expansion.
+         (let* ((fn (gethash (car form) *el-functions*))
+                (op (and (el-special-form-p fn) (el-special-form-operator fn)))
+                (args (cdr form)) children spread)
+           (when (member op '(:quote :function)) (return-from el-constructor-pattern :literal))
+           (el-constructor-visit form seen)
+           (case op
+             (:if (unless (cdr args) (return-from el-constructor-pattern nil)))
+             ((:let :let*)
+              (unless (and args (el-constructor-length (car args))
+                           (every (lambda (x) (and (symbolp x) (not (keywordp x)))) (car args)))
+                (return-from el-constructor-pattern nil))
+              (push (cons :bindings (copy-list (pop args))) children))
+             ((:progn :and :or nil))
+             (otherwise (return-from el-constructor-pattern nil)))
+           (dolist (arg args)
+             (let* ((repeat (and (consp arg) (eq (car arg) :spread)))
+                    (child (el-constructor-pattern (if repeat (second arg) arg) seen)))
+               (unless child (return-from el-constructor-pattern nil))
+               (when repeat
+                 (unless (and (member op '(:and :or)) (not spread))
+                   (return-from el-constructor-pattern nil))
+                 (setq spread t child (list :spread child)))
+               (push child children)))
+           (list* (car form) op (nreverse children))))))
+
+(defun el-constructor-captures (pattern form &optional memo)
+  ;; The private slots contain values, plus shallow copies of the operand
+  ;; lists used for pending backtrace frames. Never use public syntax as
+  ;; the argument storage of the command or retain its mutable spine.
+  (cond ((eq pattern :literal)
+         (unless (el-literal-form-p form) (throw 'el-decline-constructor nil))
+         (el-literal-value form))
+        ((symbolp pattern)
+         (unless (eq pattern form) (throw 'el-decline-constructor nil)))
+        ((eq (car pattern) :bindings)
+         (unless (and (el-constructor-length form) (equal (cdr pattern) form))
+           (throw 'el-decline-constructor nil))
+         (mapcar #'el-writable-symbol form))
+        (t
+         (let ((operator (first pattern)) (op (second pattern)) (children (cddr pattern)))
+           (unless (and (consp form) (eq operator (car form))
+                        (if op (eq (el-operator operator) op) (el-ordinary-call-p operator)))
+             (throw 'el-decline-constructor nil))
+           (let* ((args (cdr form)) (count (el-list-length args))
+                  (slots (make-array (1+ (length children)))))
+             (setf (svref slots 0) (copy-list form))
+             (loop for tail on children for child = (car tail) for index from 1 do
+               (setf (svref slots index)
+                     (if (and (consp child) (eq (car child) :spread))
+                         ;; Nested splices may repeat the very same subtree.
+                         ;; Match it once per pattern but still call it at
+                         ;; every position reached during actual execution.
+                         (let* ((memo (or memo (make-hash-table :test 'eq)))
+                                (seen (or (gethash child memo)
+                                          (setf (gethash child memo) (make-hash-table :test 'eq)))))
+                           (loop repeat (max 0 (- count (length (cdr tail))))
+                                 for item = (pop args) do (decf count)
+                                 collect (or (gethash item seen)
+                                             (setf (gethash item seen)
+                                                   (el-constructor-captures (second child) item memo)))))
+                         (progn
+                           (when (zerop count) (throw 'el-decline-constructor nil))
+                           (decf count)
+                           (el-constructor-captures child (pop args) memo)))))
+             (unless (zerop count) (throw 'el-decline-constructor nil))
+             slots)))))
+
+(defun el-constructor-read (name environment)
+  (loop for binding in environment
+        when (and (consp binding) (eq (car binding) name)) return (cdr binding)
+        finally (return (el-value name))))
+
+(defun el-constructor-let (names environment slots body)
+  ;; Follow current aliases on entry, including when a callback has
+  ;; changed the target since the command was constructed.
+  (let (targets cells)
+    (dolist (name names)
+      (if (and environment (not (el-special-p name)))
+          (push (el-frame-binding name nil nil) environment)
+          (let ((target (el-writable-symbol (el-variable-target name))))
+            (push target targets)
+            (push (el-frame-binding target nil t) cells))))
+    (progv (nreverse targets) (nreverse cells) (funcall body environment slots))))
+
+(defun el-hir-constructor-spread (child items environment and-p previous)
+  ;; A trailing empty splice leaves the preceding value intact.
+  ;; Only an entirely empty AND returns T by default.
+  (let* ((cursor (gensym)) (result (gensym))
+         (local (miricl-compiler::hir-bind-value cursor items nil nil)))
+    (setq local (miricl-compiler::hir-bind-value result (or previous (el-hir-constant and-p)) local nil))
+    (flet ((read-slot (name) (miricl-compiler::hir-read-variable name local)))
+      (el-hir-while
+       (lambda ()
+         (el-hir-branch (if and-p (read-slot result) (el-hir-call 'null (read-slot result)))
+                        (lambda () (read-slot cursor)) (lambda () (el-hir-constant nil))))
+       (lambda ()
+         (let ((tail (read-slot cursor)))
+           (miricl-compiler::hir-write-variable
+            result (el-hir-constructor child (el-hir-call 'car tail) environment) local)
+           (miricl-compiler::hir-write-variable cursor (el-hir-call 'cdr tail) local))))
+      (read-slot result))))
+
+(defun el-hir-constructor (pattern slots environment)
+  (cond ((eq pattern :literal) slots)
+        ((symbolp pattern) (el-hir-call 'el-constructor-read (el-hir-constant pattern) environment))
+        (t
+         (let ((op (second pattern)) (children (cddr pattern)))
+           (labels ((slot (i data) (el-hir-call 'svref data (el-hir-constant i)))
+                    (emit (child i env data)
+                      (el-hir-constructor child (slot i data) env))
+                    (body (forms i env data)
+                      (let (value)
+                        (dolist (form forms (or value (el-hir-constant nil)))
+                          (setq value (emit form i env data))
+                          (incf i))))
+                    (boolean-chain (forms i &optional previous)
+                      (let* ((and-p (eq op :and)) (child (car forms))
+                             (test (cond ((null forms) (el-hir-constant and-p))
+                                         ((and (consp child) (eq (car child) :spread))
+                                          (el-hir-constructor-spread (second child) (slot i slots)
+                                                                     environment and-p previous))
+                                         (t (emit child i environment slots)))))
+                        (flet ((done () test) (more () (boolean-chain (cdr forms) (1+ i) test)))
+                          (cond ((null (cdr forms)) test)
+                                (and-p (el-hir-branch test #'more #'done))
+                                (t (el-hir-branch test #'done #'more)))))))
+             (el-hir-with-bindings
+              (lambda ()
+                (miricl-compiler::hir-bind-value
+                 '*el-frames* (el-hir-call 'el-enter-form (slot 0 slots) environment
+                                           (el-hir-constant nil)) nil '(*el-frames*))
+                (case op
+                  (:if (el-hir-branch (emit (first children) 1 environment slots)
+                                      (lambda () (emit (second children) 2 environment slots))
+                                      (lambda () (body (cddr children) 3 environment slots))))
+                  (:progn (body children 1 environment slots))
+                  ((:and :or) (boolean-chain children 1))
+                  ((:let :let*)
+                   (el-hir-call 'el-constructor-let (slot 1 slots) environment slots
+                                (el-hir-closure nil (list (gensym) (gensym))
+                                  (lambda () (body (cdr children) 2 (el-hir-argument 0)
+                                                   (el-hir-argument 1))))))
+                  (otherwise
+                   (apply #'el-hir-call 'el-invoke-in-frame
+                          (el-hir-call 'el-function (el-hir-constant (first pattern)))
+                          (loop for arg in children for i from 1
+                                collect (emit arg i environment slots))))))))))))
+
+(defun el-invoke-constructor (function pattern body inspect &rest args)
+  ;; The resolved function and the exact operands are still authoritative.
+  ;; Only the matching EVAL can use this file's factory.
+  (let ((*el-eval-factory* (list (car args) pattern body)))
+    (if inspect (apply #'el-invoke-in-frame function args) (apply function args))))
+
+(defun el-hir-eval-factory (operand function operands)
+  (let ((pattern
+          (catch 'el-decline-constructor
+            (let* ((seen (make-hash-table :test 'eq))
+                   (shape (el-constructor-shape operand seen))
+                   (expression (if (and (el-guest-form-p shape "function")
+                                        (eql (el-constructor-length shape) 2))
+                                   (second shape) shape)))
+              (when (and (or (el-guest-form-p expression "defun")
+                             (el-guest-form-p expression "defsubst")
+                             (el-guest-form-p expression "lambda"))
+                         (el-constructor-length expression))
+                (el-constructor-pattern (car (last expression)) seen))))))
+    ;; The common native call entry already handles a flat ordinary call.
+    (when (and (consp pattern) (or (second pattern) (some #'consp (cddr pattern))))
+      (apply #'el-hir-call 'el-invoke-constructor function (el-hir-constant pattern)
+             (el-hir-closure nil (list (gensym) (gensym))
+               (lambda () (el-hir-constructor pattern (el-hir-argument 0) (el-hir-argument 1))))
+             (el-hir-constant *el-inspect-source*) operands))))
 
 (defun el-lower-call (form environment candidate)
   ;; Resolve the operator before evaluating arguments. An argument can
@@ -863,7 +1289,8 @@
   ;; forward reference is a function call, even if its binding is installed
   ;; later. Only interactive code can wait for an unknown macro definition.
   (when (and (not *el-compiling-library*)
-             (symbolp (car form)) (not (eq (car form) *el-current-function*))
+             (or (symbolp (car form)) (el-symbol-with-pos-p (car form)))
+             (not (eq (el-remove-pos (car form)) *el-current-function*))
              (not candidate)
              (miricl-compiler::hir-function-parent miricl-compiler::*hir-function*))
     (return-from el-lower-call (el-lower-late-call form environment)))
@@ -873,7 +1300,7 @@
   (let* ((operator (car form))
          (args (cdr form))
          (function
-           (cond ((symbolp operator)
+           (cond ((or (symbolp operator) (el-symbol-with-pos-p operator))
                   (el-hir-call
                    (cond ((and args (null (cdr args)) (gethash candidate *el-unary-entries*))
                           'el-unary-function)
@@ -884,27 +1311,64 @@
                  ((functionp operator) (el-hir-constant operator))
                  ((el-guest-form-p operator "lambda") (el-lower operator environment))
                  (t (el-signal "invalid-function" (list operator))))))
-    (el-hir-invoke function (loop for arg in args collect (el-lower arg environment)))))
+    (let ((operands (loop for arg in args collect (el-lower arg environment))))
+      (or (and (eq operator (el-intern-literal "eval")) (eq *el-evaluation-mode* :native)
+               (not miricl-compiler::*hir-debug-info-enabled*)
+               args (null (cddr args)) (el-hir-eval-factory (car args) function operands))
+          (if *el-inspect-source*
+              (apply #'el-hir-call 'el-invoke-in-frame function operands)
+              (el-hir-invoke function operands))))))
 
 (defun el-self-evaluating-p (form)
   (if (symbolp form)
       (or (null form) (eq form t) (el-keyword-p form))
-      (atom form)))
+      ;; Evaluating a positioned name reads its bare symbol's value,
+      ;; even for T and keywords. Quoted occurrences retain the wrapper.
+      (and (atom form) (not (el-symbol-with-pos-p form)))))
+
+(defun el-check-positioned-operator (operator)
+  (unless (el-positions-enabled-p) (el-signal "invalid-function" (list operator))))
 
 (defun el-lower-expanded (form environment)
+  ;; Only evaluated source needs the unevaluated operands and caller's
+  ;; lexical environment. Ordinary library calls keep their direct ABI.
+  (if (and *el-inspect-source* (consp form)
+           (not (member (el-operator (car form))
+                        '(:quote :function :lambda :declare :interactive :defun :defsubst :defmacro))))
+      (progn
+        (el-list-length form)
+        (el-hir-with-bindings
+         (lambda ()
+           (miricl-compiler::hir-bind-value
+            '*el-frames*
+            (el-hir-call 'el-enter-form (el-hir-constant (copy-list form))
+                         (el-hir-frame-environment environment) (el-hir-constant *el-local-specials*))
+            nil '(*el-frames*))
+           (el-lower-expression form environment))))
+      (el-lower-expression form environment)))
+
+(defun el-lower-expression (form environment)
   (cond
     ((el-self-evaluating-p form) (el-hir-constant form))
     ((symbolp form) (el-hir-variable (el-check-symbol form) environment))
+    ((atom form)
+     (el-hir-branch (el-hir-call 'el-positions-enabled-p)
+                    (lambda () (el-hir-variable (el-bare-symbol form) environment))
+                    (lambda () (el-hir-constant form))))
     (t
      (el-list-length form)
      ;; A child macro can destructively change the parent after validation.
      ;; Snapshot just the list we traverse. Keep original operands for
      ;; source locations, cycle checks, quoted data and deferred definitions.
      (let* (op candidate
-            (form (case (multiple-value-setq (op candidate) (el-operator (car form)))
+            (form (case (multiple-value-setq (op candidate) (el-operator (el-remove-pos (car form))))
                     ((:quote :function :lambda :defun :defsubst :defmacro) form)
                     (otherwise (copy-list form))))
             (args (cdr form)))
+       ;; Ordinary calls already resolve their original designator at
+       ;; invocation. Special operators have no such runtime lookup.
+       (when (and op (el-symbol-with-pos-p (car form)))
+         (el-hir-call 'el-check-positioned-operator (el-hir-constant (car form))))
        (case op
          (:quote (el-arity form 1 1) (el-hir-constant (first args)))
          (:function
@@ -941,10 +1405,11 @@
          (:setq
           (let ((value nil))
             (loop while args do
-              (let ((name (el-check-symbol (pop args))))
+              (let ((name (pop args)))
                 (unless args
                   (el-signal "wrong-number-of-arguments" (list (car form) (length (cdr form)))))
-                (setq value (el-hir-variable name environment (el-lower (pop args) environment)))))
+                (let ((rhs (el-lower (pop args) environment)))
+                  (setq value (el-hir-variable (el-check-symbol (el-hir-name name)) environment rhs)))))
             (or value (el-hir-constant nil))))
          ((:defun :defsubst :defmacro)
           (el-lower-defun form environment (if (eq op :defsubst) :defun op)))
@@ -964,7 +1429,12 @@
                   (el-hir-closure nil nil (lambda () (el-body (rest args) environment))))
             :multiple '(3) :call)))
          ((:condition-case :condition-case-unless-debug) (el-lower-condition-case form environment))
-         (otherwise (el-lower-call form environment candidate)))))))
+         (otherwise
+          ;; An editor special form expands directly into HIR. Its private
+          ;; state has no guest binding or synthetic invocation frame.
+          (if (and op (el-special-form-p candidate) (el-special-form-expander candidate))
+              (funcall (el-special-form-expander candidate) op args environment)
+              (el-lower-call form environment candidate))))))))
 
 (defun el-form-range (form)
   (or (and *el-source-ranges* (gethash form *el-source-ranges*)) *el-current-range*))
@@ -972,21 +1442,25 @@
 (defun el-lower (form environment)
   (if (atom form)
       (el-lower-expanded form environment)
-      (let* ((expanded (if *el-file-expander* (funcall *el-file-expander* form)
+      (let* ((head (car form))
+             (expanded (if *el-file-expander* (funcall *el-file-expander* form)
                            (el-macroexpand form nil t)))
              (*el-current-range* (el-form-range form)))
+        (when (and (not (eq form expanded)) (el-symbol-with-pos-p head))
+          (el-hir-call 'el-check-positioned-operator (el-hir-constant head)))
         (when (member form *el-lowering-path* :test #'eq)
           (el-signal "circular-list" (list form)))
         (let ((*el-lowering-path* (cons form *el-lowering-path*)))
           (el-hir-at-source form environment (lambda () (el-lower-expanded expanded environment)))))))
 
-(defun el-compile-form (expanded debug)
+(defun el-compile-form (expanded debug &optional pending)
   (el-hir-payload
    (mapcar #'cdr *el-eval-bindings*)
    (lambda ()
      (let ((environment (el-bind-eval-cells)))
        (el-hir-at-source expanded environment
-                         (lambda () (el-lower-expanded expanded environment)))))
+                         (lambda () (if pending (el-lower-expression expanded environment)
+                                        (el-lower-expanded expanded environment))))))
    debug))
 
 (defun el-literal-form-p (form)
@@ -994,6 +1468,7 @@
   ;; environment. An existing function object is already the value.
   (or (el-self-evaluating-p form)
       (and (consp form) (consp (cdr form)) (null (cddr form))
+           (not (el-symbol-with-pos-p (car form)))
            (case (el-operator (car form))
              (:quote t)
              (:function (not (el-guest-form-p (second form) "lambda")))))))
@@ -1001,7 +1476,131 @@
 (defun el-literal-value (form)
   (if (consp form) (second form) form))
 
-(defun el-run-form (form cells debug)
+(defun el-ordinary-call-p (operator)
+  ;; An unresolved operator can still become a macro. Leave it to
+  ;; el-lower-late-call. Do not load an autoload to decide eligibility.
+  (multiple-value-bind (op fn) (el-operator operator)
+    (and (not op)
+         (or (functionp fn)
+             (and (el-autoload-p fn) (not (el-macro-autoload-p fn)) (not (fifth fn)))))))
+
+(defun el-native-parameter-entry (parameters names invoke &optional captures)
+  (let* ((lexical *el-lexical*)
+         (rest (position '&rest (remove '&optional parameters)))
+         (count (length names))
+         (minimum (or (position '&optional parameters) rest count)))
+    (when (and lexical (some #'el-special-p names))
+      (return-from el-native-parameter-entry nil))
+    (lambda (&rest args)
+      (let ((n (length args)))
+        (unless (and (>= n minimum) (or rest (<= n count)))
+          (el-arity-error (el-intern "lambda") args)))
+      (let ((inputs (make-array count)))
+        (dotimes (index count)
+          (setf (svref inputs index) (if (eql index rest) (copy-list args) (pop args))))
+        (if (or lexical (null names))
+            (let ((environment (when lexical (list t))))
+              (loop for name in names for value across inputs do
+                (push (el-frame-binding name value nil) environment))
+              (funcall invoke (or captures inputs) environment))
+            ;; Dynamic parameters are visible inside the callee too.
+            (let ((targets (loop for name in names
+                                 collect (el-writable-symbol (el-variable-target name)))))
+              (progv targets (loop for target in targets for value across inputs
+                                   collect (el-frame-binding target value t))
+                (funcall invoke (or captures inputs) nil))))))))
+
+(defun el-native-call-entry (form parameters)
+  ;; A closed lambda can pass literals, its own arguments and live variable
+  ;; values to one ordinary function. Capture the literal objects and slot
+  ;; numbers privately, without retaining executable syntax in the entry.
+  (unless (and (consp form) (or (el-symbol-p (car form)) (functionp (car form))))
+    (return-from el-native-call-entry nil))
+  (unless (el-ordinary-call-p (car form)) (return-from el-native-call-entry nil))
+  (let* ((operator (car form))
+         (template (make-array (el-list-length (cdr form))))
+         (lexical *el-lexical*)
+         (names (remove '&rest (remove '&optional parameters)))
+         copies reads)
+    (loop for arg in (cdr form) for index from 0 do
+      (cond ((el-literal-form-p arg)
+             (setf (svref template index) (el-literal-value arg)))
+            ((symbolp arg)
+             (el-check-symbol arg)
+             ;; Repeated names shadow earlier parameters.
+             (let ((slot (and lexical (position arg names :from-end t))))
+               (if slot (push (cons index slot) copies)
+                   (push (cons index arg) reads))))
+            (t (return-from el-native-call-entry nil))))
+    (setq reads (nreverse reads))
+    (flet ((invoke (inputs environment)
+             ;; Resolve before the first read, even if a variable is void.
+             ;; A recursive call and a callee returning its arguments must
+             ;; each see fresh storage.
+             (let ((fn (el-function operator)) (args (copy-seq template)))
+               (loop for (to . from) in copies do (setf (svref args to) (svref inputs from)))
+               (loop for (to . name) in reads do (setf (svref args to) (el-value name)))
+               (el-evaluated-call operator fn (coerce args 'list) environment))))
+      (el-native-parameter-entry parameters names #'invoke))))
+
+(defun el-native-constructor-entry (form parameters factory)
+  (when factory
+    (catch 'el-decline-constructor
+      (el-native-parameter-entry parameters (remove '&rest (remove '&optional parameters))
+                                 (third factory) (el-constructor-captures (second factory) form)))))
+
+(defun el-native-call-lambda (form factory)
+  ;; GNU lambda expands to FUNCTION. Its argument is a lambda expression,
+  ;; never another macro call. Standalone miriel also has a bootstrap LAMBDA.
+  (let ((expression (and (consp form)
+                         (case (el-operator (car form))
+                           (:function (and (consp (cdr form)) (null (cddr form))
+                                           (el-guest-form-p (second form) "lambda") (second form)))
+                           (:lambda form)))))
+    (when expression
+      (el-arity expression 1)
+      (let* ((arguments (second expression))
+             (parameters (el-lambda-parameters arguments :invalid t))
+             (forms (cddr expression)))
+        (unless (or (eq parameters :invalid) (el-guest-form-p (car forms) ":documentation"))
+          (multiple-value-bind (body doc interactive declarations) (el-lambda-header forms)
+            (when (and (consp body) (null (cdr body))
+                       (or (null (second interactive)) (el-string-p (second interactive))))
+              (let ((entry (or (el-native-call-entry (car body) parameters)
+                               (el-native-constructor-entry (car body) parameters factory))))
+                (when entry
+                  (el-note-open-lambda entry doc (when *el-lexical* (list t)) body
+                                       (el-lambda-description nil arguments doc interactive declarations
+                                                              (some #'el-symbol-with-pos-p arguments))))))))))))
+
+(defun el-native-call-form (form op factory)
+  ;; Accept a function value on its own or as a literal call operand,
+  ;; e.g. the expansion of defun. Never expand any child speculatively.
+  (cond ((member op '(:function :lambda))
+         (let ((fn (el-native-call-lambda form factory)))
+           (when fn (values fn t))))
+        ((and factory (member op '(:defun :defsubst)))
+         ;; Standalone miriel can still be using its bootstrap DEFUN.
+         (el-arity form 2)
+         (let* ((name (el-writable-symbol (second form)))
+                (args (third form)) (body (cdddr form))
+                (doc (when (and (el-string-p (car body)) (cdr body)) (car body)))
+                (expr (list* (el-intern "lambda") args body))
+                (fn (el-native-call-lambda (list (el-intern "function") expr) factory)))
+           (when fn
+             (el-fset name fn doc args)
+             (values (el-record-definition name (el-definition-info name :defun args doc)) t))))
+        ((and (not op) (or (el-symbol-p (car form)) (functionp (car form))))
+         (let ((fn (el-indirect (car form))) args)
+           (when (functionp fn)
+             (el-list-length form)
+             (dolist (operand (cdr form))
+               (push (if (el-literal-form-p operand) (el-literal-value operand)
+                         (or (el-native-call-lambda operand factory) (return-from el-native-call-form nil)))
+                     args))
+             (values (el-evaluated-call (car form) fn (nreverse args) (when *el-lexical* '(t))) t))))))
+
+(defun el-run-form (form cells debug &optional inspect)
   (let* ((*el-current-range* (el-form-range form))
          (expanded (el-macroexpand form nil t))
          (op (and (consp expanded) (el-operator (car expanded)))))
@@ -1011,8 +1610,10 @@
       ((and (not debug) (el-literal-form-p expanded)) (el-literal-value expanded))
       ;; A bare variable needs just the same lookup as el-hir-variable.
       ;; Explicit eval environments retain the first matching lexical cell.
-      ((and (not debug) (symbolp expanded))
-       (el-check-symbol expanded)
+      ((and (not debug) (atom expanded))
+       (when (and (el-symbol-with-pos-p expanded) (not (el-positions-enabled-p)))
+         (return-from el-run-form expanded))
+       (setq expanded (el-check-symbol expanded))
        (loop for (name) in *el-eval-bindings* for cell in cells
              when (eq name expanded) return (el-read-eval-cell cell)
              finally (return (el-value expanded))))
@@ -1020,38 +1621,60 @@
       ;; Invoke the current binding with the original objects, without
       ;; compiling a wrapper or expanding any operand speculatively.
       ((and (not debug) (not *el-file-expander*) (not op) (consp expanded)
-            (or (symbolp (car expanded)) (functionp (car expanded)))
+            (or (el-symbol-p (car expanded)) (functionp (car expanded)))
             (el-list-length expanded) (every #'el-literal-form-p (cdr expanded)))
-       (el-apply (car expanded) (mapcar #'el-literal-value (cdr expanded))))
+       (let ((args (mapcar #'el-literal-value (cdr expanded))))
+         (if inspect
+             (el-evaluated-call
+              (car expanded) (el-function (car expanded)) args
+              (when *el-lexical*
+                (append *el-local-specials*
+                        (if cells
+                            (el-reflect-environment
+                             (apply #'el-open-environment
+                                    (reverse (mapcar #'car *el-eval-bindings*)) (reverse cells)))
+                            '(t)))))
+             (el-apply (car expanded) args))))
       ((member op '(:progn :eval-and-compile :eval-when-compile))
        ;; Top-level definitions take effect before expanding their siblings.
        (el-list-length expanded)
        (when (member expanded *el-lowering-path*) (el-signal "circular-list" (list expanded)))
        (let ((*el-lowering-path* (cons expanded *el-lowering-path*)) (value nil))
          (dolist (child (copy-list (cdr expanded)) value)
-           (setq value (el-run-form child cells debug)))))
+           (setq value (el-run-form child cells debug inspect)))))
       (t
-       (let ((entry (el-load-code (el-compile-form expanded debug))))
-         (values (apply entry cells)))))))
+       ;; Only EVAL of a closed datum can skip the submission. Source and
+       ;; file compilation still own debugging, deferred expansion and the
+       ;; saved factory for a function used as a compile-time constant.
+       (when (and (eq *el-evaluation-mode* :native) (not debug) (consp expanded)
+                  (not *el-source-file*) (not *el-eval-bindings*) (not *el-local-specials*)
+                  (not *el-file-expander*) (not *el-compiling-library*) (not *el-deferred-functions*))
+         (multiple-value-bind (value handled)
+             (el-native-call-form expanded op (and (eq form (car *el-eval-factory*)) *el-eval-factory*))
+           (when handled (return-from el-run-form value))))
+       (let ((code (let ((*el-inspect-source* (and inspect (not *el-compiling-library*)
+                                                   (not *el-deferred-functions*))))
+                     (el-compile-form expanded debug))))
+         (values (apply (el-load-code code) cells)))))))
 
 (defun eval-form (form &optional lexical)
   "Evaluate a guest datum. Non-nil LEXICAL selects lexical binding.
 A cons specifies the lexical environment."
   (let ((*el-lexical* (not (null lexical)))
-        (*el-local-specials* nil) (*el-eval-bindings* nil)
+        (*el-local-specials* nil) (*el-eval-bindings* nil) (*el-open-bindings* nil)
         (*el-lowering-path* nil) (*el-current-range* nil)
         (*el-source-ranges* nil) (*el-source-file* nil) (cells nil))
     (when (consp lexical)
       (el-list-length lexical)
       (dolist (entry lexical)
-        (if (symbolp entry)
+        (if (el-symbol-p entry)
             (push (el-check-symbol entry) *el-local-specials*)
             (progn
               (unless (consp entry) (el-wrong-type "consp" entry))
               (push (cons (el-writable-symbol (car entry)) (gensym)) *el-eval-bindings*)
               (push (el-eval-cell entry) cells)))))
     (setq *el-eval-bindings* (nreverse *el-eval-bindings*))
-    (el-run-form form (nreverse cells) nil)))
+    (el-run-form form (nreverse cells) nil t)))
 
 (defun el-eval-open-lambda (args body env doc iform)
   ;; PROGN keeps a leading string or list in BODY executable. The caller

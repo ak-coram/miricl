@@ -36,22 +36,51 @@
 (defun el-wrong-type (predicate x)
   (el-signal "wrong-type-argument" (list (el-intern predicate) x)))
 
-(defun el-check-symbol (sym)
-  (unless (and (symbolp sym)
-               (or (null sym) (eq sym t)
-                   (let ((home (symbol-package sym)))
-                     (or (null home) (eq home *el-standard-obarray*)))))
-    (el-wrong-type "symbolp" sym))
-  sym)
+;; Consult the live guest binding only for positioned occurrences. In
+;; particular, EL-CELL must never need that binding to look itself up.
+(defun el-positions-enabled-p ()
+  (let ((value (el-cell (el-intern-literal "symbols-with-pos-enabled"))))
+    (and value (not (eq value *el-void*)))))
 
-(defun el-writable-symbol (sym)
-  (el-check-symbol sym)
-  (when (or (null sym) (eq sym t) (el-keyword-p sym) (member sym *el-constants*))
+(defun el-enabled-position-p (object)
+  (and (el-symbol-with-pos-p object) (el-positions-enabled-p)))
+
+(defun el-symbol-p (object)
+  (or (symbolp object) (el-enabled-position-p object)))
+
+(defun el-remove-pos (object)
+  (if (or (symbolp object) (not (el-symbol-with-pos-p object))) object
+      (el-symbol-with-pos-symbol object)))
+
+(defun el-check-symbol (sym)
+  (cond ((symbolp sym)
+         (unless (or (null sym) (eq sym t)
+                     (let ((home (symbol-package sym)))
+                       (or (null home) (eq home *el-standard-obarray*))))
+           (el-wrong-type "symbolp" sym))
+         sym)
+        ((el-enabled-position-p sym) (el-check-symbol (el-symbol-with-pos-symbol sym)))
+        (t (el-wrong-type "symbolp" sym))))
+
+(defun el-bare-symbol (object)
+  (let ((sym (el-remove-pos object)))
+    (unless (symbolp sym)
+      (el-signal "wrong-type-argument"
+                 (list (list (el-intern "symbolp") (el-intern "symbol-with-pos-p")) object)))
+    (el-check-symbol sym)))
+
+(defun el-writable-symbol (sym &optional value)
+  (setq sym (el-check-symbol sym))
+  ;; Setting a keyword to itself succeeds without changing its cell.
+  (when (el-keyword-p sym)
+    (if (el-eq value sym) (return-from el-writable-symbol nil)
+        (el-signal "setting-constant" (list sym))))
+  (when (or (null sym) (eq sym t) (member sym *el-constants*))
     (el-signal "setting-constant" (list sym)))
   sym)
 
 (defun el-variable-target (sym &optional forbidden)
-  (el-check-symbol sym)
+  (setq sym (el-check-symbol sym))
   (loop
     (when (and forbidden (eq forbidden sym))
       (el-signal "cyclic-variable-indirection" (list sym)))
@@ -62,10 +91,53 @@
 ;; binding it must follow that buffer, including across nested switches.
 (defstruct el-local-binding table value outer)
 
+;; The first slot of a compiled call starts at T. A single dynamic binding
+;; only needs its name, or (name . holder) when it hides another binding.
+;; Writable names exclude NIL and T. Inspected calls use a full record.
+(defstruct el-live-frame evaluated caller bindings displaced saves)
+(defvar *el-frames* nil)
+(defvar *el-active-frame* nil)
+
+(defun el-frame-caller (stack)
+  ;; A primitive such as FUNCALL can invoke another function before
+  ;; returning to its caller. It introduces no lexical scope itself.
+  (let ((state (caar stack)) (parent (caadr stack)))
+    (cond ((el-live-frame-p state) (el-live-frame-caller state))
+          ((and (el-live-frame-p parent) (el-live-frame-evaluated parent))
+           (el-live-frame-caller parent)))))
+
+(defun el-frame-state (stack)
+  (let ((state (caar stack)))
+    (cond ((null stack) nil)
+          ((el-live-frame-p state) state)
+          (t (setf (caar stack)
+                   (make-el-live-frame
+                    :evaluated t :caller (el-frame-caller stack)
+                    :displaced (cond ((eq state t) nil)
+                                     ((consp state) (list state))
+                                     (t (acons state *el-void* nil)))))))))
+
+(defun el-outer-binding (sym)
+  (if (boundp sym)
+      (let ((value (symbol-value sym)))
+        (if (el-local-binding-p value) value
+            (set sym (make-el-local-binding :value value :outer *el-void*))))
+      *el-void*))
+
 (defun el-local-p (sym)
   (and *el-locals* (nth-value 1 (gethash sym *el-locals*))))
 
 (defun el-binding-value (sym value)
+  ;; A compiled caller can be inspected without an enclosing EVAL.
+  ;; Only the first binding of a name matters at the call boundary.
+  (let* ((frame (car *el-frames*)) (state (car frame)))
+    (cond ((eq state t)
+           (let ((outer (el-outer-binding sym)))
+             (setf (car frame) (if (eq outer *el-void*) sym (cons sym outer)))))
+          ((and frame (not (eq state sym)))
+           (let ((live (el-frame-state *el-frames*)))
+             (unless (assoc sym (el-live-frame-displaced live))
+               (push (cons sym (el-outer-binding sym)) (el-live-frame-displaced live)))))))
   (if (el-local-p sym)
       (make-el-local-binding :table *el-locals* :value value
                              :outer (if (boundp sym) (symbol-value sym) *el-void*))
@@ -74,7 +146,10 @@
 (defun el-dynamic-cell (sym)
   (loop for cell = (symbol-value sym) then (el-local-binding-outer cell)
         while (el-local-binding-p cell)
-        when (eq *el-locals* (el-local-binding-table cell)) return cell
+        when (if (el-local-binding-table cell)
+                 (eq *el-locals* (el-local-binding-table cell))
+                 (not (el-local-p sym)))
+          return cell
         finally (return cell)))
 
 (defun el-cell (sym)
@@ -86,9 +161,10 @@
                (values (gethash sym *el-locals*)))))
         ((boundp sym)
          (let ((cell (el-dynamic-cell sym)))
-           (if (and (eq cell *el-void*) (el-local-binding-p (symbol-value sym)))
-               (values (gethash sym *el-globals* *el-void*))
-               cell)))
+           (cond ((el-local-binding-p cell) (el-local-binding-value cell))
+                 ((and (eq cell *el-void*) (el-local-binding-p (symbol-value sym)))
+                  (values (gethash sym *el-globals* *el-void*)))
+                 (t cell))))
         (t (values (gethash sym *el-globals* *el-void*)))))
 
 (defun el-value (sym)
@@ -107,8 +183,9 @@
           (el-funcall fn sym value (el-intern operation) where))))))
 
 (defun el-set (sym value &optional (notify t))
-  (when (and (eq value sym) (el-keyword-p sym)) (return-from el-set sym))
-  (setq sym (el-variable-target (el-writable-symbol sym)))
+  (setq sym (el-writable-symbol sym value))
+  (unless sym (return-from el-set value))
+  (setq sym (el-variable-target sym))
   (when (and notify *el-watchers* (gethash sym *el-watchers*))
     (if (eq value *el-void*) (el-notify-variable sym nil "makunbound")
         (el-notify-variable sym value "set"
@@ -176,15 +253,23 @@
 (defun el-indirect (x &optional forbidden)
   ;; Alias cycles are rejected before committing a new function cell.
   ;; Return the owner too, for callers that need definition metadata.
-  (let (owner)
-    (loop while (and x (symbolp x))
-          do (when (eq x forbidden) (el-signal "cyclic-function-indirection" (list x)))
+  (let (owner positioned)
+    (loop while (and x (not (functionp x)))
+          do (unless (symbolp x)
+               (unless (el-enabled-position-p x) (return))
+               ;; An alias stored with positions disabled can become
+               ;; cyclic when its target starts acting as a symbol.
+               (when (member x positioned) (el-signal "cyclic-function-indirection" (list x)))
+               (push x positioned)
+               (setq x (el-symbol-with-pos-symbol x))
+               (unless x (return)))
+             (when (eq x forbidden) (el-signal "cyclic-function-indirection" (list x)))
              (setq owner x x (el-symbol-function x)))
     (values x owner)))
 
 (defun el-documentation (function &optional raw)
   (let ((property (el-intern "function-documentation")))
-    (if (and (symbolp function) (el-get function property))
+    (if (and (el-symbol-p function) (el-get function property))
         (el-funcall (el-intern "documentation-property") function property raw)
         (multiple-value-bind (fn owner) (el-indirect function)
           (unless fn (el-signal "void-function" (list function)))
@@ -197,7 +282,7 @@
            raw)))))
 
 (defun el-store-function (sym fn &optional definition doc (args nil supplied))
-  (el-check-symbol sym)
+  (setq sym (el-check-symbol sym))
   (when (null sym) (el-signal "setting-constant" (list sym)))
   (when (and definition *el-loading*)
     (el-indirect fn sym)
@@ -236,9 +321,9 @@
 
 (defun el-macro-autoload-p (fn)
   ;; GNU's generated ldefs-boot.el still uses the historical T spelling.
-  (and (consp fn) (eq (car fn) (el-intern "autoload"))
+  (and (consp fn) (el-eq (car fn) (el-intern "autoload"))
        (progn (el-list-length fn)
-              (or (eq (fifth fn) t) (eq (fifth fn) (el-intern "macro"))))))
+              (or (el-eq (fifth fn) t) (el-eq (fifth fn) (el-intern "macro"))))))
 
 ;; Give unevaluated primitives their own function cells. Lisp code can
 ;; compare, save, alias and restore them just like ordinary subrs.
@@ -251,14 +336,13 @@
     (el-store-function name object)
     (setf (gethash object *el-primitives*) (list name))))
 
-(defun el-macro (sym lowering)
+(defun el-macro (sym)
   (let ((fn (el-indirect sym)))
     (when (el-macro-autoload-p fn)
-      (el-load-autoload sym fn)
+      (el-load-autoload (el-check-symbol sym) fn)
       (setf fn (el-indirect sym)))
-    (cond ((el-special-form-p fn) (and lowering (el-special-form-expander fn)))
-          ((and (consp fn) (eq (car fn) (el-intern "macro")))
-           (el-function (cdr fn))))))
+    (when (and (consp fn) (el-eq (car fn) (el-intern "macro")))
+      (el-function (cdr fn)))))
 
 (defvar *el-operators*)
 
@@ -269,7 +353,7 @@
     (gethash name *el-operators*)))
 
 (defun el-fboundp (symbol)
-  (not (null (or (el-symbol-function symbol) (el-bootstrap-operator symbol)))))
+  (not (null (or (el-symbol-function symbol) (el-bootstrap-operator (el-remove-pos symbol))))))
 
 (defun el-operator (object)
   (multiple-value-bind (fn name) (el-indirect object)
@@ -280,16 +364,16 @@
 (defun el-function (designator)
   (let ((fn designator))
     ;; Look up the live cell once. Only an alias needs the chain walk.
-    (when (and fn (symbolp fn))
+    (when (and fn (not (functionp fn)) (el-symbol-p fn))
       (setq fn (el-symbol-function fn))
-      (when (and fn (symbolp fn)) (setq fn (el-indirect fn))))
+      (when (and fn (not (functionp fn)) (el-symbol-p fn)) (setq fn (el-indirect fn))))
     (cond ((functionp fn) fn)
           ((el-special-form-p fn) (el-signal "invalid-function" (list fn)))
           ((and (not fn) (el-operator designator)) (el-signal "invalid-function" (list designator)))
           ((null fn) (el-signal "void-function" (list designator)))
-          ((and (consp fn) (eq (car fn) (el-intern-literal "lambda"))) (eval-form fn nil))
-          ((and (consp fn) (eq (car fn) (el-intern-literal "autoload")) (symbolp designator))
-           (el-load-autoload designator fn)
+          ((and (consp fn) (el-eq (car fn) (el-intern-literal "lambda"))) (eval-form fn nil))
+          ((and (consp fn) (el-eq (car fn) (el-intern-literal "autoload")) (el-symbol-p designator))
+           (el-load-autoload (el-check-symbol designator) fn)
            (el-function designator))
           (t (el-signal "invalid-function" (list fn))))))
 
@@ -297,8 +381,8 @@
   (let ((fn (el-indirect x)))
     (or (functionp fn)
         (and (consp fn)
-             (or (eq (car fn) (el-intern-literal "lambda"))
-                 (and (eq (car fn) (el-intern-literal "autoload")) (not (nth 4 fn))))))))
+             (or (el-eq (car fn) (el-intern-literal "lambda"))
+                 (and (el-eq (car fn) (el-intern-literal "autoload")) (not (nth 4 fn))))))))
 
 (defun el-funcall (fn &rest args)
   (values (apply (el-function fn) args)))
@@ -334,10 +418,23 @@
                     ((null (cdr args)) (apply function tail))
                     (t (apply #'apply function args)))))))
 
-(defun el-eq (left right)
+(defun el-object-eq (left right)
   ;; Elisp guarantees identity for equal fixnums, including results of
   ;; bignum arithmetic that fit the immediate integer range again.
   (or (eq left right) (and (typep left 'fixnum) (eql left right))))
+
+(defun el-position-eq (a b)
+  ;; A mismatching pair of bare symbols is common in property lists.
+  (and (if (symbolp a)
+           (and (not (symbolp b)) (el-symbol-with-pos-p b) (eq a (el-symbol-with-pos-symbol b)))
+           (and (el-symbol-with-pos-p a) (eq (el-symbol-with-pos-symbol a) (el-remove-pos b))))
+       (el-positions-enabled-p)))
+
+(defun el-eq (left right)
+  (or (el-object-eq left right) (el-position-eq left right)))
+
+(defun el-eql (left right)
+  (or (eql left right) (el-position-eq left right)))
 
 (defun el-scan-plist (plist key predicate action)
   ;; A match before a malformed tail still counts. Only plist-member may
@@ -393,19 +490,25 @@
           (previous (setf (cddr previous) (list key value)) plist)
           (t (list key value)))))
 
+;; File compilation supplies declarations without mutating symbol-plist.
+;; As in GNU Fget, a nil declaration still falls through to the live plist.
+(defvar *el-plist-overrides* nil)
+
 (defun el-get (sym key)
-  (el-plist-get (gethash (el-check-symbol sym) *el-plists*) key))
+  (setq sym (el-check-symbol sym))
+  (or (and *el-plist-overrides* (el-plist-get (gethash sym *el-plist-overrides*) key))
+      (el-plist-get (gethash sym *el-plists*) key)))
 
 (defun el-put (sym key value)
-  (el-check-symbol sym)
+  (setq sym (el-check-symbol sym))
   (setf (gethash sym *el-plists*) (el-plist-put (gethash sym *el-plists*) key value))
   value)
 
 (defun el-condition-p (sym parent)
-  (or (eq sym parent)
+  (or (el-eq sym parent)
       (let ((conditions (el-get sym (el-intern-literal "error-conditions"))))
-        (if conditions (progn (el-list-length conditions) (not (null (member parent conditions))))
-            (and (eq parent (el-intern-literal "error")) (not (eq sym (el-intern-literal "quit"))))))))
+        (if conditions (progn (el-list-length conditions) (not (null (member parent conditions :test #'el-eq))))
+            (and (el-eq parent (el-intern-literal "error")) (not (el-eq sym (el-intern-literal "quit"))))))))
 
 (dolist (entry '(("error" "error") ("user-error" "")
                  ("arith-error" "Arithmetic error")
@@ -529,7 +632,16 @@
   `(el-register-direct ,name ',args (lambda ,args ,@body)))
 
 (def-el-direct "natnump" (object) (and (integerp object) (>= object 0)))
-(def-el "symbol-with-pos-p" (object) (declare (ignore object)) nil)
+(el-defvar (el-intern "symbols-with-pos-enabled") nil)
+(def-el-direct "symbol-with-pos-p" (object) (el-symbol-with-pos-p object))
+(def-el-direct "symbol-with-pos-pos" (object)
+  (unless (el-symbol-with-pos-p object) (el-wrong-type "symbol-with-pos-p" object))
+  (el-symbol-with-pos-pos object))
+(def-el-direct "position-symbol" (sym pos)
+  (let ((symbol (el-bare-symbol sym)))
+    (when (el-symbol-with-pos-p pos) (setq pos (el-symbol-with-pos-pos pos)))
+    (unless (and (typep pos 'fixnum) (>= pos 0)) (el-wrong-type "fixnum-or-symbol-with-pos-p" pos))
+    (make-el-symbol-with-pos :symbol symbol :pos pos)))
 
 (def-el "documentation-stringp" (object)
   (or (el-string-p object) (typep object 'fixnum)
@@ -551,6 +663,8 @@
   ;; argument markers and those in the native closure's signature.
   (let ((count 0) optional)
     (loop repeat (el-list-length args t) for arg = (pop args) do
+      (when (and (not (symbolp arg)) (el-enabled-position-p arg))
+        (setq arg (el-symbol-with-pos-symbol arg)))
       (cond ((not (symbolp arg)) (el-signal "invalid-function" (list function)))
             ((or (eq arg '&rest) (eq arg (el-intern "&rest")))
              (return-from el-argument-arity (cons (or optional count) (el-intern "many"))))
@@ -594,8 +708,9 @@
 
 (def-el "func-arity" (function) (el-function-arity function))
 
-;; Emacs uses this predicate for .eln functions. Wasm code is independent
-;; of the native-comp facility and never loads native dynamic libraries.
+;; These predicates refer to Emacs's libgccjit compiler and .eln modules.
+;; Miriel compiles to Wasm independently of that facility.
+(def-el "native-comp-available-p" () nil)
 (def-el "native-comp-function-p" (object) (declare (ignore object)) nil)
 (def-el "byte-code-function-p" (object) (declare (ignore object)) nil)
 (def-el "module-function-p" (object) (declare (ignore object)) nil)
@@ -603,23 +718,23 @@
 (el-primitives :direct
  ("identity" (object) identity "Return OBJECT unchanged.")
  ("null" (object) null) ("not" (object) not)
- ("symbolp" (object) symbolp) ("keywordp" (object) el-keyword-p)
+ ("symbolp" (object) el-symbol-p) ("bare-symbol-p" (object) symbolp)
+ ("remove-pos-from-symbol" (arg) el-remove-pos)
+ ("bare-symbol" (sym) el-bare-symbol)
  ("integerp" (object) integerp) ("floatp" (object) floatp) ("numberp" (object) numberp)
  ("number-or-marker-p" (object) numberp) ("integer-or-marker-p" (object) integerp)
  ("stringp" (object) el-string-p)
  ("consp" (object) consp) ("listp" (object) listp) ("atom" (object) atom)
  ("interpreted-function-p" (object) el-closure-p)
  ("closurep" (object) el-closure-p)
- ("eq" (obj1 obj2) el-eq) ("eql" (obj1 obj2) eql)
+ ("eq" (obj1 obj2) el-eq) ("eql" (obj1 obj2) el-eql)
  ("cons" (car cdr) cons "Return a new cons cell with the given CAR and CDR."))
 
 (el-primitives
- ("bare-symbol" (symbol) el-check-symbol)
  ("functionp" (object) el-function-p)
  ("symbol-value" (symbol) el-value) ("set" (symbol newval) el-set)
  ("boundp" (symbol) el-default-boundp)
  ("fboundp" (symbol) el-fboundp)
- ("special-variable-p" (symbol) el-special-p)
  ("defvar-1" (symbol initvalue &optional docstring) el-defvar)
  ("symbol-function" (symbol) el-symbol-function) ("fset" (symbol definition) el-store-function)
  ("error-message-string" (error-descriptor) el-error-message-string)
@@ -658,12 +773,13 @@
 (def-el "symbol-name" (symbol)
   ;; Aset must never be able to mutate CL's package index.
   (copy-seq (el-symbol-name (el-check-symbol symbol))))
+(def-el "special-variable-p" (symbol) (el-special-p (el-check-symbol symbol)))
 (def-el "macroexpand" (form &optional environment) (el-macroexpand form environment))
 (def-el "macroexpand-1" (form &optional environment) (el-macroexpand-1 form environment))
 (def-el "throw" (tag value) (el-throw tag value))
 (def-el "signal" (error-symbol &optional data)
   (let ((name (if (consp error-symbol) (car error-symbol) error-symbol)))
-    (unless (and (symbolp name) (el-get name (el-intern "error-conditions")))
+    (unless (and (el-symbol-p name) (el-get name (el-intern "error-conditions")))
       (el-error "Invalid error symbol ~A" (print-elisp name)))
     (el-signal error-symbol data)))
 ;; Direct writes and removal are observable here. Dynamic binding
@@ -690,7 +806,7 @@
   (remhash symbol *el-globals*))
 
 (def-el "internal-delete-indirect-variable" (symbol)
-  (el-check-symbol symbol)
+  (setq symbol (el-check-symbol symbol))
   (miricl-threads:without-interrupts
     (unless (gethash symbol *el-aliases*)
       (el-signal "error" (list "Cannot undeclare a variable that is not an alias" symbol)))
@@ -699,13 +815,14 @@
   symbol)
 
 (def-el "makunbound" (symbol)
-  (let ((sym (el-variable-target (el-writable-symbol symbol))))
-    (cond ((gethash symbol *el-aliases*) (el-detach-variable-alias symbol))
+  (let* ((name (el-writable-symbol symbol)) (sym (el-variable-target name)))
+    (cond ((gethash name *el-aliases*) (el-detach-variable-alias name))
           ((or (boundp sym) (el-local-p sym) (and *el-locals* (gethash sym *el-automatic-locals*)))
            (el-set sym *el-void*))
           (t (el-notify-variable sym nil "makunbound") (remhash sym *el-globals*))))
   symbol)
 (def-el "defvaralias" (new-alias base-variable &optional docstring)
+  (setq new-alias (el-writable-symbol new-alias))
   (flet ((checked-base ()
            (el-writable-symbol new-alias)
            (let ((base (el-variable-target (el-writable-symbol base-variable) new-alias)))
@@ -726,11 +843,11 @@
         (el-mark-special base-variable)
         (el-put new-alias (el-intern "variable-documentation")
                 (or docstring (el-get base (el-intern "variable-documentation"))))
-        (setf (gethash new-alias *el-aliases*) base-variable))))
+        (setf (gethash new-alias *el-aliases*) (el-check-symbol base-variable)))))
   (el-note-load new-alias)
   base-variable)
 (def-el "indirect-variable" (object)
-  (if (symbolp object) (el-variable-target object) object))
+  (if (el-symbol-p object) (el-variable-target object) object))
 (def-el "variable-binding-locus" (variable)
   (let ((target (el-variable-target variable)))
     (cond ((el-local-p target) (el-funcall (el-intern "current-buffer")))
@@ -761,7 +878,9 @@
   (el-list-length plist)
   (setf (gethash (el-check-symbol symbol) *el-plists*) plist))
 (def-el-direct "nlistp" (object) (not (listp object)))
-(def-el-direct "booleanp" (object) (or (null object) (eq object t)))
+(def-el-direct "keywordp" (object)
+  (and (el-symbol-p object) (el-keyword-p (el-remove-pos object))))
+(def-el-direct "booleanp" (object) (or (el-eq object nil) (el-eq object t)))
 (def-el-direct "arrayp" (object) (or (vectorp object) (el-char-table-p object)))
 (def-el-direct "sequencep" (object)
   (or (vectorp object) (listp object) (el-char-table-p object)))
@@ -820,7 +939,8 @@
 (def-el-direct "char-or-string-p" (object)
   (or (el-string-p object) (el-character-p object)))
 (defun el-type-of (object)
-  (cond ((el-record-object-p object) (el-record-type object))
+  (cond ((el-symbol-with-pos-p object) (el-intern (if (el-positions-enabled-p) "symbol" "symbol-with-pos")))
+        ((el-record-object-p object) (el-record-type object))
         ((el-obarray-p object) (el-intern "obarray"))
         ((el-string-p object) (el-intern "string"))
         ((bit-vector-p object) (el-intern "bool-vector"))
@@ -834,6 +954,7 @@
 (def-el "cl-type-of" (object)
   (cond ((null object) (el-intern "null"))
         ((eq object t) (el-intern "boolean"))
+        ((el-symbol-with-pos-p object) (el-intern "symbol-with-pos"))
         ((integerp object)
          (el-intern (if (<= most-negative-fixnum object most-positive-fixnum) "fixnum" "bignum")))
         ((el-special-form-p object) (el-intern "special-form"))
@@ -1041,7 +1162,8 @@
   (code-char n))
 
 (defun el-string-name (x)
-  (cond ((el-string-p x) x) ((symbolp x) (el-symbol-name x)) (t (el-wrong-type "stringp" x))))
+  (cond ((el-string-p x) x) ((el-symbol-p x) (el-symbol-name (el-check-symbol x)))
+        (t (el-wrong-type "stringp" x))))
 
 (defun el-string (x)
   ;; Only request a CL string at boundaries that require scalar text.
@@ -1136,12 +1258,12 @@
           for components = nil
           unless (eql a b)
             do (cond ((eql-sufficient-p a b)
-                      (return-from el-equal nil))
+                      (unless (el-position-eq a b) (return-from el-equal nil)))
                      ;; A differing symbol or number in the car settles
                      ;; the comparison before we need any cycle tracking.
                      ((and (consp a) (consp b)
                            (let ((x (car a)) (y (car b)))
-                             (and (not (eql x y)) (eql-sufficient-p x y))))
+                             (and (eql-sufficient-p x y) (not (el-eql x y)))))
                       (return-from el-equal nil))
                      ((or (el-string-p a) (el-string-p b))
                       (unless (and (el-string-p a) (el-string-p b) (el-string-equal a b)
@@ -1165,6 +1287,11 @@
                                (push (cons (car a) (car b)) todo))
                               (t (loop for i below (length a)
                                        do (push (cons (aref a i) (aref b i)) todo))))))
+                     ((and (el-symbol-with-pos-p a) (el-symbol-with-pos-p b))
+                      (unless (and (eq (el-symbol-with-pos-symbol a) (el-symbol-with-pos-symbol b))
+                                   (or (= (el-symbol-with-pos-pos a) (el-symbol-with-pos-pos b))
+                                       (el-positions-enabled-p)))
+                        (return-from el-equal nil)))
                      (t (return-from el-equal nil)))
           do (unless todo (return t))
              (let ((task (pop todo)))
@@ -1173,13 +1300,13 @@
 (el-primitives ("equal" (obj1 obj2) el-equal))
 (def-el "equal-including-properties" (obj1 obj2) (el-equal obj1 obj2 t))
 
-;;; Guest hash tables use the miricl implementation.  Elisp EQUAL descends
-;;; vectors and EQ compares fixnums by value, so register both predicates
-;;; under their own names. Keep the hashes stable even for mutable EQ keys.
+;;; Guest hash tests also account for positioned symbols. Always hash
+;;; their bare name so changing the dynamic binding preserves the bucket.
 (defun el-identity-hash (key)
   (cond ((or (numberp key) (symbolp key)) (sxhash key))
         ((consp key) (sxhash 'cons))
         ((vectorp key) (sxhash 'vector))
+        ((el-symbol-with-pos-p key) (sxhash (el-symbol-with-pos-symbol key)))
         (t (sxhash (type-of key)))))
 
 (defun el-hash-part (key)
@@ -1206,7 +1333,7 @@
 (miricl-core:define-hash-table-test (el-intern "equal") #'el-equal #'el-equal-hash)
 
 (def-el "define-hash-table-test" (name test-fn hash-fn)
-  (el-check-symbol name)
+  (setq name (el-check-symbol name))
   (when (member name (mapcar #'el-intern '("eq" "eql" "equal" "nil" "t")))
     (el-error "Cannot redefine built-in hash test ~A" (el-symbol-name name)))
   (miricl-core:define-hash-table-test
@@ -1217,7 +1344,7 @@
 (defun el-options (args names)
   (let ((keys (mapcar #'el-intern names)))
     (loop for tail on args by #'cddr
-          unless (and (cdr tail) (member (car tail) keys))
+          unless (and (cdr tail) (member (car tail) keys :test #'el-eq))
             do (el-error "Invalid keyword arguments ~A" (print-elisp args)))))
 
 (defun el-option (args name &optional default)
@@ -1284,9 +1411,9 @@
                      (t (el-error "Invalid hash test ~A" (print-elisp name))))))
     (unless (and (integerp size) (>= size 0)) (el-wrong-type "natnump" size))
     (if weak
-        (let ((weakness (cond ((eq weak (el-intern "key")) :key)
-                              ((eq weak (el-intern "value")) :value)
-                              ((or (eq weak t) (eq weak (el-intern "key-and-value"))) :key-and-value))))
+        (let ((weakness (cond ((el-eq weak (el-intern "key")) :key)
+                              ((el-eq weak (el-intern "value")) :value)
+                              ((or (el-eq weak t) (el-eq weak (el-intern "key-and-value"))) :key-and-value))))
           (unless (and weakness (or (member test '(eq eql)) (eq test (el-intern "equal"))))
             (el-error "Expected key, value or key-and-value weakness and eq, eql or equal"))
           (unless (js:available-p) (el-error "Weak hash tables require JavaScript"))
@@ -1321,34 +1448,37 @@
         count)
       (hash-table-count table)))
 
-(defun el-hash-key (key table)
-  ;; For a weak EQUAL table, resolve an identity miss against live keys.
-  ;; Use Elisp equality even for nested vectors and circular structures.
-  ;; PUTHASH must update the original association, preserving its key.
-  (when (and (eq (car (el-weak-options table)) (el-intern-literal "equal"))
-             (not (nth-value 1 (gethash key table))))
-    (el-maphash (lambda (k v)
-               (declare (ignore v))
-               (when (el-equal k key) (return-from el-hash-key k)))
-             table))
-  key)
+(defun el-hash-match (key table &optional (default nil lookup))
+  ;; Only weak tables and host EQL can miss a guest match. An update
+  ;; must keep the original key, including a weak reference to it.
+  (let* ((weak (car (el-weak-options table)))
+         (equal (and weak (eq weak (el-intern-literal "equal")))))
+    (when (and (or equal
+                   (and (or (symbolp key) (el-symbol-with-pos-p key))
+                        (or weak (eq (hash-table-test table) 'eql))
+                        (el-positions-enabled-p)))
+               (or lookup (not (nth-value 1 (gethash key table)))))
+      (el-maphash (lambda (k v)
+                    (when (if equal (el-equal k key) (el-eq k key))
+                      (return-from el-hash-match (if lookup (values v t) k))))
+                  table)))
+  (if lookup (values default nil) key))
 
 (defun el-gethash (key table &optional default)
-  (let ((k (el-hash-key key table)))
-    (if (el-weak-both-p table)
-        (let ((slot (gethash k table)))
-          (when slot
-            (multiple-value-bind (v live) (gethash nil slot)
-              (when live (return-from el-gethash (values v t)))
-              (remhash k table)))
-          (values default nil))
-        (gethash k table default))))
+  ;; The host lookup is conclusive on a strong hit, including a NIL value.
+  (multiple-value-bind (value found) (gethash key table)
+    (cond ((not found) (el-hash-match key table default))
+          ((el-weak-both-p table)
+           (multiple-value-bind (v live) (gethash nil value)
+             (unless live (remhash key table))
+             (if live (values v t) (values default nil))))
+          (t (values value t)))))
 
 (defun el-puthash (key value table)
   ;; In a key-and-value table each live key keeps just one weak value
   ;; slot alive. Both levels then use the existing host and snapshot
   ;; ephemeron machinery. Neither endpoint keeps the other alive.
-  (let ((k (el-hash-key key table)))
+  (let ((k (el-hash-match key table)))
     (if (el-weak-both-p table)
         (let ((slot (or (gethash k table)
                         (setf (gethash k table)
@@ -1407,7 +1537,7 @@
  ("sxhash-eql" (obj) el-identity-hash)
  ("sxhash-equal" (obj) el-equal-hash))
 (def-el "hash-table-contains-p" (key table) (nth-value 1 (el-gethash key table)))
-(def-el "remhash" (key table) (remhash (el-hash-key key table) table) nil)
+(def-el "remhash" (key table) (remhash (el-hash-match key table) table) nil)
 (def-el "maphash" (function table)
   (el-maphash (lambda (k v) (el-funcall function k v)) table) nil)
 (def-el "copy-hash-table" (table)
@@ -1433,10 +1563,10 @@
             (setf (char source i) (code-char c))))
         (values source (when codes (cons source codes))))))
 
-(defun el-read-from-string (string &optional start end)
+(defun el-read-from-string (string &optional start end origin)
   (multiple-value-bind (source *el-source-codes*) (el-reader-source string)
     (let ((*el-reading-obarray* (el-obarray nil)))
-      (multiple-value-bind (form offset eof) (read-elisp source (or start 0) (or end (length source)))
+      (multiple-value-bind (form offset eof) (read-elisp source (or start 0) (or end (length source)) origin)
         (when eof (el-end-of-input offset))
         (cons form offset)))))
 (el-primitives
@@ -1444,17 +1574,19 @@
  ("lread--substitute-object-in-subtree" (object placeholder completed) el-substitute-object-in-subtree))
 (el-defvar (el-intern "standard-input") t)
 (defvar *el-read-stream* nil)
-(def-el "read" (&optional stream)
+(defun el-read (stream positioning)
   (let ((input (or stream (el-value (el-intern "standard-input")))))
     (if (or (el-string-p input) (null *el-read-stream*))
-        (car (el-read-from-string input))
-        (funcall *el-read-stream* input))))
+        (car (el-read-from-string input nil nil (when positioning 0)))
+        (funcall *el-read-stream* input positioning))))
+(def-el "read" (&optional stream) (el-read stream nil))
+(def-el "read-positioning-symbols" (&optional stream) (el-read stream t))
 (defvar *el-unibyte-output* nil)
 (defvar *el-print-keys*
   (mapcar #'el-intern
           '("quoted" "length" "level" "circle" "escape-newlines" "escape-control-characters"
             "escape-nonascii" "escape-multibyte" "charset-text-property" "unreadable-function"
-            "gensym" "continuous-numbering" "number-table" "integers-as-characters")))
+            "gensym" "continuous-numbering" "number-table" "integers-as-characters" "symbols-bare")))
 (defvar *el-print-variables*
   (mapcar (lambda (k) (el-intern (concatenate 'string "print-" (el-symbol-name k)))) *el-print-keys*))
 
@@ -1475,7 +1607,7 @@
       (dolist (setting settings)
         (cond ((eq setting t) (setq values (el-print-defaults)))
               ((not (consp setting)) (el-wrong-type "consp" setting))
-              (t (let ((index (position (car setting) *el-print-keys*)))
+              (t (let ((index (position (car setting) *el-print-keys* :test #'el-eq)))
                    (unless index (el-wrong-type "symbolp" nil))
                    (setf (nth index values) (cdr setting))))))
       (progv *el-print-variables* (mapcar #'el-binding-value *el-print-variables* values)
@@ -1515,8 +1647,8 @@
 
 (defun el-find-symbol (name table)
   (if (eq table *el-standard-obarray*)
-      (cond ((equal name "t") t) ((equal name "nil") nil)
-            (t (values (find-symbol name table))))
+      (cond ((equal name "t") (values t t)) ((equal name "nil") (values nil t))
+            (t (find-symbol name table)))
       (gethash name table)))
 
 (defun el-intern-in (name table)
@@ -1530,20 +1662,21 @@
                 (el-obarray obarray)))
 
 (defun el-lookup-symbol (name table)
-  (unless (or (symbolp name) (el-string-p name)) (el-wrong-type "stringp" name))
+  (unless (or (el-symbol-p name) (el-string-p name)) (el-wrong-type "stringp" name))
   ;; A symbol argument denotes that exact object, even when its print
   ;; name would expand to another symbol in the current file.
-  (let* ((key (if (symbolp name) (el-symbol-name name)
-                  (el-longhand (el-string name) (el-cell (el-intern "read-symbol-shorthands")))))
-         (result (el-find-symbol key table)))
-    (and (or (el-string-p name) (eq name result)) result)))
+  (if (el-string-p name)
+      (values (el-find-symbol (el-longhand (el-string name) (el-cell (el-intern "read-symbol-shorthands"))) table))
+      (let ((bare (el-remove-pos name)))
+        (multiple-value-bind (result present) (el-find-symbol (el-symbol-name bare) table)
+          (and present (eq bare result) name)))))
 
 (def-el "intern-soft" (name &optional obarray)
   (el-lookup-symbol name (el-obarray obarray)))
 
 (def-el "unintern" (name obarray)
   (let* ((table (el-obarray obarray))
-         (symbol (el-lookup-symbol name table)))
+         (symbol (el-remove-pos (el-lookup-symbol name table))))
     (when symbol
       (if (eq table *el-standard-obarray*)
           (unintern symbol table)
@@ -1784,6 +1917,7 @@
         ((bit-vector-p object) :bits)
         ((vectorp object) :vector)
         ((el-record-object-p object) :record)
+        ((el-symbol-with-pos-p object) (if (el-positions-enabled-p) :symbol :positioned))
         (t (el-type-of object))))
 
 (defun el-value-less (left right)
@@ -1811,6 +1945,8 @@
                   ((not (eq kind (el-order-kind b))) (el-signal "type-mismatch" (list a b)))
                   ((eq kind :number)
                    (cond ((< a b) (return t)) ((> a b) (return nil))))
+                  ((eq kind :positioned)
+                   (push (cons (el-symbol-with-pos-symbol a) (el-symbol-with-pos-symbol b)) todo))
                   ((or (eq kind :symbol) (eq kind :string))
                    (cond ((el-string-less a b) (return t)) ((el-string-less b a) (return nil))))
                   ((eq kind :bits)
@@ -1972,7 +2108,7 @@
 (def-el "nreverse" (seq) (el-length seq) (if (el-string-p seq) (reverse seq) (nreverse seq)))
 (def-el "member" (elt list) (el-matching-tail list (lambda (x) (el-equal elt x))))
 (def-el "memq" (elt list) (el-matching-tail list (lambda (x) (el-eq elt x))))
-(def-el "memql" (elt list) (el-matching-tail list (lambda (x) (eql elt x))))
+(def-el "memql" (elt list) (el-matching-tail list (lambda (x) (el-eql elt x))))
 (def-el "member-if" (pred list) (el-matching-tail list (lambda (x) (el-funcall pred x))))
 (def-el "delq" (elt list) (el-list-length list) (delete elt list :test #'el-eq))
 (def-el "delete" (elt seq) (el-length seq)
@@ -1985,7 +2121,7 @@
         alist
         (lambda (item)
           (let ((name (if (consp item) (car item) item)))
-            (and (or (el-string-p name) (symbolp name))
+            (and (or (el-string-p name) (el-symbol-p name))
                  (el-string-equal key name case-fold))))
         t)))
 (def-el "assq" (key alist) (el-assoc key alist #'el-eq nil))

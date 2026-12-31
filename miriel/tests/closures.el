@@ -1,4 +1,14 @@
 ;;; Function construction, captured cells and reflection.  -*- lexical-binding: t; -*-
+;; Debuggers can inspect and copy a callable obtained from a source file.
+(let ((fn (lambda (item) (list item 17))))
+  (unless (and (interpreted-function-p fn)
+               (equal (aref fn 0) '(item)) (equal (aref fn 1) '((list item 17)))
+               (if lexical-binding (aref fn 2) (null (aref fn 2)))
+               (equal (funcall (make-interpreted-closure
+                                (aref fn 0) (aref fn 1) (aref fn 2))
+                               42)
+                      '(42 17)))
+    (error "Cannot inspect a source closure")))
 (let ((alias (make-symbol "miriel-test-alias")) (name (make-symbol "miriel-test-doc")))
   (fset name (lambda () "Source body." t))
   (fset alias name)

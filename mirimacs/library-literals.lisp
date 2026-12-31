@@ -4,6 +4,9 @@
 (defmethod make-load-form ((table el-char-table) &optional environment)
   (make-load-form-saving-slots table :environment environment))
 
+(defmethod make-load-form ((object el-symbol-with-pos) &optional environment)
+  (make-load-form-saving-slots object :environment environment))
+
 (defvar *editor-library-callbacks* nil)
 
 (defun editor-preloaded-callbacks ()
@@ -69,6 +72,8 @@
             (getf metadata :body) nil
             (getf metadata :expanding) nil)
       (when (getf metadata :interactive-entry) (setf (getf metadata :interactive-entry) nil))
+      ;; The installed wrapper belongs to the loading image.
+      (when (getf metadata :positioned-arguments) (setf (getf metadata :positioned-arguments) t))
       (values metadata factory))))
 
 (defun editor-dump-library-entry (entry batch records seen dump)

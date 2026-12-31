@@ -39,3 +39,55 @@
     (let ((fn (cl--generic-generalizer-specializers-function
                cl--generic-t-generalizer)))
       (vector fn (eval `(lambda (tag) (cons ',fn (funcall ',fn tag))) t)))))
+
+;; The detached compiler starts with a macro autoload for this file.
+;; Its temporary expander and properties must stay local to compilation.
+(defmacro mirimacs-test-local (x)
+  (declare (indent 1))
+  (list '1+ x))
+(defconst mirimacs-test-local-result
+  (eval-when-compile
+    (list (mirimacs-test-local 40)
+          (get 'mirimacs-test-local 'lisp-indent-function))))
+(function-put 'mirimacs-test-call 'compiler-macro
+              (lambda (_form x)
+                (if (assq 'mirimacs-test-local macroexpand-all-environment)
+                    (macroexpand (list 'mirimacs-test-local x)
+                                 macroexpand-all-environment)
+                  :missing-environment)))
+;; GNU's file compiler also compiles quoted definitions in defalias.
+(defalias 'mirimacs-test-quoted '(macro lambda (x) (list '1+ x)))
+(defalias 'mirimacs-test-cons (cons 'macro '(lambda (x) (list '1+ x))))
+(defalias 'mirimacs-test-use-local
+  '(lambda (x) (mirimacs-test-call (mirimacs-test-quoted (mirimacs-test-cons x)))))
+
+(defconst mirimacs-test-positions
+  (eval-when-compile
+    (let* ((name (make-symbol "ephemeral"))
+           (first (position-symbol name 37))
+           (form (list 'lambda (list first) (list 'cons name (list 'quote first))))
+           (lexical (eval form t))
+           (dynamic (eval form nil)))
+      ;; Leave one factory deferred and force the other before export.
+      (let ((symbols-with-pos-enabled t)) (funcall dynamic 1))
+      (vector name first first (position-symbol first first) (position-symbol 'car first)
+              lexical dynamic))))
+(defun mirimacs-test-position-call ()
+  (let ((symbols-with-pos-enabled t))
+    (list (eq (aref mirimacs-test-positions 1) (aref mirimacs-test-positions 3))
+          (funcall (aref mirimacs-test-positions 4) '(42 43)))))
+
+;; Build short-circuiting expressions of variable length in either dialect.
+(defvar mirimacs-test-shadow :outer)
+(defun mirimacs-test-step (item)
+  (and (car item)
+       (list item (boundp 'mirimacs-test-flag) mirimacs-test-shadow)))
+
+(defun mirimacs-test-chain (items lexical)
+  (eval (list 'lambda '(mirimacs-test-flag)
+              (list 'let '(mirimacs-test-shadow)
+                    (append '(and mirimacs-test-flag)
+                            (mapcar (lambda (item)
+                                      (list 'mirimacs-test-step (list 'quote item)))
+                                    items))))
+        lexical))

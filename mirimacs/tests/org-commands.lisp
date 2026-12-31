@@ -1,0 +1,38 @@
+;;;; Run after the first Org visit. Exercise GNU's installed table command
+;;;; producer with fresh keys, including both branches of the new command.
+(in-package #:miriel)
+(test-mirimacs-definition "orgtbl-make-binding" "org/org-table.el")
+(let* ((*el-evaluation-mode* :native) (*el-allow-compilation* nil)
+       (mode (el-intern "orgtbl-mode")) (arg (el-intern "arg"))
+       (target (make-symbol "target"))
+       (command (el-funcall (el-intern "orgtbl-make-binding") target -1 "a" "b" "c"))
+       (guard (el-intern "org-at-table-p")) (call (el-intern "call-interactively"))
+       (lookup (el-intern "key-binding")) (inside t) keys saved)
+  (test-mirimacs-native command (el-function command))
+  (test-mirimacs-native command (el-compiled-body (el-function command)))
+  (assert (and (editor-command-p command) (equal '(1 . 1) (el-function-arity command))))
+  (flet ((replace-function (name fn)
+           (unless (assoc name saved) (push (cons name (el-symbol-function name)) saved))
+           (setf (gethash name *el-functions*) fn)))
+    (unwind-protect
+         (progv (list mode arg) (list (el-binding-value mode t) (el-binding-value arg 42))
+           (replace-function guard (lambda () (assert (= 17 (el-value arg))) inside))
+           (replace-function call (lambda (name) (list name (el-value mode))))
+           (replace-function lookup
+             (lambda (key)
+               (push key keys)
+               ;; The parent is selected before its operands. The next
+               ;; lookup must see the replacement and stop on its hit.
+               (replace-function call (lambda (name) (list :new name)))
+               (replace-function lookup (lambda (next) (push next keys) target))
+               nil))
+           (assert (and (equal (list target t) (el-funcall command 17)) (null keys)))
+           (setq inside nil)
+           (assert (and (equal (list target nil) (el-funcall command 17))
+                        (equal '("a" "b") (reverse keys))))
+           (replace-function lookup (lambda (key) (declare (ignore key)) nil))
+           (assert (equal (list :new (el-intern "orgtbl-error")) (el-funcall command 17)))
+           (assert (and (el-value mode) (= 42 (el-value arg)))))
+      (dolist (pair saved) (setf (gethash (car pair) *el-functions*) (cdr pair))))))
+(in-package #:cl-user)
+(values)

@@ -22,6 +22,7 @@ export async function testRuntime(vm) {
   const boolVector = await readFile(new URL('bool-vector.el', import.meta.url), 'utf8');
   const wideString = await readFile(new URL('wide-string.el', import.meta.url), 'utf8');
   const readerChars = await readFile(new URL('reader-chars.el', import.meta.url), 'utf8');
+  const positions = await readFile(new URL('positions.el', import.meta.url), 'utf8');
   const coding = await readFile(new URL('coding.el', import.meta.url), 'utf8');
   const autoload = await readFile(new URL('autoload.el', import.meta.url), 'utf8');
   const shorthands = await readFile(new URL('shorthands.el', import.meta.url), 'utf8');
@@ -61,6 +62,7 @@ export async function testRuntime(vm) {
       assert.equal(await run(finalizers, {file: 'finalizers.el', lexical}), 'finalizers-ok');
       assert.equal(await run(wideString, {file: 'wide-string.el', lexical}), 'wide-string-ok');
       assert.equal(await run(readerChars, {file: 'reader-chars.el', lexical}), 'reader-chars-ok');
+      assert.equal(await run(positions, {file: 'positions.el', lexical}), 'positions-ok');
       assert.equal(await run(coding, {file: 'coding.el', lexical}), 'coding-ok');
     }
     assert.equal(await run(assocString, {file: 'assoc-string.el'}),

@@ -29,6 +29,10 @@
 (defun el-read-name (name)
   (if *el-reading-obarray* (el-intern-in name *el-reading-obarray*) (el-intern name)))
 
+;; Source occurrences are distinct objects. The obarray and all symbol
+;; cells belong to the bare name, including for uninterned symbols.
+(defstruct el-symbol-with-pos symbol pos)
+
 (defun el-longhand (name shorthands)
   ;; File-local lists are sorted by the loader. A dynamic binding is
   ;; already in lookup order. Apply just the first matching substitution.
@@ -65,7 +69,7 @@
 (define-condition elisp-error (error)
   ((descriptor :initarg :descriptor :reader el-error-descriptor))
   (:report (lambda (c stream)
-             (format stream "~A~@[ ~A~]" (el-symbol-name (el-error-symbol c))
+             (format stream "~A~@[ ~A~]" (el-symbol-name (el-remove-pos (el-error-symbol c)))
                      (when (el-error-data c) (print-elisp (el-error-data c)))))))
 
 (define-condition incomplete-input (elisp-error) ())
@@ -169,7 +173,7 @@
             (let ((value (read-from-string word))) (and (floatp value) value))
           (error () (el-signal "range-error" (list word))))))))
 
-(defun el-read-word (s start end shorthands &optional prefix)
+(defun el-read-word (s start end shorthands origin &optional prefix)
   (let ((i start) (escaped nil))
     (loop while (and (< i end) (not (el-terminator-p (char s i))))
           do (when (char= (char s i) #\\)
@@ -178,18 +182,22 @@
              (when (and *el-source-codes* (el-nonscalar-p (el-source-code s i)))
                (el-invalid-read i "Non-Unicode character in symbol name"))
              (incf i))
-    (let ((name (if escaped
-                    (with-output-to-string (out)
-                      (loop for j from start below i
-                            do (when (char= (char s j) #\\) (incf j))
-                               (write-char (char s j) out)))
-                    (subseq s start i))))
-      (values (cond ((eql prefix #\:) (make-symbol name))
-                    ((eql prefix #\_) (el-read-name name))
-                    ((and (not escaped) (el-decimal name)))
-                    ((and shorthands (find-if-not (lambda (c) (find c "^*+-/<=>_|")) name))
-                     (el-read-name (el-longhand name shorthands)))
-                    (t (el-read-name name))) i))))
+    (let* ((name (if escaped
+                     (with-output-to-string (out)
+                       (loop for j from start below i
+                             do (when (char= (char s j) #\\) (incf j))
+                                (write-char (char s j) out)))
+                     (subseq s start i)))
+           (word (cond ((eql prefix #\:) (make-symbol name))
+                       ((eql prefix #\_) (el-read-name name))
+                       ((and (not escaped) (el-decimal name)))
+                       ((and shorthands (find-if-not (lambda (c) (find c "^*+-/<=>_|")) name))
+                        (el-read-name (el-longhand name shorthands)))
+                       (t (el-read-name name)))))
+      (values (if (and origin word (symbolp word) (< start i))
+                  (make-el-symbol-with-pos :symbol word :pos (+ origin start))
+                  word)
+              i))))
 
 (defun el-read-radix (s start end base)
   (unless (<= 2 base 36) (el-invalid-read start "Invalid integer base"))
@@ -473,12 +481,16 @@
       (setf (gethash placeholder replacements) object)
       (el-finish-circular-read replacements))))
 
-(defun read-elisp (source &optional (start 0) (end (length source)))
+(defun read-elisp (source &optional (start 0) (end (length source)) origin)
   "Return the next form, offset immediately after it, and an EOF flag.
+With ORIGIN, position symbols by adding it to their source indices.
 An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
   (unless (and (stringp source) (integerp start) (integerp end)
                (<= 0 start end (length source)))
     (el-signal "args-out-of-range" (list source start end)))
+  (when (and origin (not (and (integerp origin) (<= 0 (+ origin start))
+                              (<= (+ origin (1- end)) most-positive-fixnum))))
+    (el-signal "args-out-of-range" (list origin start end)))
   ;; An explicit stack keeps reading deeply nested data independent of the
   ;; host stack. Frames contain kind, opener, reversed elements and dot state.
   (let ((i start) (shorthands (el-cell (el-intern "read-symbol-shorthands"))) frames numbers replacements)
@@ -498,7 +510,8 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
              (when (eq (fourth f) :pending) (el-invalid-read from "Missing dotted tail"))
              (setf item (case (first f)
                           (#\[ (coerce (nreverse (third f)) 'vector))
-                          (#\# (el-string-literal (nreverse (third f)) (second f)))
+                          (#\# (setq origin (fifth f))
+                               (el-string-literal (nreverse (third f)) (second f)))
                           (otherwise (nreconc (third f) (fifth f))))
                    from (second f))))
           ((#\' #\` #\,)
@@ -514,15 +527,18 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
              (cond
                ((char= prefix #\') (push (list (el-intern "function") from) frames) (setf ready nil))
                ((char= prefix #\#) (setf item (el-read-name "")))
-               ((char= prefix #\() (push (list #\# from nil nil nil) frames) (setf ready nil))
+               ;; As in lread.c, record and text-property contents keep
+               ;; their actual symbols. Resume positioning after the close.
+               ((char= prefix #\() (push (list #\# from nil nil origin) frames)
+                (setq origin nil ready nil))
                ((char= prefix #\&) (multiple-value-setq (item i) (el-read-bool-vector source i end)))
                ((char= prefix #\@) (multiple-value-setq (i ready) (el-read-skip source i end)))
                ((member prefix '(#\: #\_))
-                (multiple-value-setq (item i) (el-read-word source i end nil prefix)))
+                (multiple-value-setq (item i) (el-read-word source i end nil origin prefix)))
                ((char= prefix #\s)
                 (unless (and (< i end) (char= (char source i) #\())
                   (el-invalid-read from "Expected #s(...)"))
-                (push (list :record from) frames) (setf ready nil))
+                (push (list :record from origin) frames) (setq origin nil ready nil))
                (base (multiple-value-setq (item i)
                        (el-read-radix source i end (aref #(2 8 16) base))))
                ((digit-char-p prefix)
@@ -558,7 +574,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                  (unless (and (eql (first f) #\() (third f) (null (fourth f)))
                    (el-invalid-read from "Misplaced dot"))
                  (setf (fourth f) :pending ready nil))
-               (multiple-value-setq (item i) (el-read-word source from end shorthands)))))
+               (multiple-value-setq (item i) (el-read-word source from end shorthands origin)))))
         (when ready
           (loop
             (when (and *el-source-ranges* (consp item))
@@ -567,7 +583,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
             (let ((prefix (pop frames)))
               (setf from (second prefix))
               (case (first prefix)
-                (:record (setq item (el-structure-literal item from)))
+                (:record (setq origin (third prefix) item (el-structure-literal item from)))
                 (:numbered
                  (let ((cell (fourth prefix)))
                    (cond ((eq item cell) (el-invalid-read from "nonsensical self-reference"))
@@ -664,6 +680,8 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
 (defun el-quote-prefix (form depth)
   (when (and (consp (cdr form)) (null (cddr form)))
     (let ((op (car form)))
+      (when (and (not (symbolp op)) (el-enabled-position-p op))
+        (setq op (el-symbol-with-pos-symbol op)))
       (cond ((eq op (el-intern "quote")) "'")
             ((eq op (el-intern "function")) "#'")
             ((eq op (el-intern "`")) (values "`" (1+ depth)))
@@ -846,6 +864,13 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                ((symbolp x) (el-print-symbol x out noescape gensyms))
                ((integerp x) (if characters (el-print-integer x out noescape) (format out "~D" x)))
                ((floatp x) (el-print-float x out))
+               ((el-symbol-with-pos-p x)
+                (unless (el-cell (el-intern-literal "print-symbols-bare"))
+                  (write-string "#<symbol " out)
+                  (queue :text ">")
+                  (queue :object (el-symbol-with-pos-pos x))
+                  (queue :text " at "))
+                (queue :object (el-symbol-with-pos-symbol x)))
                ((bit-vector-p x) (el-print-bool-vector x out limit))
                ((gethash x active) (format out "#~D" (gethash x active)))
                ((el-string-p x)
@@ -901,9 +926,9 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
 (defun el-error-message-string (descriptor)
   (unless (listp descriptor) (el-wrong-type "listp" descriptor))
   (let* ((name (car descriptor)) (data (cdr descriptor))
-         (plain (eq name (el-intern "error")))
+         (plain (el-eq name (el-intern "error")))
          (file (and (not plain) (el-condition-p name (el-intern "file-error"))))
-         (noescape (or file (eq name (el-intern "user-error")) (eq name (el-intern "end-of-file"))))
+         (noescape (or file (el-eq name (el-intern "user-error")) (el-eq name (el-intern "end-of-file"))))
          (message (if (or plain (and file (consp data)))
                       (when (consp data) (pop data))
                       (el-condition-message name))))
