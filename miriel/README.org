@@ -298,7 +298,7 @@ unevaluated forms and debugger flags are missing.
 
 Variable watchers handle explicit assignments, aliases and unbinding.
 Dynamic binding entry and unwind do not yet notify them.
-Weak tables support key, value and =key-and-value= weakness with
+Weak tables support =key=, =value=, =key-and-value= and =key-or-value= weakness with
 =eq=, =eql= or =equal=.
 Weak =equal= tables check key identity first, then scan live keys for
 structural equality. This works best for small caches.

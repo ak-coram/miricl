@@ -150,6 +150,8 @@ export function editorImports({
   renameFile = noFileService,
   copyFile = noFileService,
   linkFile = noFileService,
+  readLock = noFileService,
+  removeLock = noFileService,
   setFileModes = noFileService,
   setFileTimes = noFileService,
   defaultFileModes = () => 0o755,
@@ -167,7 +169,7 @@ export function editorImports({
   }
   return {mirimacs: {source, redisplay, cells: (text, width) => cells(text, Infinity, width),
     save, makeDirectory, listDirectory, deleteFile, renameFile, copyFile, linkFile, setFileModes, setFileTimes, defaultFileModes,
-    caseInsensitive, access, regular, symlink, attributes, fileSystemInfo, accessibleDirectory}};
+    readLock, removeLock, caseInsensitive, access, regular, symlink, attributes, fileSystemInfo, accessibleDirectory}};
 }
 
 export async function openEditor({target, image, directory, file = '', columns = 80, rows = 22, onOutput,
@@ -185,6 +187,8 @@ export async function openEditor({target, image, directory, file = '', columns =
       renameFile: (name, destination, replace) => files.renameFile(name, destination, replace),
       copyFile: (...args) => files.copyFile(...args),
       linkFile: (from, to, symbolic, replace) => files.linkFile(from, to, symbolic, replace),
+      readLock: name => files.readLock(name),
+      removeLock: (name, id, data) => files.removeLock(name, id, data),
       setFileModes: (name, mode, nofollow) => files.setFileModes(name, mode, nofollow),
       setFileTimes: (name, stamp, nofollow) => files.setFileTimes(name, stamp, nofollow),
       defaultFileModes: () => files.defaultFileModes(),

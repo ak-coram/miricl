@@ -1,4 +1,8 @@
 ;;; A disabled service must fail before attempting to execute even a local command.
+(unless (and (null (group-name (group-gid))) (null (group-name 0)))
+  (error "A detached session inherited host group names"))
+(unless (and (null (network-interface-list)) (null (network-interface-list t 'ipv4)))
+  (error "A detached session inherited host interfaces"))
 (let ((message (condition-case failure (call-process "git" nil nil nil "--version")
                  (file-error (cadr failure)))))
   (unless (equal message (condition-case failure

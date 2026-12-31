@@ -56,7 +56,7 @@ const suites = {
     'special-round', 'big-round'],
   'src/print': ['test-dots', 'test-prin1-to-string-overrides', 'print-unibyte-symbols'],
   'src/lread': ['lread-empty-int-literal', 'lread-long-hex-integer', 'lread-escaped-lf', 'lread-misc',
-    'lread-circle', 'lread-record-1', 'lread-lread--substitute-object-in-subtree',
+    'lread-circle', 'lread-record-1', 'lread-function-source', 'lread-lread--substitute-object-in-subtree',
     'lread-char-modifiers', 'lread-char-escape-eof', 'lread-char-surrogate-1',
     'lread-char-surrogate-2', 'lread-char-surrogate-3', 'lread-char-surrogate-4',
     'lread-many-modifiers', 'lread-string-to-number-trailing-dot', 'lread-float'],
@@ -97,7 +97,7 @@ const suites = {
     'fns-tests-string-version-lessp', 'fns-tests-collate-strings', 'fns-tests-collate-sort',
     'test-bignum-hash', 'test-hash-table', 'test-hash-table-wrong-keywords', 'test-remhash',
     'test-clrhash', 'test-hash-table-p', 'test-hash-table-count', 'test-maphash',
-    'test-copy-hash-table', 'fns--define-hash-table-test',
+    'test-copy-hash-table', 'fns--define-hash-table-test', 'test-hash-function-that-mutates-hash-table',
     'test-cycle-length', 'test-cycle-safe-length', 'test-cycle-member', 'test-cycle-memq',
     'test-cycle-memql', 'test-cycle-assq', 'test-cycle-assoc', 'test-assoc-testfn',
     'test-cycle-rassq', 'test-cycle-rassoc', 'test-cycle-delq', 'test-cycle-delete',
@@ -242,8 +242,14 @@ export async function selectedTests(selection = suites, helpers = fixtures, decl
     const text = await readFile(path('../../' + file), 'utf8');
     assert.match(text.split('\n')[0], /lexical-binding:\s*t\b/u, file);
     const starts = [...text.matchAll(/^\(/gmu)];
-    function declaration(form) {
-      const matches = starts.filter(({index}) => text.startsWith(form, index));
+    function declaration(form, name) {
+      // Some test macros put the name on the following line.
+      const matches = starts.filter(({index}) => {
+        if (!text.startsWith(form, index)) return false;
+        if (!name) return true;
+        const tail = text.slice(index + form.length);
+        return /^\s/u.test(tail) && tail.trimStart().startsWith(name + ' ');
+      });
       assert.equal(matches.length, 1, 'Expected one ' + form + ' in ' + file);
       const start = matches[0].index;
       const end = declarationEnd(text, start, file);
@@ -255,7 +261,7 @@ export async function selectedTests(selection = suites, helpers = fixtures, decl
     for (const name of names) {
       assert(!seen.has(name), 'Duplicate ERT selection ' + name);
       seen.add(name);
-      cases.push({name, ...declaration('(' + (declarations[suite] ?? 'ert-deftest') + ' ' + name + ' ')});
+      cases.push({name, ...declaration('(' + (declarations[suite] ?? 'ert-deftest'), name)});
     }
   }
   return {cases, setup};

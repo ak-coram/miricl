@@ -92,6 +92,49 @@
 (def-el "user-real-uid" () *el-real-uid*)
 (def-el "group-gid" () *el-group-gid*)
 (def-el "group-real-gid" () *el-real-gid*)
+
+(defun el-group-id (gid)
+  ;; GNU cons_to_unsigned still accepts old (HIGH . LOW), (HIGH LOW ...)
+  ;; and (TOP MIDDLE . LOW) encodings. For a 32-bit gid_t the top part
+  ;; of the last form must be zero and both remaining parts fit 16 bits.
+  (or (cond ((integerp gid) (and (typep gid '(unsigned-byte 32)) gid))
+            ((floatp gid)
+             (when (and (not (el-nan-p gid)) (<= 0 gid #xffffffff))
+               (multiple-value-bind (id fraction) (truncate gid)
+                 (when (zerop fraction) id))))
+            ((consp gid)
+             (let* ((high (car gid)) (tail (cdr gid))
+                    (low (if (consp tail) (car tail) tail)))
+               (when (and (typep high '(unsigned-byte 16)) (typep low '(unsigned-byte 16)))
+                 (if (and (consp tail) (typep (cdr tail) '(unsigned-byte 16)))
+                     (and (zerop high) (+ (ash low 16) (cdr tail)))
+                     (+ (ash high 16) low)))))
+            (t (el-error "Invalid GID specification")))
+      (el-error "Not an in-range integer, integral float, or cons of integers")))
+
+(def-el "group-name" (gid)
+  "Return the name for group ID GID, or nil if unknown."
+  ;; A session without a host GID reports -1 from group-gid.
+  (unless (and (eql gid -1) (eql *el-group-gid* -1))
+    (let ((id (el-group-id gid)))
+      (declare (ignorable id))
+      (miricl:target-case
+        (:browser)
+        (:wasi)
+        (t
+         (when (and *el-process-available*
+                    (equal (js:typeof (js:property (js:global "process") "getgid")) "function"))
+           ;; Node has no getgrgid. Use the system search path and an empty
+           ;; environment, independent of Elisp's exec-path and subprocesses.
+           (handler-case
+               (let* ((result (el-host-process "/" "getent" (js:array "group" (format nil "~D" id))
+                                               t nil (js:array) js:+null+ js:+null+ "" nil))
+                      (output (js:from-js (js:property result "output")))
+                      (end (and (eql (el-from-js (js:property result "status")) 0)
+                                (stringp output) (position #\: output))))
+                 (when (and end (plusp end)) (subseq output 0 end)))
+             (js:javascript-error () nil))))))))
+
 (def-el "user-real-login-name" () (el-value (el-intern "user-real-login-name")))
 ;; The host supplies the current login, without an account enumeration
 ;; service. Use the fallback specified for system-users in this case.
@@ -348,6 +391,102 @@ If DELETE is non-nil, delete the region before running PROGRAM."
                      (*el-process-region* (funcall *el-process-region* start end delete))
                      (t (el-error "Buffer process input requires an editor")))))
     (el-call-process program input destination args)))
+
+(miricl:target-case
+  (:browser)
+  (:wasi)
+  (t
+   (defun el-interface-address (text ipv6)
+     ;; Node supplies numeric addresses, including compressed IPv6 and
+     ;; possibly a dotted IPv4 tail. Emacs reserves a final zero for the port.
+     (when (stringp text)
+       (labels ((parts (start end v6)
+                  (when (< start end)
+                    (loop for i = start then (1+ next)
+                          for next = (position (if v6 #\: #\.) text :start i :end end)
+                          if (and v6 (not next) (find #\. text :start i :end end))
+                            append (let ((bytes (parts i end nil)))
+                                     (unless (= (length bytes) 4)
+                                       (return-from el-interface-address nil))
+                                     (loop for (hi lo) on bytes by #'cddr collect (+ (* hi 256) lo)))
+                          else collect
+                            (multiple-value-bind (n stop)
+                                (parse-integer text :start i :end (or next end)
+                                                   :radix (if v6 16 10) :junk-allowed t)
+                              (unless (and n (= stop (or next end)) (<= 0 n (if v6 65535 255)))
+                                (return-from el-interface-address nil))
+                              n)
+                          while next))))
+         (let* ((gap (and ipv6 (search "::" text)))
+                (left (parts 0 (or gap (length text)) ipv6))
+                (right (and gap (parts (+ gap 2) (length text) t)))
+                (zeros (- (if ipv6 8 4) (length left) (length right))))
+           (when (if gap (plusp zeros) (zerop zeros))
+             (concatenate 'vector left (make-list zeros :initial-element 0) right '(0)))))))
+
+   (defun el-interface-entry (name entry full ipv6)
+     (let ((addr (el-interface-address (js:from-js (js:property entry "address")) ipv6))
+           (mask (when full (el-interface-address (js:from-js (js:property entry "netmask")) ipv6))))
+       (when addr
+         (cond ((not full) (cons name addr))
+               (mask
+                ;; Like GNU getifaddrs, set every host bit, also for IPv6.
+                (let ((broadcast (copy-seq addr)))
+                  (dotimes (i (1- (length addr)))
+                    (setf (aref broadcast i)
+                          (logior (aref addr i) (logxor (aref mask i) (if ipv6 65535 255)))))
+                  (list name addr broadcast mask)))))))
+
+   (defun el-network-interfaces (interfaces full family)
+     (let ((names (js:invoke (js:global "Object") "keys" interfaces)) (result nil))
+       (dotimes (i (el-from-js (js:property names "length")) result)
+         (let* ((name (js:from-js (js:property names i)))
+                (entries (js:property interfaces name)))
+           (dotimes (j (el-from-js (js:property entries "length")))
+             (let* ((entry (js:property entries j))
+                    (type (js:from-js (js:property entry "family"))))
+               (when (and (or (null family) (equal type family))
+                          (or (equal type "IPv4") (equal type "IPv6")))
+                 (let ((row (el-interface-entry name entry full (equal type "IPv6"))))
+                   (when row (push row result))))))))))))
+
+(def-el "network-interface-list" (&optional full family)
+  "List (NAME . ADDRESS) pairs, or (NAME ADDRESS BROADCAST MASK) when FULL.
+FAMILY may restrict the list to ipv4 or ipv6. Return nil if unavailable."
+  (declare (ignorable full family))
+  (miricl:target-case
+    (:browser)
+    (:wasi)
+    (t
+     (when *el-process-available*
+       (let ((type (cond ((null family) nil)
+                         ((eq family (el-intern "ipv4")) "IPv4")
+                         ((eq family (el-intern "ipv6")) "IPv6")
+                         (t (el-error "Unsupported address family")))))
+         (handler-case
+             (let ((os (js:invoke (js:global "process") "getBuiltinModule" (js:to-js "node:os"))))
+               (el-network-interfaces (js:invoke os "networkInterfaces") full type))
+           (js:javascript-error () nil)))))))
+
+;; Address formatting is also used on hosts without network processes.
+(def-el "format-network-address" (address &optional omit-port)
+  (cond ((el-string-p address) address)
+        ((consp address) (el-format "<Family %d>" (car address)))
+        ((el-vector-p address)
+         (let* ((size (length address))
+                (n (if (and omit-port (member size '(5 9))) (1- size) size))
+                (pattern (case n
+                           (4 "%d.%d.%d.%d")
+                           (5 "%d.%d.%d.%d:%d")
+                           (8 "%x:%x:%x:%x:%x:%x:%x:%x")
+                           (9 "[%x:%x:%x:%x:%x:%x:%x:%x]:%d"))))
+           (when pattern
+             ;; Only validate components that appear in the output.
+             (loop for i below n for part = (aref address i)
+                   unless (and (integerp part) (<= 0 part (if (and (<= n 5) (< i 4)) 255 65535)))
+                     return nil
+                   collect part into args
+                   finally (return (el-format-string pattern args nil))))))))
 
 (defun install-standalone-processes ()
   ;; No file name handlers or temporary buffers in the language image.

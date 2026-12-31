@@ -17,6 +17,7 @@
 (el-defvar (el-intern "write-region-inhibit-fsync") t)
 (dolist (name '("file-name-handler-alist" "inhibit-file-name-handlers" "inhibit-file-name-operation"
                 "file-coding-system-alist" "process-coding-system-alist" "network-coding-system-alist"
+                "set-auto-coding-function" "select-safe-coding-system-function"
                 "save-buffer-coding-system" "last-coding-system-used" "delete-by-moving-to-trash"
                 "write-region-annotate-functions" "write-region-post-annotation-function"
                 "write-region-annotations-so-far"
@@ -417,7 +418,8 @@
          (base (el-coding-base spec))
          (signature (eq base (el-intern "utf-8-with-signature"))))
     ;; For Unicode text these all have the same bytes before EOL conversion.
-    (unless (or signature (eq base (el-intern "utf-8"))
+    (unless (or signature (eq (el-coding-category spec) (el-intern "coding-category-undecided"))
+                (eq base (el-intern "utf-8"))
                 (eq base (el-intern "utf-8-emacs")) (eq base (el-intern "no-conversion"))
                 (eq base (el-intern "no-conversion-multibyte")) (eq base (el-intern "raw-text")))
       (el-error "Unsupported file coding system ~A" (el-symbol-name coding)))
@@ -684,7 +686,7 @@
 (defun editor-file-path (name &optional visit)
   (let ((path (editor-expand name)))
     (when (and (editor-private-path-p path)
-               (not (and visit (eq (gethash path *el-library-files*) :data))))
+               (not (and visit (gethash path *el-library-files*))))
       (editor-file-error path "Reserved editor library"))
     (when (equal (editor-basename path) "")
       (editor-file-error path "Expected a file name"))
@@ -778,12 +780,15 @@
       (let ((date (unless fixed (editor-file-date path))))
         (if date (* (- date 2208988800) 1000000000) 0))))
 
-(defun editor-virtual-attributes (path library)
+(defun editor-virtual-attributes (path library &optional source codes)
   (let* ((dir (editor-directory-p path))
          (size (cond (dir 0)
                      ((and library (not (eq (gethash path *el-library-files*) :data)))
                       (when (gethash path *el-library-files*)
-                        (multiple-value-bind (text codes) (el-read-library path)
+                        ;; A visit already has the source. Its size must describe
+                        ;; the same read, even if the archive goes offline.
+                        (multiple-value-bind (text codes)
+                            (if source (values source codes) (el-read-library path))
                           ;; Each out-of-Unicode code replaces a three-byte U+FFFD.
                           (+ (el-string-bytes text)
                              (if codes (loop for code being the hash-values of codes
@@ -891,7 +896,7 @@
                (:node (editor-node-attributes path id-format))
                (:browser (editor-virtual-attributes path nil)))))))
 
-(defun editor-visited-date (path &optional identity)
+(defun editor-visited-date (path &optional identity source codes)
   ;; For a regular visit follow the final symlink, unlike file-attributes.
   ;; Saving compares the original text even if a stat failed after I/O.
   (miricl:target-case
@@ -904,7 +909,7 @@
                (values (cons (field "mtimeNs") (field "size"))
                        (and identity (list (field "ino") (field "dev"))))))))))
     (:browser nil))
-  (let ((attrs (editor-virtual-attributes path (editor-private-path-p path))))
+  (let ((attrs (editor-virtual-attributes path (editor-private-path-p path) source codes)))
     (when attrs
       (values (cons (car (el-time-convert (sixth attrs) 1000000000)) (eighth attrs))
               (and identity (nthcdr 10 attrs))))))
@@ -919,10 +924,10 @@
   (setf (el-buffer-modified *el-buffer*) nil)
   (el-update-saved-size (el-text-size (el-current-text))))
 
-(defun editor-record-visit (path true original)
+(defun editor-record-visit (path true original &optional codes)
   ;; Only the high-level visit and save operations maintain these fields.
   ;; A new file has a canonical name before it has an inode.
-  (multiple-value-bind (date number) (if original (editor-visited-date path t) :missing)
+  (multiple-value-bind (date number) (if original (editor-visited-date path t original codes) :missing)
     (setf (el-buffer-visited-text *el-buffer*) original
           (el-buffer-visited-date *el-buffer*) date)
     (editor-note-saved)
@@ -962,13 +967,25 @@
                     (mapcar (lambda (key) (* block (el-from-js (js:property info key))))
                             '("blocks" "bfree" "bavail")))))))))))
 
-(defun editor-insert-coding (beg end)
-  ;; For an explicit coding or a byte range, retain the original octets
-  ;; through decoding. Offsets can split a UTF-8 character. In a unibyte
-  ;; buffer only the requested conversion of line endings applies.
-  (let ((coding (editor-variable "coding-system-for-read")))
-    (cond ((editor-variable "enable-multibyte-characters")
-           (or coding (and (or beg end) (el-intern "undecided"))))
+(defun editor-detect-file-coding (path bytes beg end replace)
+  ;; Give Mule's cookie detector and file-name callbacks the undecoded
+  ;; bytes at point, without exposing a partial insertion to the caller.
+  (let ((work (el-create-buffer (el-unique-buffer-name " *code-converting-work*") t))
+        (detect (editor-variable "set-auto-coding-function")))
+    (unwind-protect
+         (el-with-thread-buffer (work)
+           (setf (gethash (el-intern "enable-multibyte-characters") *el-locals*) nil)
+           (el-buffer-reset (el-string bytes))
+           (or (and detect (plusp (length bytes)) (el-funcall detect path (length bytes)))
+               (car (el-funcall (el-intern "find-operation-coding-system")
+                                (el-intern "insert-file-contents") path nil beg end replace))))
+      (el-kill-buffer work))))
+
+(defun editor-insert-coding (path bytes beg end replace)
+  ;; In a unibyte buffer only the requested conversion of line endings applies.
+  (let ((coding (or (editor-variable "coding-system-for-read")
+                    (editor-detect-file-coding path bytes beg end replace))))
+    (cond ((editor-variable "enable-multibyte-characters") (or coding (el-intern "undecided")))
           ((and coding (eq (el-coding-category (el-coding coding)) (el-intern "coding-category-raw-text"))) coding)
           (t (el-coding-ending (el-intern "raw-text") (and coding (el-coding-eol (el-coding coding))))))))
 
@@ -1010,6 +1027,23 @@
     (el-wrong-type "inserted-chars" value))
   value)
 
+(defun editor-insert-file-text (text visit point)
+  ;; A full revisit synchronizes the buffer with the file, so hide
+  ;; its name from the first-edit check. A plain visit populates an
+  ;; empty buffer before the ordinary change hooks become active.
+  (cond ((and visit point (not (el-buffer-restriction *el-buffer*)))
+         (let ((name (el-intern "buffer-file-name")))
+           (progv (list name) (list (el-binding-value name nil))
+             (editor-replace-file-text text point))))
+        (point (editor-replace-file-text text point))
+        (t (let ((start (el-point)))
+             (if visit
+                 (let ((inhibit (el-intern "inhibit-modification-hooks")))
+                   (progv (list inhibit) (list (el-binding-value inhibit t)) (el-insert text)))
+                 (el-insert text))
+             (el-goto start)
+             (length text)))))
+
 (defun editor-after-file-read (count visit replace)
   ;; Mule decides buffer-file-coding-system using the existing local
   ;; settings and last-coding-system-used, including for non-visits.
@@ -1036,13 +1070,22 @@
                       (setq count result))))))))))
   count)
 
+(defun editor-read-buffer-file (path visit &optional beg end)
+  ;; A source read returns decoded text and optional Emacs character
+  ;; codes. Never look for an unregistered private name on the host.
+  (if (and (editor-private-path-p path) (not (eq (gethash path *el-library-files*) :data)))
+      (when (gethash path *el-library-files*)
+        (when (or beg end) (editor-file-error path "Expected a complete library"))
+        (el-read-library path))
+      (editor-read-file path beg end (not visit))))
+
 (defun editor-insert-file (filename &optional visit beg end replace)
   (when (and visit (el-buffer-base *el-buffer*))
     (el-error "Cannot do file visiting in an indirect buffer"))
   (el-check-writable)
   (let* ((path (editor-expand-file-name filename))
          (operation (el-intern "insert-file-contents"))
-         (handler (editor-file-handler path operation)) input-coding)
+         (handler (editor-file-handler path operation)))
     (when handler
       (return-from editor-insert-file
         (prog1 (el-funcall handler operation path visit beg end replace)
@@ -1055,29 +1098,21 @@
     (when (and beg end) (setq end (max beg end)))
     (when (editor-directory-p path)
       (el-signal "file-error" (list "Read error" "Is a directory" path)))
-    (multiple-value-bind (source codes)
-        (if (and (editor-private-path-p path) (not (eq (gethash path *el-library-files*) :data)))
-            (when (gethash path *el-library-files*)
-              (when (or visit beg end) (editor-file-error path "Expected a complete library"))
-              (el-read-library path))
-            (progn
-              (unless visit (setq input-coding (editor-insert-coding beg end)))
-              (editor-read-file path beg end input-coding)))
+    (multiple-value-bind (source codes) (editor-read-buffer-file path visit beg end)
       (unless source (el-signal "file-missing" (list "Opening input file" path)))
       (multiple-value-bind (body coding)
-          (if input-coding (el-convert-string source input-coding nil t)
+          (if (el-byte-string-p source)
+              (el-convert-string source (editor-insert-coding path source beg end replace) nil t)
               (editor-decode-text source codes))
         (let ((text (editor-coded-text body))
               (point (when replace (el-copy-marker (el-point)))))
           (unwind-protect
-               (let ((count (if replace (editor-replace-file-text text point)
-                                (let ((start (el-point)))
-                                  (el-insert text) (el-goto start) (length text)))))
+               (let ((count (editor-insert-file-text text visit point)))
                  (editor-set "last-coding-system-used" coding)
                  (when visit
                    (setf (el-buffer-file *el-buffer*) path
                          (el-buffer-visited-text *el-buffer*) source
-                         (el-buffer-visited-date *el-buffer*) (editor-visited-date path))
+                         (el-buffer-visited-date *el-buffer*) (editor-visited-date path nil source codes))
                    (editor-note-saved))
                  (list path (editor-after-file-read count visit replace)))
             (when point
@@ -1125,26 +1160,18 @@
                 (if (eq recorded :missing) (not now)
                     (and now (= (car now) (car recorded))
                          (or (null (cdr recorded)) (eql (cdr now) (cdr recorded)))))))))))
-;; Neither editor backend acquires lock files.
-(el-defvar (el-intern "create-lockfiles") nil)
-(def-el "lock-buffer" (&optional file)
-  (when (and file (not (el-string-p file))) (el-wrong-type "stringp" file))
-  (let ((target (or file (editor-variable "buffer-file-truename"))))
-    (when (and target (editor-variable "create-lockfiles") (el-buffer-modified *el-buffer*))
-      (editor-file-error target "Lock files are unavailable"))))
-(def-el "unlock-buffer" () nil)
 
-(defun editor-file-buffer (path original &optional imported)
-  (multiple-value-bind (text coding) (editor-decode-text (or original ""))
+(defun editor-file-buffer (path original &optional imported codes)
+  (multiple-value-bind (text coding) (editor-decode-text (or original "") codes)
     (let* ((true (editor-visit-truename path))
            (buffer (el-create-buffer (el-unique-buffer-name (editor-basename path)))))
       (el-with-thread-buffer (buffer)
         (el-buffer-reset text path)
-        (editor-record-visit path true (unless imported original))
+        (editor-record-visit path true (unless imported original) codes)
         (editor-set "default-directory" (editor-directory path))
         (editor-set "buffer-file-coding-system" coding)
         (editor-set "last-coding-system-used" coding)
-        (when (eq (gethash path *el-library-files*) :data)
+        (when (editor-private-path-p path)
           ;; Use GNU format.el for the read-only distribution, including
           ;; text/enriched greetings. Never save decoded text over these files.
           (handler-case
@@ -1423,6 +1450,167 @@
             ((and (>= (length name) 2) (string= name "/:" :end1 2)) (setq name (subseq name 2)))))
     (editor-make-link name linkname ok-if-already-exists t)))
 
+;; files.el supplies the lock name, including transforms. A lock belongs
+;; to this session only while the entry we created still has its original
+;; identity and contents. A PID alone can be shared by multiple VMs.
+(el-defvar (el-intern "create-lockfiles") nil)
+(defvar *editor-locks* (make-hash-table :test 'equal))
+
+(defun editor-lock-path (file)
+  (let* ((expanded (editor-expand-file-name file))
+         (name (el-funcall (el-intern "make-lock-file-name") expanded)))
+    (when name
+      (let ((path (editor-expand (editor-filename-string name))))
+        (unless (or (editor-private-path-p path) (equal path expanded))
+          (editor-file-path path))))))
+
+(miricl:target-case
+  (:node
+   (js:define-import editor-host-read-lock ("mirimacs" "readLock") (:string) :value)
+   (js:define-import editor-host-remove-lock ("mirimacs" "removeLock") (:string :string :string) :void)
+   (defun editor-lock-entry (path)
+     (handler-case
+         (let ((entry (js:from-js (editor-host-read-lock path))))
+           (unless (eq entry js:+null+)
+             (cons (js:from-js (js:property entry "id")) (js:from-js (js:property entry "data")))))
+       (js:javascript-error () (editor-file-error path "Cannot read file lock"))))
+   (defun editor-create-lock (path data)
+     (unless (js:can-await-p) (editor-file-error path "Locking requires an asynchronous callback"))
+     (handler-case (js:await (editor-host-link data path 1 0))
+       (js:javascript-error (c)
+         (let ((code (js:from-js (js:property (js:javascript-error-value c) "code"))))
+           (if (member code '("ENOSYS" "ENAMETOOLONG" "EPERM") :test #'equal)
+               (editor-write-file path data nil)
+               (editor-node-file-error c :symlink data path))))))
+   (defun editor-remove-lock (path entry)
+     (handler-case (editor-host-remove-lock path (car entry) (cdr entry))
+       (js:javascript-error () (editor-file-error path "Cannot remove file lock")))))
+  (:browser
+   (defun editor-lock-entry (path)
+     (case (editor-file-kind path)
+       (:directory (editor-file-error path "Is a directory"))
+       (:file (cons (editor-entry-id (editor-virtual-entry path nil nil)) (editor-read-file path)))))
+   (defun editor-create-lock (path data)
+     (miricl-threads:without-interrupts (editor-write-file path data nil)))
+   (defun editor-remove-lock (path entry)
+     (miricl-threads:without-interrupts
+       (when (equal entry (editor-lock-entry path)) (editor-change-entry path))))))
+
+(defun editor-lock-text-p (data)
+  ;; A symbolic lock target is a single component, never a path.
+  (not (find-if (lambda (c) (or (< (char-code c) 32) (char= c #\/) (char= c #\\))) data)))
+
+(defun editor-lock-data ()
+  ;; Boot time is optional in the GNU protocol and unavailable in the VM.
+  (let ((user (el-funcall (el-intern "user-login-name")))
+        (host (el-funcall (el-intern "system-name")))
+        (pid (el-funcall (el-intern "emacs-pid"))))
+    (when (and (integerp pid) (plusp pid))
+      (let ((data (format nil "~A@~A.~D" (if (el-string-p user) (el-string user) "")
+                          (if (el-string-p host) (substitute #\- #\@ (el-string host)) "") pid)))
+        (when (editor-lock-text-p data) data)))))
+
+(defun editor-foreign-lock (path data)
+  ;; In USER@HOST.PID[:BOOT] USER can contain '@', HOST can contain
+  ;; dots, and CIFS can translate the colon to U+F022.
+  (let* ((at (position #\@ data :from-end t))
+         (dot (position #\. data :from-end t))
+         (colon (or (and dot (position-if (lambda (c) (or (char= c #\:) (= (char-code c) #xf022)))
+                                          data :start (1+ dot)))
+                    (length data))))
+    (flet ((decimal (start end)
+             (when (and (< start end) (char= (char data start) #\-)) (incf start))
+             (and (< start end) (loop for i from start below end always (char<= #\0 (char data i) #\9)))))
+      (unless (and at dot (< at dot) (decimal (1+ dot) colon)
+                   (or (= colon (length data)) (decimal (1+ colon) (length data)))
+                   (editor-lock-text-p data))
+        (editor-file-error path "Invalid file lock")))
+    (values (subseq data 0 at)
+            (format nil "~A (pid ~A)" (subseq data 0 dot) (subseq data (1+ dot) colon)))))
+
+(defun editor-lock-owner (path &optional data)
+  (let* ((created (and data (handler-case (progn (editor-create-lock path data) t)
+                              (elisp-error (c)
+                                (unless (el-condition-p (el-error-symbol c) (el-intern "file-error"))
+                                  (error c))))))
+         (entry (editor-lock-entry path)))
+    (when (and created (equal data (cdr entry)))
+      (setf (gethash (copy-seq path) *editor-locks*) entry))
+    (cond ((and entry (equal entry (gethash path *editor-locks*))) (values t entry))
+          (t (remhash path *editor-locks*)
+             (when entry (editor-foreign-lock path (cdr entry)))))))
+
+(defun editor-try-lock (path &optional data)
+  ;; GNU filelock.c lets edits continue after file system failures.
+  ;; A conflict signaled by userlock.el must still abort the change.
+  (handler-case (editor-lock-owner path data)
+    (elisp-error (c)
+      (unless (el-condition-p (el-error-symbol c) (el-intern "file-error")) (error c)))))
+
+(defun editor-lock-file (file)
+  (let* ((buffer *el-buffer*) (op (el-intern "lock-file")) (handler (editor-file-handler file op)))
+    (prog1
+        (el-with-thread-buffer (buffer)
+          (if handler (el-funcall handler op file)
+              (let ((path (and (editor-variable "create-lockfiles") (editor-lock-path file)))
+                    (owner (el-funcall (el-intern "get-truename-buffer") file)))
+                ;; Check for supersession even with lock files disabled.
+                (when (and owner (not (el-funcall (el-intern "verify-visited-file-modtime") owner))
+                           (el-funcall (el-intern "file-exists-p") file)
+                           (not (and path (eq t (editor-try-lock path)))))
+                  (el-funcall (el-intern "userlock--ask-user-about-supersession-threat") file))
+                (when path
+                  (multiple-value-bind (user opponent) (editor-try-lock path (editor-lock-data))
+                    (when (and (stringp user) (el-funcall (el-intern "ask-user-about-lock") file opponent))
+                      ;; Neither host can safely replace another session's lock.
+                      (el-signal "file-locked" (list file opponent "Cannot take over another lock")))))
+                nil)))
+      (unless (el-buffer-name buffer) (el-error "File check killed its buffer")))))
+
+(defun editor-unlock-file (file)
+  (let* ((op (el-intern "unlock-file")) (handler (editor-file-handler file op)))
+    (el-with-thread-buffer (*el-buffer*)
+      (cond (handler (el-funcall handler op file))
+            ((or (editor-variable "create-lockfiles") (plusp (hash-table-count *editor-locks*)))
+             (handler-case
+                 (let ((path (editor-lock-path file)))
+                   (when path
+                     (multiple-value-bind (owner entry) (editor-lock-owner path)
+                       (when (eq owner t)
+                         (editor-remove-lock path entry)
+                         (remhash path *editor-locks*)))))
+               (elisp-error (c)
+                 (unless (el-condition-p (el-error-symbol c) (el-intern "file-error")) (error c))
+                 (el-funcall (el-intern "userlock--handle-unlock-error")
+                             (list (el-intern "file-error") "Unlocking file" (car (el-error-data c)) file))))))))
+  nil)
+
+(el-primitives ("lock-file" (file) editor-lock-file)
+               ("unlock-file" (file) editor-unlock-file))
+
+(def-el "file-locked-p" (filename)
+  (let* ((op (el-intern "file-locked-p")) (handler (editor-file-handler filename op)))
+    (if handler (el-funcall handler op filename)
+        (let ((path (editor-lock-path filename)))
+          (when path
+            (handler-case (values (editor-lock-owner path))
+              (elisp-error (c)
+                (unless (el-condition-p (el-error-symbol c) (el-intern "file-error")) (error c))
+                (el-signal "file-error" (list "Testing file lock" (car (el-error-data c)) filename)))))))))
+
+(def-el "lock-buffer" (&optional file)
+  (when (and file (not (el-string-p file))) (el-wrong-type "stringp" file))
+  (let ((target (or file (editor-variable "buffer-file-truename"))))
+    (when (and target (el-buffer-modified *el-buffer*)) (editor-lock-file target)))
+  nil)
+
+(defun editor-unlock-buffer (buffer)
+  (when (el-buffer-modified buffer)
+    (let ((file (let ((*el-locals* (el-buffer-locals buffer))) (editor-variable "buffer-file-truename"))))
+      (when (el-string-p file) (editor-unlock-file file)))))
+
+(def-el "unlock-buffer" () (editor-unlock-buffer *el-buffer*))
+
 (defun editor-output-string (value)
   ;; Preserve byte strings which contain UTF-8. Never pass an invalid
   ;; byte sequence through a host string and silently change its contents.
@@ -1431,18 +1619,19 @@
         (error () (el-error "Cannot write non-UTF-8 data to a text file")))))
 
 (defun editor-output-region (start end annotations)
-  (if (null annotations) (editor-output-string (el-buffer-value start end))
+  (if (null annotations) (el-buffer-value start end)
       ;; An annotation is inserted before its position. One at END
-      ;; follows the last character written, including for empty spans.
-      (with-output-to-string (out)
-        (let ((at start))
-          (dolist (entry annotations)
-            (let ((pos (car entry)))
-              (when (<= at pos end)
-                (write-string (editor-output-string (el-buffer-value at pos)) out)
-                (write-string (editor-output-string (cdr entry)) out)
-                (setq at pos))))
-          (write-string (editor-output-string (el-buffer-value at end)) out)))))
+      ;; follows the last character written. Keep raw characters intact
+      ;; until the coding system has been selected.
+      (let ((at start) parts)
+        (dolist (entry annotations)
+          (let ((pos (car entry)))
+            (when (<= at pos end)
+              (push (el-buffer-value at pos) parts)
+              (push (cdr entry) parts)
+              (setq at pos))))
+        (push (el-buffer-value at end) parts)
+        (el-concat-characters (nreverse parts)))))
 
 (defun editor-write-formats (auto-save)
   (let ((formats (if auto-save (editor-variable "buffer-auto-save-file-format") t)))
@@ -1481,9 +1670,7 @@
                         (el-list-length formats)
                         (loop for fmt in (copy-list formats) for i from 0
                               do (annotate (el-intern "format-annotate-function") fmt i))))
-                    (funcall writer (if (el-string-p start) (editor-output-string start)
-                                        (editor-output-region (or start (el-point-min))
-                                                              (if start end (el-point-max)) annotations))))
+                    (funcall writer start end annotations))
                (dolist (buffer buffers)
                  (when (el-buffer-name buffer)
                    (el-set-buffer buffer)
@@ -1492,21 +1679,46 @@
         (el-funcall (el-intern "mirimacs--restore-restriction") saved)))))
 
 (defun editor-write-at (path previous contents append)
-  (cond ((null append) contents)
-        ((not (realp append)) (concatenate 'string previous contents))
-        (t
-         ;; A numeric APPEND is a byte offset. The text service cannot
-         ;; create sparse files or publish a partial UTF-8 character.
-         (let* ((bytes (miricl-utf8:encode (or previous "")))
-                (replacement (miricl-utf8:encode contents)))
-           (unless (and (integerp append) (<= 0 append (length bytes)))
-             (editor-file-error path "Invalid offset for a UTF-8 text file"))
-           (let ((out (make-array (max (length bytes) (+ append (length replacement)))
-                                  :element-type '(unsigned-byte 8))))
-             (replace out bytes)
-             (replace out replacement :start1 append)
-             (handler-case (miricl-utf8:decode out)
-               (error () (editor-file-error path "Invalid UTF-8 after write"))))))))
+  ;; A replacement can change the encoding. Keep the original bytes
+  ;; for the conflict check and validate the resulting UTF-8 on edit.
+  (if (null append) contents
+      (let* ((bytes (editor-file-bytes (or previous "")))
+             (replacement (editor-file-bytes contents))
+             (offset (if (realp append) append (length bytes))))
+        (unless (and (integerp offset) (<= 0 offset (length bytes)))
+          (editor-file-error path "Invalid file offset"))
+        (let ((out (make-array (max (length bytes) (+ offset (length replacement)))
+                               :element-type '(unsigned-byte 8))))
+          (replace out bytes)
+          (replace out replacement :start1 offset)
+          (if (stringp contents) (editor-file-text path out) out)))))
+
+(defun editor-write-coding (start end file append visit lockname)
+  (or (editor-variable "coding-system-for-write")
+      (let* ((local (el-intern "buffer-file-coding-system"))
+             (coding (or (and (el-local-p local) (el-value local))
+                         (cdr (el-funcall (el-intern "find-operation-coding-system")
+                                          (el-intern "write-region") start end file append visit lockname))
+                         (el-value local) (el-intern "utf-8-unix")))
+             (category (el-coding-category (el-coding coding)))
+             (select (editor-variable "select-safe-coding-system-function")))
+        ;; Mule resolves undecided encodings using the coding cookie and
+        ;; the text being written, and checks charset representability.
+        (if (and (or (eq category (el-intern "coding-category-undecided"))
+                     (eq category (el-intern "coding-category-charset")))
+                 select (el-fboundp select))
+            (or (el-funcall select start end coding nil file) coding)
+            coding))))
+
+(defun editor-encode-output (text coding)
+  (let ((category (el-coding-category (el-coding coding))))
+    (if (or (eq category (el-intern "coding-category-raw-text"))
+            (eq category (el-intern "coding-category-charset"))
+            ;; An automatically selected UTF-8 coding still writes a
+            ;; unibyte string's original octets, including raw bytes.
+            (and (el-byte-string-p text) (not (editor-variable "coding-system-for-write"))))
+        (el-convert-string text coding t t)
+        (editor-encode-text (editor-output-string text) coding))))
 
 (defvar *editor-auto-saving* nil)
 
@@ -1534,22 +1746,23 @@
           (let* ((file (editor-file-path path))
                  (previous (cond ((eq mustbenew (el-intern "excl")) nil)
                                  ((and auto-save visiting) (el-buffer-visited-text *el-buffer*))
-                                 (t (editor-read-file file))))
+                                 (t (editor-read-file file nil nil t))))
                  coding contents)
             (when (and mustbenew previous) (editor-query-overwrite file))
-            (flet ((output (text)
+            (flet ((output (from to annotations)
+                     (unless from (setq from (el-point-min) to (el-point-max)))
                      (setq coding (if (and auto-save (not visiting)) (el-intern "utf-8-emacs-unix")
-                                      (or (editor-variable "coding-system-for-write") (editor-file-coding)))
-                           contents (editor-write-at file previous (editor-encode-text text coding) append))
-                     (editor-write-file file contents previous (and append (not (realp append))))))
-              (cond ((or (editor-variable "write-region-post-annotation-function")
+                                      (editor-write-coding from to file append visit lockname)))
+                     (let* ((text (if (el-string-p from) from (editor-output-region from to annotations)))
+                            (encoded (editor-encode-output text coding)))
+                       (setq contents (editor-write-at file previous encoded append))
+                       (editor-write-file file contents previous (and append (not (realp append)))))))
+              (cond ((or (null start) (editor-variable "write-region-post-annotation-function")
                          (and (not (el-string-p start))
                               (or (editor-write-formats auto-save)
                                   (editor-variable "write-region-annotate-functions"))))
                      (editor-write-annotations start end #'output auto-save))
-                    ((null start) (output (editor-output-string (el-buffer-string))))
-                    ((el-string-p start) (output (editor-output-string start)))
-                    (t (output (editor-output-string (el-buffer-value start end))))))
+                    (t (output start end nil))))
             (editor-set "last-coding-system-used" coding)
             (when (and visiting (or (not auto-save)
                                     (and (eq *editor-auto-saving* *el-buffer*)
@@ -1743,7 +1956,9 @@ If CURRENT-ONLY is non-nil, save only the current buffer."
                                   (list (el-funcall (el-intern "abbreviate-file-name") name)) :success))
                 (el-error "~A is a directory" file)))
           (let ((path (editor-file-path file t)))
-            (or (editor-visiting path) (editor-file-buffer path (editor-read-file path))))))))
+            (or (editor-visiting path)
+                (multiple-value-bind (source codes) (editor-read-buffer-file path t)
+                  (editor-file-buffer path source nil codes))))))))
 
 (def-el "save-buffer" (&optional arg)
   (declare (ignore arg))

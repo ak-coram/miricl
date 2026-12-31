@@ -146,22 +146,21 @@
        stderr))))
 
 (defun el-notify-process (process message &optional filterp)
-  (let ((*el-match-data* nil) (*el-match-buffer* nil)
-        (inhibit (el-intern "inhibit-quit")) (mark (el-intern "deactivate-mark")))
-    (progv (list inhibit mark)
-           (list (el-binding-value inhibit t) (el-binding-value mark (el-cell mark)))
-      (handler-case
-          (el-funcall (if filterp (el-process-filter process) (el-process-sentinel process))
-                      process message)
-        (elisp-error (condition)
-          (when (or (el-value (el-intern "debug-on-error"))
-                    (not (el-condition-p (el-error-symbol condition) (el-intern "error"))))
-            (error condition))
-          (el-funcall (el-intern "message")
-                      (if filterp "Error in process filter: %S" "Error in process sentinel: %S")
-                      (el-error-descriptor condition))
-          (let ((pause (el-value (el-intern "process-error-pause-time"))))
-            (when (and (realp pause) (plusp pause)) (el-wait-with-timers pause))))))))
+  (let ((*el-match-data* nil) (*el-match-buffer* nil) (mark (el-intern "deactivate-mark")))
+    (el-with-inhibited-quit
+      (progv (list mark) (list (el-binding-value mark (el-cell mark)))
+        (handler-case
+            (el-funcall (if filterp (el-process-filter process) (el-process-sentinel process))
+                        process message)
+          (elisp-error (condition)
+            (when (or (el-value (el-intern "debug-on-error"))
+                      (not (el-condition-p (el-error-symbol condition) (el-intern "error"))))
+              (error condition))
+            (el-funcall (el-intern "message")
+                        (if filterp "Error in process filter: %S" "Error in process sentinel: %S")
+                        (el-error-descriptor condition))
+            (let ((pause (el-value (el-intern "process-error-pause-time"))))
+              (when (and (realp pause) (plusp pause)) (el-wait-with-timers pause)))))))))
 
 (defvar *el-notify-process* #'el-notify-process)
 

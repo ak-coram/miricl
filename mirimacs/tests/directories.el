@@ -239,6 +239,45 @@
           (insert-file-contents crlf)
           (unless (equal (buffer-string) (cadr entry))
             (error "Raw text write lost bytes or line endings for %S" (car entry))))))
+    ;; Confirm that the detector actually ran and saw the original bytes
+    ;; on both file services, even when it exits before decoding.
+    (with-temp-buffer
+      (let ((bytes (unibyte-string #xc3 #xff ?x))
+            (set-auto-coding-function
+             (lambda (_path size)
+               (throw 'detected (buffer-substring (point) (+ (point) size))))))
+        (write-region bytes nil crlf nil 'silent)
+        (unless (and (equal bytes (catch 'detected (insert-file-contents crlf)))
+                     (zerop (buffer-size)))
+          (error "Coding detection changed the bytes or left a partial insertion"))))
+    ;; Both file services must compare the original bytes on replacement,
+    ;; including edits made by a hook between the read and the write.
+    (when (eq system-type 'mirimacs)
+      (let ((coding-system-for-write 'binary) changed)
+        (write-region (unibyte-string 255 0) nil crlf nil 'silent)
+        (write-region (unibyte-string 192) nil crlf t 'silent)
+        (let ((write-region-annotate-functions
+               (list (lambda (_from _to)
+                       (write-region (unibyte-string 128) nil crlf 1 'silent)
+                       (setq changed t)
+                       nil))))
+          (unless (and (condition-case nil (write-region nil nil crlf nil 'silent)
+                         (file-error t))
+                       changed
+                       (condition-case nil (write-region "x" nil crlf 4 'silent)
+                         (file-error t))
+                       (with-temp-buffer
+                         (set-buffer-multibyte nil)
+                         (insert-file-contents-literally crlf)
+                         (equal (buffer-string) (unibyte-string 255 128 192))))
+            (error "Binary append, overwrite or conflict check lost bytes"))))
+      (let ((coding-system-for-write 'utf-8-unix)
+            (coding-system-for-read 'utf-8-unix))
+        (write-region "λ😀" nil crlf nil 'silent)
+        (with-temp-buffer
+          (insert-file-contents crlf)
+          (unless (equal (buffer-string) "λ😀")
+            (error "UTF-8 replacement of a binary file failed")))))
     (when (and (string-suffix-p "-node" system-configuration)
                (not (file-name-case-insensitive-p temporary-file-directory)))
       (dolist (path (list file dir))
@@ -247,6 +286,66 @@
 
 (defun mirimacs-test-written (file)
   (with-temp-buffer (insert-file-contents file) (buffer-string)))
+
+;; Both the browser's regular locks and the terminal's symbolic locks
+;; must protect a replacement entry, including a copy of the old one.
+(let* ((create-lockfiles t)
+       (file (make-temp-file (expand-file-name "edit-")))
+       (lock (make-lock-file-name file)))
+  (unwind-protect
+      (with-temp-buffer
+        (setq buffer-file-name file buffer-file-truename file)
+        (insert "one")
+        (let ((data (or (file-symlink-p lock) (mirimacs-test-written lock))))
+          (unless (and (eq (file-locked-p file) t)
+                       (string-prefix-p (concat (user-login-name) "@") data))
+            (error "The lock does not identify this session"))
+          (delete-file lock)
+          (write-region "other@remote.site.123:45" nil lock nil 'silent)
+          (set-buffer-modified-p nil)
+          (unless (equal (file-locked-p file) "other")
+            (error "Clearing a buffer removed another user's lock"))
+          (delete-file lock)
+          (insert "two")
+          (when (eq system-type 'mirimacs)
+            (delete-file lock)
+            (write-region data nil lock nil 'silent)
+            (unlock-buffer)
+            (unless (equal data (mirimacs-test-written lock))
+              (error "Unlock removed a replacement with matching contents")))
+          (delete-file lock)
+          (write-region "broken" nil lock nil 'silent)
+          (lock-buffer)
+          (unless (and (condition-case nil (progn (file-locked-p file) nil) (file-error t))
+                       (equal "broken" (mirimacs-test-written lock)))
+            (error "An invalid lock was accepted or replaced"))
+          (delete-file lock)
+          (lock-buffer)
+          (unless (eq (file-locked-p file) t) (error "Failed to lock after recovery"))))
+    (when (file-attributes lock) (delete-file lock))
+    (delete-file file)))
+
+;; Aborting the first edit must leave the buffer ready for a revisit,
+;; including on hosts that do not create lock files.
+(let* ((file (make-temp-file (expand-file-name "stale-") nil ".txt" "old"))
+       (buf (find-file-noselect file))
+       (decline (lambda (path) (signal 'quit (list path)))))
+  (unwind-protect
+      (with-current-buffer buf
+        (write-region "more" nil file t 'silent)
+        (advice-add 'ask-user-about-supersession-threat :override decline)
+        (unless (and (condition-case err (progn (insert "x") nil)
+                       (quit (equal (cadr err) buffer-file-truename)))
+                     (not (buffer-modified-p)) (equal (buffer-string) "old")
+                     (not (verify-visited-file-modtime)))
+          (error "Quitting an edit changed a stale buffer"))
+        (insert-file-contents file t nil nil t)
+        (unless (and (equal (buffer-string) "oldmore") (verify-visited-file-modtime)
+                     (not (buffer-modified-p)))
+          (error "Revisiting did not refresh the buffer and its file stamp")))
+    (advice-remove 'ask-user-about-supersession-threat decline)
+    (kill-buffer buf)
+    (delete-file file)))
 
 ;; An edit made after the write still needs to reach the recovery file.
 (let ((file (make-temp-file (expand-file-name "recover-"))))

@@ -2,6 +2,17 @@
 
 (defvar mirimacs-reset-variable 'default)
 
+;; Both names start void. A watcher can redirect the transfer to a
+;; built-in variable, which must keep its binding.
+(let ((alias (make-symbol "alias")) (base (make-symbol "base"))
+      (left-margin 12))
+  (add-variable-watcher base (lambda (name _value op _where)
+                               (when (eq op 'let) (defvaralias name 'left-margin))))
+  (unless (and (condition-case nil (progn (defvaralias alias base) nil) (error t))
+               (eq (indirect-variable base) 'left-margin)
+               (eq (indirect-variable alias) alias) (= left-margin 12))
+    (error "A redirected alias transfer unbound a built-in variable")))
+
 (let ((local (make-symbol "local")) (alias (make-symbol "alias"))
       (automatic (make-symbol "automatic")))
   (defvaralias alias local)

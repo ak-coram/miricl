@@ -117,18 +117,30 @@
 (defun el-terminator-p (ch)
   (or (el-space-p ch) (find ch "()[];\"'`,#")))
 
+;; A string has a fixed END. For a function stream the same scanner
+;; requests just enough input to inspect the next character.
+(defun el-input-available-p (index end)
+  (if (integerp end) (< index end) (funcall end index)))
+
+(defun el-input-position (ch source start end)
+  (if (integerp end)
+      (position ch source :start start :end end)
+      (loop for i from start while (el-input-available-p i end)
+            when (char= (char source i) ch) return i)))
+
 (defun el-dot-tail-p (s i end)
   ;; A dot before a character literal introduces a tail, but a dot
   ;; immediately before a closing delimiter names the symbol ".".
-  (or (= i end) (el-space-p (char s i)) (find (char s i) "([;\"'`,#?")))
+  (or (not (el-input-available-p i end)) (el-space-p (char s i)) (find (char s i) "([;\"'`,#?")))
 
 (defun el-skip-space (source index end)
-  (loop while (< index end) for ch = (char source index)
+  (loop while (el-input-available-p index end) for ch = (char source index)
         do (cond ((el-space-p ch) (incf index))
                  ((or (char= ch #\;)
-                      (and (char= ch #\#) (< (1+ index) end)
+                      (and (char= ch #\#) (el-input-available-p (1+ index) end)
                            (char= (char source (1+ index)) #\!)))
-                  (setf index (or (position #\Newline source :start index :end end) end)))
+                  (setf index (or (el-input-position #\Newline source index end)
+                                  (if (integerp end) end (length source)))))
                  (t (return))))
   index)
 
@@ -207,10 +219,10 @@
 
 (defun el-read-word (s start end shorthands origin &optional prefix)
   (let ((i start) (escaped nil))
-    (loop while (and (< i end) (not (el-terminator-p (char s i))))
+    (loop while (and (el-input-available-p i end) (not (el-terminator-p (char s i))))
           do (when (char= (char s i) #\\)
                (setf escaped t)
-               (when (= (incf i) end) (el-end-of-input i)))
+               (unless (el-input-available-p (incf i) end) (el-end-of-input i)))
              (when (and *el-source-codes* (el-nonscalar-p (el-source-code s i)))
                (el-invalid-read i "Non-Unicode character in symbol name"))
              (incf i))
@@ -233,10 +245,10 @@
 
 (defun el-read-radix (s start end base)
   (unless (<= 2 base 36) (el-invalid-read start "Invalid integer base"))
-  (let* ((i (if (and (< start end) (find (char s start) "+-")) (1+ start) start))
+  (let* ((i (if (and (el-input-available-p start end) (find (char s start) "+-")) (1+ start) start))
          (digits i))
-    (loop while (and (< i end) (digit-char-p (char s i) base)) do (incf i))
-    (when (or (= i digits) (and (< i end) (not (el-terminator-p (char s i)))))
+    (loop while (and (el-input-available-p i end) (digit-char-p (char s i) base)) do (incf i))
+    (when (or (= i digits) (and (el-input-available-p i end) (not (el-terminator-p (char s i)))))
       (el-invalid-read start "Invalid digits for integer base"))
     (values (parse-integer s :start start :end i :radix base) i)))
 
@@ -245,23 +257,25 @@
   ;; For an ordinary #@ count the file byte offset is unusable on a
   ;; decoded string or buffer. Skip to the terminating unit separator.
   (let ((i start) (count 0))
-    (loop while (and (< i end) (char<= #\0 (char source i) #\9)) do
+    (loop while (and (el-input-available-p i end) (char<= #\0 (char source i) #\9)) do
       (setq count (+ (* count 10) (digit-char-p (char source i))))
       ;; Match the signed file offset checked by GNU skip_lazy_string.
       (unless (typep count '(signed-byte 64)) (el-invalid-read i "#@"))
       (incf i)
       (when (and (= i (+ start 2)) (zerop count))
-        (return-from el-read-skip (values end t))))
+        (unless (integerp end)
+          (loop while (el-input-available-p i end) do (incf i)))
+        (return-from el-read-skip (values (if (integerp end) end i) t))))
     ;; A positive count includes the separator after the digits.
-    (when (and (plusp count) (< i end)) (incf i))
-    (let ((stop (position (code-char 31) source :start i :end end)))
-      (values (if stop (1+ stop) end) nil))))
+    (when (and (plusp count) (el-input-available-p i end)) (incf i))
+    (let ((stop (el-input-position (code-char 31) source i end)))
+      (values (if stop (1+ stop) (if (integerp end) end (length source))) nil))))
 
 (defun el-unicode-escape (s i end)
-  (unless (and (< i end) (char= (char s i) #\{))
+  (unless (and (el-input-available-p i end) (char= (char s i) #\{))
     (el-invalid-read i "Expected opening brace after \\N"))
-  (let ((close (position #\} s :start (1+ i) :end end)))
-    (unless close (el-end-of-input end))
+  (let ((close (el-input-position #\} s (1+ i) end)))
+    (unless close (el-end-of-input (if (integerp end) end (length s))))
     (let* ((space nil)
            (name (with-output-to-string (out)
                    (loop for j from (1+ i) below close for ch = (char s j)
@@ -286,7 +300,7 @@
   ;; packed into a byte only when the complete string escape is known.
   (let ((modifiers 0) (controls 0) code)
     (loop
-      (when (>= i end) (el-end-of-input i))
+      (unless (el-input-available-p i end) (el-end-of-input i))
       (let* ((ch (char s i)) (simple (position ch "abtnvfreds")))
         (incf i)
         (cond
@@ -295,11 +309,11 @@
           ((and stringp (zerop modifiers) (zerop controls)
                 (member ch '(#\s #\Space #\Newline)))
            (if (char= ch #\s) (setq code 32) (return-from el-escape (values nil i))))
-          ((or (char= ch #\^) (and (find ch "CMSAHs") (< i end) (char= (char s i) #\-)))
+          ((or (char= ch #\^) (and (find ch "CMSAHs") (el-input-available-p i end) (char= (char s i) #\-)))
            (if (find ch "C^") (incf controls)
                (setq modifiers (logior modifiers (ash 1 (+ 22 (position ch "AsHSCM"))))))
            (unless (char= ch #\^) (incf i))
-           (when (= i end) (el-end-of-input i))
+           (unless (el-input-available-p i end) (el-end-of-input i))
            (let ((next (char s i)))
              (incf i)
              (unless (char= next #\\) (setf code (el-source-code s (1- i))))))
@@ -310,12 +324,12 @@
                   (base (if octal 8 16))
                   (width (case ch (#\u 4) (#\U 8)))
                   (start (if octal (decf i) i))
-                  (stop (if width (+ i width) (if octal (+ i 3) end))))
+                  (stop (if width (+ i width) (when octal (+ i 3)))))
              ;; Numeric escapes may name surrogate code units. Only \N
              ;; requires a Unicode scalar. A hex event can carry all six
              ;; modifier bits, which must be split off before Control.
              (setq code 0)
-             (loop while (and (< i end) (< i stop))
+             (loop while (and (or (null stop) (< i stop)) (el-input-available-p i end))
                    for digit = (and (< (char-code (char s i)) 128) (digit-char-p (char s i) base))
                    while digit do
                      (setq code (+ (* code base) digit))
@@ -348,7 +362,7 @@
     (values (logior code modifiers) i)))
 
 (defun el-read-character (s i end)
-  (when (= i end) (el-end-of-input i))
+  (unless (el-input-available-p i end) (el-end-of-input i))
   (let ((ch (char s i)) code)
     (incf i)
     ;; A literal space or tab can also separate the next token, as in
@@ -367,7 +381,7 @@
     (when (>= (logand code #x3fffff) #x3fff80) (setq code (logandc2 code #x3fff00)))
     ;; Unlike symbols, characters can be adjacent, including in vectors
     ;; like [?=?c]. The following dot may also start another token.
-    (when (< i end)
+    (when (el-input-available-p i end)
       (let ((next (char s i)))
         (unless (or (<= (char-code next) 32) (find next "()[];\"'`,#?."))
           (el-invalid-read (1- i) "?"))))
@@ -399,7 +413,7 @@
   (let* ((extra nil) (multibyte nil) (offset 0)
          (value (with-output-to-string (out)
                  (loop
-                   (when (>= i end) (el-end-of-input i))
+                   (unless (el-input-available-p i end) (el-end-of-input i))
                    (let ((ch (char s i)) code)
                      (incf i)
                      (case ch
@@ -422,12 +436,12 @@
 
 (defun el-read-bool-vector (s i end)
   (let ((from (- i 2)) (size 0))
-    (loop while (and (< i end) (char<= #\0 (char s i) #\9))
+    (loop while (and (el-input-available-p i end) (char<= #\0 (char s i) #\9))
           do (setq size (+ (* 10 size) (digit-char-p (char s i))))
              (when (>= size array-dimension-limit)
                (el-invalid-read from "Bool-vector length exceeds array dimensions"))
              (incf i))
-    (unless (and (< i end) (char= (char s i) #\"))
+    (unless (and (el-input-available-p i end) (char= (char s i) #\"))
       (el-invalid-read from "Expected a byte string after #& length"))
     (multiple-value-bind (bytes after) (el-read-string s (1+ i) end)
       ;; Emacs also accepts one extra byte at an exact byte boundary.
@@ -529,12 +543,15 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
   (when (and origin (not (and (integerp origin) (<= 0 (+ origin start))
                               (<= (+ origin (1- end)) most-positive-fixnum))))
     (el-signal "args-out-of-range" (list origin start end)))
+  (el-read-input source start end origin))
+
+(defun el-read-input (source start end origin)
   ;; An explicit stack keeps reading deeply nested data independent of the
   ;; host stack. Frames contain kind, opener, reversed elements and dot state.
   (let ((i start) (shorthands (el-cell (el-intern "read-symbol-shorthands"))) frames numbers replacements)
     (loop
       (setf i (el-skip-space source i end))
-      (when (= i end)
+      (unless (el-input-available-p i end)
         (if frames (el-end-of-input i) (return (values nil i t))))
       (let* ((from i) (ch (char source i)) (ready t) item)
         (incf i)
@@ -555,11 +572,11 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
           ((#\' #\` #\,)
            (let ((name (cond ((char= ch #\') "quote")
                              ((char= ch #\`) "`")
-                             ((and (< i end) (char= (char source i) #\@)) (incf i) ",@")
+                             ((and (el-input-available-p i end) (char= (char source i) #\@)) (incf i) ",@")
                              (t ","))))
              (push (list (el-intern name) from) frames) (setf ready nil)))
           (#\#
-           (when (= i end) (el-invalid-read from "Incomplete # syntax"))
+           (unless (el-input-available-p i end) (el-invalid-read from "Incomplete # syntax"))
            (let* ((prefix (char source i)) (base (position prefix "box" :test #'char-equal)))
              (incf i)
              (cond
@@ -574,18 +591,21 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                ((member prefix '(#\: #\_))
                 (multiple-value-setq (item i) (el-read-word source i end nil origin prefix)))
                ((char= prefix #\s)
-                (unless (and (< i end) (char= (char source i) #\())
+                (unless (and (el-input-available-p i end) (char= (char source i) #\())
                   (el-invalid-read from "Expected #s(...)"))
-                (push (list :record from origin) frames) (setq origin nil ready nil))
+                (push (list :record from origin) frames)
+                (push (list #\( i nil nil nil) frames)
+                (incf i)
+                (setq origin nil ready nil))
                (base (multiple-value-setq (item i)
                        (el-read-radix source i end (aref #(2 8 16) base))))
                ((digit-char-p prefix)
                 (let ((number (digit-char-p prefix)))
-                  (loop while (and (< i end) (digit-char-p (char source i))) do
+                  (loop while (and (el-input-available-p i end) (digit-char-p (char source i))) do
                     (setq number (+ (* number 10) (digit-char-p (char source i))))
                     (unless (typep number 'fixnum) (el-invalid-read from "Invalid # number"))
                     (incf i))
-                  (when (= i end) (el-invalid-read from "Incomplete # syntax"))
+                  (unless (el-input-available-p i end) (el-invalid-read from "Incomplete # syntax"))
                   (let ((op (char source i)))
                     (incf i)
                     (cond ((char-equal op #\r)
@@ -613,6 +633,9 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                    (el-invalid-read from "Misplaced dot"))
                  (setf (fourth f) :pending ready nil))
                (multiple-value-setq (item i) (el-read-word source from end shorthands origin)))))
+        ;; A function stream owns its one character of lookahead. Return
+        ;; the delimiter even between elements of the same list.
+        (when (and (functionp end) (< i (length source))) (funcall end i t))
         (when ready
           (loop
             (when (and *el-source-ranges* (consp item))

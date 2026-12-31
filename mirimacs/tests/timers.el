@@ -40,5 +40,16 @@
     (input-pending-p t))
   (run-with-timer 0 nil (lambda () (push 'recovered fired)))
   (input-pending-p t)
-  (unless (eq (car fired) 'recovered) (error "Timer queue did not recover")))
+  (unless (eq (car fired) 'recovered) (error "Timer queue did not recover"))
+  (let ((quit-flag nil))
+    (run-at-time '(0 0) nil
+                 (lambda ()
+                   (setq quit-flag t)
+                   (push 'finished fired)))
+    (unless (and (condition-case nil (progn (input-pending-p t) nil) (quit t))
+                 (eq (car fired) 'finished) (not quit-flag) (not inhibit-quit))
+      (error "A timer's quit should be delivered after the callback returns"))
+    (let ((inhibit-quit t))
+      (setq quit-flag t)
+      (setq quit-flag nil))))
 'timer-ok

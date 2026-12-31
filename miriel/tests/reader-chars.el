@@ -1,4 +1,17 @@
 ;;; Literal syntax, token boundaries and printing.  -*- lexical-binding: t; -*-
+;; The delimiter belongs to the next read. A callback can also supply
+;; non-Unicode character codes that a Common Lisp string cannot hold.
+(let* ((input (list ?a #x222a 255 ?\[ ?\" #x180000 ?\" ?\] -1))
+       (unread nil)
+       (standard-input (lambda (&optional c)
+                         (if c (progn (push c unread) (push c input)) (pop input)))))
+  (unless (and (equal (symbol-name (read)) "a∪ÿ")
+               (equal unread '(?\[))
+               (equal (read) (vector (string #x180000)))
+               (condition-case nil (read) (end-of-file t))
+               (condition-case nil (read (lambda () (throw 'done t))) (no-catch t))
+               (eq (read "after") 'after))
+    (error "Function input stream lost a character or failed to recover")))
 (let ((form (read "('a #'b `(x ,y ,@z))")))
   (unless (and (equal (prin1-to-string form) "('a #'b `(x ,y ,@z))")
                (equal (prin1-to-string (car form) t) "'a")

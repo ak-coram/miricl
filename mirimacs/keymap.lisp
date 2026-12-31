@@ -828,6 +828,8 @@
   (el-set-map-parent local (el-value (el-intern "function-key-map")))
   (el-defvar (el-intern "local-function-key-map") local))
 (el-defvar (el-intern "special-event-map") (el-make-map))
+(el-define-key (el-value (el-intern "special-event-map"))
+               (vector (el-intern "thread-event")) (el-intern "thread-handle-event"))
 
 (el-defvar (el-intern "describe-bindings-check-shadowing-in-ranges") nil)
 

@@ -6,6 +6,14 @@
              (equal (tty-color-standard-values "#abc") '(43690 48059 52428)))
   (error "Numeric color handling failed"))
 
+(let ((black '(0 0 0)) (white '(65535 65535 65535)))
+  (unless (and (= (color-distance black white) 589805)
+               (= (color-distance '(17 435 60000) white) 423594)
+               (equal (color-distance "#222222" white nil #'list)
+                      (list (tty-color-values "#222222") white))
+               (condition-case nil (color-distance '(1 2) white) (error t)))
+    (error "Color distance or metric arguments failed")))
+
 (when (eq system-type 'mirimacs)
   (unless (and (tty-display-color-p (frame-terminal))
                (display-color-p)

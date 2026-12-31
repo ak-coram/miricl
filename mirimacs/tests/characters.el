@@ -264,6 +264,34 @@
       (condition-case nil (progn (multibyte-char-to-unibyte -1) nil) (wrong-type-argument t)))
  'raw-bytes)
 
+(let ((raw (unibyte-string 128 255)))
+  (mirimacs-character-check
+   (and (= (get-byte nil raw) 128)
+        (= (get-byte 1 (string-to-multibyte raw)) 255)
+        (= (get-byte 1 "éx") ?x)
+        (condition-case nil (progn (get-byte 0 "éx") nil) (error t))
+        (condition-case nil (progn (get-byte -1 raw) nil) (wrong-type-argument t))
+        (condition-case nil (progn (get-byte 2 raw) nil) (args-out-of-range t))
+        (= (get-byte nil "") 0))
+   'get-byte-string)
+  (dolist (multi '(t nil))
+    (with-temp-buffer
+      (set-buffer-multibyte multi)
+      (insert "é" raw "x")
+      (mirimacs-character-check
+       (if multi (condition-case nil (progn (get-byte 1) nil) (error t))
+         (= (get-byte 1) 233))
+       'get-byte-latin-1)
+      (narrow-to-region 2 4)
+      (goto-char 3)
+      (mirimacs-character-check
+       (and (= (get-byte (point-min-marker)) 128)
+            (condition-case nil (progn (get-byte 1) nil) (args-out-of-range t))
+            (condition-case nil (progn (get-byte (point-max)) nil) (args-out-of-range t))
+            (= (get-byte) 255) (= (point) 3)
+            (progn (goto-char (point-max)) (= (get-byte) ?x)))
+       'get-byte-buffer))))
+
 (let ((raw (string-to-multibyte (propertize "a\200\377" 'example t))))
   (mirimacs-character-check
    (and (multibyte-string-p (string-to-multibyte ""))

@@ -7,7 +7,8 @@
                     (mapcar (lambda (unit) (concatenate 'string "/miriel/" unit ".lisp"))
                       (append '("packages" "reader" "runtime" "numbers" "builder" "lower"
                                 "cl-seq" "cl-lib" "library-loader" "eieio" "struct" "terminal"
-                                "coding" "char-table" "case-table" "category" "syntax" "regexp"
+                                "coding" "json" "json-reader"
+                                "char-table" "case-table" "category" "syntax" "regexp"
                                 "completion" "threads" "process" "pipe" "time") terminal)))))
   (multiple-value-bind (hir warnings failed)
       (compile-file files :block-compile t :output-file "/miriel/frontend-hir.wasm")

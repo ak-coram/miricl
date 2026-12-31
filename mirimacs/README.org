@@ -95,7 +95,7 @@ To use another compiler build, set =MIRICL_BUILD_DIR= to its directory.
 Node resolves relative names from the current directory. On Windows,
 paths can use backslashes or forward slashes on the current volume.
 Evaluated Lisp has access
-to the JavaScript host, so only evaluate trusted code. Saving writes
+to the JavaScript host, so only evaluate trusted code. Interactive saving writes
 UTF-8, preserves a BOM and the detected line ending convention, checks
 the last visited contents and preserves ordinary file mode bits.
 A conflicting disk edit leaves the buffer modified. Use =C-x C-w= with
@@ -104,11 +104,24 @@ still possible. Replacing a file can break hard links or lose extended
 metadata. Interactive saves still skip backups. Lisp calls to =save-buffer=
 can honor =make-backup-files=. Periodic auto-save is pending.
 
+File locking is off by default. Set =create-lockfiles= to =t= to
+create a GNU Emacs lock on the first edit of a visited file. The browser
+keeps locks in its private filesystem. Both editors check the lock's
+identity and contents before removing it. They leave stale and foreign
+locks in place. Choosing to take over another lock signals =file-locked=.
+
 Node supports hard and symbolic links. Renames without replacement use
 a hard link followed by unlink, so they cannot move directories or cross
 volumes. Windows enforces its own permission and link restrictions.
 Copies omit ACLs and SELinux labels. An interrupted append or copy can
-leave partial contents. Sparse writes and invalid UTF-8 are rejected.
+leave partial contents. The editor rejects sparse writes and invalid
+UTF-8 in text saves.
+
+Lisp code can use =write-region= with =binary= or =raw-text= to write
+arbitrary bytes. Non-visiting =insert-file-contents= and =write-region=
+also use Mule's coding rules for Elisp files. An ASCII =.el= file keeps
+its preference for UTF-8 until a coding tag or non-ASCII text selects
+a specific encoding.
 
 The browser filesystem has no links. It tracks owner permissions for
 the session. These checks do not isolate Lisp or JavaScript code.
@@ -142,8 +155,9 @@ Emacs =.elc= bytecode and =.eln= modules are unsupported. This affects
 some generated parsers, including the Bovine grammars for C, Make
 and Scheme, which expect byte-compiled actions.
 
-Only one minibuffer can be active at a time. Text yanked from the
-system clipboard bypasses input methods. Japanese kana input works,
+Recursive reads use a separate minibuffer at each depth when
+=enable-recursive-minibuffers= is set. Text yanked from the system
+clipboard bypasses input methods. Japanese kana input works,
 but Kanji conversion needs an additional dictionary.
 
 Node can run local programs from Eshell, including executables
@@ -182,6 +196,13 @@ site, use =node mirimacs/tests/ert-suite.mjs build/mirimacs=. Each
 shard runs native tests first, then HIR. Its report in
 =build/mirimacs-ert-<shard>.jsonl= includes the file inventory, test
 names and outcomes, and failures during loading or execution.
+
+Release CI runs the project's editor, application, adapter and launcher
+tests. After CI on =main=, the [[file:../.github/workflows/mirimacs-ert.yml][mirimacs GNU ERT workflow]] checks out
+the same commit and runs the selected GNU tests and the whole-file
+shards against that run's =mirimacs-site= artifact. The shards upload
+their JSONL reports even on failure. Publishing can proceed independently
+of these upstream tests.
 
 The browser tests use the repository's Chromium harness. Set =CHROMIUM=
 if necessary. The optional =--emacs= comparison uses GNU Emacs 31.1

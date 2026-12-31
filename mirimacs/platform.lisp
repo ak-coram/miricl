@@ -85,7 +85,7 @@
                   "delayed-warnings-list" "memory-full"
                   "window-system" "initial-window-system" "standard-display-table"
                   "source-directory" "installation-directory" "before-init-time" "after-init-time"
-                  "after-load-alist" "executing-kbd-macro"
+                  "command-line-default-directory" "after-load-alist" "executing-kbd-macro"
                   ;; A text frame with integral rows and explicit paste.
                   "auto-window-vscroll" "highlight-nonselected-windows"
                   "select-active-regions" "interprogram-cut-function" "interprogram-paste-function"))
@@ -109,6 +109,10 @@
   ;; these hints, but the host controls collection of WasmGC objects.
   (el-defvar (el-intern "gc-cons-threshold") 400000)
   (el-defvar (el-intern "gc-cons-percentage") 0.1d0)
+  ;; Count editor collections only. The Wasm host does not expose
+  ;; its own collection count or elapsed times to the editor.
+  (el-defvar (el-intern "gcs-done") 0)
+  (el-defvar (el-intern "gc-elapsed") 0d0)
   (editor-set "exec-directory" "/.mirimacs/31.1/libexec/")
   ;; In-memory pipes do not provide asynchronous child processes.
   (el-defvar (el-intern "eshell-supports-asynchronous-processes") nil)
@@ -433,22 +437,31 @@
 
 (setq *el-digest-buffer* #'editor-digest-buffer)
 
-;; files.el asks which digests it can use for file-name transforms.
-(defvar *editor-digests*
-  (mapcar (lambda (entry) (cons (el-intern (first entry)) (second entry)))
-          '(("sha1" "SHA-1") ("sha256" "SHA-256") ("sha384" "SHA-384") ("sha512" "SHA-512"))))
-
-(defun editor-subtle ()
+;; files.el asks which digests it can use for file-name transforms. Query
+;; the running host, since the image may have been built on another one.
+(defun editor-digest-methods ()
   (miricl:target-case
-    (:wasi nil)
-    (otherwise
+    (:node
+     (let ((api (js:invoke (js:global "process") "getBuiltinModule" "node:crypto")))
+       (unless (js:strict-equal api js:+undefined+)
+         (let ((hashes (js:invoke api "getHashes")))
+           (values (loop for name in '("sha1" "sha224" "sha256" "sha384" "sha512"
+                                       "sha3-224" "sha3-256" "sha3-384" "sha3-512")
+                         when (js:from-js (js:invoke hashes "includes" name))
+                           collect (cons (el-intern name) name))
+                   api)))))
+    (:browser
      (let ((crypto (js:global "crypto")))
        (unless (js:strict-equal crypto js:+undefined+)
          (let ((api (js:property crypto "subtle")))
-           (unless (js:strict-equal api js:+undefined+) api)))))))
+           (unless (js:strict-equal api js:+undefined+)
+             (values (loop for (name id) in '(("sha1" "SHA-1") ("sha256" "SHA-256")
+                                              ("sha384" "SHA-384") ("sha512" "SHA-512"))
+                           collect (cons (el-intern name) id))
+                     api))))))))
 
 (def-el "secure-hash-algorithms" ()
-  (cons (el-intern "md5") (when (editor-subtle) (mapcar #'car *editor-digests*))))
+  (cons (el-intern "md5") (mapcar #'car (editor-digest-methods))))
 
 (defun editor-buffer-bytes (buffer)
   ;; Hash the entire text, including inaccessible portions, without moving
@@ -468,31 +481,55 @@
               (setf (js:property array i) (logand code 255) byte next)))))
     array))
 
-(defun editor-web-digest (algorithm content)
-  (let ((api (editor-subtle)) (name (cdr (assoc algorithm *editor-digests*))))
-    (unless (and api name) (el-error "Unavailable hash algorithm ~A" (print-elisp algorithm)))
-    (let* ((bytes (cond ((el-buffer-p content) (editor-buffer-bytes content))
+(defun editor-random-bytes (size)
+  (unless (and (typep size 'fixnum) (>= size 0))
+    (el-signal "error" (list "Expected a nonnegative fixnum length for iv-auto" size)))
+  (handler-case
+      (let ((bytes (js:new (js:global "Uint8Array") size))
+            (crypto (js:global "crypto"))
+            (quota 65536)) ; Web Crypto's byte limit per getRandomValues call.
+        (loop for start from 0 below size by quota do
+          (js:invoke crypto "getRandomValues" (js:invoke bytes "subarray" start (+ start quota))))
+        bytes)
+    (js:javascript-error () (el-error "Cannot generate ~D random bytes" size))))
+
+(defun editor-digest-octets (array)
+  (let* ((count (el-from-js (js:property array "length")))
+         (data (make-array count :element-type '(unsigned-byte 8))))
+    (dotimes (i count data) (setf (aref data i) (el-from-js (js:property array i))))))
+
+(defun editor-host-digest (algorithm content)
+  (multiple-value-bind (methods api) (editor-digest-methods)
+    (let* ((name (or (cdr (assoc algorithm methods))
+                     (el-error "Unavailable hash algorithm ~A" (print-elisp algorithm))))
+           (bytes (cond ((el-buffer-p content) (editor-buffer-bytes content))
+                        ((js:valuep content) content)
                         ((stringp content)
                          (js:invoke (js:new (js:global "TextEncoder")) "encode" content))
                         (t
                          (let ((array (js:new (js:global "Uint8Array") (length content))))
                            (dotimes (i (length content) array)
-                             (setf (js:property array i) (aref content i)))))))
-           (digest (js:new (js:global "Uint8Array") (js:await-invoke api "digest" name bytes)))
-           (count (el-from-js (js:property digest "length")))
-           (data (make-array count :element-type '(unsigned-byte 8))))
-      (dotimes (i count data) (setf (aref data i) (el-from-js (js:property digest i)))))))
+                             (setf (js:property array i) (aref content i))))))))
+      (editor-digest-octets
+       (miricl:target-case
+         (:node (js:invoke api "hash" name bytes "buffer"))
+         (:browser (js:new (js:global "Uint8Array") (js:await-invoke api "digest" name bytes))))))))
 
 (def-el "buffer-hash" (&optional buffer-or-name)
   (el-hash-hex
-   (editor-web-digest (el-intern "sha1")
-                      (if buffer-or-name (el-live-buffer buffer-or-name) *el-buffer*))))
+   (editor-host-digest (el-intern "sha1")
+                       (if buffer-or-name (el-live-buffer buffer-or-name) *el-buffer*))))
 
 (def-el "secure-hash" (algorithm object &optional start end binary)
-  (let ((data (cond ((eq algorithm (el-intern "md5"))
-                     (el-md5-bytes (el-digest-input object start end)))
-                    ;; Use the host's UTF-8 conversion for complete Unicode strings.
-                    ((and (stringp object) (not start) (not end))
-                     (editor-web-digest algorithm object))
-                    (t (editor-web-digest algorithm (el-digest-input object start end))))))
+  (let* ((algorithm (el-check-symbol algorithm))
+         (md5 (eq algorithm (el-intern "md5")))
+         (content (cond ((eq object (el-intern "iv-auto")) (editor-random-bytes start))
+                        ;; Use the host's UTF-8 conversion for complete Unicode strings.
+                        ((and (not md5) (stringp object) (not start) (not end)) object)
+                        ((or (el-string-p object) (el-buffer-p object))
+                         (el-digest-input object start end))
+                        (t (el-signal "error" (list "Invalid object argument" (or object "nil"))))))
+         (data (if md5
+                   (el-md5-bytes (if (js:valuep content) (editor-digest-octets content) content))
+                   (editor-host-digest algorithm content))))
     (if binary data (el-hash-hex data))))

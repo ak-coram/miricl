@@ -3,26 +3,40 @@
 ;; Both displays use logical order. The standard bindings for
 ;; left-char and right-char consult these before moving point.
 (setq visual-order-cursor-movement nil)
-(setq display-buffer-base-action '(display-buffer-same-window))
+
+;; Help can appear in the middle of a command. Let GNU's fallback
+;; actions reuse or split a window so the command keeps its keymap.
+(defun mirimacs--display-buffer (buffer alist)
+  (unless (buffer-match-p '(derived-mode . help-mode) buffer)
+    (display-buffer-same-window buffer alist)))
+
+(setq display-buffer-base-action '(mirimacs--display-buffer))
 
 (defun mirimacs--compiled-closure (compiler form)
   ;; A function object is already executable, including when a library
   ;; asks to compile its own definitions by name. As in byte-compile,
   ;; inspect only the direct function cell. A bare lambda such as a
   ;; generated CC Mode matcher belongs to the caller's Lisp dialect.
-  (cond ((let ((fn (if (symbolp form) (symbol-function form) form)))
-           (and (interpreted-function-p fn) fn)))
-        ((eq (car-safe form) 'lambda)
-         (bytecomp--displaying-warnings
-          (lambda ()
-            ;; Run GNU's capture checks on the same expansion we lower.
-            ;; Its converted form uses bytecode-only closure operations.
-            (defvar byte-compile-lexical-variables)
-            (let ((byte-compile-lexical-variables nil)
-                  (expanded (macroexpand-all form)))
-              (cconv-closure-convert expanded)
-              (eval expanded lexical-binding)))))
-        (t (funcall compiler form))))
+  (let* ((fn (if (symbolp form) (symbol-function form) form))
+         (closure (interpreted-function-p fn)))
+    (if (or closure (eq (car-safe form) 'lambda))
+        (bytecomp--displaying-warnings
+         (lambda ()
+           ;; EVAL can defer a bad signature until invocation.  Both
+           ;; compilation paths must check it before returning a function.
+           (let ((args (if closure (aref fn 0) (cadr form))))
+             (unless (proper-list-p args)
+               (signal 'wrong-type-argument (list 'proper-list-p args)))
+             (byte-compile-check-lambda-list args))
+           (if closure fn
+             ;; Run GNU's capture checks on the same expansion we lower.
+             ;; Its converted form uses bytecode-only closure operations.
+             (defvar byte-compile-lexical-variables)
+             (let ((byte-compile-lexical-variables nil)
+                   (expanded (macroexpand-all form)))
+               (cconv-closure-convert expanded)
+               (eval expanded lexical-binding)))))
+      (funcall compiler form))))
 
 ;; bytecomp may compile its own definitions between providing the feature
 ;; and returning from load. Install the advice when the feature is provided.
@@ -376,9 +390,11 @@
 
 (defun minibuffer-selected-window () mirimacs--prompt-window)
 (defun minibuffer-prompt () mirimacs--prompt-text)
-(defun innermost-minibuffer-p (&optional buffer) (minibufferp buffer t))
+(defun innermost-minibuffer-p (&optional buffer)
+  (and (minibufferp buffer t)
+       (eq (or buffer (current-buffer)) (window-buffer (minibuffer-window)))))
 (defun minibuffer-innermost-command-loop-p (&optional buffer)
-  (and (eq (car mirimacs--recursive-edits) 'minibuffer) (minibufferp buffer t)))
+  (and (eq (car mirimacs--recursive-edits) 'minibuffer) (innermost-minibuffer-p buffer)))
 (defun minibuffer-prompt-end ()
   (if (and (minibufferp) (get-char-property (point-min) 'field))
       (field-end (point-min)) (point-min)))
@@ -393,6 +409,27 @@
   (unless (innermost-minibuffer-p) (error "Not in a minibuffer"))
   (minibuffer-quit-recursive-edit))
 
+(defun mirimacs--display-minibuffer ()
+  ;; Apply string replacements before publishing the echo area. In
+  ;; particular, read-passwd puts a separate display string on each char.
+  (let* ((start (minibuffer-prompt-end))
+         (cursor (- (point) start))
+         (end (point-max))
+         pieces)
+    (while (< start end)
+      (let ((next (next-single-property-change start 'display nil end))
+            (display (get-text-property start 'display)))
+        (if (stringp display)
+            (progn
+              (push display pieces)
+              (when (> (point) start)
+                (setq cursor (+ cursor (length display) (- start (min (point) next))))))
+          (push (buffer-substring-no-properties start next) pieces))
+        (setq start next)))
+    (when (overlayp minibuffer--message-overlay)
+      (push (overlay-get minibuffer--message-overlay 'after-string) pieces))
+    (mirimacs--minibuffer-view (minibuffer-prompt) (apply #'concat (nreverse pieces)) cursor)))
+
 (defun mirimacs--read-key-loop ()
   (let ((last-command nil) (this-command nil) (last-command-event nil)
         (real-last-command nil) (real-this-command nil)
@@ -403,12 +440,7 @@
       ;; opened the minibuffer, before its first key sequence is read.
       (run-hooks 'post-command-hook)
       (while t
-        (mirimacs--minibuffer-view
-         (minibuffer-prompt)
-         (concat (minibuffer-contents-no-properties)
-                 (when (overlayp minibuffer--message-overlay)
-                   (overlay-get minibuffer--message-overlay 'after-string)))
-         (- (point) (minibuffer-prompt-end)))
+        (mirimacs--display-minibuffer)
         ;; Leave the editing window selected while the display takes
         ;; its snapshot. Read keys against the minibuffer's local map.
         (let* ((keys (unwind-protect
@@ -430,8 +462,9 @@
           (run-hooks 'post-command-hook)
           (setq last-command this-command real-last-command real-this-command))))))
 
-(defun mirimacs--read-in-minibuffer (prompt text pos map default inherit)
+(defun mirimacs--edit-minibuffer (prompt text pos map default inherit)
   (let ((origin-dir default-directory)
+        (origin-window (selected-window))
         (mirimacs--recursive-edits (cons 'minibuffer mirimacs--recursive-edits))
         (windows (window-list nil 'nomini))
         (input-method (and inherit current-input-method))
@@ -443,7 +476,6 @@
     (save-current-buffer
       (unwind-protect
           (progn
-            (mirimacs--minibuffer-view prompt text 0)
             (select-window (minibuffer-window) t)
             (let ((inhibit-read-only t) (inhibit-modification-hooks t))
               (erase-buffer)
@@ -459,8 +491,8 @@
             (let ((minibuffer-default default))
               (unwind-protect
                   (progn
-                    (run-hooks 'minibuffer-setup-hook)
                     (setq buffer-undo-list nil)
+                    (run-hooks 'minibuffer-setup-hook)
                     (mirimacs--finish-recursive-edit (mirimacs--read-key-loop))
                     (if (or allow-props minibuffer-allow-text-properties)
                         (minibuffer-contents) (minibuffer-contents-no-properties)))
@@ -473,9 +505,8 @@
                 (erase-buffer))
               (delete-all-overlays)
               (minibuffer-inactive-mode))
-          (mirimacs--minibuffer-view nil)
-          (when (window-live-p mirimacs--prompt-window)
-            (select-window mirimacs--prompt-window t))
+          (when (window-live-p origin-window)
+            (select-window origin-window t))
           (when read-minibuffer-restore-windows
             (let ((mirimacs--completion-window (get-buffer-window "*Completions*")))
               (unless (memq mirimacs--completion-window windows)
@@ -483,7 +514,7 @@
 
 (defun mirimacs--read-from-minibuffer (prompt &optional initial keymap read hist default inherit)
   (when inhibit-interaction (signal 'inhibited-interaction nil))
-  (when (active-minibuffer-window)
+  (when (and (active-minibuffer-window) (not enable-recursive-minibuffers))
     (user-error "Command attempted to use minibuffer while in minibuffer"))
   (unless (stringp prompt) (signal 'wrong-type-argument (list 'stringp prompt)))
   (unless (or (not keymap) (keymapp keymap))
@@ -494,7 +525,8 @@
                                           'minibuffer-history))
          (minibuffer-history-position (or (cdr-safe hist) 0))
          (mirimacs--prompt-text prompt)
-         (mirimacs--prompt-window (selected-window)))
+         (mirimacs--prompt-window (if (window-minibuffer-p)
+                                      mirimacs--prompt-window (selected-window))))
     (unless (stringp text) (signal 'wrong-type-argument (list 'stringp text)))
     (unless (or (not pos) (fixnump pos)) (signal 'wrong-type-argument (list 'fixnump pos)))
     (unless (boundp minibuffer-history-variable) (set minibuffer-history-variable nil))

@@ -539,4 +539,15 @@
       (mirimacs-window-check (and (= (window-start main) (point-min)) (= (point) 7))
                              'recenter-start))))
 
+;; A Help buffer need not be named *Help*. An explicit display action
+;; still takes precedence over the editor's default.
+(save-window-excursion
+  (with-temp-buffer
+    (help-mode)
+    (let ((main (selected-window)) (help (display-buffer (current-buffer))))
+      (mirimacs-window-check
+       (and (window-live-p help) (not (eq main help)) (eq main (selected-window))
+            (eq main (display-buffer (current-buffer) '(display-buffer-same-window))))
+       'help-display))))
+
 'window-ok

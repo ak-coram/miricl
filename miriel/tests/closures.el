@@ -29,6 +29,44 @@
 (let ((args (list (symbol-name 'computed))))
   (unless (equal (documentation (lambda () (:documentation (car args)) t) t) "computed")
     (error "Computed documentation failed")))
+;; The same lambda site produces separate live cells.  A capture can
+;; refer back to the closure, and a sibling can change its value.
+(when lexical-binding
+  (let* ((factory (lambda (value)
+                    (let (reader)
+                      (setq reader (lambda () (cons reader value)))
+                      (cons reader (lambda (new) (setq value new))))))
+         (left (funcall factory 1))
+         (right (funcall factory 1)))
+    (unless (and (equal (car left) (car right))
+                 (progn (funcall (cdr left) 2)
+                        (not (equal (car left) (car right))))
+                 (progn (funcall (cdr right) 2)
+                        (equal (car left) (car right))))
+      (error "Closure comparison lost a live capture"))))
+
+;; The unexpanded source is identical, but each expansion returns a
+;; distinct symbol that the compiled function must retain.
+(defmacro miriel-closure-stamp () (list 'quote (make-symbol "stamp")))
+(when lexical-binding
+  (let* ((tag 1)
+         (left (lambda () (cons tag (miriel-closure-stamp))))
+         (right (lambda () (cons tag (miriel-closure-stamp)))))
+    (when (or (equal (funcall left) (funcall right)) (equal left right))
+      (error "Distinct expansions compared equal"))))
+
+;; Local special declarations also affect the compiled body.
+(when lexical-binding
+  (let* ((outer 1)
+         (dynamic (let (_)
+                    (defvar miriel-closure-special)
+                    (lambda ()
+                      (let ((miriel-closure-special outer)) (boundp 'miriel-closure-special)))))
+         (lexical (lambda ()
+                    (let ((miriel-closure-special outer)) (boundp 'miriel-closure-special)))))
+    (unless (and (funcall dynamic) (not (funcall lexical)) (not (equal dynamic lexical)))
+      (error "Closure comparison ignored a local defvar"))))
+
 (let* ((calls 0)
        (describe (lambda (x)
                    (:documentation (progn (setq calls (1+ calls)) "Computed"))

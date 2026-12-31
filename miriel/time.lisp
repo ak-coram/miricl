@@ -73,7 +73,7 @@
 
 ;; timer.el owns activation, cancellation and repeating timers. As in
 ;; keyboard.c, only the wait loop needs to interpret the timer vector.
-(dolist (name '("timer-list" "timer-idle-list" "inhibit-quit" "quit-flag"))
+(dolist (name '("timer-list" "timer-idle-list"))
   (el-defvar (el-intern name) nil))
 (defvar *el-idle-start* nil)
 
@@ -119,6 +119,7 @@
 
 (defun el-timer-delay ()
   ;; Return the exact number of seconds until the next deadline.
+  (when (el-thread-events-p) (return-from el-timer-delay 0))
   (multiple-value-bind (regular idle) (el-timer-queues)
     (multiple-value-bind (timer at) (el-next-timer regular idle)
       (when timer (max 0 (/ (- at (el-timer-now)) 1000000000000))))))
@@ -129,14 +130,14 @@
   (multiple-value-bind (regular idle) (el-timer-queues)
     (when (or regular idle)
       (let ((entries (copy-list regular)) (others (copy-list idle))
-            (mark (el-intern "deactivate-mark")) (inhibit (el-intern "inhibit-quit")))
+            (mark (el-intern "deactivate-mark")))
         (loop
           (multiple-value-bind (timer at) (el-next-timer entries others)
             (when (or (not timer) (> at (el-timer-now))) (return))
             (setf (aref timer 0) t)
-            (progv (list inhibit mark)
-                   (list (el-binding-value inhibit t) (el-binding-value mark (el-cell mark)))
-              (el-funcall (el-intern "timer-event-handler") timer))))))))
+            (el-with-inhibited-quit
+              (progv (list mark) (list (el-binding-value mark (el-cell mark)))
+                (el-funcall (el-intern "timer-event-handler") timer)))))))))
 
 (defun el-wait-for-events (duration ready &optional inhibit-timers)
   ;; Use one deadline for the entire wait, including filters and timers.
@@ -147,6 +148,7 @@
                 (miricl-threads:make-semaphore))))
     (unwind-protect
          (loop
+           (el-dispatch-thread-events)
            (unless inhibit-timers (el-check-timers))
            (when gate
              (miricl-threads:without-interrupts (pushnew gate *el-process-waiters*)))
@@ -175,6 +177,36 @@
   (let ((duration (+ seconds (/ (or milliseconds 0) 1000))))
     (when (plusp duration) (el-wait-with-timers duration)))
   nil)
+
+(def-el "funcall-with-delayed-message" (timeout message function)
+  (unless (realp timeout) (el-wrong-type "numberp" timeout))
+  (unless (el-string-p message) (el-wrong-type "stringp" message))
+  ;; A regular Elisp timer only runs while waiting for input. This
+  ;; message must also be delivered during a computation, in the
+  ;; caller's bindings. Cancel even when FUNCTION exits nonlocally.
+  (if (and (el-infinite-p timeout) (plusp timeout))
+      (el-funcall function)
+      (let* ((owner (miricl-threads:current-thread))
+             (cancel (miricl-threads:make-semaphore))
+             (active t)
+             (end (+ (get-internal-real-time)
+                     (if (and (not (el-nan-p timeout)) (plusp timeout))
+                         (ceiling (* (rational timeout) internal-time-units-per-second)) 0))))
+        (flet ((display ()
+                 (when active (el-funcall (el-intern "message") "%s" message))))
+          (unwind-protect
+               (progn
+                 (miricl-threads:make-thread
+                  (lambda ()
+                    (let ((delay (max 0 (/ (- end (get-internal-real-time))
+                                           internal-time-units-per-second))))
+                      (unless (miricl-threads:wait-on-semaphore cancel :timeout delay)
+                        (miricl-threads:without-interrupts
+                          (when active (miricl-threads:interrupt-thread owner #'display))))))
+                  :name "Delayed message")
+                 (el-funcall function))
+            (setq active nil)
+            (miricl-threads:signal-semaphore cancel))))))
 
 ;; Calendar fields use Date and the host time zone database.
 (miricl:target-case

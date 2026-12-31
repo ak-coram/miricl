@@ -105,6 +105,26 @@
                    (equal bytes (encode-coding-string text 'gb18030)))
         (error "Invalid or incomplete charset code lost input")))))
 
+;; EUC-JP uses the primary two-byte charset, single-shift kana and
+;; single-shift supplementary characters. Check the actual bytes and maps.
+(let ((bytes (unibyte-string 65 13 10 #xa4 #xa2 #x8e #xb1 #x8f #xb0 #xa1)))
+  (dolist (input (list bytes (string-to-multibyte bytes)))
+    (let ((text (decode-coding-string input 'euc-jp)))
+      (unless (and (equal text "A\nあｱ丂")
+                   (eq last-coding-system-used 'japanese-iso-8bit-dos)
+                   (eq (get-text-property 2 'charset text) 'japanese-jisx0208)
+                   (eq (get-text-property 3 'charset text) 'katakana-jisx0201)
+                   (eq (get-text-property 4 'charset text) 'japanese-jisx0212)
+                   (equal bytes (encode-coding-string text 'euc-jp-dos)))
+        (error "EUC-JP lost a character, shift or charset")))))
+(let* ((bytes (unibyte-string #x8e #xe0 #xa4 #xa2 #x8f #xb0))
+       (text (decode-coding-string bytes 'euc-jp)))
+  (unless (and (equal text (string #x3fff8e #x3fffe0 ?あ #x3fff8f #x3fffb0))
+               (equal bytes (encode-coding-string text 'euc-jp))
+               (equal (encode-coding-string "¥" 'euc-jp) (unibyte-string 27 40 74 92 27 40 66))
+               (equal (decode-coding-string (unibyte-string #xd6 #xd0) 'euc-cn) "中"))
+    (error "EUC decoding lost raw bytes or reused the wrong charset")))
+
 ;; File lookups preserve match data and pass the original target to a
 ;; coding function, even when it carries the undecoded buffer.
 (with-temp-buffer

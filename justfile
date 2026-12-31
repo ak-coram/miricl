@@ -40,8 +40,8 @@ mirimacs *args:
 serve-mirimacs:
     {{ quote(node) }} mirimacs/serve.mjs {{ quote(mirimacs_site) }}
 
-# CI runs these same checks against a single downloaded build.
-test-mirimacs: _test-mirimacs-editor _test-mirimacs-ert _test-mirimacs-browser (_test-mirimacs-applications "node") (_test-mirimacs-applications "browser")
+# CI and the separate GNU ERT workflow share the same mirimacs build.
+test-mirimacs: _test-mirimacs-editor _test-mirimacs-ert _test-mirimacs-adapters _test-mirimacs-browser (_test-mirimacs-applications "node") (_test-mirimacs-applications "browser")
     {{ quote(node) }} mirimacs/tests/ert-suite.mjs {{ quote(mirimacs_site) }}
 
 _test-mirimacs-editor:
@@ -51,6 +51,8 @@ _test-mirimacs-editor:
 
 _test-mirimacs-ert:
     {{ quote(node) }} mirimacs/tests/ert.mjs {{ quote(mirimacs_site / 'mirimacs-node.wasm') }}
+
+_test-mirimacs-adapters:
     {{ quote(node) }} mirimacs/tests/display.mjs {{ quote(mirimacs_site) }}
     {{ quote(node) }} mirimacs/tests/canvas.mjs
     {{ quote(node) }} mirimacs/tests/process.mjs {{ quote(mirimacs_site) }}

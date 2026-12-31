@@ -7,6 +7,7 @@
 (el-defvar (el-intern "current-load-list") nil)
 (el-defvar (el-intern "load-history") nil)
 (el-defvar (el-intern "debug-on-error") nil)
+(el-defvar (el-intern "debugger") (el-intern "debug"))
 (el-defvar (el-intern "load-path") (list "." "/miriel" "/miriel/upstream/lisp/emacs-lisp"))
 ;; The source loader does not interpret .elc bytecode.
 (el-defvar (el-intern "load-suffixes") (list ".el"))

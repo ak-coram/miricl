@@ -266,7 +266,12 @@
   ;; An ASCII-compatible coding can list only its non-ASCII charsets.
   (if (and ascii (< code 128)) (values code 1)
       (loop for cs in charsets for value = (el-encode-charset cs code)
-            when value return (values value (el-charset-dimension cs)))))
+            when value return (values value (el-charset-dimension cs) cs))))
+
+(defun editor-decoded-character (cs c width tables)
+  (when c (dolist (table tables) (setq c (el-translated-char c table))))
+  (let ((name (el-plist-get (el-charset-plist cs) (el-intern ":name"))))
+    (values c width (unless (eq name (el-intern "ascii")) name))))
 
 (defun editor-decode-charset-code (byte source index sets tables)
   ;; Try the shortest code first. Charsets of equal width retain the
@@ -284,10 +289,90 @@
               (setq code (+ (ash code 8) next))
               (incf width)))
           (let ((c (el-decode-charset cs code)))
-            (when c
-              (dolist (table tables) (setq c (el-translated-char c table)))
-              (let ((name (el-plist-get (el-charset-plist cs) (el-intern ":name"))))
-                (return (values c width (unless (eq name (el-intern "ascii")) name)))))))))))
+            (when c (return (editor-decoded-character cs c width tables)))))))))
+
+;; EUC invokes ASCII in the low half and G1 in the high half. SS2 and
+;; SS3 select G2 or G3 for one character. Mule supplies the actual
+;; charsets, their dimensions and the priority order for encoding.
+(defun editor-decode-euc (byte source index registers tables)
+  (let* ((escape (= byte #x1b))
+         (reg (cond (escape
+                     ;; The equivalent ESC N and ESC O forms also work.
+                     (when (= (1+ index) (length source)) (return-from editor-decode-euc :incomplete))
+                     (case (el-data-octet source (1+ index)) (#x4e 2) (#x4f 3) (t 0)))
+                    ((< byte 128) 0) ((<= #xa1 byte #xfe) 1)
+                    ((= byte #x8e) 2) ((= byte #x8f) 3)))
+         (cs (and reg (aref registers reg))))
+    (when cs
+      (when (zerop reg) (return-from editor-decode-euc (editor-decoded-character cs byte 1 tables)))
+      (let ((pos (if (= reg 1) index (+ index (if escape 2 1)))) (code 0))
+        (dotimes (i (el-charset-dimension cs))
+          (when (= pos (length source)) (return-from editor-decode-euc :incomplete))
+          (let ((next (el-data-octet source pos)))
+            ;; On an invalid continuation retain the lead byte as raw
+            ;; data and retry from the following byte.
+            (unless (and next (>= next #xa0))
+              (return-from editor-decode-euc
+                (when (plusp i) (editor-decoded-character cs nil 1 tables))))
+            (setq code (+ (ash code 8) (logand next #x7f)))
+            (incf pos)))
+        (editor-decoded-character cs (el-decode-charset cs code) (- pos index) tables)))))
+
+(defun editor-euc-encoder (registers sets tables flags default)
+  (let ((ascii (aref registers 0)) (g0 (aref registers 0))
+        (reset-eol (member (el-intern "ascii-at-eol") flags))
+        (reset-control (member (el-intern "ascii-at-cntl") flags)))
+    ;; An extra charset in :charset-list without a register assignment
+    ;; (e.g. JIS Roman) is designated to G0 until the next reset.
+    (flet ((designate (cs code width)
+             (unless (eq cs g0)
+               (setq g0 cs)
+               ;; Prefix the position code with ESC ( F for one byte,
+               ;; ESC $ F or ESC $ ( F for two bytes (F is the final).
+               (let* ((final (el-charset-final cs))
+                      (start (cond ((= (el-charset-dimension cs) 1) #x1b28)
+                                   ((<= #x40 final #x42) #x1b24)
+                                   (t #x1b2428))))
+                 (incf code (ash (+ (ash start 8) final) (* width 8)))
+                 (incf width (if (= start #x1b2428) 4 3))))
+             (values code width)))
+      (values
+       (lambda (c)
+         (multiple-value-bind (code width cs) (el-encodable-code-p c tables sets t)
+           (unless code
+             (multiple-value-setq (code width cs) (el-encodable-code-p default nil sets)))
+           (let ((reg (and cs (position cs registers))))
+             (cond ((null code) nil)
+                   ((null cs)
+                    (if (and (or (< code 32) (= code 127))
+                             (if (= code 10) reset-eol reset-control))
+                        (designate ascii code 1) code))
+                   ((or (null reg) (zerop reg)) (designate cs code width))
+                   (t
+                    (let ((high (logior code (if (= width 1) #x80 #x8080))))
+                      (if (= reg 1) (values high width)
+                          (values (+ high (ash (if (= reg 2) #x8e #x8f) (* width 8))) (1+ width)))))))))
+       (when reset-eol (lambda () (designate ascii 0 0)))))))
+
+(defun editor-euc-codec (attrs sets tables encode)
+  (let ((names (el-plist-get attrs (el-intern ":designation")))
+        (flags (el-plist-get attrs (el-intern ":flags"))))
+    (el-list-length flags)
+    ;; Exclude variable designations and other stateful ISO-2022 modes.
+    (unless (and (vectorp names) (= (length names) 4) (eq (aref names 0) (el-intern "ascii"))
+                 (aref names 1) (notany #'consp names)
+                 (or (member (el-intern "single-shift") flags)
+                     (not (or (aref names 2) (aref names 3))))
+                 (subsetp flags (mapcar #'el-intern '("short" "ascii-at-eol" "ascii-at-cntl" "single-shift")))
+                 (every (lambda (cs) (and (el-charset-final cs) (<= (el-charset-dimension cs) 2))) sets))
+      (el-error "Unsupported EUC coding parameters"))
+    (let ((registers (map 'vector (lambda (name) (and name (el-charset name))) names)))
+      (unless (every (lambda (cs) (or (null cs) (member cs sets))) registers)
+        (el-error "Unlisted EUC charset in :designation"))
+      (if encode (editor-euc-encoder registers sets tables flags
+                                     (or (el-plist-get attrs (el-intern ":default-char")) 32))
+          (lambda (byte source index)
+            (editor-decode-euc byte source index registers tables))))))
 
 (defun editor-charset-codec (spec encode)
   (let* ((attrs (el-coding-plist spec))
@@ -297,12 +382,14 @@
                  (not (el-plist-get attrs (el-intern (if encode ":pre-write-conversion"
                                                          ":post-read-conversion")))))
       (el-error "Unsupported string coding system: ~A" (el-symbol-name (el-coding-base spec))))
-    (if encode
-        (let ((ascii (el-plist-get attrs (el-intern ":ascii-compatible-p"))))
-          (lambda (c) (el-encodable-code-p c tables sets ascii)))
-        (let ((ordered (stable-sort sets #'< :key #'el-charset-dimension)))
-          (lambda (byte source index)
-            (editor-decode-charset-code byte source index ordered tables))))))
+    (cond ((eq (el-coding-category spec) (el-intern "coding-category-iso-8-2"))
+           (editor-euc-codec attrs sets tables encode))
+          (encode
+           (let ((ascii (el-plist-get attrs (el-intern ":ascii-compatible-p"))))
+             (lambda (c) (el-encodable-code-p c tables sets ascii))))
+          (t (let ((ordered (stable-sort sets #'< :key #'el-charset-dimension)))
+               (lambda (byte source index)
+                 (editor-decode-charset-code byte source index ordered tables)))))))
 
 (setq *el-charset-codec* #'editor-charset-codec)
 

@@ -15,7 +15,7 @@
 (defvar *editor-prompt* nil)
 (defvar *editor-quit* nil)
 
-(def-el "minibuffer-depth" () (if *editor-prompt* 1 0))
+(def-el "minibuffer-depth" () *editor-minibuffer-depth*)
 
 (el-defvar (el-intern "use-short-answers") nil)
 (el-defvar (el-intern "yes-or-no-prompt") "(yes or no) ")
@@ -182,14 +182,30 @@
                                              :callback callback :complete complete))
   nil)
 
+(def-el "mirimacs--read-in-minibuffer" (prompt text pos map default inherit)
+  ;; The host takes its display snapshot on another thread. Publish the
+  ;; innermost prompt there too, and restore it even after a throw or quit.
+  (let* ((window (el-frame-minibuffer *editor-frame*))
+         (saved *editor-prompt*)
+         (buffer (editor-minibuffer (1+ *editor-minibuffer-depth*)))
+         (view (make-editor-prompt :label (el-display-string prompt))))
+    (unwind-protect
+         (progn
+           (incf *editor-minibuffer-depth*)
+           (setf *editor-prompt* view (el-window-contents window) buffer)
+           (editor-remember-point window)
+           (el-funcall (el-intern "mirimacs--edit-minibuffer") prompt text pos map default inherit))
+      (decf *editor-minibuffer-depth*)
+      (setf *editor-prompt* saved (el-window-contents window) (editor-minibuffer *editor-minibuffer-depth*))
+      (editor-remember-point window))))
+
 ;; Only the display snapshot lives here. The minibuffer holds the actual
 ;; text, properties and point while the command awaits another event.
-(def-el "mirimacs--minibuffer-view" (label &optional text position)
-  (cond (label (unless *editor-prompt* (editor-prompt label nil))
-               (setf (editor-prompt-label *editor-prompt*) (el-display-string label)
-                     (editor-prompt-input *editor-prompt*) (if text (el-display-string text) "")
-                     (editor-prompt-cursor *editor-prompt*) position))
-        (t (setq *editor-prompt* nil)))
+(def-el "mirimacs--minibuffer-view" (label text position)
+  (unless *editor-prompt* (editor-prompt label nil))
+  (setf (editor-prompt-label *editor-prompt*) (el-display-string label)
+        (editor-prompt-input *editor-prompt*) (el-display-string text)
+        (editor-prompt-cursor *editor-prompt*) position)
   nil)
 
 (defun editor-hide-completions ()
@@ -1011,8 +1027,16 @@
             (if (and (el-string-p macro) (<= 128 key 255)) (logior #x8000000 (- key 128))
                 key)))))))
 
+(defun editor-handle-thread-event (event)
+  (let ((handler (el-lookup-key (editor-variable "special-event-map") (vector (car event)))))
+    (when handler
+      (editor-set "last-input-event" event)
+      (editor-call handler nil (vector event)))))
+(setq *el-thread-event-handler* #'editor-handle-thread-event)
+
 (defun editor-read-event (inherit &optional single wait seconds sequence)
   (loop
+    (el-dispatch-thread-events)
     (let* ((queue (or (editor-pending-queue)
                       (and wait (not (or *editor-switch-frame* (editor-variable "executing-kbd-macro")))
                            (el-wait-with-timers (if (and seconds (not *editor-reading-input*)) seconds 0)
@@ -1644,6 +1668,9 @@
          (setq *editor-echo* "" *editor-home* home *editor-quit* nil)
          (el-set-process-home *editor-home*)
          (editor-set "default-directory" (editor-as-directory value))
+         ;; A relative HOME is anchored at startup, even when a buffer
+         ;; subsequently changes default-directory.
+         (editor-set "command-line-default-directory" (editor-variable "default-directory"))
          (editor-set "user-emacs-directory" (editor-expand "~/.emacs.d/"))
          (el-funcall (el-intern "mirimacs--initialize-paths"))
          ;; Preload runs dired.el before its generated autoloads exist.

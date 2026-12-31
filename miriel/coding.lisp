@@ -36,10 +36,12 @@
   (unless (<= 0 byte 255) (el-error "Invalid byte"))
   (make-array 1 :element-type '(unsigned-byte 8) :initial-element byte))
 
+(defun el-character-octet (code unibyte)
+  (cond ((or (< code 128) unibyte) code)
+        ((>= code #x3fff80) (- code #x3fff00))))
+
 (defun el-data-octet (string index)
-  (let ((c (el-string-code string index)))
-    (cond ((or (< c 128) (el-byte-string-p string)) c)
-          ((>= c #x3fff80) (- c #x3fff00)))))
+  (el-character-octet (el-string-code string index) (el-byte-string-p string)))
 
 (def-el "string-to-unibyte" (string)
   ;; ASCII-only CL strings already have unibyte semantics. Only the
@@ -590,7 +592,7 @@
   (let ((variants (el-coding-eol (el-coding name))))
     (if (and (integerp ending) (vectorp variants)) (aref variants ending) name)))
 
-(defun el-encode-charset-string (string spec convert eol)
+(defun el-encode-charset-string (string spec convert eol finish)
   ;; consume_chars recognizes valid internal sequences even in a
   ;; unibyte source. Other high bytes pass through verbatim.
   (when (el-byte-string-p string)
@@ -601,14 +603,18 @@
                             :adjustable t :fill-pointer 0)))
     (flet ((emit (c)
              (multiple-value-bind (code width)
-                 (if (>= c #x3fff80) (- c #x3fff00) (funcall convert c))
+                 (cond ((null c) (funcall finish))
+                       ((>= c #x3fff80) (- c #x3fff00))
+                       (t (funcall convert c)))
                (loop for i downfrom (1- (or width 1)) to 0
                      do (vector-push-extend (ldb (byte 8 (* i 8)) (or code fallback)) bytes)))))
       (dotimes (i (length string))
         (let ((c (el-string-code string i)))
           ;; Only a newline character is subject to EOL conversion.
           (when (= c 10) (case eol (1 (emit 13)) (2 (setq c 13))))
-          (emit c))))
+          (emit c)))
+      ;; Stateful encoders may need to restore the initial designation.
+      (when finish (emit nil)))
     (subseq bytes 0)))
 
 (defun el-decode-charset-string (string coding convert eol)
@@ -622,18 +628,21 @@
         ;; A truncated final code stays raw and outside the last annotation.
         (when (eq c :incomplete)
           (when runs (push (list out) runs))
-          (loop for j from i below size do
-            (setf (aref units out) (el-multibyte-code string j))
-            (incf out))
-          (return))
-        ;; ASCII and invalid bytes don't start a new charset run.
+          (setq c nil width (- size i)))
+        (unless width (setq width 1))
+        ;; A decoder may identify the charset of an unmapped code.
         (when (and charset (not (eq charset last)))
           (when (and (null runs) (plusp out)) (push (list 0) runs))
           (push (list out (el-intern "charset") charset) runs)
           (setq last charset))
-        (setf (aref units out) (or c (el-multibyte-code string i)))
-        (incf out)
-        (incf i (or width 1))))
+        (if c
+            (progn (setf (aref units out) c) (incf out))
+            ;; Preserve every byte of a complete but unmapped sequence.
+            ;; Its trailing bytes cannot begin another character.
+            (loop for j from i below (+ i width) do
+              (setf (aref units out) (el-multibyte-code string j))
+              (incf out)))
+        (incf i width)))
     (when (< out size) (setq units (subseq units 0 out)))
     (when (vectorp eol)
       (setq eol (el-byte-eol units) coding (el-coding-ending coding eol)))
@@ -642,8 +651,8 @@
     (values units coding)))
 
 (defun el-convert-charset-string (string coding spec encode eol)
-  (let ((convert (funcall *el-charset-codec* spec encode)))
-    (if encode (values (el-encode-charset-string string spec convert eol) coding)
+  (multiple-value-bind (convert finish) (funcall *el-charset-codec* spec encode)
+    (if encode (values (el-encode-charset-string string spec convert eol finish) coding)
         (el-decode-charset-string string coding convert eol))))
 
 (defun el-detect-byte-codings (bytes &optional prefer-utf-8)
@@ -727,7 +736,8 @@
                   (cond (nocopy string)
                         (encode (el-utf8-encode string))
                         (t (el-to-multibyte (copy-seq string)))))
-                 ((eq (el-coding-category spec) (el-intern "coding-category-charset"))
+                 ((or (eq (el-coding-category spec) (el-intern "coding-category-charset"))
+                      (eq (el-coding-category spec) (el-intern "coding-category-iso-8-2")))
                   (return-from el-convert-string (el-convert-charset-string string coding spec encode eol)))
                  ((and (not encode) (or undecided auto))
                   (let* ((bytes (if (el-byte-string-p string) string (el-utf8-encode string t)))

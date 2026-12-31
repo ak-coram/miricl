@@ -25,7 +25,8 @@ try {
   vm.mountFile('/compatibility/utf8.lisp', await readFile(path.join(root, 'compatibility/utf8.lisp')));
   for (const file of ['packages.lisp', 'reader.lisp', 'runtime.lisp', 'numbers.lisp', 'builder.lisp', 'lower.lisp',
     'cl-seq.lisp', 'cl-lib.lisp', 'library-loader.lisp', 'eieio.lisp', 'struct.lisp', 'terminal.lisp',
-    'coding.lisp', 'char-table.lisp', 'case-table.lisp', 'category.lisp', 'syntax.lisp', 'regexp.lisp',
+    'coding.lisp', 'json.lisp', 'json-reader.lisp',
+    'char-table.lisp', 'case-table.lisp', 'category.lisp', 'syntax.lisp', 'regexp.lisp',
     'completion.lisp', 'threads.lisp', 'process.lisp', 'pipe.lisp', 'time.lisp', ...platform,
     'target.el', 'boot.el', 'cl-generic.el', 'struct.el', 'eieio.el',
     ...inputs.map(name => 'upstream/' + name)])

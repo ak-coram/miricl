@@ -24,6 +24,7 @@
 (defvar *el-file-expander* nil)
 (defvar *el-file-factories* nil)
 (defvar *el-inspect-source* nil)
+(defvar *el-source-context* nil)
 (defvar *el-eval-factory* nil)
 (defvar *el-command-consumers* nil)
 (defvar *el-file-commands* nil)
@@ -147,7 +148,11 @@
          (lambda (condition)
            (loop for (names handler) on handlers by #'cddr do
              (when (el-condition-match-p condition names)
-               (el-funcall handler (el-error-descriptor condition)))))))
+               ;; Debuggers use the handler itself as the backtrace base,
+               ;; including anonymous closures without an entry wrapper.
+               (el-evaluated-call handler (el-function handler)
+                                  (list (el-error-descriptor condition))
+                                  (el-frame-caller *el-frames*)))))))
     (el-funcall body)))
 
 (defun el-handle (body success &rest handlers)
@@ -302,11 +307,18 @@
         (push (if inspect (el-frame-binding next (pop values) t)
                   (el-binding-value next (pop values) t))
               cells)))
-    (unwind-protect
-         (progv targets cells
-           (when pending (el-enter-binding sym value (el-local-binding-table cell) buffer))
-           (if names (el-bind-variables names values body inspect) (funcall body)))
-      (el-restore-bindings targets cells inspect buffer))))
+    ;; Binding inhibit-quit to nil can release a pending quit, as can
+    ;; leaving a scope that inhibited it. Finish restoration first.
+    (let* ((flag (loop for target in targets for binding in cells
+                       when (eq target (el-intern-literal "quit-flag")) return binding))
+           (check (or flag (member (el-intern-literal "inhibit-quit") targets))))
+      (unwind-protect
+           (progv targets cells
+             (when pending (el-enter-binding sym value (el-local-binding-table cell) buffer))
+             (when check (el-check-quit))
+             (if names (el-bind-variables names values body inspect) (funcall body)))
+        (el-restore-bindings targets cells inspect buffer)
+        (when check (el-check-quit (and flag (el-local-binding-value flag))))))))
 
 (defun el-bind-inspected-let (names values body)
   ;; GNU publishes a parallel LET's lexical environment only after
@@ -376,7 +388,12 @@
              (later (and names (el-symbol-with-pos-p raw)))
              (name (el-writable-symbol (if later (el-bare-symbol raw) (el-hir-name raw)))))
         (if (el-dynamic-name-p name kind)
-            (progn (push (if later raw name) names) (push (cdr pair) values))
+            (progn
+              ;; A local DEFVAR can change a LET inside otherwise identical
+              ;; source lambdas without adding a captured lexical cell.
+              (when (and *el-source-context* *el-lexical*) (push name (car *el-source-context*)))
+              (push (if later raw name) names)
+              (push (cdr pair) values))
             (progn
               (when later (push (list raw) names))
               (setq environment (el-hir-bind-lexical name (cdr pair) environment (eq kind :open)))))))
@@ -1019,6 +1036,28 @@
                     :lexical *el-lexical* :file *el-source-file*)))
     (if positioned (list* :positioned-arguments t info) info)))
 
+(defun el-hir-source-lambda (name parameters body environment doc info trim)
+  (let* ((outer *el-source-context*)
+         (*el-source-context* (unless *el-compiling-library* (list nil)))
+         (fn (el-emit-lambda name parameters body environment))
+         (context (car *el-source-context*)))
+    ;; Compare the actual expansions and special bindings, including
+    ;; those in nested lambdas, without invoking macros a second time.
+    (when context
+      (setf (getf info :context) context)
+      (when outer (push (cons :lambda context) (car outer))))
+    ;; An ordinary lambda retains only the cells used by its body, including
+    ;; transitive captures. Open closures, interactive forms and explicitly
+    ;; supplied EVAL environments can need the whole scope.
+    (let ((visible environment))
+      (when (and trim *el-lexical* (not *el-eval-bindings*))
+        (let* ((instruction (miricl-compiler::hir-value-producer fn))
+               (function (first (miricl-compiler::hir-instruction-attributes instruction)))
+               (captures (miricl-compiler::hir-function-captures function)))
+          (setq visible (remove-if-not (lambda (entry) (member (cdr entry) captures)) environment))))
+      (el-hir-call 'el-note-open-lambda fn doc (el-hir-open-environment visible)
+                   (el-hir-constant (or body '(nil))) (el-hir-lambda-info info environment)))))
+
 (defun el-lower-lambda (name arguments body environment)
   (let* ((parameters (el-lambda-parameters arguments :invalid t))
          (positioned (and (not (eq parameters :invalid)) (some #'el-symbol-with-pos-p arguments)))
@@ -1038,10 +1077,9 @@
            (literal (and closed (not name) *el-literal-initializer*
                          (eq *el-literal-initializer* miricl-compiler::*hir-function*)))
            (defer (and *el-deferred-functions* closed))
-           ;; A top-level source lambda can occur directly in a backtrace.
-           ;; Keep its body for AREF without instrumenting calls or adding
-           ;; source to precompiled libraries.
-           (source (and closed (not name) *el-source-file* (not defer) (not *el-compiling-library*)))
+           ;; AREF and EQUAL also observe anonymous functions nested in
+           ;; source forms. Do not retain source in precompiled libraries.
+           (source (and (not name) *el-source-file* (not defer) (not *el-compiling-library*)))
            (argument-form (and (consp (cdr interactive)) (not (el-string-p (second interactive)))
                                (second interactive)))
            (info (when (or doc computed defer literal source *el-inspect-source* (eq parameters :invalid)
@@ -1068,9 +1106,8 @@
                (if (and *el-lexical* *el-compiling-library* (eq *el-evaluation-mode* :native)
                         (miricl:target-case (:wasi nil) (t t)))
                    (el-hir-open-factory name parameters body environment doc info)
-                   (el-hir-call 'el-note-open-lambda (el-emit-lambda name parameters body environment)
-                                doc (el-hir-open-environment environment)
-                                (el-hir-constant (or body '(nil))) (el-hir-lambda-info info environment)))))
+                   (el-hir-source-lambda name parameters body environment doc info
+                                         (not (or computed argument-form))))))
             (literal
              ;; A later expansion can quote the exact callback installed by
              ;; this initializer. Lower it once in the current source context
@@ -1691,6 +1728,8 @@
              (expanded (if *el-file-expander* (funcall *el-file-expander* form)
                            (el-macroexpand form nil t)))
              (*el-current-range* (el-form-range form)))
+        (when (and *el-source-context* (not (eq form expanded)))
+          (push (cons form expanded) (car *el-source-context*)))
         (when (and (not (eq form expanded)) (el-symbol-with-pos-p head))
           (el-hir-call 'el-check-positioned-operator (el-hir-constant head)))
         (when (member form *el-lowering-path* :test #'eq)
@@ -2059,11 +2098,12 @@ A cons specifies the lexical environment."
          (fn (eval-form (list (el-intern "function") form) env))
          (info (list :name nil :args args :doc nil :interactive iform
                      :mode *el-evaluation-mode* :lexical (not (null env)) :file *el-source-file*)))
-    (when compiled
-      (let ((original (el-lambda-info fn)))
-        (when (getf original :interactive-entry)
-          (setf (getf info :interactive-spec) (getf original :interactive-spec)
-                (getf info :interactive-entry) (getf original :interactive-entry)))))
+    (let ((original (el-lambda-info fn)))
+      (when (getf original :context)
+        (setf (getf info :context) (getf original :context)))
+      (when (and compiled (getf original :interactive-entry))
+        (setf (getf info :interactive-spec) (getf original :interactive-spec)
+              (getf info :interactive-entry) (getf original :interactive-entry))))
     (el-note-open-lambda (el-compiled-body fn) doc env body info)))
 
 (def-el "make-interpreted-closure" (args body env &optional doc iform)

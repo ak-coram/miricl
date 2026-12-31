@@ -55,6 +55,33 @@
                (not (active-minibuffer-window)))
     (error "Minibuffer error or quit left the command loop in a bad state")))
 
+;; A recursive read interrupts the outer command without sharing its
+;; buffer, input or local keymap. Quitting the inner read restores them too.
+(let ((enable-recursive-minibuffers t) (map (make-sparse-keymap))
+      (start (selected-window)) outer inner seen)
+  (set-keymap-parent map minibuffer-local-map)
+  (define-key map "!"
+    (lambda ()
+      (interactive)
+      (setq outer (current-buffer))
+      (let ((minibuffer-setup-hook
+             (list (lambda ()
+                     (setq inner (current-buffer))
+                     (push (list (minibuffer-depth) (minibufferp outer t)
+                                 (innermost-minibuffer-p outer)
+                                 (eq start (minibuffer-selected-window))) seen)))))
+        (condition-case nil (push (read-string "Inner: " nil t) seen)
+          (minibuffer-quit (push 'quit seen))))
+      (push (list (minibuffer-depth) (eq outer (current-buffer))
+                  (minibufferp inner t) (minibuffer-contents-no-properties)) seen)))
+  (unless (and (equal (mirimacs-test-read "a!x\r!\C-gb\r"
+                                          (lambda () (read-from-minibuffer "Outer: " nil map nil t)))
+                      "ab")
+               (equal (nreverse seen) '((2 t nil t) "x" (1 t nil "a")
+                                        (2 t nil t) quit (1 t nil "a")))
+               (minibufferp inner) (zerop (minibuffer-depth)) (eq start (selected-window)))
+    (error "Recursive minibuffer read failed")))
+
 ;; An explicit recursive edit in a minibuffer doesn't start another
 ;; minibuffer. Only the original command loop can exit using RET.
 (let ((map (make-sparse-keymap)) observed)

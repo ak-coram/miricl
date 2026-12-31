@@ -1,13 +1,15 @@
 // Ordinary reads use the mounted CL filesystem. Editor saves need an
 // exclusive create or a checked replacement, neither provided by OPEN.
 import fs from 'node:fs/promises';
-import {accessSync, existsSync, lstatSync, opendirSync, readlinkSync, realpathSync, statSync, statfsSync} from 'node:fs';
+import {accessSync, closeSync, existsSync, fstatSync, lstatSync, opendirSync, openSync, readFileSync,
+  readlinkSync, realpathSync, statSync, statfsSync, unlinkSync} from 'node:fs';
 import path from 'node:path';
 import {HostFilesystem} from '../scripts/host-filesystem.mjs';
 
 // Node treats negative numeric timestamps as "now". Date preserves the
 // sign, with millisecond precision for times before the Unix epoch.
 const fileTime = seconds => seconds < 0 ? new Date(seconds * 1000) : seconds;
+const lockId = info => [info.dev, info.ino, info.ctimeNs].join(':');
 
 // Node has no pathconf(_PC_CASE_SENSITIVE). On macOS, compare a changed
 // spelling of an existing entry without creating a test file or following
@@ -105,6 +107,44 @@ class EditorFilesystem extends HostFilesystem {
     }
     catch {return null;}
   }
+
+  // Lock links contain owner text. Never resolve it as a path or open
+  // a device or pipe in place of a regular lock file.
+  lockEntry(name, removeId, removeData) {
+    try {
+      const requested = this.resolve(name);
+      if (requested === this.root) throw Error('Expected a lock file.');
+      const parent = this.checked(realpathSync(path.dirname(requested)));
+      const file = this.checkEntry(path.join(parent, path.basename(requested)), name);
+      const info = lstatSync(file, {bigint: true});
+      const id = lockId(info);
+      let bytes;
+      if (info.isSymbolicLink()) bytes = readlinkSync(file, {encoding: 'buffer'});
+      else if (info.isFile()) {
+        const {O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0} = fs.constants;
+        const fd = openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        try {
+          const current = fstatSync(fd, {bigint: true});
+          if (!current.isFile() || lockId(current) !== id) throw Error('Lock file changed.');
+          bytes = readFileSync(fd);
+        } finally {closeSync(fd);}
+      } else throw Error('Expected a lock file.');
+      const data = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes);
+      if (removeId === undefined) return {id, data};
+      // Do not yield to another editor task between rechecking the
+      // actual directory entry and removing this session's lock.
+      if (removeId === id && removeData === data && lockId(lstatSync(file, {bigint: true})) === id) {
+        unlinkSync(file);
+        this.refresh();
+      }
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+    }
+    return null;
+  }
+
+  readLock(name) {return this.lockEntry(name);}
+  removeLock(name, id, data) {this.lockEntry(name, id, data);}
 
   async stat(name) {
     // HostFilesystem.operation also calls stat before reading bytes.

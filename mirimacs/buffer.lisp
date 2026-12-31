@@ -266,7 +266,20 @@
 (defun el-buffer-auto-saved-p (buffer)
   (eql (el-buffer-auto-save-tick buffer) (el-text-tick (el-buffer-text buffer))))
 
+(defun el-change-file (buffer)
+  ;; Indirect buffers edit their base's file. Honor dynamic bindings,
+  ;; especially the nil file name during a full-buffer revisit.
+  (let ((*el-locals* (el-buffer-locals (or (el-buffer-base buffer) buffer))))
+    (and (el-value (el-intern "buffer-file-name"))
+         (el-value (el-intern "buffer-file-truename")))))
+
 (defun el-restore-buffer-modified (buffer flag)
+  (when (and (if flag (not (el-buffer-modified buffer)) (el-buffer-modified buffer))
+             (not (el-value (el-intern "inhibit-modification-hooks"))))
+    (let ((file (el-change-file buffer)))
+      (when file
+        (if flag (editor-lock-file file) (editor-unlock-file file))
+        (unless (el-buffer-name buffer) (el-error "File check killed its buffer")))))
   ;; Indirect buffers share a modification flag. Each buffer keeps its
   ;; own last auto-save tick, even across subsequent edits, until clean.
   (let ((text (el-buffer-text buffer)))
@@ -282,8 +295,8 @@
   flag)
 
 (defun (setf el-buffer-modified) (value buffer)
-  (setf (el-text-clean-entry (el-buffer-text buffer)) nil)
-  (el-restore-buffer-modified buffer value))
+  (prog1 (el-restore-buffer-modified buffer value)
+    (setf (el-text-clean-entry (el-buffer-text buffer)) nil)))
 
 (defun el-update-saved-size (size)
   ;; GNU updates this field directly. A watcher must not redirect
@@ -561,6 +574,8 @@
         ;; A hook can veto a kill or change the set of affected threads.
         (when (and *el-children* (not (el-threads-before-kill buffer)))
           (return-from el-kill-buffer nil))
+        (editor-unlock-buffer buffer)
+        (unless (el-buffer-name buffer) (return-from el-kill-buffer t))
         (editor-delete-buffer-processes buffer)
         (unless (el-buffer-name buffer) (return-from el-kill-buffer t))
         ;; A process sentinel may have swapped the dying buffer's text.
@@ -731,10 +746,12 @@
     (cond ((< next (el-point-min)) (el-signal "beginning-of-buffer"))
           ((> next (el-point-max)) (el-signal "end-of-buffer")))))
 
+(defun el-text-code (text offset)
+  (values (el-scan-code text (el-byte-offset text offset) nil)))
+
 (defun el-char-at (position)
-  (let ((text (el-current-text)))
-    (when (and (<= (el-point-min) position) (< position (el-point-max)))
-      (values (el-scan-code text (el-byte-offset text (1- position)) nil)))))
+  (when (and (<= (el-point-min) position) (< position (el-point-max)))
+    (el-text-code (el-current-text) (1- position))))
 
 (defun el-current-line ()
   (el-line-index (el-current-text) (1- (el-point))))
@@ -972,6 +989,28 @@
       (if multi (1+ (el-char-offset text (1- byte-position))) byte-position))))
 (def-el "char-after" (&optional position) (el-char-at (el-position (or position (el-point)))))
 (def-el "char-before" (&optional position) (el-char-at (1- (el-position (or position (el-point))))))
+(def-el "get-byte" (&optional position string)
+  ;; GNU character.c checks explicit positions against the accessible
+  ;; bounds. With no position it reads at point (even at a narrowed end)
+  ;; or at the start of STRING, with a zero byte at the physical end.
+  (multiple-value-bind (code unibyte)
+      (if string
+          (progn
+            (unless (el-string-p string) (el-wrong-type "stringp" string))
+            (when position
+              (unless (and (typep position 'fixnum) (>= position 0))
+                (el-wrong-type "wholenump" position))
+              (when (>= position (length string))
+                (el-signal "args-out-of-range" (list string position))))
+            (values (if (zerop (length string)) 0 (el-string-code string (or position 0)))
+                    (el-byte-string-p string)))
+          (let ((pos (el-position (or position (el-point)))) (text (el-current-text)))
+            (when (and position (or (< pos (el-point-min)) (>= pos (el-point-max))))
+              (el-signal "args-out-of-range" (list position (el-point-min) (el-point-max))))
+            (values (if (> pos (el-text-size text)) 0 (el-text-code text (1- pos)))
+                    (not (el-value (el-intern "enable-multibyte-characters"))))))
+    (or (el-character-octet code unibyte)
+        (el-error "Not an ASCII nor an 8-bit character: ~D" code))))
 (def-el "following-char" () (or (el-char-at (el-point)) 0))
 (def-el "preceding-char" () (or (el-char-at (1- (el-point))) 0))
 (def-el "bobp" () (= (el-point-min) (el-point)))
@@ -1338,13 +1377,27 @@
 
 (defun el-undo-list () (el-value (el-intern "buffer-undo-list")))
 
+(defun el-first-change-file ()
+  (unless (el-buffer-modified *el-buffer*)
+    (el-change-file *el-buffer*)))
+
 (defun el-need-change-probe-p ()
   ;; Substitutions and property edits can be no-ops. In that case
   ;; avoid notifying hooks or scheduling a new undo boundary.
   (or (not (eq (el-undo-list) t))
       (and (not (el-value (el-intern "inhibit-modification-hooks")))
-           (or (el-value (el-intern "before-change-functions"))
+           (or (el-first-change-file)
+               (el-value (el-intern "before-change-functions"))
                (some #'el-marker-owner (el-text-markers (el-current-text)))))))
+
+(defun el-run-change-hook (sym &rest bounds)
+  ;; As in insdel.c, disarm a hook that exits nonlocally. A later
+  ;; edit must still be possible after a signal or a throw.
+  (let ((completed nil))
+    (unwind-protect
+         (progn (apply #'el-funcall (el-intern "run-hook-with-args") sym bounds)
+                (setq completed t))
+      (unless completed (el-set sym nil nil)))))
 
 (defun el-before-change (start end &optional preserve)
   ;; simple.el tracks changed buffers and schedules the boundary timer
@@ -1355,6 +1408,10 @@
       (when (el-fboundp changed)
         (el-check-writable start)
         (el-funcall changed))))
+  (let ((file (el-first-change-file)))
+    (when (and file (not (el-value (el-intern "inhibit-modification-hooks"))))
+      (el-check-text-change start end)
+      (editor-lock-file file)))
   (let* ((inhibit (el-intern "inhibit-modification-hooks"))
          (sym (el-intern "before-change-functions")) (normal (el-value sym))
          (size (- end start)) hooks)
@@ -1371,7 +1428,7 @@
                (when preserve (setq anchor (el-copy-marker start)))
                (when normal
                  (setq left (el-copy-marker start) right (el-copy-marker end))
-                 (el-funcall (el-intern "run-hook-with-args") sym start end)
+                 (el-run-change-hook sym start end)
                  (unless (el-buffer-name buffer) (el-error "Change hook killed its buffer"))
                  (unless (eq buffer *el-buffer*) (el-set-buffer buffer))
                  ;; A normal hook can change both the region and the
@@ -1396,7 +1453,7 @@
       (unwind-protect
            (progv (list inhibit) (list (el-binding-value inhibit t))
              (when (el-value sym)
-               (el-funcall (el-intern "run-hook-with-args") sym start end old))
+               (el-run-change-hook sym start end old))
              (when hooks
                (unless (eq buffer *el-buffer*) (el-set-buffer buffer))
                (el-run-overlay-change-hooks hooks start end old))
@@ -2127,6 +2184,16 @@
  ("delete-and-extract-region" (start end) el-delete-region)
  ("undo-boundary" () el-undo-boundary))
 (def-el "insert" (&rest args) (el-insert-args args nil))
+(def-el "json-parse-buffer" (&rest args)
+  (let ((point (el-point)))
+    (multiple-value-bind (value consumed) (el-json-read (el-buffer-value point (el-point-max)) args t)
+      (el-goto (+ point consumed))
+      value)))
+(def-el "json-insert" (object &rest args)
+  ;; Finish validation before running any change hooks.
+  (let ((text (el-json-text object args)))
+    (el-insert (if (el-value (el-intern "enable-multibyte-characters"))
+                   text (el-utf8-encode text)))))
 (def-el "insert-before-markers" (&rest args) (el-insert-args args t))
 (def-el "insert-and-inherit" (&rest args) (el-insert-args args nil t))
 (def-el "insert-before-markers-and-inherit" (&rest args) (el-insert-args args t t))

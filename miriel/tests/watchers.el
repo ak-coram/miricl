@@ -82,6 +82,24 @@
   (set-default alias 'recovered)
   (unless (eq (symbol-value var) 'recovered) (error "Default write failed after removal")))
 
+;; Transferring an alias's old value fills a void base before the alias
+;; watcher runs. The base watcher can still veto that transfer.
+(let* ((alias (make-symbol "alias")) (base (make-symbol "base"))
+       (value (list 'original)) (seen nil)
+       (watch (lambda (_name new op _where)
+                (if (eq op 'let) (throw 'blocked new)
+                  (setq seen (symbol-value new))))))
+  (set alias value)
+  (add-variable-watcher alias watch)
+  (add-variable-watcher base watch)
+  (unless (and (eq (catch 'blocked (defvaralias alias base)) value)
+               (not seen) (not (boundp base)) (eq (indirect-variable alias) alias))
+    (error "Vetoed transfer changed a variable alias"))
+  (remove-variable-watcher base watch)
+  (defvaralias alias base)
+  (unless (and (eq seen value) (eq (symbol-value base) value))
+    (error "Alias watcher missed the transferred value")))
+
 ;; The original request is acyclic until the watcher defines the reverse
 ;; alias. Reject only the outer change and keep the watcher's effect.
 (let ((alias (make-symbol "alias")) (base (make-symbol "base"))
@@ -106,6 +124,23 @@
                  (cyclic-function-indirection t))
                (= (funcall alias 41) 42))
     (error "Circular function alias or failed recovery")))
+
+;; A defalias setter can replace a circular proposal with a valid one
+;; or vice versa. Its own fset must check the actual chain.
+(let ((name (make-symbol "name")) (alias (make-symbol "alias")) called)
+  (fset name #'identity)
+  (fset alias name)
+  (put name 'defalias-fset-function
+       (lambda (symbol target)
+         (setq called t)
+         (fset symbol (if (eq target alias) #'1- alias))))
+  (defalias name alias)
+  (unless (and called (= (funcall alias 42) 41)
+               (condition-case nil (progn (defalias name #'1+) nil)
+                 (cyclic-function-indirection t))
+               (= (funcall name 42) 41))
+    (error "Function setter ignored its target or damaged the previous definition")))
+
 (let ((variable (make-symbol "variable")))
   (unless (and (condition-case err (progn (variable-binding-locus 2) nil)
                  (wrong-type-argument (eq (cadr err) 'symbolp)))

@@ -106,6 +106,8 @@
   ;; Mule's XML coding detectors need this macro before autoloads.
   (el-library-definitions (editor-expand "international/mule-util.el" *editor-root*)
                           '("with-coding-priority"))
+  ;; Both prompts in map-ynp.el compile here, before loadup loads help.el.
+  (el-library-definitions (editor-expand "help.el" *editor-root*) '("with-help-window"))
   ;; bindings.el already called define-keymap before pcase was loaded.
   ;; Compile it again with both macros used by its keyword and menu branches.
   (el-library-definitions (editor-expand "emacs-lisp/easymenu.el" *editor-root*) '("easy-menu-define"))

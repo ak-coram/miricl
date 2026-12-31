@@ -85,9 +85,22 @@
                (= (mirimacs-meter--count other) 42))
     (error "Open closure copy, mutation or outer capture failed")))
 
+(require 'bytecomp)
+
+;; A generated argument list can be circular. Reject it before the
+;; byte compiler traverses it, then compile the repaired expression.
+(let* ((byte-compile-debug t) (args (list 'x))
+       (source (list 'lambda args '(1+ x))))
+  (setcdr args args)
+  (unless (condition-case err (progn (byte-compile source) nil)
+            (wrong-type-argument (eq (nth 2 err) args)))
+    (error "Circular argument list escaped compilation checks"))
+  (setcdr args nil)
+  (unless (= 42 (funcall (byte-compile source) 41))
+    (error "Compilation failed after repairing the argument list")))
+
 ;; CC Mode passes function values declared with speed -1 to byte-compile
 ;; and installs the returned callables under new names.
-(require 'bytecomp)
 (defun mirimacs-reuse-function (x &optional y)
   "Add Y to X."
   (declare (speed -1))

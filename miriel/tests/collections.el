@@ -33,6 +33,31 @@
       (progn (macroexpand (list 'setf place t)) (error "Invalid place %S accepted" place))
     (wrong-number-of-arguments nil)))
 
+;; A comparison may read the same table and write a different one
+;; using the very same test.  Neither may release the outer guard.
+(let (table other attempt)
+  (define-hash-table-test 'miriel-test-reentry
+    (lambda (x y)
+      (when attempt
+        (let ((op attempt))
+          (setq attempt nil)
+          (puthash op (gethash 'key table) other)
+          (if (eq op 'gethash)
+              (puthash 'key 'changed table)
+            (remhash 'key table))))
+      (eq x y))
+    (lambda (_) 0))
+  (setq table (make-hash-table :test 'miriel-test-reentry)
+        other (make-hash-table :test 'miriel-test-reentry))
+  (dolist (op '(gethash remhash))
+    (puthash 'key op table)
+    (setq attempt op)
+    (let ((err (condition-case e (funcall op 'miss table) (error e))))
+      (unless (and (eq (car-safe err) 'error) (eq (nth 2 err) table)
+                   (eq (gethash op other) op) (eq (gethash 'key table) op)
+                   (eq (puthash 'key 'after table) 'after))
+        (error "Custom comparison failed to protect or release its table")))))
+
 (define-hash-table-test 'miriel-test-mod10
   (lambda (a b) (= (mod a 10) (mod b 10)))
   (lambda (value) (- (mod value 10))))

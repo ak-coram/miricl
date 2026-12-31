@@ -28,7 +28,8 @@
     ;; Run GNU's macro declarations to install the Edebug specs before
     ;; replacing both expanders with miriel's CLOS versions. The method
     ;; name builder uses cl--generic-split-args, defined inside the
-    ;; eval-and-compile form. Leave GNU's dispatch machinery unloaded.
+    ;; eval-and-compile form. Include the add-hook form that makes Help
+    ;; display method documentation. Leave GNU's dispatch machinery unloaded.
     (let ((file (editor-expand "emacs-lisp/cl-generic.el" *editor-root*)))
       (el-library-section file nil
         (lambda (form) (el-guest-form-p form "cl-defstruct")))
@@ -44,12 +45,13 @@
               "cl--generic-load-hist-format" "cl-method-qualifiers" "cl-find-method"
               "cl--generic-nnm" "cl--generic-isnot-nnm-p" "cl-generic-call-method"
               "cl--generic-method-files" "cl--generic-method-info" "cl--generic-upcase-formal-args"
+              "help-fns-describe-function-functions"
               "cl--generic-describe" "cl--map-methods-documentation"
               "cl--generic-specializers-apply-to-type-p" "cl-generic-all-functions"
               "cl--generic-method-documentation" "cl-no-method" "cl-no-next-method"
               "cl-no-primary-method" "cl-no-applicable-method")
        '("cl-generic-define-generalizer" "cl-generic-define-context-rewriter"
-         "eval-and-compile" "oclosure-define")))
+         "eval-and-compile" "oclosure-define" "add-hook")))
     (let ((file (editor-expand "emacs-lisp/eieio-core.el" *editor-root*)))
       (el-bootstrap-eieio-slots file)
       ;; The editor uses GNU cl-typep. Standalone miriel recognizes

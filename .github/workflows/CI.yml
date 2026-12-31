@@ -1273,9 +1273,9 @@ jobs:
           - suite: applications
             first: just _test-mirimacs-applications node
             second: just _test-mirimacs-applications browser
-          - suite: editor and ERT
+          - suite: editor
             first: just _test-mirimacs-editor
-            second: just _test-mirimacs-ert
+            second: just _test-mirimacs-adapters
           - suite: browser
             first: just _test-mirimacs-browser
     steps:
@@ -1301,35 +1301,9 @@ jobs:
           wait "$pid" || status=$?
           exit "$status"
 
-  mirimacs-ert:
-    name: GNU ERT / mirimacs ${{ matrix.shard }}
-    needs: mirimacs-build
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-    steps:
-      - uses: actions/checkout@v7
-      - *emacs-sources
-      - uses: ./.github/actions/setup-miricl
-      - *mirimacs-site
-      - name: Run whole GNU Emacs test files
-        env:
-          # Match test/infra/gitlab-ci.yml and test/Makefile.in per file.
-          EMACS_TEST_TIMEOUT: '3600'
-        run: node mirimacs/tests/ert-suite.mjs build/mirimacs ${{ matrix.shard }} ${{ strategy.job-total }}
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: mirimacs-ert-${{ matrix.shard }}
-          path: build/mirimacs-ert-*.jsonl
-          if-no-files-found: error
-
   mirimacs:
     name: Application / mirimacs
-    needs: [mirimacs-tests, mirimacs-ert]
+    needs: mirimacs-tests
     runs-on: ubuntu-latest
     steps:
       - *mirimacs-site

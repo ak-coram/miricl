@@ -1,9 +1,11 @@
-;;; Each association requires both endpoints to be reachable. -*- lexical-binding: t; -*-
+;;; Weak tables requiring both or either endpoint. -*- lexical-binding: t; -*-
 (defvar miriel-both nil)
+(defvar miriel-either nil)
 (defvar miriel-both-key nil)
 (defvar miriel-both-value nil)
 (defvar miriel-weak-fixnums nil)
 (setq miriel-both (make-hash-table :test 'eq :weakness t)
+      miriel-either (make-hash-table :test 'equal :weakness 'key-or-value)
       miriel-both-key (list 'key)
       miriel-both-value (list 'value)
       miriel-weak-fixnums nil)
@@ -11,7 +13,7 @@
 ;; Arithmetic can return a boxed fixnum even in the immediate range.
 ;; Compare in both directions and retain no root for the original box.
 (let* ((big (ash 1 173)) (small (- (+ big 42) big)))
-  (dolist (weak '(key value key-and-value t))
+  (dolist (weak '(key value key-and-value key-or-value t))
     (let ((h (make-hash-table :test 'eq :weakness weak)))
       (dolist (pair (list (cons 42 small) (cons small 42)))
         (puthash (car pair) nil h)
@@ -37,12 +39,38 @@
           (error "Weak eq copy or clear failed %S" weak))
         (push copy miriel-weak-fixnums)))))
 
+;; Check both directions, including shared values, a boxed fixnum and
+;; an update through an equal key. Neither a stale value nor a cycle
+;; with no external references should keep a key alive.
+(let ((dead (list 'dead)) (big (ash 1 173)))
+  (puthash miriel-both-key (list 'kept) miriel-either)
+  (puthash (list 'one) miriel-both-value miriel-either)
+  (puthash (list 'two) miriel-both-value miriel-either)
+  (puthash (list 'number) (- (+ big 42) big) miriel-either)
+  (puthash dead dead miriel-either)
+  (puthash (list 'replaced) miriel-both-value miriel-either)
+  (puthash (list 'replaced) (list 'new) miriel-either)
+  (let ((copy (copy-hash-table miriel-either)))
+    (remhash (list 'one) copy)
+    (unless (and (eq (hash-table-weakness copy) 'key-or-value)
+                 (not (hash-table-contains-p '(one) copy))
+                 (eq (gethash '(one) miriel-either) miriel-both-value)
+                 (eq (gethash '(two) copy) miriel-both-value)
+                 (eq (clrhash copy) copy) (zerop (hash-table-count copy)))
+      (error "Incorrect key-or-value copy, removal or clear"))))
+
 (defun miriel-both-state ()
+  (unless (and (= 4 (hash-table-count miriel-either))
+               (equal (gethash miriel-both-key miriel-either) '(kept))
+               (eq (gethash '(one) miriel-either) miriel-both-value)
+               (eq (gethash '(two) miriel-either) miriel-both-value)
+               (eq (gethash '(number) miriel-either) 42))
+    (error "Incorrect key-or-value retention %S" miriel-either))
   ;; Check the restored image. Fixnums stay live. Each temporary value
   ;; survives only if the table holds values strongly.
   (dolist (h miriel-weak-fixnums)
     (unless (and (eq (gethash most-positive-fixnum h) miriel-both-value)
-                 (if (eq (hash-table-weakness h) 'key)
+                 (if (memq (hash-table-weakness h) '(key key-or-value))
                      (equal (gethash most-negative-fixnum h) '(temporary))
                    (not (hash-table-contains-p most-negative-fixnum h))))
       (error "Incorrect weak fixnum retention %S" (hash-table-weakness h))))

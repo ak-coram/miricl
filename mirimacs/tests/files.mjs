@@ -162,7 +162,11 @@ try {
   assert.equal(visitedIdentity(), true);
   assert.match((await visit('../bad.txt')).echo, /UTF-8/iu);
   assert.equal(await exported(), edited);
-  assert.match((await visit('../.mirimacs/31.1/lisp/subr.el')).echo, /reserved/iu);
+  // A file in the mount cannot supply a missing private library.
+  const shadow = '.mirimacs/31.1/lisp/host-only.el';
+  await mkdir(path.dirname(at(shadow)), {recursive: true});
+  await writeFile(at(shadow), 'outside the catalog');
+  assert.match((await visit('../' + shadow)).echo, /reserved/iu);
   assert.match((await command('C-w', '../.mirimacs')).echo, /reserved/iu);
   assert.equal(await exported(), edited);
 

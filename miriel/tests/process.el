@@ -4,6 +4,60 @@
   (error "Missing system identification"))
 (when (gnutls-available-p)
   (error "Unexpected GnuTLS backend"))
+(let ((address [0 254 65535 0 0 0 0 0 2000]))
+  (unless (and (equal (format-network-address address) "[0:fe:ffff:0:0:0:0:0]:2000")
+               (equal (format-network-address address t) "0:fe:ffff:0:0:0:0:0")
+               (null (format-network-address [0 0 0 0 -1]))
+               (equal (format-network-address [0 0 0 0 -1] t) "0.0.0.0"))
+    (error "Unexpected network address or port formatting")))
+;; Exercise the Node bridge without consulting this machine's interfaces.
+(let* ((os (js-invoke (js-global "process") "getBuiltinModule" "node:os"))
+       (original (js-get os "networkInterfaces")))
+  (unwind-protect
+      (progn
+        (js-set os "networkInterfaces"
+                (lambda ()
+                  (js-object "if0"
+                             (js-array
+                              (js-object "family" "IPv4" "address" "192.0.2.34"
+                                         "netmask" "255.255.255.224")
+                              (js-object "family" "IPv6" "address" "2001:db8:0:1::12"
+                                         "netmask" "ffff:ffff:ffff:ffff::")))))
+        (unless (condition-case nil (progn (network-interface-list nil (make-symbol "ipv4")) nil)
+                  (error t))
+          (error "Accepted an unsupported address family"))
+        (let ((all (network-interface-list)))
+          (unless (and (member '("if0" . [192 0 2 34 0]) all)
+                       (member '("if0" . [8193 3512 0 1 0 0 0 18 0]) all)
+                       (equal (network-interface-list t 'ipv4)
+                              '(("if0" [192 0 2 34 0] [192 0 2 63 0] [255 255 255 224 0])))
+                       (equal (network-interface-list t 'ipv6)
+                              '(("if0" [8193 3512 0 1 0 0 0 18 0]
+                                 [8193 3512 0 1 65535 65535 65535 65535 0]
+                                 [65535 65535 65535 65535 0 0 0 0 0]))))
+            (error "Incorrect interface addresses, broadcast or masks"))))
+    (js-set os "networkInterfaces" original)))
+(let ((cycle (list nil)))
+  (setcar cycle cycle)
+  (dolist (gid (list -2 0.5 0.0e+NaN 1.0e+INF #x100000000 '(0 . 65536) '(1 0 . 0) cycle))
+    (unless (condition-case nil (progn (group-name gid) nil) (error t))
+      (error "Accepted an invalid group ID"))))
+;; Compare the available system entry even when Lisp has disabled child
+;; lookup. A standalone session can have a virtual GID and a real host.
+(let* ((gid (max 0 (group-gid)))
+       (high (ash gid -16)) (low (logand gid #xffff))
+       (entry (condition-case nil
+                  (car (process-lines "getent" "group" (number-to-string gid)))
+                (error nil)))
+       (end (and entry (string-match ":" entry)))
+       (exec-path nil) (process-environment nil) (default-directory "/missing/")
+       (name (group-name gid)))
+  (unless (and (or (null end) (equal name (substring entry 0 end)))
+               (equal name (group-name (float gid)))
+               (equal name (group-name (cons high low)))
+               (equal name (group-name (list high low)))
+               (equal name (group-name (cons 0 (cons high low)))))
+    (error "Group lookup or group ID conversion failed")))
 (let ((process-environment '("OMP_NUM_THREADS=0")))
   (unless (and (natnump (num-processors 'current)) (> (num-processors 'current) 0)
                (natnump (num-processors 'all)) (> (num-processors 'all) 0)

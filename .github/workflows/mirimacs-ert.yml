@@ -1,0 +1,97 @@
+name: mirimacs GNU ERT
+run-name: GNU ERT for ${{ github.event.workflow_run.head_sha }}
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: mirimacs-ert-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
+jobs:
+  site:
+    name: Locate the mirimacs build
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event != 'pull_request' &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    outputs:
+      available: ${{ steps.site.outputs.result }}
+    steps:
+      # An unrelated CI failure can still leave a usable editor build.
+      - id: site
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const {data} = await github.rest.actions.listWorkflowRunArtifacts({
+              ...context.repo, run_id: run.id, name: 'mirimacs-site'
+            });
+            if (data.artifacts.some(a => a.name === 'mirimacs-site' && !a.expired)) return true;
+            if (run.conclusion === 'success') throw Error('CI did not provide mirimacs-site');
+            core.notice('CI failed without a mirimacs build. Skipping GNU ERT.');
+            return false;
+
+  selected:
+    name: Selected GNU ERT / mirimacs
+    needs: site
+    if: needs.site.outputs.available == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - &emacs-sources
+        name: Check out pinned Emacs sources and tests
+        uses: ./.github/actions/checkout-pinned
+        with:
+          path: miriel/upstream
+      - uses: ./.github/actions/setup-miricl
+        with:
+          just: 'true'
+      - &mirimacs-site
+        uses: actions/download-artifact@v8
+        with:
+          name: mirimacs-site
+          path: build/mirimacs
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - run: just _test-mirimacs-ert
+
+  mirimacs-ert:
+    name: GNU ERT / mirimacs ${{ matrix.shard }}
+    needs: site
+    if: needs.site.outputs.available == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - *checkout
+      - *emacs-sources
+      - uses: ./.github/actions/setup-miricl
+      - *mirimacs-site
+      - name: Run whole GNU Emacs test files
+        env:
+          # Match test/infra/gitlab-ci.yml and test/Makefile.in per file.
+          EMACS_TEST_TIMEOUT: '3600'
+        run: node mirimacs/tests/ert-suite.mjs build/mirimacs ${{ matrix.shard }} ${{ strategy.job-total }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mirimacs-ert-${{ matrix.shard }}
+          path: build/mirimacs-ert-*.jsonl
+          if-no-files-found: error

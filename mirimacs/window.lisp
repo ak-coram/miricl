@@ -24,6 +24,20 @@
                    :minibuffer (make-el-window :contents (el-create-buffer " *Minibuf-0*")
                                                :width *editor-columns* :y height))))
 
+;; The minibuffer window is shared. Each recursive read needs its own
+;; buffer, including local keymap, undo list, text properties and point.
+(defvar *editor-minibuffers* (list (el-window-contents (el-frame-minibuffer *editor-frame*))))
+(defvar *editor-minibuffer-depth* 0)
+
+(defun editor-minibuffer (depth)
+  (let ((slot (nthcdr depth *editor-minibuffers*)))
+    (unless slot
+      (setq slot (list nil))
+      (nconc *editor-minibuffers* slot))
+    (unless (and (car slot) (el-buffer-name (car slot)))
+      (setf (car slot) (el-create-buffer (format nil " *Minibuf-~D*" depth))))
+    (car slot)))
+
 (el-defvar (el-intern "window-persistent-parameters") (list (cons (el-intern "clone-of") t)))
 (dolist (name '("default-frame-alist" "default-frame-scroll-bars" "default-minibuffer-frame"
                 "other-window-scroll-buffer" "track-mouse"
@@ -743,9 +757,9 @@
 (def-el "minibuffer-window-active-p" (window)
   (and (editor-mini-p window) (not (null *editor-prompt*))))
 (def-el "minibufferp" (&optional buffer-or-name live)
-  (and (eq (el-get-buffer (or buffer-or-name *el-buffer*))
-           (editor-window-buffer (el-frame-minibuffer *editor-frame*)))
-       (or (null live) (not (null *editor-prompt*)))))
+  (let* ((buffer (el-get-buffer (or buffer-or-name *el-buffer*)))
+         (depth (and buffer (position buffer *editor-minibuffers*))))
+    (and depth (or (null live) (<= 1 depth *editor-minibuffer-depth*)))))
 
 (def-el "set-window-point" (window position)
   (let* ((win (editor-window window)) (buffer (editor-window-buffer win)))

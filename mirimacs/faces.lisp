@@ -61,6 +61,31 @@
             collect value
             do (setq start (if width stop (1+ stop)))))))
 
+(defun editor-color-rgb (color frame)
+  ;; tty-color-values uses this frame's palette, including true color
+  ;; on the browser canvas. A metric receives fresh component lists.
+  (let ((rgb (cond ((not (el-string-p color)) color)
+                   ((zerop (length color)) '(0 0 0))
+                   (t (el-funcall (el-intern "tty-color-values") color frame)))))
+    (loop repeat 3
+          unless (and (consp rgb) (typep (car rgb) 'fixnum))
+            do (el-signal "error" (cons "Invalid color" (if (listp color) color (list color))))
+          collect (logand #xffff (pop rgb)))))
+
+(def-el "color-distance" (color1 color2 &optional frame metric)
+  (let* ((display (editor-frame-for frame))
+         (x (editor-color-rgb color1 display))
+         (y (editor-color-rgb color2 display)))
+    (if metric (el-funcall metric x y)
+        ;; Riemersma's red-mean weighting, with the same fixed-point
+        ;; rounding as color_distance in xfaces.c.
+        (let ((r (- (first x) (first y))) (g (- (second x) (second y)))
+              (b (- (third x) (third y))) (mean (ash (+ (first x) (first y)) -1)))
+          (ash (+ (ash (* (+ #x20000 mean) r r) -16)
+                  (* 4 g g)
+                  (ash (* (- #x2ffff mean) b b) -16))
+               -16)))))
+
 (def-el "clear-face-cache" (&optional thoroughly)
   ;; The host owns the fonts. Drop the rendered view on our single frame.
   (declare (ignore thoroughly))
