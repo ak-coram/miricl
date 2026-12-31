@@ -278,6 +278,31 @@ function tty() {
   assert.match(writes.join(''), /\x1b\[31;46m\(\x1b\[0m\x1b\[40m\)/u);
 }
 
+// A child's output wakes an idle editor and waits behind a running
+// command. No extra key or periodic timer should be needed.
+{
+  const {input, output, signals} = tty(), vm = {}, events = [];
+  const start = Promise.withResolvers(), release = Promise.withResolvers();
+  const active = terminal({vm, frame, async dispatch(kind) {
+    events.push(kind);
+    if (kind === 'key') {
+      start.resolve();
+      await release.promise;
+      return frame;
+    }
+    return {quit: true};
+  }}, input, output, signals);
+  input.write('x');
+  await start.promise;
+  vm.onProcessReady();
+  await setImmediate();
+  assert.deepEqual(events, ['key']);
+  release.resolve();
+  await active;
+  assert.deepEqual(events, ['key', 'timer']);
+  assert.equal(vm.onProcessReady, undefined);
+}
+
 // Changing cursor visibility alone must reach the terminal. Keep it
 // hidden across later repaints until the selected window requests it.
 {

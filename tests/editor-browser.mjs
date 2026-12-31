@@ -16,6 +16,7 @@ export async function openBrowser() {
   ], {stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe']});
   let id = 0, input = '', diagnostics = '', failed;
   const requests = new Map(), errors = [], decoder = new StringDecoder('utf8');
+  const downloads = new Map();
   const note = data => { diagnostics = (diagnostics + data).slice(-2000); };
   child.stderr.on('data', note);
   function stop(error) {
@@ -38,6 +39,8 @@ export async function openBrowser() {
     while ((at = input.indexOf('\0')) >= 0) {
       const packet = JSON.parse(input.slice(0, at));
       input = input.slice(at + 1);
+      if (packet.method === 'Browser.downloadProgress' && packet.params.state !== 'inProgress')
+        downloads.set(packet.sessionId, packet.params);
       if (packet.method === 'Runtime.exceptionThrown') errors.push(packet.params.exceptionDetails);
       if (packet.method === 'Runtime.consoleAPICalled' && packet.params.type === 'warning' &&
           packet.params.args[0]?.value === 'Editor WebSocket closed')
@@ -90,7 +93,11 @@ export async function openBrowser() {
       await command('Page.enable');
       await command('Page.navigate', {url});
       return {command, evaluate, wait,
-        close: () => send('Target.closeTarget', {targetId}),
+        get lastDownload() { return downloads.get(sessionId); },
+        close: () => {
+          downloads.delete(sessionId);
+          return send('Target.closeTarget', {targetId});
+        },
         reload: async () => {
           const time = await evaluate('performance.timeOrigin');
           await command('Page.reload', {ignoreCache: true});

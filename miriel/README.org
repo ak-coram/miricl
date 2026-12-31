@@ -244,11 +244,20 @@ can discard output or send it to an editor buffer in mirimacs.
 In mirimacs it can also send the whole buffer or a region and optionally
 delete the input before launching the program.
 Standalone miriel provides the line-oriented wrappers without requiring
-buffers. The browser and WASI signal an Elisp error. The current service
-uses UTF-8 and waits for exit. Input files, output file redirection,
-interactive external commands and asynchronous child processes are unsupported.
-[[file:pipe.lisp][Commandless processes]] use Lisp objects on both hosts. Editor hooks
-connect those objects to buffers, process markers and output streams.
+buffers. Destination =0= starts the program in the background and
+discards the output.
+
+On Node, =make-process= and =start-process= create [[file:pipe.lisp][asynchronous processes]]
+with UTF-8 pipes. Use =process-send-string= to write to the child and
+=process-send-eof= to close its input. Filters receive output and the
+sentinel sees the final status. Use =accept-process-output= to wait or
+poll from a Lisp program. Callbacks also run during =sleep-for= and
+while mirimacs waits for input. Editor hooks connect process objects
+to buffers and markers.
+
+The browser and WASI signal an Elisp error for external programs.
+Commandless processes still work without a child. Pseudoterminals,
+input files and output file redirection are unsupported.
 Executables have the permissions of the Node user, including access
 beyond the mounted directory. Only run trusted Lisp.
 

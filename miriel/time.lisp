@@ -138,20 +138,36 @@
                    (list (el-binding-value inhibit t) (el-binding-value mark (el-cell mark)))
               (el-funcall (el-intern "timer-event-handler") timer))))))))
 
+(defun el-wait-for-events (duration ready &optional inhibit-timers)
+  ;; Use one deadline for the entire wait, including filters and timers.
+  ;; Nil means no deadline. Zero polls once, without parking the thread.
+  (let ((end (when duration
+               (+ (get-internal-real-time) (ceiling (* duration internal-time-units-per-second)))))
+        (gate (when (and *el-process-available* (or (not duration) (plusp duration)))
+                (miricl-threads:make-semaphore))))
+    (unwind-protect
+         (loop
+           (unless inhibit-timers (el-check-timers))
+           (when gate
+             (miricl-threads:without-interrupts (pushnew gate *el-process-waiters*)))
+           (let ((input (funcall ready)))
+             (when input (return input)))
+           (let* ((next (unless inhibit-timers (el-timer-delay)))
+                  (left (when end (/ (- end (get-internal-real-time)) internal-time-units-per-second)))
+                  (delay (if (and left next) (min left next) (or left next))))
+             (when (and left (not (plusp left))) (return))
+             (cond (gate (miricl-threads:wait-on-semaphore gate :timeout delay))
+                   (delay (sleep delay))
+                   (t (return)))))
+      (when gate
+        (miricl-threads:without-interrupts
+          (setq *el-process-waiters* (delete gate *el-process-waiters*)))))))
+
 (defun el-wait-with-timers (duration &optional ready)
-  ;; Waking for a timer must not restart the caller's timeout. A
-  ;; callback may have made input available or queued an earlier timer.
-  (let ((end (+ (get-internal-real-time) (ceiling (* duration internal-time-units-per-second)))))
-    (loop
-      (el-check-timers)
-      (when ready
-        (let ((input (funcall ready)))
-          (when input (return input))))
-      (let ((remaining (- end (get-internal-real-time))))
-        (unless (plusp remaining) (return))
-        (let* ((seconds (/ remaining internal-time-units-per-second))
-               (next (el-timer-delay)))
-          (sleep (if next (min seconds next) seconds)))))))
+  (el-wait-for-events duration
+    (lambda ()
+      (el-dispatch-process-output)
+      (and ready (funcall ready)))))
 
 (def-el "sleep-for" (seconds &optional milliseconds)
   (unless (realp seconds) (el-wrong-type "numberp" seconds))

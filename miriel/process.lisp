@@ -1,5 +1,5 @@
-;;;; Synchronous programs. The editor installs a buffer destination and
-;;;; loads process-file and process-lines-handling-status from GNU Emacs.
+;;;; Program lookup, launch and synchronous output. The editor supplies
+;;;; buffer destinations. Asynchronous connections live in pipe.lisp.
 (in-package #:miriel)
 
 (el-defvar (el-intern "default-directory") "/")
@@ -187,7 +187,9 @@ In an explicit nonempty ENV, return t for a name with no value."
   (t
    (js:define-import el-host-environment ("miriel" "processEnvironment") () :value)
    (js:define-import el-host-process ("miriel" "runProcess")
-     (:string :string :value :boolean :boolean :value :value :value :string) :value)
+     (:string :string :value :boolean :boolean :value :value :value :string :boolean) :value)
+   (js:define-import el-host-start-process ("miriel" "startProcess")
+     (:string :string :value :value :value :value :value :boolean) :value)
 
    (defun el-process-array (name)
      ;; Standalone miriel still inherits the Node process defaults.
@@ -267,8 +269,8 @@ In an explicit nonempty ENV, return t for a name with no value."
                    (t (unless *el-process-available* "Subprocesses are unavailable in this session")))))
     (when message (el-signal "file-error" (list message)))))
 
-(defun el-run-process (program args capture merge &optional (input ""))
-  (declare (ignorable program args capture merge input))
+(defun el-run-process (program args &key capture (merge t) (input "") background wake separate)
+  (declare (ignorable program args capture merge input background wake separate))
   (el-require-process-host)
   (miricl:target-case
     (:browser)
@@ -278,10 +280,15 @@ In an explicit nonempty ENV, return t for a name with no value."
            (command (el-process-string program))
            (argv (mapcar #'el-process-string args)))
        (handler-case
-           (let* ((result (el-host-process directory command (apply #'js:array argv) capture merge
-                                           (el-process-array "process-environment")
-                                           (el-process-array "exec-path")
-                                           (el-process-array "exec-suffixes") input))
+           (let* ((arguments (apply #'js:array argv))
+                  (environment (el-process-array "process-environment"))
+                  (paths (el-process-array "exec-path"))
+                  (suffixes (el-process-array "exec-suffixes"))
+                  (result (if wake
+                              (el-host-start-process directory command arguments environment paths
+                                                     suffixes (js:callback wake) separate)
+                              (el-host-process directory command arguments capture merge
+                                               environment paths suffixes input background)))
                   (dir-error (js:from-js (js:property result "directoryError")))
                   (program-error (js:from-js (js:property result "programError"))))
              (when (or (stringp dir-error) (stringp program-error))
@@ -290,8 +297,10 @@ In an explicit nonempty ENV, return t for a name with no value."
                           (if (stringp dir-error)
                               (list "Setting current directory" dir-error directory)
                               (list "Searching for program" program-error program))))
-             (values (el-from-js (js:property result "status"))
-                     (js:from-js (js:property result "output"))))
+             (cond (wake (values result (el-from-js (js:property result "pid"))))
+                   (background nil)
+                   (t (values (el-from-js (js:property result "status"))
+                              (js:from-js (js:property result "output"))))))
          (js:javascript-error (c)
            (el-signal "file-error"
                       (list (js:from-js (js:property (js:javascript-error-value c) "message"))
@@ -307,17 +316,20 @@ In an explicit nonempty ENV, return t for a name with no value."
       (unless (or (null merge) (eq merge t))
         (unless (el-string-p merge) (el-wrong-type "stringp" merge))
         (el-error "Process error files are unavailable")))
-    (when (eql destination 0) (el-error "Asynchronous subprocesses are unavailable"))
+    (when (eql destination 0)
+      (return-from el-call-process (el-run-process program args :input input :background t)))
     (let ((receive (when destination
                      (unless *el-process-receiver* (el-error "Use process-lines without editor buffers"))
                      (funcall *el-process-receiver* destination))))
-      (multiple-value-bind (status text) (el-run-process program args (not (null receive)) merge input)
+      (multiple-value-bind (status text)
+          (el-run-process program args :capture (not (null receive)) :merge merge :input input)
         (when (and receive (plusp (length text))) (funcall receive text))
         status))))
 
 (def-el "call-process" (program &optional infile destination display &rest args)
   "Run PROGRAM with ARGS and wait for its exit status. Use nil for INFILE.
-Discard output with nil, or insert UTF-8 output in an editor buffer."
+Discard output with nil, or insert UTF-8 output in an editor buffer.
+With DESTINATION 0, discard output and return nil immediately."
   (declare (ignore display))
   (when infile
     (unless (el-string-p infile) (el-wrong-type "stringp" infile))
@@ -345,7 +357,7 @@ If DELETE is non-nil, delete the region before running PROGRAM."
   (def-el "process-file" (program &optional infile buffer display &rest args)
     (apply #'el-funcall (el-intern "call-process") program infile buffer display args))
   (def-el "process-lines-handling-status" (program status-handler &rest args)
-    (multiple-value-bind (status text) (el-run-process program args t t)
+    (multiple-value-bind (status text) (el-run-process program args :capture t)
       (cond (status-handler (el-funcall status-handler status))
             ((not (eql status 0)) (el-error "~A exited with status ~A" program status)))
       (with-input-from-string (stream text)

@@ -1,4 +1,4 @@
-;;;; Buffer associations for miriel's in-memory process endpoints.
+;;;; Buffer associations for miriel's subprocesses and in-memory pipes.
 (in-package #:miriel)
 
 ;; The distribution does not ship a hexl executable. The nil program of
@@ -39,11 +39,11 @@
               (el-set-marker saved nil)))))))
   nil)
 
-(defun editor-notify-process (process message)
-  (let ((*el-match-data* nil) (*el-match-buffer* nil))
-    (el-with-thread-buffer (*el-buffer*) (el-notify-process process message))))
+(defun editor-notify-process (process message &optional filterp)
+  (el-with-thread-buffer (*el-buffer*) (el-notify-process process message filterp)))
 
 (setq *el-attach-process* #'editor-attach-process
+      *el-detach-process* (lambda (process) (el-set-marker (el-process-mark process) nil))
       *el-buffer-process* #'editor-buffer-process
       *el-process-output* #'editor-process-insert
       *el-notify-process* #'editor-notify-process)

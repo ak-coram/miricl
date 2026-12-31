@@ -88,6 +88,11 @@ try {
     const {value} = await vm.evaluateElisp(await read(file), {file, mode: 'hir'});
     assert.equal(value, name + '-ok');
   }
+  vm.mountFile('/mirimacs/tests/library-functions.el', Buffer.from(await read('library-functions.el')));
+  for (const file of ['../library-literals.lisp', '../compile-library.lisp', 'native-entry.lisp', 'library-functions.lisp']) {
+    const result = await vm.evaluateAsync(await read(file), {source: '/mirimacs/tests/' + file, eof: true});
+    assert.ok(!result.incomplete && !result.quit, file);
+  }
   assert.deepEqual([...sourceReads], [], 'Guest tests fetched library source');
   console.log('Generated CEDET libraries and Unicode text tables passed after restore.');
 } catch (error) {

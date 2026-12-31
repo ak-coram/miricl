@@ -9,6 +9,9 @@
 (let ((*el-evaluation-mode* :native))
   (el-funcall (el-intern "mirimacs--initialize-paths")))
 
+;; Keep only the factories of functions still reachable in this compiler.
+(setq *el-file-factories* (miricl-js:make-weak-hash-table :test 'eq :weakness :key))
+
 (defun editor-compile-and-run (&rest forms)
   (let ((body (cons (el-intern "progn") forms))
         (*el-file-expander* nil))

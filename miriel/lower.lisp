@@ -20,6 +20,7 @@
 (defvar *el-compiling-library* nil)
 (defvar *el-library-initializer* nil)
 (defvar *el-file-expander* nil)
+(defvar *el-file-factories* nil)
 (defvar *el-frames* nil)
 
 (defun el-arity (form minimum &optional maximum)
@@ -460,6 +461,13 @@
                      (el-hir-interactive spec environment) (el-hir-constant info))
         (el-hir-constant info))))
 
+(defun el-install-prepared-definition (info entry)
+  (when (getf info :interactive-spec)
+    (setf (getf info :interactive-entry) (cdr entry))
+    (setq entry (car entry)))
+  (setf (getf info :entry) entry (getf info :body) nil)
+  entry)
+
 (defun el-prepare-definition (info &optional loader)
   ;; A completed expansion survives a later macro failure. A macro can call
   ;; a prepared function before its file is emitted, using the same wire.
@@ -493,11 +501,11 @@
                           nil))))
                (if loader
                    (let ((entry (funcall (funcall loader wire))))
-                     (when spec
-                       (setf (getf info :interactive-entry) (cdr entry))
-                       (setq entry (car entry)))
-                     (setf (getf info :entry) entry (getf info :body) nil)
-                     entry)
+                     ;; A macro can call a generated function before returning
+                     ;; it as a file constant. Keep the expansion in the
+                     ;; detached compiler so emitting it cannot replay macros.
+                     (when *el-file-factories* (setf (gethash info *el-file-factories*) wire))
+                     (el-install-prepared-definition info entry))
                    wire))
           (setf (getf info :expanding) (unless (getf info :entry) wire))))))
 

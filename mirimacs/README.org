@@ -142,17 +142,19 @@ system clipboard bypasses input methods. Japanese kana input works,
 but Kanji conversion needs an additional dictionary.
 
 Node can run local programs from Eshell, including executables
-outside the editor's file mount. The synchronous
+outside the editor's file mount. The
 [[file:../miriel/process.lisp][Miriel process service]] runs installed executables with the permissions
 of the Node user.
 The editor supplies =HOME= from the active mount, and starts with
 =PATH=, =SHELL=, =TERM=, =USER=, =LOGNAME= and =LANG= when Node exposes them.
 Elisp can adjust =process-environment= and =exec-path=. Other settings,
 such as an SSH agent socket, require an explicit environment entry.
+On Node, Elisp programs can use =make-process= and =start-process=
+with pipes, process buffers, filters and sentinels. The terminal
+displays output while waiting for input. See the [[file:../miriel/README.org][miriel guide]].
 The browser signals a Lisp error for external processes. Both hosts
 support commandless pipes and process markers for Lisp-driven buffers.
-External pipelines, interactive subprocesses, asynchronous external
-commands, TRAMP and Magit are still pending.
+External Eshell pipelines, pseudoterminals, TRAMP and Magit are still pending.
 
 * Verify
 

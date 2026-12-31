@@ -1051,10 +1051,18 @@
 (defun el-equal (a b &optional properties)
   ;; Compare the initial pair directly. Only compound objects need a
   ;; worklist and a record of pairs already visited to break cycles.
-  (let (todo seen)
-    (loop for components = nil
+  (macrolet ((eql-sufficient-p (x y)
+               `(or (symbolp ,x) (symbolp ,y) (numberp ,x) (numberp ,y))))
+    (loop with todo and seen
+          for components = nil
           unless (eql a b)
-            do (cond ((or (symbolp a) (symbolp b) (numberp a) (numberp b))
+            do (cond ((eql-sufficient-p a b)
+                      (return-from el-equal nil))
+                     ;; A differing symbol or number in the car settles
+                     ;; the comparison before we need any cycle tracking.
+                     ((and (consp a) (consp b)
+                           (let ((x (car a)) (y (car b)))
+                             (and (not (eql x y)) (eql-sufficient-p x y))))
                       (return-from el-equal nil))
                      ((or (el-string-p a) (el-string-p b))
                       (unless (and (el-string-p a) (el-string-p b) (el-string-equal a b)

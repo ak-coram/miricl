@@ -31,6 +31,18 @@
       (error "Anchored search changed starts, registers, or alternatives (%S)" case-fold-search))))
 
 (let ((case-fold-search nil))
+  (let ((pair "\\(\\.ab\\|\\.ac\\)\\1"))
+    (unless (and (= (string-match pair "x.ab.ac.ac") 4)
+                 (equal (match-data) '(4 10 4 7))
+                 (not (string-match pair "x.AB.AB"))
+                 (let ((case-fold-search t)) (= (string-match pair "x.AB.AB") 1))
+                 (= (string-match "\\(?:\\(αa\\|αb\\)\\)\\{1,2\\}" "xαaαb") 1)
+                 (equal (match-data) '(1 5 3 5))
+                 (= (string-match "\\(?:ab\\|ac\\)?d" "zd") 1)
+                 (= (string-match "\\(?:ab\\|\\)+d" "zd") 1)
+                 (= (string-match "\\(?:\\.a\\|.b\\)" "zxb") 1)
+                 (= (string-match "\\(?:^a\\|\\`ab\\)\\|ac" "zzac") 2))
+      (error "Grouped regexp skipped a possible start or lost captures")))
   (list
    (string-match "^[0-9]+\\.\\([0-9]+\\)" "31.1")
    (match-data)

@@ -4,6 +4,27 @@
 (defmethod make-load-form ((table el-char-table) &optional environment)
   (make-load-form-saving-slots table :environment environment))
 
+(defun editor-library-function (object batch)
+  ;; A closed lambda returned by eval-when-compile can still be waiting
+  ;; for its first call. Compile its factory into this file's module, even
+  ;; when expansion already forced the function in the build VM.
+  (let* ((info (el-lambda-info object))
+         (*el-file-expander* #'editor-expand-library-form)
+         (wire (cond ((getf info :entry) (gethash info *el-file-factories*))
+                     ((not (eq (getf info :body *el-void*) *el-void*))
+                      (el-prepare-definition info))))
+         (factory (and wire (miricl-compiler::queue-native-file-entry
+                             batch (miricl-compiler::hir-code-to-unit wire) nil nil))))
+    (unless factory
+      (error "Cannot export a native factory for library function ~S in ~A"
+             (or (el-subr-name object) (getf info :name) object) *el-source-file*))
+    (let ((metadata (copy-list info)))
+      (setf (getf metadata :entry) nil
+            (getf metadata :body) nil
+            (getf metadata :expanding) nil)
+      (when (getf metadata :interactive-entry) (setf (getf metadata :interactive-entry) nil))
+      (values metadata factory))))
+
 (defun editor-dump-library-entry (entry batch records seen dump)
   ;; Preserve the file compiler's identity graph, including references
   ;; across top-level forms. Only visit data it has not already frozen.
@@ -24,6 +45,21 @@
         ((vectorp object)
          (unless (bit-vector-p object)
            (loop for element across object do (push element work))))
+        ((functionp object)
+         ;; Allocate the wrapper before linking its body. The factory's
+         ;; own literals can share data or refer back to this function.
+         (multiple-value-bind (metadata factory) (editor-library-function object batch)
+           (push metadata work)
+           (push factory work)
+           (setf (gethash object recipes) (list `(el-install-lambda ',metadata)))
+           ;; Link through the saved graph. Final emission replaces the
+           ;; factory's record with a native descriptor at the same index.
+           (push `(let ((link ',(cons metadata factory)))
+                    (el-install-prepared-definition
+                     (car link)
+                     (,(miricl-compiler::compiler-primitive 10 1 "%EXECUTE-FASL-INITIALIZER")
+                      (cdr link))))
+                 initialize)))
         ((hash-table-p object)
          ;; The reader uses the destination VM's registered equality
          ;; functions and weak table metadata. A function from the build

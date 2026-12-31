@@ -921,10 +921,10 @@
               ;; read-key-sequence treats C-g as ordinary input. A
               ;; single-event read can instead quit on this same stack.
               ((and (eql key 7) (not sequence)) (editor-request-quit) (return key))
-              ;; A timer may throw to a catch around read-event, as in
-              ;; touch-screen.el. Run it on the suspended command's stack.
+              ;; A timer, filter or sentinel may throw to a catch around
+              ;; read-event. Run it on the suspended command's stack.
               ((eq key *editor-timer-event*)
-               (let ((*el-idle-start* *editor-idle-start*)) (el-check-timers))
+               (let ((*el-idle-start* *editor-idle-start*)) (el-wait-with-timers 0))
                (when (editor-pending-queue) (return key))
                (when (and deadline (>= (get-internal-real-time) deadline)) (return nil)))
               ;; Pasted newlines are literal text, never commands.
@@ -1535,7 +1535,7 @@
 
 (defun editor-accept (kind value name home)
   (cond ((equal kind "timer")
-         (if *editor-composing* (editor-send-input *editor-timer-event*) (el-check-timers)))
+         (if *editor-composing* (editor-send-input *editor-timer-event*) (el-wait-with-timers 0)))
         ((equal kind "key") (editor-key value))
         ((member kind *editor-touch-events* :test #'equal) (editor-touch kind value))
         ((equal kind "echo-keys")

@@ -367,20 +367,23 @@
                     do (setf (aref captures (car entry)) (cdr entry)))
               (if (> i (fifth choice)) (decf (fourth choice)) (pop choices)))))))))
 
-(defun el-regexp-leading-anchor (item)
-  ;; A required group may hide the anchor. Every branch must demand it
-  ;; before consuming anything. Empty alternatives and optional groups
-  ;; keep the general search, as do syntax and category assertions.
-  (let ((anchor :start) pending)
+(defun el-regexp-leading-test (item)
+  ;; Each alternative must begin with the same literal or demand a line
+  ;; start (including the beginning of the string). Never skip an empty
+  ;; branch, an optional item or an assertion that can inspect syntax.
+  (let (test pending)
     (loop
-      (cond ((eq item :bol) (setq anchor :bol))
-            ((eq item :start))
+      (cond ((or (integerp item) (eq item :start) (eq item :bol))
+             (cond ((null test) (setq test item))
+                   ((eql item test))
+                   ((or (integerp test) (integerp item)) (return nil))
+                   (t (setq test :bol))))
             ((and (consp item) (eq (car item) :group))
              (dolist (branch (third item)) (push (car branch) pending)))
             ((and (consp item) (eq (car item) :repeat) (plusp (third item)))
              (push (second item) pending))
             (t (return nil)))
-      (unless pending (return anchor))
+      (unless pending (return test))
       (setq item (pop pending)))))
 
 (defun el-match-string-indices (regexp string start &optional backward (low start)
@@ -397,13 +400,14 @@
                                                              (el-search-symbol "syntax-table")))))))
            (captures (make-array (1+ groups) :initial-element nil))
            (limit (if backward low high)) (step (if backward -1 1))
-           (code (car program))
-           (literal (and (not fold) (/= start limit) (integerp code) (stringp string)
+           (first (car program))
+           (code (and (/= start limit)
+                      (if (consp first) (el-regexp-leading-test first) first)))
+           (literal (and (not fold) (integerp code) (stringp string)
                          (< code char-code-limit) (not (<= #xd800 code #xdfff))
                          (code-char code)))
-           (anchor (and (/= start limit) (not literal) (el-regexp-leading-anchor code)))
-           (newline (and (eq anchor :bol) (if (stringp string) #\Newline 10))))
-      (when (eq anchor :start)
+           (newline (and (eq code :bol) (if (stringp string) #\Newline 10))))
+      (when (eq code :start)
         (return-from el-match-string-indices
           (and (zerop (if backward low start))
                (el-regexp-at program captures string 0 high point fold table properties longest))))

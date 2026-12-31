@@ -52,7 +52,7 @@ function findProgram(fs, path, cwd, program, paths, suffixes) {
   }
 }
 
-export function runProcess(directory, name, program, args, capture, merge, environment, paths, suffixes, input) {
+function prepare(directory, name, program, environment, paths, suffixes) {
   const builtin = globalThis.process?.getBuiltinModule;
   if (!builtin || directory === false) throw Error('Process execution is unavailable in this session.');
   const fs = builtin('node:fs'), path = builtin('node:path');
@@ -71,9 +71,45 @@ export function runProcess(directory, name, program, args, capture, merge, envir
     return {directoryError: error.message, code: error.code};
   }
 
-  const executable = findProgram(fs, path, cwd, program, paths, suffixes);
-  if (executable === undefined) return {programError: 'Executable not found', code: 'ENOENT'};
-  const env = childEnvironment(environment, cwd);
+  try {
+    const executable = findProgram(fs, path, cwd, program, paths, suffixes);
+    if (executable === undefined) return {programError: 'Executable not found', code: 'ENOENT'};
+    return {builtin, fs, path, executable, cwd, env: childEnvironment(environment, cwd)};
+  } catch (error) {
+    return {programError: error.message, code: error.code};
+  }
+}
+
+function spawn(command, args, stdio) {
+  const {builtin, executable, cwd, env} = command;
+  let child;
+  try {
+    // Give each POSIX child its own process group so deleting a process
+    // also terminates its pipeline, without signalling the editor.
+    child = builtin('node:child_process').spawn(executable, args, {
+      cwd, env, shell: false, stdio, detached: globalThis.process.platform !== 'win32',
+    });
+  } catch (error) {
+    return {programError: error.message, code: error.code};
+  }
+  // Node also emits an error on the next tick for a failed spawn or
+  // signal. Report the failure to the caller of spawn or kill immediately.
+  child.on('error', () => {});
+  if (!child.pid) {
+    for (const stream of child.stdio ?? []) stream?.destroy();
+    const {fs, path} = command;
+    const paths = path.basename(executable) === executable
+      ? (globalThis.process.env.PATH ?? '').split(path.delimiter) : [''];
+    const found = paths.some(dir => fs.existsSync(path.resolve(cwd, dir, executable)));
+    return {programError: 'Cannot execute program', code: found ? undefined : 'ENOENT'};
+  }
+  return child;
+}
+
+export function runProcess(directory, name, program, args, capture, merge, environment, paths, suffixes, input, background) {
+  const command = prepare(directory, name, program, environment, paths, suffixes);
+  if (!command.builtin) return command;
+  const {builtin, fs, path, executable, cwd, env} = command;
 
   // Give both streams the same open file so their writes stay ordered. No
   // shell, no pipe buffer limit, and no output file at all when discarded.
@@ -88,6 +124,14 @@ export function runProcess(directory, name, program, args, capture, merge, envir
         const source = path.join(temp.path, 'input');
         fs.writeFileSync(source, input, {flag: 'wx', mode: 0o600});
         stdin = fs.openSync(source, 'r');
+      }
+      if (background) {
+        // Destination 0 has no process object or callbacks. The child
+        // owns its copy of the input fd and may outlive this session.
+        child = spawn(command, args, [stdin, 'ignore', 'ignore']);
+        if (!child.pid) return child;
+        child.unref();
+        return {status: null, output: ''};
       }
       if (capture) out = fs.openSync(file, 'wx', 0o600);
       child = builtin('node:child_process').spawnSync(executable, args, {
@@ -104,4 +148,124 @@ export function runProcess(directory, name, program, args, capture, merge, envir
   } finally {
     if (temp) temp.remove();
   }
+}
+
+export function startProcess(directory, requests, ready, name, program, args, environment, paths, suffixes, wake, separate) {
+  const command = prepare(directory, name, program, environment, paths, suffixes);
+  if (!command.builtin) return command;
+  const child = spawn(command, args, 'pipe');
+  if (!child.pid) return child;
+  const {stdin, stdout, stderr, pid} = child;
+  let events = [], scheduled = false, disposed = false, exited = false, finished = false, stderrClosed = false;
+  function notify() {
+    if (scheduled || disposed) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      if (!disposed) ready(wake);
+    });
+  }
+  function enqueue(event, stream) {
+    if (disposed || finished) return;
+    events.push({event, stream});
+    notify();
+  }
+  function closeStderr() {
+    if (separate && !stderrClosed) {
+      stderrClosed = true;
+      enqueue({stderr: true, eof: true});
+    }
+  }
+  function listen(stream, errorStream) {
+    // Each pipe has its own incremental decoder. Hold one chunk per
+    // stream until Lisp takes it, letting Node apply read backpressure.
+    stream.setEncoding('utf8');
+    stream.on('data', output => {
+      if (errorStream && stderrClosed) return;
+      if (!exited) stream.pause();
+      enqueue({output, stderr: errorStream}, stream);
+    });
+    stream.on('error', () => stream.destroy());
+    if (errorStream) stream.on('close', closeStderr);
+  }
+  listen(stdout, false);
+  listen(stderr, separate);
+  stdin.on('drain', notify).on('error', notify).on('close', notify);
+  function finish() {
+    if (disposed || finished) return;
+    closeStderr();
+    const signal = child.signalCode;
+    const status = child.exitCode ?? command.builtin('node:os').constants.signals[signal];
+    enqueue({status, signal});
+    finished = true;
+    stdout.destroy();
+    stderr.destroy();
+  }
+  child.on('close', finish);
+  child.on('exit', () => {
+    if (disposed) return;
+    exited = true;
+    stdout.resume();
+    stderr.resume();
+    // A descendant can inherit the descriptors indefinitely. Drain
+    // pending data through the next I/O poll, then stop at child exit.
+    setImmediate(() => setImmediate(finish));
+  });
+  function writable() {
+    return disposed || exited || !stdin.writable ? null : !stdin.writableNeedDrain;
+  }
+  function kill(signal = 'SIGKILL') {
+    if (disposed || exited) return false;
+    try {
+      return globalThis.process.platform === 'win32' ? child.kill(signal) : globalThis.process.kill(-pid, signal);
+    } catch {return false;}
+  }
+  function dispose() {
+    if (disposed) return;
+    kill();
+    disposed = true;
+    requests.delete(handle);
+    events.length = 0;
+    for (const stream of child.stdio) stream.destroy();
+  }
+  const handle = {
+    pid, writable, kill, dispose,
+    pending() {return events.length;},
+    write(text) {return writable() === null ? null : stdin.write(text);},
+    end() {
+      if (writable() === null) return false;
+      stdin.end();
+      return true;
+    },
+    discardStderr() {
+      if (!separate || disposed) return;
+      stderrClosed = true;
+      events = events.filter(({event}) => !event.stderr);
+      stderr.resume();
+      if (finished && !events.length) dispose();
+    },
+    take(allowOutput = true, allowStderr = true) {
+      // Separate stderr has its own filter and EOF. A targeted wait
+      // can consume either stream through termination before the other.
+      for (let i = 0; i < events.length;) {
+        const {event, stream} = events[i];
+        const allowed = event.stderr ? allowStderr : allowOutput;
+        const discard = allowed === 'discard-on-exit';
+        if (!allowed || (discard && !(event.stderr ? stderrClosed : finished))) {
+          ++i;
+          continue;
+        }
+        events.splice(i, 1);
+        if (finished && !events.length) dispose();
+        if (stream) {
+          if (!exited) stream.resume();
+          if (discard) continue;
+        }
+        return event;
+      }
+      return null;
+    },
+  };
+  requests.add(handle);
+  return handle;
 }

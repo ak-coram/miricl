@@ -4,6 +4,57 @@ import {copyFile, mkdir, mkdtemp, readFile, rm, symlink} from 'node:fs/promises'
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
+import {startProcess} from '../process.mjs';
+
+export async function testProcessStreams() {
+  const requests = new Set();
+  let gate = Promise.withResolvers();
+  function wake() {
+    gate.resolve();
+    gate = Promise.withResolvers();
+  }
+  const child = startProcess(import.meta.dirname, requests, fn => fn(), '/', process.execPath,
+    ['process.child.mjs', 'stream'], null, null, null, wake, true);
+  assert(child.pid, child.programError ?? child.directoryError);
+  async function next(stderr = false) {
+    let event;
+    while (!(event = child.take(!stderr, stderr))) {
+      assert(requests.has(child), 'Process closed before delivering all events');
+      await gate.promise;
+    }
+    return event;
+  }
+  try {
+    // The child waits for input before completing a split UTF-8 character.
+    const prefix = 'out\n';
+    let output = '';
+    while (output.length < prefix.length) output += (await next()).output;
+    assert.equal(output, prefix);
+    const text = 'λ😀'.repeat(250000);
+    assert.notEqual(child.write(text), null);
+    while (child.writable() === false) await gate.promise;
+    assert.equal(child.end(), true);
+    assert.equal(child.write('closed'), null);
+    for (;;) {
+      const event = await next();
+      if (event.output === undefined) {
+        assert.deepEqual(event, {status: 0, signal: null});
+        break;
+      }
+      output += event.output;
+    }
+    assert(output === prefix + '😀' + text);
+    // A targeted wait for the main child can leave stderr unread.
+    let errors = '';
+    for (;;) {
+      const event = await next(true);
+      if (event.eof) break;
+      errors += event.output;
+    }
+    assert.equal(errors, 'err\n');
+    assert.equal(requests.size, 0);
+  } finally {child.dispose();}
+}
 
 export async function testProcessMount(open, ...extra) {
   const base = await mkdtemp(path.join(tmpdir(), 'miriel-test-'));
@@ -54,7 +105,8 @@ export async function testUnavailable(vm) {
 
 if (import.meta.main) {
   const image = process.argv[2] ?? 'build/miriel/site/miriel.wasm';
+  await testProcessStreams();
   await testProcessMount(moduleDirectory => loadMiricl(image, {moduleDirectory}));
   await testUnavailable(await loadMiricl(image, {processDirectory: false}));
-  console.log('miriel synchronous programs, output, errors and disabled host passed.');
+  console.log('miriel subprocesses, output, errors and disabled host passed.');
 }

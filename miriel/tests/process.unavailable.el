@@ -5,4 +5,9 @@
                              (call-process-region "preserved" nil "git" nil nil nil "--version")
                            (file-error (cadr failure))))
     (error "Expected the same disabled service for call-process-region"))
+  (unless (and (equal message (condition-case failure
+                                  (start-process "disabled" nil "git" "--version")
+                                (file-error (cadr failure))))
+               (null (get-process "disabled")))
+    (error "Disabled service accepted a child process"))
   message)

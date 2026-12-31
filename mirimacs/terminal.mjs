@@ -213,6 +213,9 @@ export async function terminal(editor, input = process.stdin, output = process.s
     const {columns, rows} = geometry(output);
     previous = draw(output, editor.frame, null, columns, rows);
     schedule(editor.frame);
+    // At idle or inside read-event, use the same serialized wakeup as a
+    // timer. A command waiting on a child has its own miriel semaphore.
+    if (editor.vm) editor.vm.onProcessReady = () => send('timer', '');
     emitKeypressEvents(input);
     input.on('keypress', keypress);
     input.resume();
@@ -221,6 +224,7 @@ export async function terminal(editor, input = process.stdin, output = process.s
     for (const name of interrupts) signals.off(name, signal);
     signals.off('exit', restore);
     clearImmediate(scheduled);
+    if (editor.vm) editor.vm.onProcessReady = undefined;
     editor.onRedisplay = undefined;
     schedule();
     input.off('keypress', keypress).off('error', stop).off('end', end);

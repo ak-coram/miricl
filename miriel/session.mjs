@@ -1,7 +1,7 @@
 // Bundle against the adapter from the exact base image. Each VM owns its
 // callbacks, terminal input and in-flight request.
 import {Miricl} from 'miricl:adapter';
-import {runProcess, processEnvironment} from './process.mjs';
+import {runProcess, startProcess, processEnvironment} from './process.mjs';
 export {Miricl, MiriclError} from 'miricl:adapter';
 
 const instantiate = Miricl.instantiate.bind(Miricl);
@@ -11,9 +11,28 @@ const position = (n, min) => Number.isInteger(n) && n >= min && n < 2 ** 30;
 Miricl.instantiate = async (image, {dev, imports, processDirectory, ...options} = {}) => {
   if (options.moduleRegistry?.has('miriel')) throw Error('Conflicting JavaScript module miriel');
   let active, lookup, complete, pending = '', sequence = 0;
+  // Only a connected Node editor has a process directory mapper.
+  // A detached editor must not inherit standalone miriel's working directory.
+  const directory = processDirectory ?? (imports?.mirimacs ? false : options.moduleDirectory ?? '.');
+  const requests = new Set();
+  let onReady, scheduled = false;
+  function ready(wake) {
+    if (vm.closed) return;
+    wake?.();
+    if (!onReady || scheduled) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      if (!vm.closed && [...requests].some(handle => handle.pending())) onReady?.();
+    });
+  }
   const miriel = {
-    processEnvironment: () => processEnvironment(processDirectory ?? options.moduleDirectory ?? '.'),
-    runProcess: (...args) => runProcess(processDirectory ?? options.moduleDirectory ?? '.', ...args),
+    processEnvironment: () => processEnvironment(directory),
+    runProcess: (...args) => runProcess(directory, ...args),
+    startProcess(...args) {
+      if (!vm.threads) throw Error('Asynchronous subprocesses require a scheduler.');
+      return startProcess(directory, requests, ready, ...args);
+    },
     source: () => active.source, file: () => active.file,
     lookup(fn) {lookup = fn;},
     complete(fn) {complete = fn;},
@@ -22,6 +41,12 @@ Miricl.instantiate = async (image, {dev, imports, processDirectory, ...options} 
   };
   const vm = await instantiate(image, {...options, imports: {...imports, miriel}});
   try {
+    vm.threads?.providers.add({requests, close() {for (const handle of requests) handle.dispose();}});
+    // Startup forms can have launched children before the display attaches.
+    Object.defineProperty(vm, 'onProcessReady', {
+      get() {return onReady;},
+      set(fn) {onReady = fn; ready();},
+    });
     await vm.evaluateAsync('(miriel::initialize-session)', {eof: true});
     vm.elispCompletions = prefix => {
       if (typeof prefix !== 'string') throw TypeError('Expected an Elisp name prefix.');

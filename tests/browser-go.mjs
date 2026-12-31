@@ -441,8 +441,11 @@ async function promote(page, touch) {
 async function sgfFiles(page, touch) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), app + '-sgf-'));
   const download = async name => {
+    // Chromium can create game.sgf before the download has finished.
+    const previous = page.lastDownload?.guid;
     await click(page, '#export-sgf', touch);
-    await waitFor(async () => (await fs.readdir(directory)).includes('game.sgf'), 'SGF download');
+    await waitFor(() => page.lastDownload?.guid !== previous, 'SGF download');
+    assert.equal(page.lastDownload.state, 'completed', 'SGF download');
     const saved = path.join(directory, name);
     await fs.rename(path.join(directory, 'game.sgf'), saved);
     return saved;
@@ -450,7 +453,7 @@ async function sgfFiles(page, touch) {
   try {
     const branch = await inPage(page, position);
     checkPosition(branch, {blackName: 'Black', whiteName: 'White', komi: '—'});
-    await page.command('Browser.setDownloadBehavior', {behavior: 'allow', downloadPath: directory});
+    await page.command('Browser.setDownloadBehavior', {behavior: 'allow', downloadPath: directory, eventsEnabled: true});
     const saved = await download('original.sgf');
     const text = await fs.readFile(saved, 'utf8');
     for (const token of ['SZ[9]', 'B[bi]', 'W[ai]', 'B[ah]', 'B[cg]'])
@@ -515,7 +518,7 @@ async function sgfFiles(page, touch) {
     await checkHistory(page);
   } finally {
     await page.command('Browser.setDownloadBehavior', {behavior: 'default'});
-    await fs.rm(directory, {force: true, recursive: true});
+    await fs.rm(directory, {force: true, recursive: true, maxRetries: 5, retryDelay: 100});
   }
 }
 

@@ -59,4 +59,24 @@
                (not (buffer-narrowed-p))
                (zerop (buffer-size)))
     (error "Whole-buffer input or deletion before program lookup failed")))
+(with-temp-buffer
+  (setq default-directory "/work/")
+  (insert "input")
+  (let ((child (make-process :name "mirimacs-test" :buffer (current-buffer)
+                             :command '("node" "child.mjs" "stdin" "input")
+                             :connection-type 'pipe :sentinel #'ignore :noquery t)))
+    (unwind-protect
+        (progn
+          (goto-char 1)
+          (process-send-region child (point-min) (point-max))
+          (process-send-eof child)
+          (while (accept-process-output child 5))
+          (unless (and (eq (process-status child) 'exit) (zerop (process-exit-status child))
+                       (= (point) 1) (= (process-mark child) (point-max))
+                       (string-prefix-p "input" (buffer-string))
+                       (string-match-p "out\n" (buffer-string))
+                       (string-match-p "err\n" (buffer-string))
+                       (string-match-p "input" (buffer-string) 5))
+            (error "Unexpected asynchronous process insertion %S" (buffer-string))))
+      (when (process-live-p child) (delete-process child)))))
 'editor-process-ok

@@ -1,4 +1,4 @@
-;;; Local synchronous programs, also used with an editor buffer.
+;;; Local programs, also used with an editor buffer.
 (unless (and (symbolp system-type) (stringp system-configuration)
              (stringp (system-name)) (stringp emacs-version))
   (error "Missing system identification"))
@@ -33,7 +33,7 @@
                (condition-case nil (progn (call-process "git" nil nil nil 3) nil)
                  (wrong-type-argument t))
                (condition-case nil (progn (call-process "git" nil nil nil "ab\000cd") nil) (error t))
-               (condition-case nil (progn (call-process "git" nil 0 nil "--version") nil) (error t))
+               (null (call-process "git" nil 0 nil "--version"))
                (let ((cycle (list t)))
                  (setcdr cycle cycle)
                  (condition-case nil (progn (call-process "git" nil cycle nil "--version") nil)
@@ -49,5 +49,41 @@
                (condition-case nil (progn (process-lines "node" "child.mjs" "invalid") nil)
                  (file-error t))
                (equal (process-lines "node" "child.mjs" "0" "recovered") '("out" "err" "recovered")))
-    (error "Process error handling or recovery failed")))
+    (error "Process error handling or recovery failed"))
+  ;; The child prints a greeting and then waits on stdin. Reading the
+  ;; greeting before sending EOF rules out a blocking launcher.
+  (let* ((reply "") (events nil)
+         (child (make-process
+                 :name "miriel-test" :noquery t :connection-type 'pipe
+                 :command (list "node" "child.mjs" "stdin" literal)
+                 :filter (lambda (_child text)
+                           (string-match "out" text)
+                           (setq reply (concat reply text)))
+                 :sentinel (lambda (p _message)
+                             (push (list (process-status p) (process-exit-status p) reply)
+                                   events)))))
+    (unwind-protect
+        (progn
+          (string-match "b" "abc")
+          (unless (and (integerp (process-id child))
+                       (accept-process-output child 5)
+                       (process-live-p child) (not events)
+                       (equal (match-data) '(1 2)))
+            (error "Child failed to produce output while waiting on stdin"))
+          (process-send-string child literal)
+          (process-send-eof child)
+          (while (accept-process-output child 5))
+          ;; The order of separate writes to stdout and stderr is unspecified.
+          (unless (and (member reply (list (concat "out\nerr\n" literal)
+                                          (concat "out\n" literal "err\n")
+                                          (concat "err\nout\n" literal)))
+                       (equal events (list (list 'exit 0 reply)))
+                       (null (get-process "miriel-test")))
+            (error "Unexpected child output or sentinel %S" events)))
+      (when (process-live-p child) (delete-process child))))
+  (unless (and (condition-case nil
+                   (start-process "missing" nil "miriel-nonexistent-program")
+                 (file-missing t))
+               (null (get-process "missing")))
+    (error "Failed async launch was registered")))
 'process-ok
