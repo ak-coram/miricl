@@ -74,8 +74,9 @@ export async function testRuntime(vm) {
       '(-0.0 -0.5 0.0 3.0) (nil nil nil nil nil) wrong-type-argument arith-error overflow-error)');
     assert.equal(await run(collections, {file: 'collections.el'}),
       '((equal 42 42 nil 0) hit (key ok) (value t) 42 22 ((2 3 4) (1 3 5) 6 [1 2 3]) (12 17) 42 ((b a) 42) 2)');
-    assert.equal(await run(both, {file: 'weak-both.el'}),
-      '(key-and-value key-and-value equal t nil 7 nil 7 1 nil 0)');
+    for (const lexical of [false, true])
+      assert.equal(await run(both, {file: 'weak-both.el', lexical}),
+        '(key-and-value key-and-value equal t nil 7 nil 7 1 nil 0)');
     assert.equal(await run(weak, {file: 'weak-equal.el'}),
       '((t nil nil missing kept 1 t) (equal key kept nil 0 1) (1 b equal value t) ' +
       '(12 13 1 13) (equal key 2 kept equal value 2 t))');

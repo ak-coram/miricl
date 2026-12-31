@@ -455,4 +455,85 @@
         (error "Horizontal scrolling, prefix arguments or restoration failed"))
       (set-window-hscroll nil 0))))
 
+;; A live window stays with its buffer across a swap. Its remembered
+;; start comes from the previous display, even for a temporary buffer.
+(save-window-excursion
+  (with-temp-buffer
+    (let ((a (current-buffer)) (main (selected-window)) (side (split-window)))
+      (insert "one\ntwo\nthree")
+      (set-window-buffer main a)
+      (set-window-start main 6)
+      (set-window-buffer main a)
+      (set-window-start main 2)
+      (narrow-to-region 3 10)
+      (goto-char 8)
+      (with-temp-buffer
+        (let ((b (current-buffer)))
+          (insert "αβγδε\nζη")
+          (goto-char 4)
+          (set-window-buffer side b)
+          (set-window-start side 3)
+          (set-window-point side 5)
+          (buffer-swap-text a)
+          (mirimacs-window-check
+           (and (eq (window-buffer main) a) (= (window-start main) 6)
+                (= (window-point main) 4) (eq (window-buffer side) b)
+                (= (window-start side) 1) (= (window-point side) (point-min) 3)
+                (= (point) 8))
+           'swap-window-markers)
+          (insert "!")
+          (mirimacs-window-check
+           (and (= (window-point main) 4) (= (window-point side) 3))
+           'swap-window-edit))))))
+
+;; Reassigning the same buffer remembers the unrounded start. Unless
+;; KEEP-MARGINS is set it also resets window point and clipping.
+(save-window-excursion
+  (with-temp-buffer
+    (let ((a (current-buffer)) (main (selected-window)) (side (split-window)))
+      (insert "one\ntwo\nthree\nfour\n")
+      (goto-char 4)
+      (set-window-buffer main a)
+      (set-window-buffer side a)
+      (set-window-start side 3)
+      (set-window-point side 7)
+      (set-window-hscroll side 3)
+      (narrow-to-region 5 17)
+      (set-window-buffer side a t)
+      (mirimacs-window-check
+       (and (= (window-start side) 3) (= (window-point side) 7) (= (window-hscroll side) 3))
+       'same-buffer-keep)
+      (set-window-buffer side a)
+      (mirimacs-window-check
+       (and (= (window-start side) 5) (= (window-point side) 5) (zerop (window-hscroll side)))
+       'same-buffer-reset)
+      (with-temp-buffer
+        (insert "abcdefg")
+        (buffer-swap-text a)
+        (mirimacs-window-check (= (window-start main) 3) 'same-buffer-remembered))
+      (goto-char 1)
+      (insert "++\n")
+      (mirimacs-window-check (= (window-start main) 6) 'start-shift-before-redisplay))))
+
+;; Numeric starts use the displayed buffer's restriction, even when
+;; another buffer is current. Recenter uses the accessible line start.
+(save-window-excursion
+  (with-temp-buffer
+    (let ((main (selected-window)) (side (split-window)))
+      (insert "one\ntwo\nthree\nfour\n")
+      (set-window-buffer main (current-buffer))
+      (set-window-buffer side (current-buffer))
+      (narrow-to-region 6 13)
+      (with-temp-buffer
+        (set-window-start main 1)
+        (set-window-start side 19))
+      (mirimacs-window-check (and (= (window-start main) (point-min))
+                                  (= (window-start side) (point-max)))
+                             'restricted-window-start)
+      (goto-char 7)
+      (set-window-start main 7)
+      (recenter 0)
+      (mirimacs-window-check (and (= (window-start main) (point-min)) (= (point) 7))
+                             'recenter-start))))
+
 'window-ok

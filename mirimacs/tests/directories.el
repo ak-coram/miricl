@@ -617,6 +617,43 @@
                  (wrong-type-argument (eq (cadr err) 'stringp))))
     (error "Generated file components changed during library lookup")))
 
+;; The browser filesystem and POSIX hosts permit literal '*' characters.
+(unless (equal path-separator ";")
+  (let* ((root (make-temp-file (expand-file-name "literal-") t))
+         (dir (expand-file-name "*" root))
+         (file (expand-file-name "a*.txt" dir))
+         (sibling (expand-file-name "sibling" root))
+         (copy (expand-file-name "**" root)))
+    (unwind-protect
+        (progn
+          (make-directory sibling)
+          (write-region "other" nil (expand-file-name "only-there" sibling) nil 'silent)
+          (unless (and (not (file-exists-p dir)) (not (file-directory-p dir))
+                       (not (file-attributes file)) (file-writable-p dir))
+            (error "A literal name matched a sibling"))
+          (make-directory dir)
+          (write-region "body" nil file nil 'silent)
+          (unless (and (file-directory-p dir) (file-accessible-directory-p dir)
+                       (file-exists-p file) (file-readable-p file) (file-regular-p file)
+                       (not (file-exists-p (expand-file-name "*.txt" dir)))
+                       (not (insert-directory-wildcard-in-dir-p file))
+                       (equal file (locate-file "a*" (list dir) '(".txt") 'readable))
+                       (= 4 (file-attribute-size (file-attributes file)))
+                       (equal (directory-files dir nil "^[^.]") '("a*.txt"))
+                       (let ((file-name-handler-alist
+                              (list (cons "^literal-test:"
+                                          (lambda (_op _name _dir) (concat dir "/./"))))))
+                         (equal (directory-files "literal-test:" nil "^[^.]") '("a*.txt")))
+                       (equal (file-name-completion "a" dir) "a*.txt"))
+            (error "Literal file lookup or listing failed"))
+          (copy-file file copy)
+          (rename-file copy file t)
+          (unless (and (not (file-exists-p copy))
+                       (equal (with-temp-buffer (insert-file-contents file) (buffer-string))
+                              "body"))
+            (error "A literal copy or rename lost the file")))
+      (delete-directory root t))))
+
 ;; executable-find quotes default-directory even with an empty exec-path.
 (let ((default-directory (file-name-quote data-directory t))
       (file (expand-file-name "HELLO" data-directory)))

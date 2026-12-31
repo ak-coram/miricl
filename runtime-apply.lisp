@@ -1126,6 +1126,16 @@
           (i32.const ,(runtime-symbol-id :initial-element)) (ref.null eq))))
     (list*
       #@(return_call $list-star-native (local.get $args)))
+    ((last butlast nbutlast)
+      (wat-arity 1 2 #@(call $checked-apply-count (local.get $args)))
+      #@(local.set $a (call $car (local.get $args)))
+      ;; Default only an absent count. The checked walk rejects explicit NIL.
+      #@(local.set $b (if (result (ref null eq)) (ref.is_null (local.tee $rest (call $cdr (local.get $args))))
+        (then (call $int (i32.const 1))) (else (call $car (local.get $rest)))))
+      #@(if (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'last)))
+        (then (return_call $last-native (local.get $a) (local.get $b))))
+      #@(return_call $butlast-native (local.get $a) (local.get $b)
+        (i32.eq (local.get $id) (i32.const ,(runtime-symbol-id 'nbutlast)))))
     (fresh-line
       (wat-arity 0 1)
       #@(return (call $fresh-line-native (call $car (local.get $args)))))

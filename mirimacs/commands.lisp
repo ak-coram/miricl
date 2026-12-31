@@ -682,7 +682,7 @@
          (n (* (if (eq arg (el-intern "-")) (- direction) direction) amount)))
     (el-with-thread-buffer ((editor-window-buffer win))
       (let* ((first (el-first-accessible-line)) (line (el-current-line))
-             (old (max first (el-buffer-top *el-buffer*)))
+             (old (max first (editor-window-top win)))
              (start (if (<= old line (1- (+ old height))) old (max first (- line (floor height 2)))))
              (top (max first (+ start n))) (pos (el-line-bound top nil))
              (margin (el-scroll-margin height))
@@ -690,7 +690,6 @@
              (row (- line start)) (last (- height margin 1)))
         (when (and (minusp n) (= start first)) (el-signal "beginning-of-buffer"))
         (when (>= pos (el-point-max)) (el-signal "end-of-buffer"))
-        (setf (el-buffer-top *el-buffer*) top)
         (el-set-marker (el-window-start win) pos *el-buffer*)
         (cond ((and preserve (or page (not (eq preserve t)) (not (<= (+ top margin) line (+ top last)))))
                (el-vertical-motion (- (+ top (max margin (min row last))) line)))
@@ -702,13 +701,19 @@
 
 (defun editor-wheel (amount)
   ;; Preserve point until it would leave the window.
-  (let* ((last (el-last-line (el-current-text)))
-         (height (editor-body-height (editor-window)))
-         (top (max 0 (min (+ (el-buffer-top *el-buffer*) amount) (- (1+ last) height))))
-         (line (el-current-line))
-         (target (max top (min line (+ top height -1)))))
-    (setf (el-buffer-top *el-buffer*) top)
-    (unless (= target line) (el-vertical-motion (- target line)))))
+  (let* ((win (editor-window)) (height (editor-body-height win)))
+    (el-with-thread-buffer ((editor-window-buffer win))
+      (let* ((first (el-first-accessible-line)) (last (el-last-accessible-line))
+             (old (editor-window-top win))
+             (base (max first (min old last)))
+             ;; An explicit start can leave blank rows below the last line.
+             ;; Scrolling forward there must not move the display backward.
+             (top (max first (min (+ base amount) (max base (- (1+ last) height)))))
+             (line (el-current-line))
+             (target (max top (min line (+ top height -1)))))
+        (unless (= top old)
+          (el-set-marker (el-window-start win) (el-line-bound top nil)))
+        (unless (= target line) (el-vertical-motion (- target line)))))))
 
 (defun editor-event (key)
   (cond ((= (length key) 1) (char-code (char key 0)))
@@ -1484,7 +1489,7 @@
       (el-error "Outside the viewport"))
     (el-with-thread-buffer ((editor-window-buffer win))
       (let* ((y (- row (el-window-y win)))
-             (top (el-line-index (el-current-text) (1- (editor-window-start win))))
+             (top (editor-window-top win))
              (line (+ top y))
              (clip (el-line-clip line (editor-line-hscroll win line)))
              (pos (min (el-line-bound line t)
@@ -1646,14 +1651,14 @@
         ((not (member kind '("export" "resize") :test #'equal))
          (el-error "Unknown editor event ~A" kind))))
 
-(defun editor-region (row col clips)
+(defun editor-region (row col clips top)
   ;; Send two endpoints, even when the mark is outside the viewport.
   ;; The host can highlight a range without changing the saved text.
   (let ((mark (and (editor-variable "mark-active") (editor-variable "transient-mark-mode")
                    (el-marker-position (el-buffer-mark *el-buffer*)))))
     (when (and mark (/= mark (el-point)))
       (let* ((line (el-line-index (el-current-text) (1- mark)))
-             (y (- line (el-buffer-top *el-buffer*)))
+             (y (- line top))
              (x (- mark (el-line-bound line nil) (el-clip-offset clips y))))
         (if (< mark (el-point))
             (el-js-object "fromRow" y "from" x "toRow" row "to" col)
@@ -1732,8 +1737,11 @@
                    (or (editor-hscroll-other-lines win)
                        (and (or (not (editor-variable "auto-hscroll-mode"))
                                 (el-window-hscroll-point win))
-                            (el-window-left win))))
-    (editor-window-start win t)
+                            (el-window-left win)))
+                   (editor-start-marker win))
+    ;; Keep the previous window-end until the viewport has been prepared.
+    (setf (el-window-end-offset win)
+          (- (1+ (el-text-size (el-current-text))) (el-line-bound (+ top count) nil)))
     (let* ((prompt (and active *editor-prompt*))
            (label (when prompt
                     (if (editor-prompt-search-start prompt)
@@ -1749,7 +1757,7 @@
               "tabWidth" (editor-tab-width)
               "row" (if prompt (el-window-height win) row)
               "column" (if prompt (+ (length label) (editor-prompt-cursor prompt)) col)
-              "region" (and active (editor-region row col clips))
+              "region" (and active (editor-region row col clips top))
               "mode" (format nil "~A  ~A    L~D C~D    (~A)"
                              (if (el-buffer-modified *el-buffer*) "**" "--")
                              name line (+ left col) (if (consp mode) (car mode) mode))
@@ -1791,17 +1799,14 @@
 
 (defun editor-inactive-frame (win prepare)
   ;; A buffer can appear more than once. Temporarily use this window's
-  ;; point and start without selecting it or changing buffer history.
+  ;; point without selecting it or changing buffer history.
   (let* ((buffer (editor-window-buffer win)) (point (el-buffer-point buffer))
-         (top (el-buffer-top buffer)) (goal (el-buffer-goal buffer))
-         (*el-view* nil))
+         (goal (el-buffer-goal buffer)) (*el-view* nil))
     (el-with-thread-buffer (buffer)
       (unwind-protect
            (progn (el-goto (editor-window-point win))
-                  (editor-restore-top win)
                   (editor-window-frame win nil nil prepare))
-        (setf (el-buffer-point buffer) point (el-buffer-top buffer) top
-              (el-buffer-goal buffer) goal)))))
+        (setf (el-buffer-point buffer) point (el-buffer-goal buffer) goal)))))
 
 (defun editor-frame (export &optional prepare)
   (el-set-buffer (editor-window-buffer))

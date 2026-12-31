@@ -1,5 +1,11 @@
 ;;; String regexp and register behavior, usable on GNU Emacs. -*- lexical-binding: t; -*-
 (dolist (case-fold-search '(nil t))
+  ;; A failed start must not supply a backreference in the next branch,
+  ;; even when the previous attempt overwrote the same capture twice.
+  (dolist (search '(string-match posix-string-match))
+    (unless (and (eql (funcall search "\\(x\\|\\(?2:a\\)\\(?2:b\\)\\)\\2c" "abxbcabbc!") 5)
+                 (equal (match-data) '(5 9 5 7 6 7)))
+      (error "Stale capture across candidate starts in %S" search)))
   (let ((text "abc\naß\n\nFOO\n"))
     (unless (and (equal (string-match "^" text 1) 4)
                  (equal (string-match "^" text 4) 4)

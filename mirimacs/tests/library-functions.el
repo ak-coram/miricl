@@ -55,11 +55,21 @@
                     (macroexpand (list 'mirimacs-test-local x)
                                  macroexpand-all-environment)
                   :missing-environment)))
+(defconst mirimacs-test-handler
+  (eval-when-compile (get 'mirimacs-test-call 'compiler-macro)))
 ;; GNU's file compiler also compiles quoted definitions in defalias.
 (defalias 'mirimacs-test-quoted '(macro lambda (x) (list '1+ x)))
 (defalias 'mirimacs-test-cons (cons 'macro '(lambda (x) (list '1+ x))))
 (defalias 'mirimacs-test-use-local
   '(lambda (x) (mirimacs-test-call (mirimacs-test-quoted (mirimacs-test-cons x)))))
+
+;; GNU cl-typep quotes the predicate created by cl-deftype during
+;; eval-and-compile. Keep the same literal for direct native checks.
+(cl-deftype mirimacs-test-small () '(integer 0 60))
+(defun mirimacs-test-small-p (value)
+  (cl-typep value 'mirimacs-test-small))
+(defconst mirimacs-test-small-predicate
+  (eval-when-compile (get 'mirimacs-test-small 'cl-deftype-satisfies)))
 
 (defconst mirimacs-test-positions
   (eval-when-compile
@@ -91,3 +101,36 @@
                                       (list 'mirimacs-test-step (list 'quote item)))
                                     items))))
         lexical))
+
+;; The callback is data until the GNU converter passes it to eval.
+(defvar mirimacs-test-steps nil)
+(defvar mirimacs-test-counter 0)
+(defvar mirimacs-test-macros 0)
+(defmacro mirimacs-test-syntax (operand &optional other)
+  (setq mirimacs-test-macros (1+ mirimacs-test-macros))
+  (list 'quote (list mirimacs-test-macros lexical-binding operand other)))
+(defalias 'mirimacs-test-forward 'list)
+(defalias 'mirimacs-test-parent 'mirimacs-test-forward)
+(defun mirimacs-test-leaf (value)
+  (setq mirimacs-test-steps (cons value mirimacs-test-steps))
+  (fset 'mirimacs-test-forward 'cons)
+  value)
+(easy-menu-define mirimacs-test-menu nil "Native commands."
+  '("Test"
+    ("Nested"
+     ["Step" (progn
+               (setq mirimacs-test-counter (1+ mirimacs-test-counter))
+               (mirimacs-test-parent
+                (mirimacs-test-leaf mirimacs-test-counter)
+                (if mirimacs-test-counter t (error "inactive branch"))))
+      :active (mirimacs-test-syntax 42)])))
+(easy-menu-define mirimacs-test-later nil "Filtered commands."
+  '("Delayed" :filter identity
+    ["Inspect" (progn (mirimacs-test-syntax (error "inactive macro operand")))]))
+(defun mirimacs-test-consumer ()
+  (easy-menu-make-symbol '(progn (setq mirimacs-test-counter 40
+                                       mirimacs-test-counter (+ mirimacs-test-counter 2)))))
+(defun mirimacs-test-built-menu (property tail)
+  (easy-menu-create-menu
+   "Built" (list property ["Data" (progn (error "only a property value"))]
+                 (cons "Submenu" (cons ["Increment" (progn (1+ mirimacs-test-counter))] tail)))))

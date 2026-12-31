@@ -137,6 +137,7 @@
    (js:define-import editor-host-set-modes ("mirimacs" "setFileModes") (:string :i32 :i32) :promise)
    (js:define-import editor-host-set-times ("mirimacs" "setFileTimes") (:string :number :i32) :promise)
    (js:define-import editor-host-file-system-info ("mirimacs" "fileSystemInfo") (:string) :value)
+   (js:define-import editor-host-list-directory ("mirimacs" "listDirectory") (:string) :promise)
    (js:define-import editor-host-accessible-directory-p ("mirimacs" "accessibleDirectory") (:string) :boolean))
   (:browser nil))
 
@@ -173,7 +174,7 @@
          (not (null (gethash path *el-library-files*)))
          (miricl:target-case
            (:node (editor-host-regular-p path))
-           (:browser (let ((file (probe-file path))) (and file (not (null (pathname-name file)))))))))))
+           (:browser (eq (editor-file-kind path) :file)))))))
 
 ;; The VM clock records the last write but cannot set a timestamp.  Keep
 ;; explicit timestamps with the inode and mode until the next write.
@@ -201,9 +202,9 @@
              (:node (and (editor-host-access-p path mode)
                          (or (not skip-directories) (not (editor-directory-p path)))))
              (:browser
-              (let ((file (probe-file path)))
-                (when (and file (or (not skip-directories) (pathname-name file)))
-                  (let ((entry (editor-virtual-entry path (null (pathname-name file)) nil)))
+              (let ((kind (editor-file-kind path)))
+                (when (and kind (or (not skip-directories) (eq kind :file)))
+                  (let ((entry (editor-virtual-entry path (eq kind :directory) nil)))
                     (= mode (logand mode (ash (editor-entry-modes entry) -6)))))))))))
 
 (defun editor-require-file-access (path mode)
@@ -244,7 +245,7 @@
             ;; name.  Check the entry without following the last link.
             (and (eq (js:from-js (editor-host-attributes path 0)) js:+null+)
                  (if *editor-windows-root* t (editor-file-access-p dir 3))))
-           (:browser (and (not (probe-file path)) (editor-file-access-p dir 3)))))))
+           (:browser (and (not (editor-file-kind path)) (editor-file-access-p dir 3)))))))
 
 (def-el "file-writable-p" (filename)
   (editor-file-predicate
@@ -401,6 +402,45 @@
             while (and parent (< (length parent) (length prefix))))
       (el-signal "file-missing" (list "Opening directory" "No such file or directory" name)))))
 
+(defun editor-local-directory-names (dir subdirectories)
+  (let* ((key (editor-file-key dir)) (star (position #\* key)))
+    (when star
+      (miricl:target-case
+        (:node
+         ;; A host glob in the parent would descend into unrelated
+         ;; directories. Ask the same mounted provider for just this one.
+         (unless (js:can-await-p) (editor-file-error dir "Listing requires an asynchronous callback"))
+         (return-from editor-local-directory-names
+           (handler-case
+               (let ((entries (js:from-js (js:await (editor-host-list-directory key)))))
+                 (when (eq entries js:+null+) (editor-file-error dir "Cannot list directory"))
+                 (loop for i below (el-from-js (js:property entries "length"))
+                       for pair = (js:property entries i)
+                       for name = (el-from-js (js:property pair 0))
+                       when (and subdirectories (el-from-js (js:property pair 1)))
+                         do (setf (gethash name subdirectories) t)
+                       collect name))
+             (js:javascript-error () (editor-file-error dir "Cannot list directory")))))
+        (:browser
+         ;; The VM scans its in-memory entries. Match one level per
+         ;; component, even for '**', then check the canonical parent.
+         (setq dir (concatenate 'string "/" key "/"))
+         (let ((start (1+ (or (position #\/ key :end star :from-end t) -1))))
+           (setq key (with-output-to-string (out)
+                       (write-string key out :end start)
+                       (loop repeat (count #\/ key :start start) do (write-string "*/" out))
+                       (write-char #\* out)))))))
+    (let ((pattern (if (equal key "") "*.*" (concatenate 'string key "/*.*"))))
+      (loop for file in (editor-file-service %%directory pattern nil)
+            for path = (namestring file)
+            for bare = (string-right-trim "/" path)
+            for name = (editor-basename bare)
+            when (or (not star) (equal dir (editor-directory bare)))
+              collect (progn
+                        (when (and subdirectories (< (length bare) (length path)))
+                          (setf (gethash name subdirectories) t))
+                        name)))))
+
 (defun editor-directory-names (dir &optional subdirectories)
   (miricl:target-case (:node nil) (:browser (editor-require-file-access dir 5)))
   ;; Preserve directory types when requested by completion. Both file
@@ -419,11 +459,7 @@
                  *el-library-files*)
         (loop for name being the hash-keys of names collect name))
       (handler-case
-          (loop for file in (directory (merge-pathnames (make-pathname :name :wild :type :wild) dir))
-                for name = (editor-basename (string-right-trim "/" (namestring file)))
-                when (and subdirectories (null (pathname-name file)))
-                  do (setf (gethash name subdirectories) t)
-                collect name)
+          (editor-local-directory-names dir subdirectories)
         (file-error () (editor-file-error dir "Cannot list directory")))))
 
 (defun editor-directory-files (directory full match nosort count attributes id-format)
@@ -580,13 +616,13 @@
       (:browser
        (handler-case
            (let* ((name (string-right-trim "/" path)) (parent (editor-directory name)))
-             (when (probe-file name) (el-signal "file-already-exists" (list "File exists" path)))
+             (when (editor-file-kind name) (el-signal "file-already-exists" (list "File exists" path)))
              (unless (editor-directory-p parent)
-               (if (probe-file parent)
+               (if (editor-file-kind parent)
                    (editor-file-error path "Not a directory")
                    (el-signal "file-missing" (list "Creating directory" "No such file or directory" path))))
              (editor-require-file-access parent 3)
-             (unless (nth-value 1 (ensure-directories-exist (editor-as-directory name)))
+             (unless (editor-file-service %%filesystem 5 (editor-file-key name) nil)
                (el-signal "file-already-exists" (list "File exists" path)))
              (editor-virtual-entry name t nil (editor-file-modes)))
          (file-error () (editor-file-error path "Cannot create directory")))))
@@ -603,25 +639,39 @@
       (editor-file-error path "Expected a file name"))
     path))
 
+;; As in filesystem-library.lisp, open a binary stream on the mounted
+;; filesystem. An absent input returns NIL. Output creates a new file
+;; exclusively unless a checked replacement was requested.
+(defun editor-open-input (path)
+  (editor-file-service %%open-file (editor-file-key path) (editor-file-service %%make-source-path (el-string path))
+                       1 1 0 '(unsigned-byte 8) 1 nil))
+
+(miricl:target-case
+  (:node nil)
+  (:browser
+   (defun editor-open-output (path replace)
+     (or (editor-file-service %%open-file (editor-file-key path) (editor-file-service %%make-source-path path)
+                              2 (if replace 4 0) 2 '(unsigned-byte 8) 1 nil)
+         (el-signal "file-already-exists" (list "File already exists" path))))))
+
 (defun editor-read-file (path &optional start end octets)
   ;; A missing file and a file of length zero are distinct. Decode before
   ;; creating a buffer, so an invalid file cannot leave a partial visit.
   (miricl:target-case
     (:node nil)
-    (:browser (when (probe-file path) (editor-require-file-access path 4))))
+    (:browser (when (editor-file-kind path) (editor-require-file-access path 4))))
   (handler-case
-      (with-open-file (in path :element-type '(unsigned-byte 8) :if-does-not-exist nil)
-        (when in
-          (let* ((size (file-length in))
-                 (from (min (or start 0) size))
-                 (to (min (or end size) size))
-                 (bytes (make-array (max 0 (- to from)) :element-type '(unsigned-byte 8))))
-            (when (plusp from) (file-position in from))
-            (unless (= (read-sequence bytes in) (length bytes))
-              (editor-file-error path "Incomplete file read"))
-            (if octets bytes
-                (handler-case (miricl-utf8:decode bytes)
-                  (error (c) (editor-file-error path (princ-to-string c))))))))
+      (with-open-stream (in (or (editor-open-input path) (return-from editor-read-file nil)))
+        (let* ((size (file-length in))
+               (from (min (or start 0) size))
+               (to (min (or end size) size))
+               (bytes (make-array (max 0 (- to from)) :element-type '(unsigned-byte 8))))
+          (when (plusp from) (file-position in from))
+          (unless (= (read-sequence bytes in) (length bytes))
+            (editor-file-error path "Incomplete file read"))
+          (if octets bytes
+              (handler-case (miricl-utf8:decode bytes)
+                (error (c) (editor-file-error path (princ-to-string c)))))))
     (file-error ()
       (when (editor-file-access-p path 0) (editor-require-file-access path 4))
       (editor-file-error path "Cannot read file"))))
@@ -640,7 +690,10 @@
 (defun editor-file-date (path)
   ;; A failed metadata lookup after a successful read or write leaves the
   ;; date unknown. Save conflict checks still compare the visited contents.
-  (handler-case (file-write-date path) (file-error () nil)))
+  (handler-case
+      (let ((date (editor-file-service %%filesystem 6 (editor-file-key path) nil)))
+        (and date (values (floor date))))
+    (file-error () nil)))
 
 (miricl:target-case
   (:node
@@ -679,9 +732,8 @@
                           (+ (el-string-bytes text)
                              (if codes (loop for code being the hash-values of codes
                                              sum (- (el-char-bytes code) 3)) 0)))))
-                     (t (with-open-file (in path :element-type '(unsigned-byte 8)
-                                                 :if-does-not-exist nil)
-                          (when in (file-length in)))))))
+                     (t (let ((stream (editor-open-input path)))
+                          (when stream (with-open-stream (in stream) (file-length in))))))))
     (when size
       (let* ((entry (editor-virtual-entry path dir library))
              (stamp (el-time-convert (cons (editor-virtual-timestamp path entry (or library dir)) 1000000000) nil))
@@ -716,7 +768,7 @@
          (library (editor-private-path-p path)))
     (flet ((virtual ()
              (let ((dir (editor-directory-p path)))
-               (when (or dir (if library (gethash path *el-library-files*) (probe-file path)))
+               (when (or dir (if library (gethash path *el-library-files*) (editor-file-kind path)))
                  (editor-entry-modes (editor-virtual-entry path dir library))))))
       (cond (handler (el-funcall handler op path flag))
             (library (virtual))
@@ -742,9 +794,9 @@
              (handler-case (js:await (editor-host-set-modes file bits (if flag 1 0)))
                (js:javascript-error (c) (editor-node-file-error c :chmod file))))
             (:browser
-             (let ((existing (probe-file file)))
+             (let ((existing (editor-file-kind file)))
                (unless existing (el-signal "file-missing" (list "Doing chmod" "No such file" file)))
-               (setf (editor-entry-modes (editor-virtual-entry file (null (pathname-name existing)) nil)) bits))))
+               (setf (editor-entry-modes (editor-virtual-entry file (eq existing :directory) nil)) bits))))
           nil))))
 
 (def-el "set-file-times" (filename &optional time flag)
@@ -767,9 +819,9 @@
                  (handler-case (js:await (editor-host-set-times file stamp (if flag 1 0)))
                    (js:javascript-error (c) (editor-node-file-error c :utimes file)))))
               (:browser
-               (let ((existing (probe-file file)))
+               (let ((existing (editor-file-kind file)))
                  (unless existing (el-signal "file-missing" (list "Setting file times" "No such file" file)))
-                 (setf (editor-entry-stamp (editor-virtual-entry file (null (pathname-name existing)) nil)) ticks))))
+                 (setf (editor-entry-stamp (editor-virtual-entry file (eq existing :directory) nil)) ticks))))
             t)))))
 
 (def-el "file-attributes" (filename &optional id-format)
@@ -1060,7 +1112,7 @@
   (let ((base (editor-file-path name)))
     (loop for n from 1
           for path = (if (= n 1) base (format nil "~A<~D>" base n))
-          unless (or (editor-visiting path) (probe-file path)) do
+          unless (or (editor-visiting path) (editor-file-kind path)) do
             (el-funcall (el-intern "pop-to-buffer-same-window") (editor-file-buffer path text t))
             (return path))))
 
@@ -1081,9 +1133,7 @@
            (when (and previous (not (equal previous (editor-read-file path))))
              (editor-file-error path "File changed since visited"))
            (editor-require-output path previous)
-           (with-open-file (out path :direction :output :element-type '(unsigned-byte 8)
-                                    :if-does-not-exist :create :if-exists (and previous :supersede))
-             (unless out (el-signal "file-already-exists" (list "File already exists" path)))
+           (with-open-stream (out (editor-open-output path previous))
              (write-sequence bytes out))
            (let ((entry (editor-virtual-entry path nil nil (logand #o666 (editor-file-modes)))))
              (setf (editor-entry-stamp entry) nil)))
@@ -1113,7 +1163,7 @@
     (loop for name = (concatenate 'string base (editor-temp-token) end)
           for path = (editor-file-path name)
           do (handler-case
-                 (cond ((eql dir-flag 0) (unless (probe-file path) (return name)))
+                 (cond ((eql dir-flag 0) (unless (editor-file-kind path) (return name)))
                        (dir-flag (editor-make-directory path) (return name))
                        (t (editor-write-file path contents nil) (return name)))
                (elisp-error (c)
@@ -1134,24 +1184,24 @@
        (js:javascript-error (c) (editor-node-file-error c (if to :rename :delete) path to)))
      nil))
   (:browser
+   (defun editor-remove-virtual-file (path)
+     (editor-file-service %%filesystem 1 (editor-file-key path) nil))
    (defun editor-move-virtual-file (from to)
-     ;; Do not inherit the source extension through MERGE-PATHNAMES.
-     (rename-file from (if (pathname-type to) to
-                           (make-pathname :defaults to :type :unspecific))))
+     (editor-file-service %%filesystem 2 (editor-file-key from) (editor-file-key to)))
    (defun editor-change-entry (path &optional to replace)
      (handler-case
          (miricl-threads:without-interrupts
-           (when (probe-file path)
+           (when (editor-file-kind path)
              (editor-require-file-access (editor-directory path) 3)
              (when (and to (editor-directory-p (editor-directory to)))
                (editor-require-file-access (editor-directory to) 3)))
-           (cond ((not (probe-file path))
+           (cond ((not (editor-file-kind path))
                   (when to (el-signal "file-missing" (list "Renaming" "No such file" path to))))
                  ((editor-directory-p path) (editor-file-error path "Expected a regular file"))
-                 ((null to) (delete-file path))
+                 ((null to) (editor-remove-virtual-file path))
                  ((not (editor-directory-p (editor-directory to)))
                   (el-signal "file-missing" (list "Renaming" "No such directory" path to)))
-                 ((not (probe-file to)) (editor-move-virtual-file path to))
+                 ((not (editor-file-kind to)) (editor-move-virtual-file path to))
                  ((not replace) (el-signal "file-already-exists" (list "File already exists" to)))
                  ((equal path to) nil)
                  ((editor-directory-p to) (editor-file-error to "Expected a regular file"))
@@ -1162,7 +1212,7 @@
                     (editor-move-virtual-file to backup)
                     (unwind-protect
                          (progn (editor-move-virtual-file path to) (setq moved t))
-                      (if moved (delete-file backup) (editor-move-virtual-file backup to))))))
+                      (if moved (editor-remove-virtual-file backup) (editor-move-virtual-file backup to))))))
            (let ((entry (gethash path *editor-virtual-files*)))
              (remhash path *editor-virtual-files*)
              (when to
@@ -1189,10 +1239,10 @@
        (handler-case
            (miricl-threads:without-interrupts
              (unless (editor-directory-p path)
-               (if (probe-file path) (editor-file-error path "Not a directory")
+               (if (editor-file-kind path) (editor-file-error path "Not a directory")
                    (el-signal "file-missing" (list "Removing directory" "No such directory" path))))
              (editor-require-file-access (editor-directory path) 3)
-             (delete-file path)
+             (editor-remove-virtual-file path)
              (remhash (editor-as-directory path) *editor-virtual-files*))
          (file-error () (editor-file-error path "Cannot remove directory")))))
     nil))
@@ -1233,22 +1283,20 @@
      (declare (ignore ownership))
      (when (editor-directory-p path) (editor-file-error path "Not a regular file"))
      (handler-case
-         (with-open-file (in path :element-type '(unsigned-byte 8) :if-does-not-exist nil)
-           (unless in (el-signal "file-missing" (list "Opening input file" "No such file" path)))
+         (with-open-stream (in (or (editor-open-input path)
+                                   (el-signal "file-missing" (list "Opening input file" "No such file" path))))
            (when (and replace (equal path dest)) (editor-file-error path "Input and output files are the same"))
            (when (editor-directory-p dest)
              (if replace (editor-file-error dest "Not a regular file")
                  (el-signal "file-already-exists" (list "File exists" dest))))
            (unless (editor-directory-p (editor-directory dest))
              (el-signal "file-missing" (list "Opening output file" "No such directory" dest)))
-           (let ((existing (probe-file dest)))
+           (let ((existing (editor-file-kind dest)))
              (editor-require-file-access path 4)
              (when (and existing (not replace))
                (el-signal "file-already-exists" (list "File exists" dest)))
              (editor-require-output dest existing)
-             (with-open-file (out dest :direction :output :element-type '(unsigned-byte 8)
-                                      :if-exists (and replace :supersede) :if-does-not-exist :create)
-               (unless out (el-signal "file-already-exists" (list "File exists" dest)))
+             (with-open-stream (out (editor-open-output dest replace))
                (loop with bytes = (make-array 65536 :element-type '(unsigned-byte 8))
                      for n = (read-sequence bytes in) while (plusp n)
                      do (write-sequence bytes out :end n)))

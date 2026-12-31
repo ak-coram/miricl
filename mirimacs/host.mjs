@@ -145,6 +145,7 @@ export function editorImports({
   redisplay = () => {},
   save = noFileService,
   makeDirectory = noFileService,
+  listDirectory = noFileService,
   deleteFile = noFileService,
   renameFile = noFileService,
   copyFile = noFileService,
@@ -165,7 +166,7 @@ export function editorImports({
     source = async name => decodeSource(await read(name), name);
   }
   return {mirimacs: {source, redisplay, cells: (text, width) => cells(text, Infinity, width),
-    save, makeDirectory, deleteFile, renameFile, copyFile, linkFile, setFileModes, setFileTimes, defaultFileModes,
+    save, makeDirectory, listDirectory, deleteFile, renameFile, copyFile, linkFile, setFileModes, setFileTimes, defaultFileModes,
     caseInsensitive, access, regular, symlink, attributes, fileSystemInfo, accessibleDirectory}};
 }
 
@@ -179,6 +180,7 @@ export async function openEditor({target, image, directory, file = '', columns =
       redisplay: patch => redisplay?.(patch),
       save: (...args) => files.save(...args),
       makeDirectory: (name, modes) => files.makeDirectory(name, modes),
+      listDirectory: name => files.list(name),
       deleteFile: (name, directory) => files.deleteFile(name, directory),
       renameFile: (name, destination, replace) => files.renameFile(name, destination, replace),
       copyFile: (...args) => files.copyFile(...args),

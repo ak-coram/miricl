@@ -55,5 +55,19 @@
   (el-funcall (el-intern "remove-hook") (el-intern "find-file-hook") (el-intern "vc-refresh-state"))
   (editor-set "line-move-visual" nil)
   (editor-set "line-move-ignore-invisible" nil))
+
+;; Keep the consumer identities from the clean checkpoint. Both the
+;; detached compiler and the target may subsequently rebind these names.
+;; Each entry gives the argument kind, position and accepted arity.
+(setq *el-command-consumers* (make-hash-table :test 'eq))
+(dolist (spec '(("easy-menu-do-define" :menu 4 4 4)
+                ("easy-menu-create-menu" :items 2 2 2)
+                ("easy-menu-change" :items 3 3 5)
+                ("easy-menu-add-item" :item 3 3 4)
+                ("easy-menu-convert-item" :item 1 1 1)
+                ("easy-menu-convert-item-1" :item 1 1 1)
+                ("easy-menu-make-symbol" :callback 1 1 2)))
+  (let ((name (el-intern (first spec))))
+    (setf (gethash (el-function name) *el-command-consumers*) (cons name (cdr spec)))))
 (in-package #:cl-user)
 (values)

@@ -301,6 +301,198 @@
                           (default-boundp fresh)) 'automatic-void)))
 
 (with-temp-buffer
+  (let ((alias (make-symbol "margin-alias"))
+        (initial left-margin))
+    (defvaralias alias (make-variable-buffer-local 'left-margin))
+    (unwind-protect
+        (progn
+          (mirimacs-check
+           (and (not (local-variable-p alias))
+                (condition-case err (progn (set alias 2.5) nil)
+                  (wrong-type-argument (equal (cdr err) '(integerp 2.5))))
+                (local-variable-p alias) (equal left-margin initial))
+           'failed-first-assignment)
+          (set alias -1)
+          (mirimacs-check
+           (and (condition-case nil (let ((left-margin 'bad)) nil) (wrong-type-argument t))
+                (condition-case nil (progn (makunbound 'left-margin) nil) (error t))
+                (= left-margin -1))
+           'local-value-retained))
+      (makunbound alias))))
+
+(with-temp-buffer
+  (let ((bar 'vertical-scroll-bar) (left (make-symbol "left"))
+        (choices (get 'vertical-scroll-bar 'choice)) (range (get 'fraction 'range))
+        (target (current-buffer)))
+    (unwind-protect
+        (progn
+          ;; GNU assumes its built-in properties are well formed.
+          (when (eq system-type 'mirimacs)
+            (let ((cycle (list 'left)))
+              (setcdr cycle cycle)
+              (put bar 'choice cycle)
+              (put 'fraction 'range '(0 1))
+              (mirimacs-check
+               (and (condition-case nil (progn (set bar 'right) nil) (circular-list t))
+                    (condition-case nil (progn (setq scroll-up-aggressively 0) nil) (error t)))
+               'malformed-buffer-properties)))
+          (put bar 'choice (list left 'other))
+          (put 'fraction 'range '(-1 . 2))
+          (with-temp-buffer
+            (mirimacs-check
+             (and (condition-case nil (progn (set-buffer-local-toplevel-value bar 'left target) nil)
+                    (error t))
+                  (not (local-variable-p bar)) (local-variable-p bar target)
+                  (null (set-buffer-local-toplevel-value bar left target))
+                  (eq (buffer-local-value bar target) left))
+             'buffer-choice-identity))
+          (mirimacs-check
+           (and (= (setq scroll-up-aggressively -1) -1) (= (setq scroll-down-aggressively 2) 2)
+                (condition-case nil (progn (setq scroll-up-aggressively 0.0e+NaN) nil) (error t))
+                (= scroll-up-aggressively -1))
+           'live-buffer-range))
+      (put bar 'choice choices)
+      (put 'fraction 'range range))))
+
+;; SET must follow the requested name again after a watcher has run.
+(dolist (setter '(set set-buffer-local-toplevel-value))
+  (with-temp-buffer
+    (let* ((alias (make-symbol "margin-alias"))
+           (old left-margin)
+           (watch (lambda (_name _new op _where)
+                    (when (eq op 'set) (makunbound alias)))))
+      (unwind-protect
+          (progn
+            (add-variable-watcher 'left-margin watch)
+            (defvaralias alias 'left-margin)
+            (funcall setter alias 'detached)
+            (mirimacs-check
+             (and (eq (symbol-value alias) 'detached) (equal left-margin old)
+                  (eq (local-variable-p 'left-margin) (eq setter 'set-buffer-local-toplevel-value)))
+             'detached-before-store))
+        (remove-variable-watcher 'left-margin watch)
+        (makunbound alias)))))
+
+(with-temp-buffer
+  (let* ((margin (default-value 'left-margin))
+         (scroll (default-value 'scroll-down-aggressively))
+         (events nil)
+         (watch (lambda (name new op where)
+                  (push (list op where new (symbol-value name)
+                              (condition-case nil (setq scroll-down-aggressively 'bad)
+                                (wrong-type-argument 'rejected))) events))))
+    (unwind-protect
+        (progn
+          (setq left-margin 5)
+          (add-variable-watcher 'left-margin watch)
+          (set-default 'left-margin 'unchecked)
+          (mirimacs-check
+           (and (equal events '((set nil unchecked 5 rejected))) (= left-margin 5)
+                (eq (default-value 'left-margin) 'unchecked)
+                (local-variable-p 'scroll-down-aggressively)
+                (equal scroll (default-value 'scroll-down-aggressively)))
+           'default-watcher-context)
+          (kill-local-variable 'left-margin)
+          (setq left-margin 8)
+          (kill-all-local-variables)
+          (mirimacs-check (and (eq left-margin 'unchecked) (equal (mapcar #'car events) '(set set)))
+                          'forwarded-reset))
+      (remove-variable-watcher 'left-margin watch)
+      (set-default 'left-margin margin)
+      (set-default 'scroll-down-aggressively scroll))))
+
+;; A watcher can redirect an aliased default write to another watched
+;; variable. Its own SET notification depends on its localization history.
+(with-temp-buffer
+  (let* ((alias (make-symbol "alias")) (var (make-symbol "plain"))
+         (margin (default-value 'left-margin))
+         (events nil)
+         (watch (lambda (name new op where)
+                  (push (list op where new (symbol-value name)) events)
+                  (when (eq name 'left-margin)
+                    (makunbound alias)
+                    (defvaralias alias var)))))
+    (unwind-protect
+        (progn
+          (setq left-margin 5)
+          (set var 7)
+          (add-variable-watcher var watch)
+          (add-variable-watcher 'left-margin watch)
+          (defvaralias alias 'left-margin)
+          (set-default alias 11)
+          (mirimacs-check
+           (and (equal events '((set nil 11 7) (set nil 11 5)))
+                (= left-margin 5) (= (symbol-value var) 11))
+           'redirected-default-watcher)
+          (make-local-variable var)
+          (kill-local-variable var)
+          (setq events nil)
+          (set-default alias 12)
+          (mirimacs-check
+           (and (equal events '((set nil 12 11))) (= (symbol-value var) 12)
+                (not (local-variable-if-set-p var)))
+           'formerly-local-default-watcher))
+      (remove-variable-watcher 'left-margin watch)
+      (remove-variable-watcher var watch)
+      (makunbound alias)
+      (set-default 'left-margin margin))))
+
+(let ((format (default-value 'buffer-auto-save-file-format))
+      (table (default-value 'buffer-display-table)))
+  (unwind-protect
+      (progn
+        (setq-default buffer-auto-save-file-format nil buffer-display-table 'inherited)
+        (with-temp-buffer
+          (mirimacs-check
+           (and (null (default-value 'buffer-auto-save-file-format))
+                (eq buffer-auto-save-file-format t) (local-variable-p 'buffer-auto-save-file-format)
+                (eq buffer-display-table 'inherited) (not (local-variable-p 'buffer-display-table)))
+           'new-buffer-defaults)))
+    (setq-default buffer-auto-save-file-format format buffer-display-table table)))
+
+(with-temp-buffer
+  (let ((alias (make-symbol "margin-alias")) (initial left-margin))
+    (defvaralias alias 'left-margin)
+    (unwind-protect
+        (progn
+          (let ((left-margin 3))
+            (mirimacs-check
+             (and (null (set-default-toplevel-value alias 4)) (= left-margin 4)
+                  (= (default-toplevel-value alias) 4)
+                  (equal (default-toplevel-value 'left-margin) initial))
+             'alias-default-binding))
+          (setq left-margin 5)
+          (let ((left-margin 7))
+            (mirimacs-check
+             (and (null (set-buffer-local-toplevel-value alias 9)) (= left-margin 9)
+                  (= (buffer-local-toplevel-value alias) 9)
+                  (= (buffer-local-toplevel-value 'left-margin) 5))
+             'alias-buffer-binding)))
+      (makunbound alias)
+      (set-default 'left-margin initial))))
+
+;; Changing a shadowed default from a second buffer must reach the
+;; enclosing LET and leave the top-level default intact on unwind.
+(with-temp-buffer
+  (let ((initial (default-value 'left-margin)))
+    (unwind-protect
+        (progn
+          (set-default 'left-margin 1)
+          (let ((left-margin 2))
+            (with-temp-buffer
+              (setq-local left-margin 3)
+              (let ((left-margin 4))
+                (set-default 'left-margin 5)
+                (mirimacs-check
+                 (and (= left-margin 4) (= (default-value 'left-margin) 5)
+                      (= (default-toplevel-value 'left-margin) 1))
+                 'shadowed-default))
+              (mirimacs-check (= left-margin 3) 'restored-local))
+            (mirimacs-check (= left-margin 5) 'updated-default))
+          (mirimacs-check (= left-margin 1) 'restored-default))
+      (set-default 'left-margin initial))))
+
+(with-temp-buffer
   (insert "ä" (propertize (unibyte-string 228) 'face 'bold) "λ" (unibyte-string 255))
   (goto-char 3)
   (insert "\n")
@@ -452,5 +644,85 @@
     (call-interactively 'transpose-regions)
     (unless (equal (buffer-string) "ef--cdab")
       (error "Interactive transposition ignored the prefix or mark ring"))))
+
+;; The text store and its markers move, including a saved excursion.
+;; Ordinary buffer locals and the selected buffer's identity stay put.
+(with-temp-buffer
+  (insert (propertize "αβγ!" 'face 'bold))
+  (set-mark 2)
+  (goto-char 3)
+  (narrow-to-region 2 5)
+  (setq bidi-paragraph-direction 'right-to-left)
+  (let ((source (current-buffer)) (mark (mark-marker)) (pos (copy-marker 3 t))
+        (tick (buffer-modified-tick)) (chars (buffer-chars-modified-tick)))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert (unibyte-string 255))
+      (set-buffer-modified-p nil)
+      (let ((target (current-buffer)) (undo (list nil 2)))
+        (with-current-buffer source
+          (let ((buffer-read-only t) (buffer-undo-list undo)
+                (before-change-functions '(error)) (after-change-functions '(error)))
+            (save-restriction
+              (widen)
+              (save-excursion
+                (goto-char 1)
+                (mirimacs-check
+                 (and (null (buffer-swap-text target))
+                      (eq source (current-buffer)) buffer-read-only (eq buffer-undo-list t)
+                      (not enable-multibyte-characters) (equal (buffer-string) (unibyte-string 255))
+                      (buffer-modified-p) (not mark-active) (not (mark t)))
+                 'swap-unibyte)))
+            (mirimacs-check
+             (and (eq target (current-buffer)) (not buffer-read-only)
+                  enable-multibyte-characters (eq buffer-undo-list undo)
+                  (equal (buffer-string) "βγ!") (eq (get-text-property 2 'face) 'bold)
+                  (eq bidi-paragraph-direction 'right-to-left)
+                  (= (point-min) 2) (= (point) 3) mark-active (eq (mark-marker) mark)
+                  (eq (marker-buffer mark) target) (= (mark t) 2) (eq (marker-buffer pos) target)
+                  (= (buffer-modified-tick) (1+ tick))
+                  (= (buffer-chars-modified-tick) (1+ chars)))
+             'swap-saved-positions)))
+        (insert "!")
+        (mirimacs-check (and (= pos 4) (= (point) 4) (equal (buffer-string) "β!γ!"))
+                        'swap-edit)))))
+
+(with-temp-buffer
+  (insert "a")
+  (let* ((base (current-buffer))
+         (view (make-indirect-buffer base (generate-new-buffer-name " *swap-indirect*"))))
+    (unwind-protect
+        (with-temp-buffer
+          (insert "b")
+          (let ((other (current-buffer)) (tick (buffer-modified-tick)))
+            (mirimacs-check
+             (and (condition-case err (buffer-swap-text (buffer-name base))
+                    (wrong-type-argument (eq (cadr err) 'bufferp)))
+                  (condition-case nil (buffer-swap-text view) (error t))
+                  (condition-case nil (buffer-swap-text base) (error t))
+                  (with-current-buffer base (condition-case nil (buffer-swap-text other) (error t)))
+                  (with-current-buffer view (condition-case nil (buffer-swap-text other) (error t)))
+                  (kill-buffer view)
+                  (condition-case nil (buffer-swap-text view) (error t))
+                  (= tick (buffer-modified-tick)) (equal (buffer-string) "b")
+                  (null (buffer-swap-text base)) (equal (buffer-string) "a")
+                  (with-current-buffer base (equal (buffer-string) "b")))
+             'swap-recovery)))
+      (when (buffer-live-p view) (kill-buffer view)))))
+
+(with-temp-buffer
+  (insert "original")
+  (let ((survivor (current-buffer)) (m (point-marker)) seen)
+    (with-temp-buffer
+      (insert "replacement")
+      (let ((dying (current-buffer)))
+        (make-pipe-process :name "swap-event" :noquery t :buffer dying
+                           :sentinel (lambda (_process _event)
+                                       (with-current-buffer survivor
+                                         (buffer-swap-text dying)
+                                         (setq seen t))))
+        (kill-buffer dying)))
+    (mirimacs-check (and seen (equal (buffer-string) "replacement") (not (marker-buffer m)))
+                    'swap-in-sentinel)))
 
 t

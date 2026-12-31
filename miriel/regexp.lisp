@@ -356,8 +356,10 @@
                (loop while (cdr branches) do (save (pop branches) i))
                (setq pc (car branches))))
             ((eq op :capture)
-             (let ((id (second item)))
-               (when choices (push (cons id (aref captures id)) log))
+             ;; With no choice left, only the first write to each slot
+             ;; needs undoing before the next candidate start.
+             (let* ((id (second item)) (old (aref captures id)))
+               (when (or choices (null old)) (push (cons id old) log))
                (setf (aref captures id) (cons (third item) i))))
             ((eq op :ref)
              (let* ((pair (aref captures (second item))) (size (and pair (- (cdr pair) (car pair)))))
@@ -394,11 +396,12 @@
                  (incf i) (setq failed t)))
             (t (setq failed (not (el-regexp-assert item s i table properties point)))))
           (when failed
-            (unless choices (return best))
             (let ((choice (car choices)))
-              (setq pc (first choice) cont (second choice) i (fourth choice))
+              ;; Exhausting the choices restores the original empty log.
               (loop until (eq log (third choice)) for entry = (pop log)
                     do (setf (aref captures (car entry)) (cdr entry)))
+              (unless choice (return best))
+              (setq pc (first choice) cont (second choice) i (fourth choice))
               (if (> i (fifth choice)) (decf (fourth choice)) (pop choices)))))))))
 
 (defun el-regexp-leading-test (item)
@@ -470,8 +473,7 @@
                           ((and backward (zerop low)) (setq pos 0))
                           (t (return nil))))))
                (let ((data (el-regexp-at program captures string pos high point fold table properties longest)))
-                 (when (or data (= pos limit)) (return data)))
-               (when captures (fill captures nil))))))
+                 (when (or data (= pos limit)) (return data)))))))
 
 (defvar *el-match-data* nil)
 (defvar *el-match-buffer* nil)

@@ -37,6 +37,23 @@
     (set var 'recovered)
     (unless (eq (symbol-value var) 'recovered) (error "Watcher recovery failed"))))
 
+;; A default write through an alias first notifies for the alias, then
+;; uses SET on the plain variable. Its watcher may veto that final write.
+(let* ((var (make-symbol "plain")) (alias (make-symbol "alias"))
+       (watch (lambda (name _value _operation _where)
+                (if (eq (symbol-value name) 'before)
+                    (set name 'changed)
+                  (throw 'blocked 'rejected)))))
+  (set var 'before)
+  (add-variable-watcher var watch)
+  (defvaralias alias var)
+  (unless (and (eq (catch 'blocked (set-default-toplevel-value alias 'new)) 'rejected)
+               (eq (symbol-value var) 'changed))
+    (error "The final watcher failed to stop an aliased default write"))
+  (remove-variable-watcher var watch)
+  (set-default alias 'recovered)
+  (unless (eq (symbol-value var) 'recovered) (error "Default write failed after removal")))
+
 ;; The original request is acyclic until the watcher defines the reverse
 ;; alias. Reject only the outer change and keep the watcher's effect.
 (let ((alias (make-symbol "alias")) (base (make-symbol "base"))

@@ -1952,7 +1952,7 @@
         (cond ((%member param '(&optional &rest &key &aux &allow-other-keys)) (setq mode param))
               ((and (eq mode '&aux) (or (symbolp param) (not (cdr param))))
                (push (if (symbolp param) param (car param)) result))))) result))
-(defparameter %empty-slot-init (lambda () nil))
+(defparameter %empty-slot-init (constantly nil))
 (defun %simple-boa-plan (class params)
   ;; The checked native binder is available before the compiler and on
   ;; hosts without a module loader. Bootstrap must use it at every policy.

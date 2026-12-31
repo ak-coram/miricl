@@ -15,6 +15,8 @@
 (defvar *el-plists* (make-hash-table :test 'eq))
 (defvar *el-struct-types* (make-hash-table :test 'eq))
 (defvar *el-aliases* (make-hash-table :test 'eq))
+;; T marks ordinary automatic locals. The editor registers per-buffer
+;; fields with a keyword describing their local write checks.
 (defvar *el-automatic-locals* (make-hash-table :test 'eq))
 (defvar *el-watchers* nil)
 (defvar *el-notifying* nil)
@@ -52,13 +54,17 @@
   (if (or (symbolp object) (not (el-symbol-with-pos-p object))) object
       (el-symbol-with-pos-symbol object)))
 
+(defmacro el-check-symbol-package (form)
+  (let ((sym (gensym)))
+    `(let ((,sym ,form))
+       (unless (or (null ,sym) (eq ,sym t)
+                   (let ((home (symbol-package ,sym)))
+                     (or (null home) (eq home *el-standard-obarray*))))
+         (el-wrong-type "symbolp" ,sym))
+       ,sym)))
+
 (defun el-check-symbol (sym)
-  (cond ((symbolp sym)
-         (unless (or (null sym) (eq sym t)
-                     (let ((home (symbol-package sym)))
-                       (or (null home) (eq home *el-standard-obarray*))))
-           (el-wrong-type "symbolp" sym))
-         sym)
+  (cond ((symbolp sym) (el-check-symbol-package sym))
         ((el-enabled-position-p sym) (el-check-symbol (el-symbol-with-pos-symbol sym)))
         (t (el-wrong-type "symbolp" sym))))
 
@@ -127,6 +133,50 @@
 (defun el-local-p (sym)
   (and *el-locals* (nth-value 1 (gethash sym *el-locals*))))
 
+(defun el-buffer-field-p (sym)
+  (keywordp (gethash sym *el-automatic-locals*)))
+
+(defun el-check-buffer-choice (sym value)
+  (let ((choices (el-get sym (el-intern "choice"))))
+    ;; Lisp can replace the list or mutate its tail between assignments.
+    (unless (consp choices) (el-wrong-type "consp" choices))
+    (el-list-length choices)
+    (mapc #'el-check-symbol choices)
+    (unless (member value choices :test #'el-eq)
+      (el-signal "error"
+                 (list (with-output-to-string (out)
+                         (write-string "One of " out)
+                         (loop for (choice . rest) on choices do
+                           (write-string (el-symbol-name (el-remove-pos choice)) out)
+                           (write-string (cond ((null rest) " should be specified")
+                                               ((null (cdr rest)) " or ")
+                                               (t ", ")) out)))
+                       value)))))
+
+(defun el-check-buffer-fraction (value)
+  (unless (realp value) (el-wrong-type "numberp" value))
+  (let ((range (el-get (el-intern "fraction") (el-intern "range"))))
+    (unless (and (consp range) (realp (car range)) (realp (cdr range)))
+      (el-signal "error" (list "Invalid fraction range" range)))
+    (let ((low (car range)) (high (cdr range)))
+      (unless (and (not (el-nan-p low)) (not (el-nan-p value)) (not (el-nan-p high))
+                   (<= low value high))
+        (el-signal "error" (list (format nil "Value should be from ~A to ~A"
+                                         (print-elisp low) (print-elisp high))
+                                 value))))))
+
+(defun el-checked-buffer-value (sym value &optional (kind (gethash sym *el-automatic-locals*)))
+  ;; Every per-buffer field accepts nil. Only the choice and range
+  ;; parameters are Lisp properties. The predicate itself is fixed.
+  (when value
+    (case kind
+      (:integer (unless (integerp value) (el-wrong-type "integerp" value)))
+      (:string (unless (el-string-p value) (el-wrong-type "stringp" value)))
+      (:symbol (unless (el-symbol-p value) (el-wrong-type "symbolp" value)))
+      (:choice (el-check-buffer-choice sym value))
+      (:fraction (el-check-buffer-fraction value))))
+  value)
+
 (defun el-binding-value (sym value)
   ;; A compiled caller can be inspected without an enclosing EVAL.
   ;; Only the first binding of a name matters at the call boundary.
@@ -139,8 +189,8 @@
              (unless (assoc sym (el-live-frame-displaced live))
                (push (cons sym (el-outer-binding sym)) (el-live-frame-displaced live)))))))
   (if (el-local-p sym)
-      (make-el-local-binding :table *el-locals* :value value
-                             :outer (if (boundp sym) (symbol-value sym) *el-void*))
+      (make-el-local-binding :table *el-locals* :value (el-checked-buffer-value sym value)
+                             :outer (el-outer-binding sym))
       value))
 
 (defun el-dynamic-cell (sym)
@@ -182,21 +232,63 @@
         (dolist (fn (copy-list watchers))
           (el-funcall fn sym value (el-intern operation) where))))))
 
-(defun el-set (sym value &optional (notify t))
-  (setq sym (el-writable-symbol sym value))
-  (unless sym (return-from el-set value))
-  (setq sym (el-variable-target sym))
-  (when (and notify *el-watchers* (gethash sym *el-watchers*))
-    (if (eq value *el-void*) (el-notify-variable sym nil "makunbound")
-        (el-notify-variable sym value "set"
-                            (and *el-locals* (or (el-local-p sym) (gethash sym *el-automatic-locals*))))))
-  (let ((cell (and (boundp sym) (el-dynamic-cell sym))))
-    (cond ((el-local-binding-p cell) (setf (el-local-binding-value cell) value))
-          ((el-local-p sym) (setf (gethash sym *el-locals*) value))
-          ((and (boundp sym) (not (el-local-binding-p (symbol-value sym)))) (set sym value))
-          ((and *el-locals* (gethash sym *el-automatic-locals*))
-           (setf (gethash sym *el-locals*) value))
-          (t (setf (gethash sym *el-globals*) value)))))
+(defun el-store-variable (sym value)
+  (let* ((cell (and (boundp sym) (el-dynamic-cell sym)))
+         (local (el-local-p sym))
+         (kind (and *el-locals* (gethash sym *el-automatic-locals*))))
+    (cond ((and (not local)
+                (or (el-local-binding-p cell)
+                    (and (boundp sym) (not (el-local-binding-p (symbol-value sym))))))
+           ;; SET under a default LET changes the temporary default before
+           ;; checking the field. SET-DEFAULT has no current local table.
+           (if (el-local-binding-p cell) (setf (el-local-binding-value cell) value)
+               (set sym value))
+           (when (and value (keywordp kind) (not (eq kind :any)))
+             (el-checked-buffer-value sym value kind)))
+          ((or local kind)
+           (when (and value (keywordp kind) (not (eq kind :any)))
+             ;; A rejected first write still establishes a local binding
+             ;; containing the previous inherited value.
+             (unless local (setf (gethash sym *el-locals*) (gethash sym *el-globals*)))
+             (el-checked-buffer-value sym value kind))
+           (if (el-local-binding-p cell) (setf (el-local-binding-value cell) value)
+               (setf (gethash sym *el-locals*) value)))
+          (t (setf (gethash sym *el-globals*) value)))
+    value))
+
+(defun el-set (name value &optional (notify t))
+  (setq name (el-writable-symbol name value))
+  (unless name (return-from el-set value))
+  (let ((sym (el-variable-target name)))
+    (when (and notify *el-watchers* (gethash sym *el-watchers*))
+      (if (eq value *el-void*) (el-notify-variable sym nil "makunbound")
+          (el-notify-variable sym value "set"
+                              (and *el-locals*
+                                   (or (el-local-p sym) (gethash sym *el-automatic-locals*)))))
+      ;; The watcher may detach NAME or redirect any link in its chain.
+      (setq sym (el-variable-target name)))
+    (el-store-variable sym value)))
+
+(defun el-localized-variable-p (sym)
+  (or (gethash sym *el-automatic-locals*) (get sym 'el-explicit-local)
+      (member sym *el-terminal-locals*)))
+
+(defun el-set-default (name value)
+  (setq name (el-writable-symbol name value))
+  (unless name (return-from el-set-default value))
+  (let ((sym (el-variable-target name)))
+    (when (and *el-watchers* (gethash sym *el-watchers*))
+      ;; GNU notifies for an alias or localized variable before resolving
+      ;; the live target. A plain target then uses SET on the original
+      ;; name, including any watcher installed by the first callback.
+      (when (or (not (eq name sym)) (el-localized-variable-p sym))
+        (el-notify-variable sym value "set")
+        (setq sym (el-variable-target name)))
+      (unless (el-localized-variable-p sym)
+        (return-from el-set-default (el-set name value))))
+    ;; Watchers still see the current buffer. Only the default store
+    ;; ignores its local bindings.
+    (let ((*el-locals* nil)) (el-store-variable sym value))))
 
 (defun el-toplevel-boundp (sym)
   (setq sym (el-variable-target sym))
@@ -219,9 +311,11 @@
     target))
 
 (defun el-make-variable-buffer-local (sym)
-  (let ((target (el-localizable-variable sym)))
-    (unless (el-toplevel-boundp target) (setf (gethash target *el-globals*) nil))
-    (setf (gethash target *el-automatic-locals*) t))
+  ;; A per-buffer field already has this property, even if read-only.
+  (unless (el-buffer-field-p (el-variable-target sym))
+    (let ((target (el-localizable-variable sym)))
+      (unless (el-toplevel-boundp target) (setf (gethash target *el-globals*) nil))
+      (setf (gethash target *el-automatic-locals*) t)))
   sym)
 
 (defun el-defvar (sym value &optional doc)
@@ -361,12 +455,13 @@
                   ((null fn) (el-bootstrap-operator name)))
             fn)))
 
-(defun el-function (designator)
-  (let ((fn designator))
-    ;; Look up the live cell once. Only an alias needs the chain walk.
-    (when (and fn (not (functionp fn)) (el-symbol-p fn))
-      (setq fn (el-symbol-function fn))
-      (when (and fn (not (functionp fn)) (el-symbol-p fn)) (setq fn (el-indirect fn))))
+(defun el-resolve-indirect (designator value)
+  ;; A bare symbol's first cell has already been read. Positioned
+  ;; occurrences still depend on the current guest binding.
+  (let ((fn (cond ((symbolp designator) (el-indirect value))
+                  ((el-enabled-position-p designator)
+                   (el-indirect (el-symbol-function (el-symbol-with-pos-symbol designator))))
+                  (t designator))))
     (cond ((functionp fn) fn)
           ((el-special-form-p fn) (el-signal "invalid-function" (list fn)))
           ((and (not fn) (el-operator designator)) (el-signal "invalid-function" (list designator)))
@@ -375,7 +470,20 @@
           ((and (consp fn) (el-eq (car fn) (el-intern-literal "autoload")) (el-symbol-p designator))
            (el-load-autoload (el-check-symbol designator) fn)
            (el-function designator))
-          (t (el-signal "invalid-function" (list fn))))))
+          (t (el-signal "invalid-function" (list designator))))))
+
+;; Share the live lookup across the three resolvers. Only a callable
+;; can bypass indirection, autoload and the operator checks above.
+(defmacro el-resolve-function (form)
+  (let ((name (gensym)) (value (gensym)))
+    `(let* ((,name ,form)
+            (,value (if (and ,name (symbolp ,name))
+                        (gethash (el-check-symbol-package ,name) *el-functions*)
+                        ,name)))
+       (if (functionp ,value) ,value (el-resolve-indirect ,name ,value)))))
+
+(defun el-function (designator)
+  (el-resolve-function designator))
 
 (defun el-function-p (x)
   (let ((fn (el-indirect x)))
@@ -420,8 +528,9 @@
 
 (defun el-object-eq (left right)
   ;; Elisp guarantees identity for equal fixnums, including results of
-  ;; bignum arithmetic that fit the immediate integer range again.
-  (or (eq left right) (and (typep left 'fixnum) (eql left right))))
+  ;; bignum arithmetic that are still boxed. Check INTEGERP first to
+  ;; keep nonintegers off the general TYPEP path.
+  (or (eq left right) (and (integerp left) (typep left 'fixnum) (eql left right))))
 
 (defun el-position-eq (a b)
   ;; A mismatching pair of bare symbols is common in property lists.
@@ -581,11 +690,11 @@
 (defvar *el-binary-entries* (make-hash-table :test 'eq))
 
 (defun el-unary-function (symbol)
-  (let ((fn (el-function symbol)))
+  (let ((fn (el-resolve-function symbol)))
     (values (gethash fn *el-unary-entries* fn))))
 
 (defun el-binary-function (symbol)
-  (let ((fn (el-function symbol)))
+  (let ((fn (el-resolve-function symbol)))
     (values (gethash fn *el-binary-entries* fn))))
 
 ;; Use the primitive body itself when it needs no CL condition translation.
@@ -817,6 +926,9 @@
 (def-el "makunbound" (symbol)
   (let* ((name (el-writable-symbol symbol)) (sym (el-variable-target name)))
     (cond ((gethash name *el-aliases*) (el-detach-variable-alias name))
+          ((el-buffer-field-p sym)
+           (el-notify-variable sym nil "makunbound")
+           (el-error "Built-in variable may not be unbound : ~A" (el-symbol-name sym)))
           ((or (boundp sym) (el-local-p sym) (and *el-locals* (gethash sym *el-automatic-locals*)))
            (el-set sym *el-void*))
           (t (el-notify-variable sym nil "makunbound") (remhash sym *el-globals*))))
@@ -826,6 +938,8 @@
   (flet ((checked-base ()
            (el-writable-symbol new-alias)
            (let ((base (el-variable-target (el-writable-symbol base-variable) new-alias)))
+             (when (el-buffer-field-p new-alias)
+               (el-error "Cannot make a built-in variable an alias: ~A" (el-symbol-name new-alias)))
              (when (or (boundp new-alias) (el-local-p new-alias))
                (el-error "Cannot alias a bound local variable: ~A" new-alias))
              base)))
@@ -855,14 +969,29 @@
            (el-funcall (el-intern "frame-terminal"))))))
 (def-el "default-value" (symbol) (let ((*el-locals* nil)) (el-value symbol)))
 (def-el "default-boundp" (symbol) (let ((*el-locals* nil)) (el-default-boundp symbol)))
-(def-el "set-default" (symbol value) (let ((*el-locals* nil)) (el-set symbol value)))
+(def-el "set-default" (symbol value) (el-set-default symbol value))
+
+;; LET records the base symbol. A request through an alias has no saved
+;; binding of its own and operates on the currently visible default.
+(defun el-default-let-p (name)
+  (and (boundp name)
+       (or (not (el-local-binding-p (symbol-value name)))
+           (let ((*el-locals* nil)) (not (eq (el-dynamic-cell name) *el-void*))))))
+
 (def-el "default-toplevel-value" (symbol)
-  (setq symbol (el-variable-target symbol))
-  (unless (el-toplevel-boundp symbol) (el-signal "void-variable" (list symbol)))
-  (if (or (null symbol) (eq symbol t) (el-keyword-p symbol))
-      symbol (gethash symbol *el-globals*)))
+  (let ((name (el-check-symbol symbol)))
+    (cond ((or (null name) (eq name t) (el-keyword-p name)) name)
+          ((el-default-let-p name)
+           (unless (el-toplevel-boundp name) (el-signal "void-variable" (list symbol)))
+           (values (gethash name *el-globals*)))
+          (t (let ((*el-locals* nil)) (el-value name))))))
 (def-el "set-default-toplevel-value" (symbol value)
-  (setf (gethash (el-variable-target (el-writable-symbol symbol)) *el-globals*) value))
+  (let ((name (el-writable-symbol symbol value)))
+    (when name
+      (if (el-default-let-p name)
+          (setf (gethash name *el-globals*) value)
+          (el-set-default name value))))
+  nil)
 (def-el "special-form-p" (object) (el-special-form-p (el-indirect object)))
 (def-el "macrop" (object)
   (multiple-value-bind (fn name) (el-indirect object)
@@ -1395,10 +1524,23 @@
                           (el-error-descriptor condition)))))))))
 
 (defun el-weak-options (table)
+  ;; A weak table owns (test weakness . fixnums) through the registry.
   (and *el-weak-tables* (gethash table *el-weak-tables*)))
 
-(defun el-weak-both-p (table)
-  (eq (cdr (el-weak-options table)) :key-and-value))
+(defun el-weak-both-p (options)
+  (eq (cadr options) :key-and-value))
+
+;; Elisp fixnums are always live, even when represented by separate
+;; boxes. All three guest tests agree on these keys. Store them by
+;; value under the table's own ephemeron, keeping weak values weak.
+(defun el-weak-fixnums (key options &optional insert)
+  (when (and options (integerp key) (typep key 'fixnum))
+    (or (cddr options)
+        (when insert
+          (setf (cddr options)
+                (if (eq (cadr options) :key)
+                    (make-hash-table :test 'eql)
+                    (miricl-js:make-weak-hash-table :test 'eql :weakness :value)))))))
 
 (defun el-make-hash-table (&rest keyword-args)
   (el-options keyword-args '(":test" ":size" ":weakness" ":purecopy" ":rehash-size" ":rehash-threshold"))
@@ -1422,7 +1564,7 @@
           (let ((table (miricl-js:make-weak-hash-table
                         :test (if (eq test 'eql) 'eql 'eq) :size size
                         :weakness (if (eq weakness :value) :value :key))))
-            (setf (gethash table *el-weak-tables*) (cons name weakness))
+            (setf (gethash table *el-weak-tables*) (list name weakness))
             table))
         (make-hash-table :test test :size size))))
 
@@ -1433,25 +1575,27 @@
       (eql (el-intern "eql"))
       (otherwise name))))
 
-(defun el-maphash (function table)
-  (if (el-weak-both-p table)
+(defun el-maphash (function table &optional (options (el-weak-options table)))
+  (if (el-weak-both-p options)
       (maphash (lambda (k slot)
                  (multiple-value-bind (v live) (gethash nil slot)
                    (if live (funcall function k v) (remhash k table))))
                table)
-      (maphash function table)))
+      (maphash function table))
+  (when (cddr options) (maphash function (cddr options))))
 
 (defun el-hash-count (table)
-  (if (el-weak-both-p table)
-      (let ((count 0))
-        (el-maphash (lambda (k v) (declare (ignore k v)) (incf count)) table)
-        count)
-      (hash-table-count table)))
+  (let ((options (el-weak-options table)))
+    (if (el-weak-both-p options)
+        (let ((count 0))
+          (el-maphash (lambda (k v) (declare (ignore k v)) (incf count)) table options)
+          count)
+        (+ (hash-table-count table) (if (cddr options) (hash-table-count (cddr options)) 0)))))
 
-(defun el-hash-match (key table &optional (default nil lookup))
+(defun el-hash-match (key table options &optional (default nil lookup))
   ;; Only weak tables and host EQL can miss a guest match. An update
   ;; must keep the original key, including a weak reference to it.
-  (let* ((weak (car (el-weak-options table)))
+  (let* ((weak (car options))
          (equal (and weak (eq weak (el-intern-literal "equal")))))
     (when (and (or equal
                    (and (or (symbolp key) (el-symbol-with-pos-p key))
@@ -1461,25 +1605,29 @@
       (el-maphash (lambda (k v)
                     (when (if equal (el-equal k key) (el-eq k key))
                       (return-from el-hash-match (if lookup (values v t) k))))
-                  table)))
+                  table options)))
   (if lookup (values default nil) key))
 
 (defun el-gethash (key table &optional default)
-  ;; The host lookup is conclusive on a strong hit, including a NIL value.
-  (multiple-value-bind (value found) (gethash key table)
-    (cond ((not found) (el-hash-match key table default))
-          ((el-weak-both-p table)
-           (multiple-value-bind (v live) (gethash nil value)
-             (unless live (remhash key table))
-             (if live (values v t) (values default nil))))
-          (t (values value t)))))
+  (let* ((options (el-weak-options table))
+         (fixnums (el-weak-fixnums key options)))
+    (when fixnums (return-from el-gethash (gethash key fixnums default)))
+    (multiple-value-bind (value found) (gethash key table)
+      (cond ((not found) (el-hash-match key table options default))
+            ((el-weak-both-p options)
+             (multiple-value-bind (v live) (gethash nil value)
+               (unless live (remhash key table))
+               (if live (values v t) (values default nil))))
+            (t (values value t))))))
 
 (defun el-puthash (key value table)
-  ;; In a key-and-value table each live key keeps just one weak value
-  ;; slot alive. Both levels then use the existing host and snapshot
-  ;; ephemeron machinery. Neither endpoint keeps the other alive.
-  (let ((k (el-hash-match key table)))
-    (if (el-weak-both-p table)
+  ;; A collectable key in a key-and-value table keeps just one weak
+  ;; value slot alive. Neither endpoint keeps the other alive.
+  (let* ((options (el-weak-options table))
+         (fixnums (el-weak-fixnums key options t))
+         (k (unless fixnums (el-hash-match key table options))))
+    (when fixnums (return-from el-puthash (setf (gethash key fixnums) value)))
+    (if (el-weak-both-p options)
         (let ((slot (or (gethash k table)
                         (setf (gethash k table)
                               (miricl-js:make-weak-hash-table :test 'eq :weakness :value :size 1)))))
@@ -1488,7 +1636,7 @@
 
 (defun el-hash-weakness (table)
   (unless (hash-table-p table) (el-wrong-type "hash-table-p" table))
-  (case (cdr (el-weak-options table))
+  (case (cadr (el-weak-options table))
     (:key (el-intern "key")) (:value (el-intern "value"))
     (:key-and-value (el-intern "key-and-value"))))
 
@@ -1529,15 +1677,24 @@
  ("hash-table-test" (table) el-hash-test)
  ("hash-table-weakness" (table) el-hash-weakness)
  ("hash-table-count" (table) el-hash-count)
- ("hash-table-size" (table) hash-table-size)
  ("gethash" (key table &optional default) el-gethash)
  ("puthash" (key value table) el-puthash)
- ("clrhash" (table) clrhash)
  ("sxhash-eq" (obj) el-identity-hash)
  ("sxhash-eql" (obj) el-identity-hash)
  ("sxhash-equal" (obj) el-equal-hash))
+(def-el "hash-table-size" (table)
+  (let ((fixnums (cddr (el-weak-options table))))
+    (+ (hash-table-size table) (if fixnums (hash-table-size fixnums) 0))))
 (def-el "hash-table-contains-p" (key table) (nth-value 1 (el-gethash key table)))
-(def-el "remhash" (key table) (remhash (el-hash-match key table) table) nil)
+(def-el "remhash" (key table)
+  (let* ((options (el-weak-options table))
+         (fixnums (el-weak-fixnums key options)))
+    (if fixnums (remhash key fixnums) (remhash (el-hash-match key table options) table)))
+  nil)
+(def-el "clrhash" (table)
+  (let ((options (el-weak-options table)))
+    (when options (setf (cddr options) nil)))
+  (clrhash table))
 (def-el "maphash" (function table)
   (el-maphash (lambda (k v) (el-funcall function k v)) table) nil)
 (def-el "copy-hash-table" (table)

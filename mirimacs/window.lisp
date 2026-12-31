@@ -126,6 +126,7 @@
 
 (defun editor-forget-buffer (buffer)
   ;; KILL-BUFFER has detached the markers and replaced the current buffer.
+  (when (and *el-view* (eq buffer (el-view-buffer *el-view*))) (el-reset-viewport))
   (dolist (win (editor-windows nil t))
     (editor-discard-window-buffer win buffer t)
     (when (eq (el-window-contents win) buffer)
@@ -152,11 +153,9 @@
   (let ((old (editor-window)))
     (unless (eq old window)
       (editor-remember-point old)
-      (editor-window-start old)
       (let ((point (editor-window-point window)) (buffer (editor-window-buffer window)))
         (setf (el-frame-selected *editor-frame*) window)
-        (el-with-thread-buffer (buffer) (el-goto point))
-        (editor-restore-top window))
+        (el-with-thread-buffer (buffer) (el-goto point)))
       (el-reset-viewport)))
   (unless norecord
     (setf (el-window-use-time window) (incf (el-frame-clock *editor-frame*))))
@@ -171,28 +170,30 @@
     (let ((index (position first windows)))
       (if index (append (nthcdr index windows) (subseq windows 0 index)) windows))))
 
-(defun editor-restore-top (win)
-  (let ((marker (el-window-start win)) (buffer (editor-window-buffer win)))
-    (when (eq buffer (el-marker-buffer marker))
-      (setf (el-buffer-top buffer)
-            (el-line-index (el-buffer-text buffer) (1- (el-marker-position marker)))))))
+(defun editor-set-start (win position)
+  (let* ((marker (el-window-start win)) (buffer (el-window-contents win))
+         (pos (el-position position)))
+    ;; Like set_marker_restricted, copy two markers in the same buffer
+    ;; directly. Otherwise respect the target buffer's narrowing.
+    (el-set-marker marker
+                   (if (and (el-marker-p position) (eq buffer (el-marker-buffer position))
+                            (eq buffer (el-marker-buffer marker)))
+                       pos (max (el-point-min buffer) (min (el-point-max buffer) pos)))
+                   buffer))
+  position)
 
-(defun editor-window-start (&optional window redisplayed)
-  (let* ((win (editor-window window)) (marker (el-window-start win))
-         (buffer (editor-window-buffer win)) (text (el-buffer-text buffer))
-         (top (el-buffer-top buffer)))
-    ;; The viewport records logical rows, but Elisp can also request a
-    ;; position within a row. Keep that position until the viewport moves.
-    (unless (and (eq (el-marker-buffer marker) buffer)
-                 (or (and (not redisplayed) (not (eq win (editor-window))))
-                     (= top (el-line-index text (1- (el-marker-position marker))))))
-      (el-set-marker marker (1+ (el-line-offset text top)) buffer))
-    ;; GNU window-end stores the distance from the unrestricted buffer
-    ;; end. Record this only on redisplay, not when point or start moves.
-    (when redisplayed
-      (setf (el-window-end-offset win)
-            (- (1+ (el-text-size text)) (el-line-bound (+ top (editor-body-height win)) nil))))
-    (el-marker-position marker)))
+(defun editor-start-marker (win)
+  (let ((marker (el-window-start win)) (buffer (el-window-contents win)))
+    ;; The initial frame and a replacement after kill-buffer have no start.
+    (unless (eq buffer (el-marker-buffer marker))
+      (editor-set-start win (el-buffer-last-window-start buffer)))
+    marker))
+
+(defun editor-window-start (&optional window)
+  (el-marker-position (editor-start-marker (editor-window window))))
+
+(defun editor-window-top (win)
+  (el-line-index (el-buffer-text (el-window-contents win)) (1- (editor-window-start win))))
 
 (def-el "window-end" (&optional window update)
   (let ((win (editor-window window)))
@@ -235,6 +236,13 @@
   (editor-window window)
   nil)
 
+(defun editor-remember-start (win)
+  ;; The last window to stop displaying a buffer leaves a character
+  ;; position, independent of both live markers and window history.
+  (let ((buffer (el-window-contents win)))
+    (when buffer
+      (setf (el-buffer-last-window-start buffer) (editor-window-start win)))))
+
 (defun editor-set-window-buffer (window buffer-or-name &optional keep-margins)
   (let* ((win (editor-window window)) (buffer (el-live-buffer buffer-or-name))
          (old (editor-window-buffer win)))
@@ -243,12 +251,16 @@
         (el-error "Window is dedicated to ~A" (el-display-string (el-buffer-name old))))
       (setf (el-window-dedicated win) nil)
       (el-funcall (el-intern "record-window-buffer") win)
-      (setf (el-window-contents win) (el-live-buffer buffer)
-            (el-window-end-offset win) 0 (el-window-left win) 0
+      (when (eq win (editor-window)) (el-reset-viewport)))
+    (editor-remember-start win)
+    (setf (el-window-contents win) (el-live-buffer buffer)
+          (el-window-end-offset win) 0)
+    (editor-discard-window-buffer win buffer nil)
+    (unless (and keep-margins (eq old buffer))
+      (setf (el-window-left win) 0
             (el-window-min-left win) 0 (el-window-hscroll-point win) nil)
       (editor-remember-point win)
-      (el-set-marker (el-window-start win) nil)
-      (editor-discard-window-buffer win buffer nil))
+      (editor-set-start win (el-buffer-last-window-start buffer)))
     (editor-note-display buffer)
     (el-with-thread-buffer (buffer)
       (unless keep-margins
@@ -404,7 +416,7 @@
                     ((minusp count) (max 0 (+ height count)))
                     (t (min (1- height) count)))))
     (el-with-thread-buffer ((editor-window-buffer win))
-      (setf (el-buffer-top *el-buffer*) (max (el-first-accessible-line) (- (el-current-line) row)))
+      (el-set-marker (el-window-start win) (el-line-bound (- (el-current-line) row) nil))
       (when (and (null count) redisplay) (el-reset-viewport))))
   nil)
 (def-el "frame-char-width" (&optional frame) (editor-frame-for frame) 1)
@@ -732,10 +744,7 @@
     position))
 (def-el "set-window-start" (window position &optional noforce)
   (declare (ignore noforce))
-  (let ((win (editor-window window)))
-    (el-set-marker (el-window-start win) (el-position position) (editor-window-buffer win))
-    (when (eq win (editor-window)) (editor-restore-top win))
-    position))
+  (editor-set-start (editor-window window) position))
 ;; GNU Emacs text frames have no fractional displacement of the top
 ;; row.  Whole lines scroll independently through window-start.
 (def-el "window-vscroll" (&optional window pixels-p)
@@ -869,8 +878,7 @@
     (let ((start (editor-window-start win)))
       (cond ((<= (el-point-min) start (el-point-max)) (el-goto start))
             (t (editor-screen-motion (- (floor height 2)) win)
-               (el-set-marker (el-window-start win) (el-point) *el-buffer*)
-               (setf (el-buffer-top *el-buffer*) (el-current-line)))))
+               (el-set-marker (el-window-start win) (el-point) *el-buffer*))))
     (let ((n (if arg (editor-prefix-number arg) (floor height 2))))
       (editor-screen-motion (if (minusp n) (+ height n) n) win))))
 
@@ -952,7 +960,7 @@
   (let ((area (editor-cell-area win col y)) (x (- col (el-window-left-margin win))))
     (if area (editor-position-list win nil x y time area)
         (el-with-thread-buffer ((editor-window-buffer win))
-          (let* ((top (el-line-index (el-current-text) (1- (editor-window-start win))))
+          (let* ((top (editor-window-top win))
                  (line (+ top y)) (end (el-line-bound line t))
                  (goal (+ x (editor-line-hscroll win line))))
             ;; move-to-column stops *after* a tab or wide glyph. An
@@ -1189,7 +1197,8 @@
 
 (defun editor-retire-window (win &optional keep)
   (unless (eq win keep)
-    (dolist (child (el-window-children win)) (editor-retire-window child keep))
+    (dolist (child (reverse (el-window-children win))) (editor-retire-window child keep))
+    (editor-remember-start win)
     (el-set-marker (el-window-point win) nil)
     (el-set-marker (el-window-start win) nil)
     (setf (el-window-contents win) nil (el-window-parent win) nil

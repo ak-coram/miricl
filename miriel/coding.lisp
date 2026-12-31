@@ -122,6 +122,75 @@
   (el-base64-encode string t no-pad))
 (el-primitives ("base64-decode-string" (string &optional base64url ignore-invalid) el-base64-decode))
 
+;;; CCL embeds program, conversion map and translation table indices in
+;;; its code vectors.  GNU ccl.el also permits references to later names.
+(defvar *el-ccl-programs* (make-array 32 :initial-element nil))
+(el-defvar (el-intern "code-conversion-map-vector") (make-array 16 :initial-element nil))
+(el-defvar (el-intern "translation-hash-table-vector") nil)
+
+(defun el-ccl-index (symbol property)
+  (let ((id (el-get symbol property)))
+    (and (typep id '(unsigned-byte 31)) id)))
+
+(defun el-resolve-ccl-program (code)
+  ;; Return a private copy, :UNRESOLVED for forward references, or NIL
+  ;; for malformed input.  Check every word even after a forward reference.
+  (when (and (el-vector-p code) (> (length code) 2))
+    (let ((copy (copy-seq code)) unresolved)
+      (dotimes (i (length copy))
+        (let* ((word (aref copy i))
+               (id (cond ((typep word '(signed-byte 32)) word)
+                         ((and (consp word) (el-symbol-p (car word)) (el-symbol-p (cdr word)))
+                          (el-ccl-index (car word) (cdr word)))
+                         ((el-symbol-p word)
+                          (or (el-ccl-index word (el-intern "translation-table-id"))
+                              (el-ccl-index word (el-intern "code-conversion-map-id"))
+                              (el-ccl-index word (el-intern "ccl-program-idx"))))
+                         (t (return-from el-resolve-ccl-program nil)))))
+          (if id (setf (aref copy i) id) (setq unresolved t))))
+      (when (and (typep (aref copy 0) '(unsigned-byte 31))
+                 (integerp (aref copy 1)) (<= 0 (aref copy 1) (length code)))
+        (if unresolved :unresolved copy)))))
+
+(defun el-register-ccl-entry (name value &optional maps)
+  (let ((table (if maps (el-value maps) *el-ccl-programs*)))
+    (unless (el-vector-p table) (el-error "Invalid code-conversion-map-vector"))
+    (loop for i from 0
+          do (when (= i (length table))
+               (let ((size (+ i (max 1 (ash i -1)))))
+                 (setq table (replace (make-array size :initial-element nil) table)))
+               (if maps (el-set maps table nil) (setq *el-ccl-programs* table)))
+             (let ((entry (aref table i)))
+               (cond ((not (consp entry))
+                      (setf (aref table i) (cons name value))
+                      (unless maps (el-put name (el-intern "ccl-program-idx") i))
+                      (return i))
+                     ((el-eq name (car entry))
+                      (setf (cdr entry) value)
+                      (return i)))))))
+
+(def-el "register-ccl-program" (name ccl-prog)
+  (el-check-symbol name)
+  (when ccl-prog
+    (unless (el-vector-p ccl-prog) (el-wrong-type "vectorp" ccl-prog))
+    (let ((code (el-resolve-ccl-program ccl-prog)))
+      (unless code (el-error "Error in CCL program"))
+      (unless (eq code :unresolved) (setq ccl-prog code))))
+  (el-register-ccl-entry name ccl-prog))
+
+(def-el "ccl-program-p" (object)
+  (if (el-symbol-p object)
+      (let ((id (el-ccl-index object (el-intern "ccl-program-idx"))))
+        (and id (< id (length *el-ccl-programs*))))
+      (vectorp (el-resolve-ccl-program object))))
+
+(def-el "register-code-conversion-map" (symbol map)
+  (el-check-symbol symbol)
+  (unless (el-vector-p map) (el-wrong-type "vectorp" map))
+  (let ((index (el-register-ccl-entry symbol map (el-intern "code-conversion-map-vector"))))
+    (el-put symbol (el-intern "code-conversion-map") map)
+    (el-put symbol (el-intern "code-conversion-map-id") index)))
+
 ;;; Each line-ending variant has its own aliases and shares the base's
 ;;; attribute list. The Elisp coding-system-get and coding-system-list
 ;;; functions use those identities directly.

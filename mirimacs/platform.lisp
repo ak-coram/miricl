@@ -237,6 +237,22 @@
   ;; The catalog owns its top-level directory even without a trailing slash.
   (el-private-library-p (editor-as-directory path)))
 
+;; Elisp passes literal names to file operations. CL pathname operations
+;; interpret '*' even inside a component. Resolve the VM's private file
+;; services at compile time so the editor can use their exact storage keys.
+(defmacro editor-file-service (name &rest args)
+  (cons (miricl-compiler::compiler-primitive 10 1 (symbol-name name)) args))
+
+(defun editor-file-key (path)
+  ;; A file name handler may have returned a noncanonical path. Keep
+  ;; volume checks and component normalization in the editor expander.
+  (string-trim "/" (editor-expand path "/")))
+
+(defun editor-file-kind (path)
+  (let ((key (editor-file-key path)))
+    (cond ((editor-file-service %%filesystem 4 key nil) :directory)
+          ((editor-file-service %%source-file-p key) :file))))
+
 (defun editor-directory-p (path)
   (if (editor-private-path-p path)
       (let ((dir (string-right-trim "/" path)) (n (length *editor-root*)))
@@ -248,7 +264,7 @@
                  (string= dir *editor-root* :end1 n)
                  (not (null (member (subseq dir (1+ n)) *editor-directories* :test #'equal))))))
       (handler-case
-          (let ((found (probe-file path))) (and found (null (pathname-name found))))
+          (eq (editor-file-kind path) :directory)
         (file-error () nil))))
 
 (def-el "internal--define-uninitialized-variable" (symbol &optional doc)

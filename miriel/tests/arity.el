@@ -30,6 +30,20 @@
                  (void-function (eq (cadr err) missing)))
                (equal (func-arity #'list) '(0 . many)))
     (error "Missing function or arity recovery failed")))
+;; Invalid ordinary cells report the caller's alias. A special form
+;; rejects the call itself, so its primitive is the offending object.
+(let* ((alias (make-symbol "alias"))
+       (cell (make-symbol "cell"))
+       (special (symbol-function 'quote))
+       (symbols-with-pos-enabled nil))
+  (fset alias cell)
+  (dolist (invalid (list 42 (cons 'macro (lambda (x) x)) (position-symbol 'car 9) special))
+    (fset cell invalid)
+    (unless (condition-case err (progn (funcall alias 13) nil)
+              (invalid-function (eq (cadr err) (if (eq invalid special) special alias))))
+      (error "Wrong invalid function for %S" invalid)))
+  (fset cell #'1+)
+  (unless (= 42 (funcall alias 41)) (error "Failed to recover after invalid function")))
 ;; Compile once with a primitive at the end of an alias chain. A named
 ;; call takes the old binding, while funcall sees the operand's change.
 (let ((op (make-symbol "car"))
@@ -59,6 +73,22 @@
                  (= 7 (funcall named pair #'cdr))
                  (= 7 (funcall saved pair)))
       (error "Primitive call failed to recover after a void alias"))))
+;; A positioned binary operator sees both the live flag and the current
+;; function cell before its first argument can replace that cell.
+(let* ((symbols-with-pos-enabled t)
+       (cell (make-symbol "binary"))
+       (op (position-symbol cell 7))
+       (saved (symbol-function 'cons)))
+  (fset cell saved)
+  (let ((call (eval `(lambda (next) (,op (progn (fset ',cell next) 40) 2))
+                    lexical-binding)))
+    (unless (and (equal (funcall call #'+) '(40 . 2))
+                 (let ((symbols-with-pos-enabled nil))
+                   (condition-case nil (progn (funcall call #'-) nil)
+                     (invalid-function t)))
+                 (= (funcall call #'-) 42)
+                 (= (funcall call saved) 38))
+      (error "Positioned binary call lost its binding or evaluated a disabled operand"))))
 ;; Exercise the same variadic primitive with one, two and more operands,
 ;; including promotion across the fixnum bounds and mixed real arithmetic.
 (let ((wide (1+ most-positive-fixnum)) (fraction 0.5))

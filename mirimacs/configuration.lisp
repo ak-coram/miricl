@@ -233,13 +233,17 @@
                              (el-buffer-point current))))
          (saved (el-configuration-windows config)) (missing nil) (remove nil))
     (editor-remember-point (editor-window))
+    ;; Remember starts in reverse sibling order as in delete_all_child_windows.
     ;; Retire only nodes outside the saved layout. A still-live window
     ;; whose former buffer died keeps displaying its replacement.
     (labels ((retire (w)
-               (mapc #'retire (el-window-children w))
-               (unless (assoc w saved)
-                 (setf (el-window-children w) nil)
-                 (editor-retire-window w))))
+               (mapc #'retire (reverse (el-window-children w)))
+               (if (assoc w saved)
+                   (editor-remember-start w)
+                   (progn
+                     (setf (el-window-children w) nil)
+                     (editor-retire-window w)))))
+      (editor-remember-start mini)
       (retire (el-frame-root frame)))
     (loop for (win shadow) in saved
           for buffer = (el-window-contents shadow) do
@@ -265,8 +269,7 @@
     (setf (el-frame-root frame) root (el-frame-selected frame) selected)
     (let ((buffer (el-window-contents selected)))
       (el-set-buffer buffer)
-      (el-goto (if (and old-point (eq buffer current)) old-point (el-position (el-window-point selected))))
-      (editor-restore-top selected))
+      (el-goto (if (and old-point (eq buffer current)) old-point (el-position (el-window-point selected)))))
     (dolist (win remove)
       (when (el-window-parent win) (el-funcall (el-intern "delete-window-internal") win)))
     (let ((layout (el-frame-root frame)))

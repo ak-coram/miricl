@@ -162,7 +162,7 @@
 (defstruct el-marker buffer position advance owner (detached 0))
 (defstruct el-buffer
   name last-name inhibit-hooks base (text (make-el-text)) (point 1) restriction labeled-restrictions
-  (top 0) goal visited-text visited-date
+  (last-window-start 1) goal visited-text visited-date
   (cases (el-default-cases))
   (locals (make-hash-table :test 'eq)) (mark (make-el-marker)) pending-undo)
 
@@ -180,32 +180,58 @@
                             "overriding-terminal-local-map" "local-function-key-map"
                             "input-decode-map" "window-system")))
 
-(defvar *el-built-in-locals*
-  (mapcar #'el-intern '("buffer-undo-list" "buffer-read-only" "buffer-file-name" "mark-active"
-                        "buffer-file-truename" "buffer-auto-save-file-name" "buffer-file-format"
-                        "buffer-backed-up" "buffer-saved-size" "point-before-scroll"
-                        "buffer-display-table" "buffer-display-time" "buffer-display-count"
-                        "default-directory" "major-mode" "mode-name" "local-minor-modes"
-                        "enable-multibyte-characters" "buffer-invisibility-spec")))
-(el-defvar (el-intern "major-mode") (el-intern "fundamental-mode"))
-(el-defvar (el-intern "buffer-display-count") 0)
-(el-defvar (el-intern "buffer-saved-size") 0)
-(el-defvar (el-intern "enable-multibyte-characters") t)
-(el-defvar (el-intern "buffer-invisibility-spec") t)
-(el-defvar (el-intern "fill-column") 70)
-(el-make-variable-buffer-local (el-intern "fill-column"))
-(el-defvar (el-intern "left-margin") 0)
-(el-make-variable-buffer-local (el-intern "left-margin"))
-(el-defvar (el-intern "selective-display") nil)
-(el-make-variable-buffer-local (el-intern "selective-display"))
-(el-defvar (el-intern "tab-width") 8)
-(el-make-variable-buffer-local (el-intern "tab-width"))
+;; GNU Emacs's per-buffer fields are either present in every new buffer
+;; or inherited until SET. SET-DEFAULT changes the shared value, even
+;; for always-local fields whose initial values are fixed at creation.
+(defvar *el-buffer-initial-values* nil)
+(flet ((fields (scope kind names &optional (initial nil supplied))
+         (dolist (name names)
+           (let ((sym (el-intern name)))
+             (when supplied (el-defvar sym initial))
+             (setf (gethash sym *el-automatic-locals*) kind)
+             (when (eq scope :always) (push (cons sym initial) *el-buffer-initial-values*))))))
+  (fields :always :symbol '("major-mode") (el-intern "fundamental-mode"))
+  (fields :always :integer '("buffer-display-count" "buffer-saved-size") 0)
+  (fields :always :string '("default-directory" "buffer-file-name" "buffer-file-truename"
+                            "buffer-auto-save-file-name") nil)
+  (fields :always :any '("enable-multibyte-characters" "buffer-invisibility-spec"
+                         "buffer-auto-save-file-format") t)
+  (fields :always :any '("buffer-undo-list" "buffer-read-only" "mark-active" "buffer-file-format"
+                         "buffer-backed-up" "point-before-scroll" "buffer-display-time"
+                         "mode-name" "local-minor-modes") nil)
+  (fields :automatic :integer '("fill-column") 70)
+  (fields :automatic :integer '("left-margin") 0)
+  (fields :automatic :integer '("tab-width") 8)
+  (fields :automatic :integer '("left-fringe-width" "right-fringe-width"
+                                "scroll-bar-width" "scroll-bar-height") nil)
+  (fields :automatic :choice '("vertical-scroll-bar") t)
+  (fields :automatic :choice '("overwrite-mode") nil)
+  (fields :automatic :any '("mode-line-format") "%-")
+  (fields :automatic :any '("horizontal-scroll-bar" "cache-long-scans") t)
+  (fields :automatic :any '("abbrev-mode" "local-abbrev-table" "auto-fill-function"
+                            "truncate-lines" "selective-display" "buffer-display-table"
+                            "header-line-format" "tab-line-format" "fringes-outside-margins"
+                            "text-conversion-style") nil)
+  ;; window.lisp, platform.lisp, motion.lisp, bidi.lisp and files.lisp
+  ;; supply these initial values before loading the Lisp libraries.
+  (fields :automatic :integer '("left-margin-width" "right-margin-width"))
+  (fields :automatic :fraction '("scroll-up-aggressively" "scroll-down-aggressively"))
+  (fields :automatic :any '("word-wrap" "indicate-empty-lines" "indicate-buffer-boundaries"
+                            "fringe-indicator-alist" "fringe-cursor-alist" "line-spacing"
+                            "cursor-type" "cursor-in-non-selected-windows" "selective-display-ellipses"
+                            "ctl-arrow" "bidi-display-reordering" "bidi-paragraph-direction"
+                            "bidi-paragraph-start-re" "bidi-paragraph-separate-re"
+                            "buffer-file-coding-system")))
+(el-put (el-intern "fraction") (el-intern "range") (cons 0d0 1d0))
+(el-put (el-intern "vertical-scroll-bar") (el-intern "choice")
+        (list nil t (el-intern "left") (el-intern "right")))
+(el-put (el-intern "overwrite-mode") (el-intern "choice")
+        (list nil (el-intern "overwrite-mode-textual") (el-intern "overwrite-mode-binary")))
+
 (el-defvar (el-intern "indent-tabs-mode") t)
 (el-make-variable-buffer-local (el-intern "lexical-binding"))
-(dolist (name '("abbrev-mode" "local-abbrev-table" "auto-fill-function"
-                "overwrite-mode" "truncate-lines" "display-line-numbers"))
-  (el-defvar (el-intern name) nil)
-  (el-make-variable-buffer-local (el-intern name)))
+(el-defvar (el-intern "display-line-numbers") nil)
+(el-make-variable-buffer-local (el-intern "display-line-numbers"))
 (el-defvar (el-intern "change-major-mode-hook") nil)
 (el-defvar (el-intern "clone-indirect-buffer-hook") nil)
 (el-defvar (el-intern "kill-buffer-query-functions") nil)
@@ -217,9 +243,6 @@
 (el-defvar (el-intern "deactivate-mark") nil)
 (el-make-variable-buffer-local (el-intern "deactivate-mark"))
 (el-defvar (el-intern "deactivate-mark-hook") nil)
-(dolist (symbol *el-built-in-locals*)
-  (el-defvar symbol nil)
-  (el-make-variable-buffer-local symbol))
 (pushnew (el-intern "enable-multibyte-characters") *el-constants*)
 (dolist (name '("last-command-event" "last-command" "inhibit-read-only" "inhibit-field-text-motion"
                 "inhibit-modification-hooks" "before-change-functions" "after-change-functions"
@@ -253,15 +276,23 @@
   (el-buffer-locals (el-check-buffer (or buffer *el-buffer*))))
 
 (el-primitives ("make-variable-buffer-local" (variable) el-make-variable-buffer-local))
-(def-el "make-local-variable" (variable)
+(defun el-ensure-local (variable)
   (let ((sym (el-localizable-variable variable)))
-    (unless (el-local-p sym) (setf (gethash sym *el-locals*) (el-cell sym))))
+    (unless (el-local-p sym)
+      ;; Explicit localization survives removal of the last local binding.
+      ;; A private CL property keeps this fact with the symbol without
+      ;; retaining uninterned names or exposing it in the Elisp plist.
+      (unless (el-localized-variable-p sym) (setf (get sym 'el-explicit-local) t))
+      (setf (gethash sym *el-locals*) (el-cell sym)))
+    sym))
+(def-el "make-local-variable" (variable)
+  (el-ensure-local variable)
   variable)
 (def-el "local-variable-p" (variable &optional buffer)
   (let ((*el-locals* (el-local-table buffer))) (el-local-p (el-variable-target variable))))
 (def-el "local-variable-if-set-p" (variable &optional buffer)
   (let ((*el-locals* (el-local-table buffer)) (sym (el-variable-target variable)))
-    (or (el-local-p sym) (gethash sym *el-automatic-locals*))))
+    (or (el-local-p sym) (not (null (gethash sym *el-automatic-locals*))))))
 (def-el "buffer-local-value" (variable buffer)
   (let ((*el-locals* (el-buffer-locals (el-check-buffer buffer)))) (el-value variable)))
 (def-el "buffer-local-boundp" (variable buffer)
@@ -275,10 +306,15 @@
              *el-locals*)
     result))
 (def-el "buffer-local-toplevel-value" (symbol &optional buffer)
-  (let ((value (gethash (el-variable-target symbol) (el-local-table buffer) *el-void*)))
-    (if (eq value *el-void*) (el-signal "void-variable" (list symbol)) value)))
-(def-el "set-buffer-local-toplevel-value" (symbol value &optional buffer)
-  (setf (gethash (el-variable-target (el-writable-symbol symbol)) (el-local-table buffer)) value))
+  (let* ((*el-locals* (el-local-table buffer))
+         (sym (el-variable-target symbol)))
+    (unless (el-local-p sym) (el-signal "void-variable" (list symbol)))
+    ;; A LET records the base symbol. A query through an alias has no
+    ;; saved value of its own and reads the active buffer-local value.
+    (if (el-eq symbol sym)
+        (let ((value (gethash sym *el-locals*)))
+          (if (eq value *el-void*) (el-signal "void-variable" (list symbol)) value))
+        (el-value symbol))))
 
 (defun el-get-buffer (name)
   (cond ((el-buffer-p name) name)
@@ -307,8 +343,8 @@
   (when (zerop (length name)) (el-error "Empty buffer name"))
   (let* ((buffer (make-el-buffer :name (copy-seq name) :inhibit-hooks inhibit-buffer-hooks))
          (table (el-buffer-locals buffer)))
-    (dolist (sym *el-built-in-locals*)
-      (setf (gethash sym table) (gethash sym *el-globals*)))
+    (dolist (entry *el-buffer-initial-values*)
+      (setf (gethash (car entry) table) (cdr entry)))
     (setf (gethash (el-intern "buffer-undo-list") table) (= (el-string-code name 0) 32)
           (gethash (el-intern "mode-name") table) "Fundamental"
           (gethash (el-intern "default-directory") table)
@@ -333,12 +369,26 @@
        (unwind-protect (progn (el-set-buffer ,buffer) ,@body)
          (when (el-buffer-name ,saved) (el-set-buffer ,saved))))))
 
+(def-el "set-buffer-local-toplevel-value" (symbol value &optional buffer)
+  (flet ((store ()
+           (let ((sym (el-ensure-local symbol)))
+             ;; Only a LET for this symbol and buffer hides the saved
+             ;; table entry. A write through an alias goes through SET.
+             (if (and (el-eq symbol sym) (or (null buffer) (eq buffer *el-buffer*))
+                      (boundp sym) (el-local-binding-p (el-dynamic-cell sym)))
+                 (setf (gethash sym *el-locals*) value)
+                 (el-set symbol value)))))
+    (if buffer (el-with-thread-buffer (buffer) (store)) (store)))
+  nil)
+
 (defun el-reset-local-variable (sym kill-permanent)
-  (when (and (el-local-p sym) (not (member sym *el-built-in-locals*)))
+  (when (and (el-local-p sym) (not (assoc sym *el-buffer-initial-values*)))
     (let ((table *el-locals*)
           (keep (unless kill-permanent (el-get sym (el-intern "permanent-local")))))
       (flet ((notify (value)
-               (when (and *el-watchers* (gethash sym *el-watchers*))
+               ;; Clearing a forwarded field resets its local flag
+               ;; without removing a Lisp binding or notifying a watcher.
+               (when (and *el-watchers* (gethash sym *el-watchers*) (not (el-buffer-field-p sym)))
                  (el-with-thread-buffer (*el-buffer*)
                    (el-notify-variable sym value "makunbound" t)))))
         (notify nil)
@@ -459,6 +509,8 @@
           (return-from el-kill-buffer nil))
         (editor-delete-buffer-processes buffer)
         (unless (el-buffer-name buffer) (return-from el-kill-buffer t))
+        ;; A process sentinel may have swapped the dying buffer's text.
+        (setq text (el-buffer-text buffer))
         (dolist (m (copy-list (el-text-markers text)))
           (when (eq buffer (el-marker-buffer m)) (el-set-marker m nil)))
         (when (eq *el-undo-buffer* buffer) (setq *el-undo-buffer* nil))
@@ -732,9 +784,9 @@
                (floor (* height (if (and (floatp ratio) (<= 0 ratio 0.5d0)) ratio 0.25d0)))))
         0)))
 
-(defun el-viewport-top (line height last)
+(defun el-viewport-top (line height last previous)
   (let* ((first (el-first-accessible-line)) (margin (el-scroll-margin height))
-         (top (max first (el-buffer-top *el-buffer*)))
+         (top (max first previous))
          (upper (- line margin)) (lower (- (+ line margin 1) height)))
     ;; An explicit scroll may place the final line at the top of the window.
     (if (<= lower top upper) top
@@ -764,28 +816,36 @@
 (defun el-clip-offset (clips row)
   (or (and clips (<= 0 row) (< row (length clips)) (first (aref clips row))) 0))
 
-(defun el-viewport (height &optional columns prepare horizontal other)
+(defun el-viewport (height &optional columns prepare horizontal other start)
   ;; With COLUMNS, return a contiguous patch, its screen offset and
   ;; the new visible count. Without it return complete logical lines.
   (unless (and (integerp height) (plusp height)) (el-error "Invalid viewport height ~A" height))
   (unless (or (null columns) (and (integerp columns) (plusp columns)))
     (el-error "Invalid viewport width ~A" columns))
   (let* ((text (el-current-text)) (line (el-current-line)) (last (el-last-accessible-line))
-         (top (el-viewport-top line height last))
          (column (- (el-point) (el-line-bound line nil)))
          (remapping (el-value (el-intern "face-remapping-alist")))
          (filters (el-value (el-intern "face-filters-always-match")))
-         (old (and columns *el-view* (= columns (el-view-columns *el-view*))
-                   (eq *el-buffer* (el-view-buffer *el-view*))
-                   (eq remapping (el-view-remapping *el-view*))
-                   (eq filters (el-view-filters *el-view*))
-                   (eq text (el-view-text *el-view*)) *el-view*))
+         (view (and *el-view* (eq *el-buffer* (el-view-buffer *el-view*))
+                    (eq text (el-view-text *el-view*)) *el-view*))
+         (old (and columns view (eql columns (el-view-columns view))
+                   (eq remapping (el-view-remapping view))
+                   (eq filters (el-view-filters view)) view))
+         ;; A window's marker follows edits independently of other windows
+         ;; on the same buffer. A bare viewport uses its last displayed row.
+         (position (and start (el-marker-position start)))
+         (previous (cond (start (el-line-index text (1- position)))
+                         (view (el-view-top view)) (t 0)))
+         (top (el-viewport-top line height last previous))
          (origin (if old (el-view-left old) 0))
          (left (or horizontal (if (and columns (not (<= origin column (1- (+ origin columns)))))
                                   (max 0 (- column (floor columns 2))) origin)))
          (count (min height (- (1+ last) top)))
          (clips (and horizontal (or (plusp left) other) (make-array count :initial-element nil))))
-    (setf (el-buffer-top *el-buffer*) top)
+    ;; Fontification can inspect window-start. Preserve an explicit offset
+    ;; within the first row while it remains visible.
+    (when (and start (or (/= top previous) (not (<= (el-point-min) position (el-point-max)))))
+      (el-set-marker start (el-line-bound top nil)))
     ;; Fontification can change properties beyond the edited line. Include
     ;; all of that damage in this patch, even when the characters match.
     (when (and prepare (or (null old) (el-view-first-dirty old)
@@ -805,9 +865,9 @@
         (loop for n from first below end
               for start = (if clips (el-clip-offset clips (- n top)) left)
               do (setf (aref patch (- n first)) (el-visible-line text n start columns)))
-        (setq *el-view* (and columns (make-el-view :text text :buffer *el-buffer* :top top :left left
-                                                  :remapping remapping :filters filters
-                                                  :columns columns :count count :clips clips)))
+        (setq *el-view* (make-el-view :text text :buffer *el-buffer* :top top :left left
+                                     :remapping remapping :filters filters
+                                     :columns columns :count count :clips clips))
         (let* ((row (- line top)) (start (if clips (el-clip-offset clips row) left)))
           (values patch row (- column start) (1+ line) start top (- first top) count clips))))))
 
@@ -935,6 +995,14 @@
 (defun el-clear-labels (&optional (buffer *el-buffer*))
   (loop while (el-buffer-labeled-restrictions buffer) do (el-pop-label buffer)))
 
+(defun el-anchor-labels (buffer stack)
+  ;; Labels are scoped to a buffer, even if its text was swapped. Reattach
+  ;; their private markers, clipping to the bounds of the new text.
+  (dolist (entry stack)
+    (dolist (marker (cdr entry))
+      (unless (eq buffer (el-marker-buffer marker))
+        (el-set-marker marker (el-marker-last-position marker) buffer)))))
+
 (defun el-widen (&optional (buffer *el-buffer*))
   (let ((entry (car (el-buffer-labeled-restrictions buffer))))
     (if entry
@@ -995,15 +1063,19 @@
          (buffer (if snapshot (el-saved-restriction-buffer snapshot) (el-check-buffer saved)))
          (bounds (when snapshot (el-saved-restriction-bounds snapshot)))
          (stack (when snapshot (el-saved-restriction-labels snapshot))))
-    (when (el-buffer-name buffer)
-      (el-clear-labels buffer)
-      (if bounds
-          (let ((a (el-position (car bounds))) (b (el-position (cdr bounds))))
-            (el-set-restriction buffer (min a b) (max a b))
+    ;; An existing narrowing follows its markers across buffer-swap-text.
+    ;; An originally wide buffer was saved by identity instead.
+    (when (el-buffer-name buffer) (el-clear-labels buffer))
+    (if bounds
+        (let ((owner (el-marker-buffer (car bounds))))
+          (when owner
+            (let ((a (el-position (car bounds))) (b (el-position (cdr bounds))))
+              (el-set-restriction owner (min a b) (max a b)))
             (el-set-marker (car bounds) nil)
-            (el-set-marker (cdr bounds) nil))
-          (el-widen buffer))
-      (setf (el-buffer-labeled-restrictions buffer) stack)))
+            (el-set-marker (cdr bounds) nil)))
+        (when (el-buffer-name buffer) (el-widen buffer)))
+    (el-anchor-labels buffer stack)
+    (when (el-buffer-name buffer) (setf (el-buffer-labeled-restrictions buffer) stack)))
   nil)
 
 (defun el-restore-excursion (saved)
@@ -1051,13 +1123,14 @@
          (tick (+ (el-text-tick old) (if changed 1 0)))
          (text (make-el-text :tick tick :chars-tick (if changed tick (el-text-chars-tick old)))))
     (el-text-insert text 0 string)
+    (when (and *el-view* (eq old (el-view-text *el-view*))) (el-reset-viewport))
     (setf (el-text-buffers text) (el-text-buffers old)
           (el-text-markers text) (el-text-markers old))
     (dolist (m (el-text-markers text)) (setf (el-marker-position m) 1))
     (dolist (buffer (el-text-buffers text))
       (setf (el-buffer-text buffer) text (el-buffer-point buffer) 1
             (el-buffer-restriction buffer) nil
-            (el-buffer-top buffer) 0 (el-buffer-goal buffer) nil
+            (el-buffer-last-window-start buffer) 1 (el-buffer-goal buffer) nil
             (el-buffer-pending-undo buffer) nil
             (gethash (el-intern "buffer-undo-list") (el-buffer-locals buffer)) nil)
       (el-set-marker (el-buffer-mark buffer) nil))
@@ -1361,6 +1434,55 @@
                     (cons (list (el-intern "apply") (el-intern "set-buffer-multibyte") (not flag)) undo)
                     nil))))))
   flag)
+
+(defun el-adopt-text (buffer)
+  (let ((text (el-buffer-text buffer)) (*el-locals* (el-buffer-locals buffer)))
+    ;; No indirect buffers remain. The marker chain includes both endpoints
+    ;; of each overlay, saved excursions and any saved narrowing bounds.
+    (setf (car (el-text-buffers text)) buffer
+          (el-text-modified text) t
+          (el-buffer-goal buffer) nil)
+    (incf (el-text-tick text))
+    (incf (el-text-chars-tick text))
+    (dolist (marker (el-text-markers text)) (setf (el-marker-buffer marker) buffer))
+    (el-end-scroll)))
+
+(def-el "buffer-swap-text" (buffer)
+  (el-check-buffer buffer)
+  (miricl-threads:without-interrupts
+    (unless (el-buffer-name buffer) (el-error "Cannot swap a dead buffer’s text"))
+    (when (or (el-buffer-base buffer) (el-buffer-base *el-buffer*))
+      (el-error "Cannot swap indirect buffers’s text"))
+    (when (or (cdr (el-text-buffers (el-buffer-text buffer)))
+              (cdr (el-text-buffers (el-current-text))))
+      (el-error "One of the buffers to swap has indirect buffers"))
+    ;; Exchange the active values, including local LET bindings. Internal
+    ;; changes bypass variable watchers and modification hooks.
+    (let ((other (el-buffer-locals buffer)) (multi (el-intern "enable-multibyte-characters")))
+      (dolist (name '("buffer-undo-list" "mark-active" "bidi-display-reordering"
+                      "bidi-paragraph-direction" "bidi-paragraph-start-re" "bidi-paragraph-separate-re"))
+        (let* ((sym (el-intern name)) (a (el-cell sym)) (b (let ((*el-locals* other)) (el-cell sym))))
+          (unless (eq a b)
+            (el-set sym b nil)
+            (let ((*el-locals* other)) (el-set sym a nil)))))
+      (rotatef (gethash multi *el-locals*) (gethash multi other)))
+    (rotatef (el-buffer-text *el-buffer*) (el-buffer-text buffer))
+    (rotatef (el-buffer-point *el-buffer*) (el-buffer-point buffer))
+    (rotatef (el-buffer-mark *el-buffer*) (el-buffer-mark buffer))
+    (rotatef (el-buffer-restriction *el-buffer*) (el-buffer-restriction buffer))
+    (rotatef (el-buffer-pending-undo *el-buffer*) (el-buffer-pending-undo buffer))
+    (el-adopt-text *el-buffer*)
+    (el-adopt-text buffer)
+    ;; Reattach buffer-specific markers after both chains are consistent.
+    (el-anchor-labels *el-buffer* (el-buffer-labeled-restrictions *el-buffer*))
+    (el-anchor-labels buffer (el-buffer-labeled-restrictions buffer))
+    (dolist (win (editor-windows nil t))
+      (let ((target (editor-window-buffer win)))
+        (when (or (eq target *el-buffer*) (eq target buffer))
+          (el-set-marker (el-window-point win) (el-point-min target) target)
+          (el-set-marker (el-window-start win) (el-buffer-last-window-start target) target))))
+    (el-reset-viewport))
+  nil)
 
 (defun el-first-change-record ()
   ;; An indirect buffer edits its base's text without visiting the file itself.
@@ -1958,6 +2080,7 @@
   (el-clear-labels)
   (el-widen)
   (el-delete-region 1 (el-point-max))
+  (setf (el-buffer-last-window-start *el-buffer*) 1)
   (el-set (el-intern "buffer-saved-size") 0)
   nil)
 (def-el "delete-backward-char" (count &optional killp) (el-delete-char (- count) killp))
