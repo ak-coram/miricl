@@ -7,7 +7,7 @@
                     (mapcar (lambda (unit) (concatenate 'string "/miriel/" unit ".lisp"))
                       (append '("packages" "reader" "runtime" "numbers" "builder" "lower"
                                 "cl-seq" "cl-lib" "library-loader" "eieio" "struct" "terminal"
-                                "coding" "json" "json-reader"
+                                "coding" "ccl" "json" "json-reader"
                                 "char-table" "case-table" "category" "syntax" "regexp"
                                 "completion" "threads" "process" "pipe" "time") terminal)))))
   (multiple-value-bind (hir warnings failed)

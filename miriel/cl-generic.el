@@ -23,6 +23,12 @@
           (push (cons 'cl-defmethod (cons name (cdr item))) methods))
          (t (push item options)))))
     (setq options (nreverse options))
+    ;; Help needs the original parameters, before dispatch simplifies them.
+    ;; Evaluate a computed docstring once, when the definition is installed.
+    (when describe
+      (setq doc (if (consp doc)
+                    `(help-add-fundoc-usage ,doc ',args)
+                  (help-add-fundoc-usage doc args))))
     `(progn
        (,(if describe 'miriel--describe-generic 'miriel--generic)
         ',name ',(miriel--generic-arguments args) ,doc
@@ -102,7 +108,10 @@
     ;; Keep the editor's record, but discard old methods when the
     ;; generic was unbound before this declaration.
     (let ((bound (fboundp name)))
-      (miriel--generic name args doc (cdr (assq :argument-precedence-order options)))
+      (miriel--generic name args nil (cdr (assq :argument-precedence-order options)))
+      ;; As with GNU's defalias, only an explicit declaration publishes
+      ;; this property.  Xref uses it to distinguish implicit generics.
+      (put name 'function-documentation doc)
       (let ((generic (cl-generic-ensure-function name t)))
         (unless bound
           (setf (cl--generic-dispatches generic) nil)

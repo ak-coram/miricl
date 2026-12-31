@@ -29,6 +29,8 @@
     (el-defvar purpose table)))
 (dolist (name '("special-mirror-table" "composition-function-table"))
   (el-defvar (el-intern name) (el-make-char-table nil)))
+(el-defvar (el-intern "auto-composition-mode") t)
+(el-defvar (el-intern "auto-composition-function") nil)
 ;; The display keeps no separate shaped glyph cache. Discard its
 ;; viewport so the next update delivers the complete visible text.
 (def-el "clear-composition-cache" () (el-reset-viewport))
@@ -108,9 +110,140 @@
                 (list from to)))
           (list from to valid)))))
 
+;; composite.el shapes these terminal glyphs and assigns cluster boundaries.
+;; As with clear-composition-cache, there is no display-side glyph cache.
+(def-el "composition-get-gstring" (from to font-object string)
+  (let ((coding (el-funcall (el-intern "terminal-coding-system") font-object))
+        (widths (editor-variable "char-width-table")))
+    (when string (setq string (el-check-string string)))
+    (multiple-value-bind (start end)
+        (if string (el-string-bounds string from to) (el-region-bounds from to))
+      (when (if string
+                (and (el-byte-string-p string) (some (lambda (c) (> c 127)) string))
+                (not (editor-variable "enable-multibyte-characters")))
+        (el-error "Attempt to shape unibyte text"))
+      (when (= start end) (el-error "Attempt to shape zero-length text"))
+      (let* ((size (- end start))
+             (header (make-array (1+ size)))
+             (glyphs (make-array (+ size 2) :initial-element nil)))
+        (setf (aref header 0) coding (aref glyphs 0) header)
+        (loop for i from 0 for pos from start below end
+              for c = (if string (el-string-code string pos) (el-char-at pos))
+              for width = (el-char-ref widths c) do
+                (setf (aref header (1+ i)) c
+                      (aref glyphs (+ i 2)) (vector i i c c width 0 width 1 0 nil)))
+        glyphs))))
+
+(defun el-composition-match-end (pattern from string)
+  ;; fast_looking_at anchors the regexp and disables case folding.
+  (cond ((null pattern) (1+ from))
+        ((el-string-p pattern)
+         ;; A buffer slice begins at BASE+1.  String indices start at zero.
+         (multiple-value-bind (text base)
+             (if string (values string -1) (el-search-buffer-string (1- from) (1- (el-point-max))))
+           (let ((fold (el-intern "case-fold-search")) (i (- from base 1)))
+             (progv (list fold) (list (el-binding-value fold nil))
+               (let ((match (el-match-string-indices
+                             pattern text i t i (length text)
+                             (unless string (- (el-point) base 1)) nil
+                             (unless string (el-buffer-syntax-properties base)))))
+                 (when match (+ base 1 (second match))))))))))
+
+(defun el-compose-automatically (rule from to string)
+  (let ((*el-match-data* *el-match-data*) (*el-match-buffer* *el-match-buffer*)
+        (saved (unless string (el-copy-marker (el-point)))))
+    (declare (special *el-match-data* *el-match-buffer*))
+    (unwind-protect
+         (let ((glyphs (handler-case
+                           (el-funcall (editor-variable "auto-composition-function")
+                                       (aref rule 2) from to (editor-frame-for nil) string nil)
+                         (elisp-error () nil))))
+           ;; A rule must preserve the header for the matched characters.
+           (when (and (el-character-vector-p glyphs) (>= (length glyphs) 2)
+                      (el-character-vector-p (aref glyphs 0))
+                      (= (length (aref glyphs 0)) (1+ (- to from))))
+             (list from to glyphs)))
+      (when saved (el-restore-excursion saved)))))
+
+(defun el-composition-rule (rule trigger low stop string)
+  ;; PREV-CHARS in composition-function-table ranges from 0 to 3.
+  ;; LIMIT bounds the start of the match. The trigger can be later.
+  (when (and (el-character-vector-p rule) (= (length rule) 3)
+             (typep (aref rule 1) '(integer 0 3)))
+    (let ((start (- trigger (aref rule 1))))
+      (when (and (<= low start) (< start stop))
+        (let ((end (el-composition-match-end (aref rule 0) start string)))
+          (when (and end (> end trigger))
+            (el-compose-automatically rule start end string)))))))
+
+(defun el-composable-p (c categories)
+  ;; composite.c permits Zs, joiners and emoji tag characters in addition
+  ;; to the ordinary letters, marks, numbers, punctuation and symbols.
+  (and c (>= c 32)
+       (or (<= #x200c c #x200d) (<= #xe0020 c #xe007f)
+           (and (el-char-table-p categories)
+                (let* ((category (el-unicode-value (el-unicode-slots categories)
+                                                   (el-char-ref categories c)))
+                       (name (and (symbolp category) (el-symbol-name category))))
+                  (and name (plusp (length name))
+                       (or (string= name "Zs") (find (char name 0) "LMNPS"))))))))
+
+(defun el-automatic-composition (pos limit string)
+  (let ((mode (editor-variable "auto-composition-mode"))
+        (tty (editor-variable "mirimacs--tty-type")))
+    (unless (and mode (editor-variable "auto-composition-function")
+                 (if string (el-multibyte-string-p string) (editor-variable "enable-multibyte-characters"))
+                 (not (and (el-string-p mode) (el-string-p tty) (el-string-equal mode tty)))
+                 (el-funcall (el-intern "get-buffer-window")))
+      (return-from el-automatic-composition nil)))
+  (let* ((text (unless string (el-current-text)))
+         (tick (and text (el-text-chars-tick text)))
+         (low (if string 0 (el-line-bound (el-line-index text (1- pos)) nil)))
+         (high (if string (length string) (el-point-max)))
+         (target (if (and limit (>= limit 0)) (max low (min limit high)) pos))
+         (stop (max (1+ pos) target))
+         (table (editor-variable "composition-function-table"))
+         (categories (editor-variable "unicode-category-table"))
+         (cursor (min pos target)) previous)
+    (flet ((code (i) (if string (and (< i high) (el-string-code string i)) (el-char-at i))))
+      ;; Rewind to a safe start, then consume whole matches from left to
+      ;; right. A rule for a later character may also cover POS.
+      (when (and (= target pos) (not (el-composable-p (code pos) categories)))
+        (return-from el-automatic-composition nil))
+      (when (el-composable-p (code cursor) categories)
+        (loop while (and (> cursor low) (el-composable-p (code (1- cursor)) categories))
+              do (decf cursor)))
+      (loop while (< cursor (min high (+ stop 3)))
+            for rules = (el-char-ref table (code cursor))
+            for found = nil do
+              (when rules
+                (el-matching-tail
+                 rules
+                 (lambda (rule)
+                   (setq found (el-composition-rule rule cursor low stop string))
+                   ;; A callback may have edited the buffer or narrowed it.
+                   (when (and text (not (and (eq text (el-current-text))
+                                             (= tick (el-text-chars-tick text))
+                                             (<= (el-point-min) low high (el-point-max)))))
+                     (return-from el-automatic-composition nil))
+                   found)
+                 t))
+              (cond (found
+                     (when (< pos (second found)) (return-from el-automatic-composition found))
+                     (setq previous found cursor (second found) low (second found)))
+                    (t (incf cursor))))
+      (and (<= target pos) previous))))
+
 (def-el "find-composition-internal" (pos limit string detail)
-  (when (and string (not (el-string-p string))) (el-wrong-type "stringp" string))
-  (el-static-composition (el-position pos) (when limit (el-position limit)) string detail))
+  (when string (setq string (el-check-string string)))
+  (setq pos (el-position pos) limit (when limit (el-position limit)))
+  (let* ((static (el-static-composition pos limit string detail))
+         (auto (unless (and static (<= (first static) pos) (< pos (second static)))
+                 (el-automatic-composition pos limit string))))
+    (if (and auto (or (null static)
+                      (if (<= (second auto) pos) (> (second auto) (second static))
+                          (< (first auto) (first static)))))
+        auto static)))
 
 ;; mule.el grows this registry and constructs the forward and reverse
 ;; tables. Slot 1 is the longest sequence translated by a table.
@@ -256,7 +389,10 @@
 ;;; share the descriptor. Copy numeric bounds out of the public plist.
 (defstruct el-charset plist space dimension final lo hi start end offset ascii map unify-map unified supplementary
   parents mapping)
-(defvar *el-charsets* (make-hash-table :test 'eq))
+;; CCL stores charset numbers in its registers. The numbers follow
+;; definition order, independent of later changes to charset priority.
+(defvar *el-charset-ids* (make-hash-table :test 'eq))
+(defvar *el-charsets-by-id* (make-array 0 :adjustable t :fill-pointer 0))
 (defvar *el-charset-order* nil)
 (defvar *el-preferred-charsets* nil)
 (defvar *el-temporary-charset-maps* (make-hash-table :test 'eq))
@@ -264,19 +400,26 @@
 (el-defvar (el-intern "char-unify-table") nil)
 (el-defvar (el-intern "inhibit-load-charset-map") nil)
 
-(defun el-charset (name)
-  (or (gethash name *el-charsets*) (el-wrong-type "charsetp" name)))
+(defun el-charset-id (name)
+  (or (gethash name *el-charset-ids*) (el-wrong-type "charsetp" name)))
 
-(defun el-register-charset (name charset &optional alias)
+(defun el-charset (name)
+  (aref *el-charsets-by-id* (el-charset-id name)))
+
+(defun el-register-charset (name charset &optional alias-id)
   (el-check-symbol name)
-  (unless (gethash name *el-charsets*)
-    (let ((key (el-intern "charset-list")))
-      (el-set key (cons name (el-value key))))
-    (unless alias
-      (let ((tail (unless (el-charset-supplementary charset)
-                    (member-if #'el-charset-supplementary *el-charset-order* :key #'el-charset))))
-        (setq *el-charset-order* (nconc (ldiff *el-charset-order* tail) (cons name tail))))))
-  (setf (gethash name *el-charsets*) charset)
+  (let ((old (gethash name *el-charset-ids*)))
+    (unless old
+      (let ((key (el-intern "charset-list")))
+        (el-set key (cons name (el-value key))))
+      (unless alias-id
+        (let ((tail (unless (el-charset-supplementary charset)
+                      (member-if #'el-charset-supplementary *el-charset-order* :key #'el-charset))))
+          (setq *el-charset-order* (nconc (ldiff *el-charset-order* tail) (cons name tail))))))
+    ;; Aliases keep referring to the redefined charset at the same ID.
+    (cond (alias-id (setf (gethash name *el-charset-ids*) alias-id))
+          (old (setf (aref *el-charsets-by-id* old) charset))
+          (t (setf (gethash name *el-charset-ids*) (vector-push-extend charset *el-charsets-by-id*)))))
   nil)
 
 (def-el "charset-priority-list" (&optional highestp)
@@ -378,8 +521,9 @@
  ("define-charset-internal" (name dimension space minimum maximum final revision id ascii
                              supplementary invalid offset map subset superset unify-map plist)
   el-define-charset))
-(def-el "define-charset-alias" (alias charset) (el-register-charset alias (el-charset charset) t))
-(def-el "charsetp" (name) (not (null (gethash name *el-charsets*))))
+(def-el "define-charset-alias" (alias charset) (el-register-charset alias nil (el-charset-id charset)))
+(def-el "charset-id-internal" (&optional charset) (el-charset-id charset))
+(def-el "charsetp" (name) (not (null (gethash name *el-charset-ids*))))
 (def-el "charset-plist" (name) (el-charset-plist (el-charset name)))
 (def-el "set-charset-plist" (name plist) (setf (el-charset-plist (el-charset name)) plist))
 

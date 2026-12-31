@@ -53,7 +53,7 @@
       (let* ((class (el-object-class object))
              (slots (el-class-slots class))
              (result (make-array (1+ (length slots)))))
-        (setf (aref result 0) (gethash class *el-class-names*))
+        (setf (aref result 0) (slot-value object 'record-tag))
         (loop for slot in slots for i from 1
               for key = (miricl-mop:slot-definition-name slot) do
           (setf (aref result i)
@@ -78,21 +78,25 @@
 
 (defun el-record-aset (object index value)
   (let ((data (el-record-index object index)))
-    (if (typep object 'el-record-instance)
-        (progn
-          (when (and (zerop index) (not (eq (class-of object) (el-record-class value))))
-            (change-class object (el-record-class value)))
-          (setf (aref data index) value))
-        (progn
-          (when (zerop index) (el-error "Cannot change an EIEIO class tag"))
-          (el-slot-set object
-                       (miricl-mop:slot-definition-name (nth (1- index) (el-class-slots (class-of object))))
-                       value)))))
+    (cond
+      ((typep object 'el-record-instance)
+       (when (and (zerop index) (not (eq (class-of object) (el-record-class value))))
+         (change-class object (el-record-class value)))
+       (setf (aref data index) value))
+      ((zerop index)
+       ;; A symbol and its descriptor both name the same CLOS layout.
+       (unless (eq (class-of object) (el-class value nil))
+         (el-error "Cannot change an EIEIO class tag to a different class"))
+       (setf (slot-value object 'record-tag) value))
+      (t
+       (let ((slot (nth (1- index) (el-class-slots (class-of object)))))
+         (el-slot-set object (miricl-mop:slot-definition-name slot) value))))))
 
 (defun el-record-copy (object)
   (if (typep object 'el-record-instance)
       (make-instance (class-of object) :components (copy-seq (slot-value object 'components)))
-      (let* ((class (el-object-class object)) (copy (allocate-instance class)))
+      (let* ((class (el-object-class object))
+             (copy (el-allocate-object class (slot-value object 'record-tag))))
         (dolist (slot (el-class-slots class))
           (let ((key (miricl-mop:slot-definition-name slot)))
             (when (slot-boundp object key) (setf (slot-value copy key) (slot-value object key)))))

@@ -7,6 +7,7 @@
 ;; The REPL and LSP must be able to enumerate live names without invoking
 ;; guest completion tables, resolving aliases or interning the query.
 (defun el-completion-prefix-p (prefix name &optional fold)
+  (setq prefix (el-string-data prefix) name (el-string-data name))
   (let ((n (length prefix)))
     (and (<= n (length name))
          (if (and (not fold) (stringp prefix) (stringp name))
@@ -23,43 +24,43 @@
 
 (defun el-complete (input table predicate action)
   (unless (el-string-p input) (el-wrong-type "stringp" input))
-  (let* ((n (length input))
-         (fold (el-value (el-intern "completion-ignore-case")))
-         (patterns (el-value (el-intern "completion-regexp-list")))
-         (test (eq action (el-intern "lambda")))
-         (symbols (el-obarray-p table)) (unique t) best size matches)
+  (let ((fold (el-value (el-intern "completion-ignore-case")))
+        (patterns (el-value (el-intern "completion-regexp-list")))
+        (test (eq action (el-intern "lambda")))
+        (symbols (el-obarray-p table)) (unique t) best size matches)
     (el-list-length patterns)
     (setq patterns (copy-list patterns))
     (dolist (pattern patterns)
       (unless (el-string-p pattern) (el-wrong-type "stringp" pattern)))
-    (labels ((merge-match (text)
-               ;; Keep the full candidate until the end. A common prefix
-               ;; can itself be a completion, with different capitalization.
+    ;; Keep guest strings for callbacks and results. A predicate can
+    ;; clear a string, changing its storage and length between matches.
+    (labels ((merge-match (name)
                (if (null best)
-                   (setq best text size (length text))
-                   (let* ((end (min size (length text)))
-                          (match (el-compare-ranges best 0 end text 0 end fold)))
+                   (setq best name size (el-length name))
+                   (let* ((text (el-string-data name)) (old (el-string-data best))
+                          (end (min size (length text)))
+                          (match (el-compare-ranges old 0 end text 0 end fold)))
                      (setq size (if (eq match t) end (1- (abs match))))
                      (when (and unique
-                                (or (/= size (length best)) (/= size (length text))
-                                    (and fold (not (el-completion-prefix-p text best)))))
+                                (or (/= size (length old)) (/= size (length text))
+                                    (and fold (not (el-completion-prefix-p text old)))))
                        (setq unique nil))
                      ;; Prefer a complete candidate. Break ties in favor
                      ;; of one preserving the case of the typed prefix.
                      (when (and fold
-                                (if (eq (= size (length text)) (= size (length best)))
+                                (if (eq (= size (length text)) (= size (length old)))
                                     (and (el-completion-prefix-p input text)
-                                         (not (el-completion-prefix-p input best)))
+                                         (not (el-completion-prefix-p input old)))
                                     (= size (length text))))
-                       (setq best text)))))
+                       (setq best name)))))
              (candidate (key object &optional value)
                (when (or (el-string-p key) (symbolp key))
-                 (let ((text (el-string-name key)))
-                   (when (and (if test (= n (length text)) (<= n (length text)))
+                 (let ((text (if (symbolp key) (el-symbol-name key) key)))
+                   (when (and (or (not test) (= (el-length input) (el-length text)))
                               (or symbols (el-completion-prefix-p input text fold))
                               (or (not patterns)
                                   (progv (list (el-intern "case-fold-search")) (list fold)
-                                    (every (lambda (p) (el-match-string-indices p text 0))
+                                    (every (lambda (p) (el-match-string-indices p (el-string-data text) 0))
                                            patterns)))
                               (or (null predicate)
                                   (if (hash-table-p table) (el-funcall predicate key value)
@@ -102,8 +103,7 @@
 ;; The flex style in minibuffer.el uses the modified Gotoh cost from
 ;; minibuf.c. It also needs the character positions for highlighting.
 (def-el "completion--flex-cost-gotoh" (pat str)
-  (unless (el-string-p pat) (el-wrong-type "stringp" pat))
-  (unless (el-string-p str) (el-wrong-type "stringp" str))
+  (setq pat (el-check-string pat) str (el-check-string str))
   (let ((m (length pat)) (n (length str))
         (cases (and (el-value (el-intern "completion-ignore-case")) (el-current-cases))))
     (when (and (<= 1 m n) (or cases (el-flex-byte-subsequence-p pat str)))

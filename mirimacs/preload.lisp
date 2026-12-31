@@ -28,8 +28,9 @@
     ;; Run GNU's macro declarations to install the Edebug specs before
     ;; replacing both expanders with miriel's CLOS versions. The method
     ;; name builder uses cl--generic-split-args, defined inside the
-    ;; eval-and-compile form. Include the add-hook form that makes Help
-    ;; display method documentation. Leave GNU's dispatch machinery unloaded.
+    ;; eval-and-compile form. Include the Help hook and the find-func
+    ;; registrations for generic declarations and individual methods.
+    ;; Leave GNU's dispatch machinery unloaded.
     (let ((file (editor-expand "emacs-lisp/cl-generic.el" *editor-root*)))
       (el-library-section file nil
         (lambda (form) (el-guest-form-p form "cl-defstruct")))
@@ -44,6 +45,8 @@
               "cl-generic-function-options" "cl--generic-member-method"
               "cl--generic-load-hist-format" "cl-method-qualifiers" "cl-find-method"
               "cl--generic-nnm" "cl--generic-isnot-nnm-p" "cl-generic-call-method"
+              "cl--generic-search-method" "cl--generic-search-method-make-form-matcher"
+              "cl--generic-find-defgeneric-regexp" "find-func"
               "cl--generic-method-files" "cl--generic-method-info" "cl--generic-upcase-formal-args"
               "help-fns-describe-function-functions"
               "cl--generic-describe" "cl--map-methods-documentation"
@@ -51,12 +54,13 @@
               "cl--generic-method-documentation" "cl-no-method" "cl-no-next-method"
               "cl-no-primary-method" "cl-no-applicable-method")
        '("cl-generic-define-generalizer" "cl-generic-define-context-rewriter"
-         "eval-and-compile" "oclosure-define" "add-hook")))
+         "eval-and-compile" "oclosure-define" "add-hook" "with-eval-after-load")))
     (let ((file (editor-expand "emacs-lisp/eieio-core.el" *editor-root*)))
       (el-bootstrap-eieio-slots file)
       ;; The editor uses GNU cl-typep. Standalone miriel recognizes
       ;; list-of directly in el-typep.
-      (el-library-definitions file '("list-of") '("cl-deftype")))
+      (el-library-definitions file '("list-of" "eieio--class-constructor" "eieio--class-print-name")
+                              '("cl-deftype")))
     (dolist (path '("/miriel/cl-generic.el" "/miriel/eieio.el"))
       (el-load path)
       (delete-file path))
@@ -67,10 +71,16 @@
       (el-library-section (editor-expand "emacs-lisp/cl-generic.el" *editor-root*) names
         (lambda (form)
           (and (el-guest-form-p form "cl-defgeneric") (member (second form) hooks)))))
-    (el-library-definitions (editor-expand "emacs-lisp/eieio.el" *editor-root*)
-                            '("with-slots" "eieio" "object-assoc-list"
-                              "object-assoc-list-safe" "object-add-to-list" "object-remove-from-list")
-                            '("pcase-defmacro"))
+    (let ((file (editor-expand "emacs-lisp/eieio.el" *editor-root*)))
+      (el-library-definitions
+       file '("with-slots" "eieio" "object-assoc-list" "object-assoc-list-safe"
+              "object-add-to-list" "object-remove-from-list" "eieio--class-slot-initarg"
+              "eieio-print-depth" "eieio-print-indentation" "eieio-print-object-name"
+              "object-write" "eieio-override-prin1" "eieio-list-prin1")
+       '("pcase-defmacro" "cl-defgeneric"))
+      ;; The persistent writer in eieio-base calls this superclass method.
+      ;; Select it separately since it shares the generic's name.
+      (el-library-definitions file '("object-write") '("cl-defmethod")))
     (el-finish-definitions)
     (editor-preload "minibuffer" "case-table")
     (el-finish-definitions)
@@ -107,6 +117,12 @@
   (el-funcall (el-intern "remove-hook") (el-intern "find-file-hook") (el-intern "vc-refresh-state"))
   (editor-set "line-move-visual" nil)
   (editor-set "line-move-ignore-invisible" nil))
+
+;; A generated closure can use the native constructor only with the
+;; original LAMBDA macro from subr.el and its two list constructors.
+(setq *el-constructor-lambda* (list (el-macro (el-intern "lambda"))
+                                   (el-function (el-intern "list"))
+                                   (el-function (el-intern "cons"))))
 
 ;; Keep the consumer identities from the clean checkpoint. Both the
 ;; detached compiler and the target may subsequently rebind these names.

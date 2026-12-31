@@ -15,7 +15,13 @@
        ,@(nreverse setters)
        ,@(if default `((set-char-table-range table nil ,default)))
        (dolist (entry ',entries)
-         (set-char-table-range table (car entry) (cdr entry)))
+         ;; A compiled literal can share equal decomposition lists.  Give
+         ;; each character its own list, as GNU's decoder does, so that
+         ;; map-char-table gives char-fold individual characters.
+         (set-char-table-range table (car entry)
+                               ,(if (eq property 'decomposition)
+                                    '(copy-sequence (cdr entry))
+                                  '(cdr entry))))
        (define-char-code-property ',property table
          (get ',property 'char-code-property-documentation)))))
 

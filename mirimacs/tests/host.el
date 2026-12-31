@@ -16,6 +16,7 @@
                                (file-directory-p user-emacs-directory)
                                (condition-case err
                                    (progn (call-process "git" nil nil nil "--version") nil)
-                                 (error (string-match-p "Subprocesses" (cadr err))))))))
+                                 (file-missing
+                                  (string-match-p "Subprocesses" (error-message-string err))))))))
     (error "Target selection or restored environment failed"))
   selected)

@@ -136,7 +136,7 @@
               (el-signal "file-error" (list "Unknown connection type" stream))))))
       (when (first command)
         (dolist (item command) (el-process-string item))
-        (el-require-process-host))
+        (el-require-process-host (first command) (rest command)))
       (when (and stderr (not (first command))) (el-wrong-type "stringp" nil))
       ;; Omitting :buffer on a pipe differs from explicitly passing nil.
       ;; An ordinary process defaults to nil.

@@ -4,6 +4,12 @@
 (defvar miriel-both-key nil)
 (defvar miriel-both-value nil)
 (defvar miriel-weak-fixnums nil)
+;; The same weak registry holds the slot layouts of strong tables.
+;; Preserve its entry while the table lives, including the free chain.
+(defvar miriel-saved-table nil)
+(setq miriel-saved-table (make-hash-table :test 'equal))
+(dolist (key '((one) (two) (three))) (puthash key (car key) miriel-saved-table))
+(remhash '(two) miriel-saved-table)
 (setq miriel-both (make-hash-table :test 'eq :weakness t)
       miriel-either (make-hash-table :test 'equal :weakness 'key-or-value)
       miriel-both-key (list 'key)
@@ -60,6 +66,12 @@
       (error "Incorrect key-or-value copy, removal or clear"))))
 
 (defun miriel-both-state ()
+  (let ((copy (copy-hash-table miriel-saved-table)) keys)
+    (puthash '(four) 'four copy)
+    (maphash (lambda (k v) (push (cons k v) keys)) copy)
+    (unless (and (eq (gethash '(one) miriel-saved-table) 'one)
+                 (equal (nreverse keys) '(((one) . one) ((four) . four) ((three) . three))))
+      (error "Saved table lost associations or slot order")))
   (unless (and (= 4 (hash-table-count miriel-either))
                (equal (gethash miriel-both-key miriel-either) '(kept))
                (eq (gethash '(one) miriel-either) miriel-both-value)

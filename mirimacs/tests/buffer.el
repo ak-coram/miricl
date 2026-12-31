@@ -525,6 +525,24 @@
           (mirimacs-check (= left-margin 1) 'restored-default))
       (set-default 'left-margin initial))))
 
+(dolist (multi '(t nil))
+  (with-temp-buffer
+    (set-buffer-multibyte multi)
+    (insert (propertize "ab" 'face 'bold))
+    (let ((all (buffer-string))
+          (empty (buffer-substring 2 2))
+          (plain (buffer-substring-no-properties 1 2))
+          (deleted (delete-and-extract-region 2 3)))
+      (dolist (s (list all empty plain deleted))
+        (unless (eq multi (multibyte-string-p s))
+          (error "ASCII extraction changed the buffer's string representation")))
+      (unless (and (eq (get-text-property 0 'face all) 'bold)
+                   (not (text-properties-at 0 plain))
+                   (eq (get-text-property 0 'face deleted) 'bold)
+                   (= (aref (concat empty (unibyte-string 255)) 0)
+                      (if multi #x3fffff 255)))
+        (error "Buffer extraction lost properties or changed a raw byte")))))
+
 (with-temp-buffer
   (insert "ä" (propertize (unibyte-string 228) 'face 'bold) "λ" (unibyte-string 255))
   (goto-char 3)
@@ -539,7 +557,8 @@
   (unless (equal (string-to-list (buffer-string)) '(196 #x3fffe6 122 #x3fffff))
     (error "Raw byte replacement failed")))
 (with-temp-buffer
-  (insert (propertize "äλ" 'face 'a) (unibyte-string 255) "😀\nz")
+  ;; The first property starts after the beginning of the buffer.
+  (insert "ä" (propertize "λ" 'face 'a) (unibyte-string 255) "😀\nz")
   (goto-char 2)
   (set-buffer-modified-p nil)
   (let* ((position (copy-marker 4))
@@ -549,6 +568,8 @@
          (initial (buffer-string)))
     (unless (and (not (set-buffer-multibyte nil))
                  (equal (buffer-string) (unibyte-string 195 164 206 187 255 240 159 152 128 10 ?z))
+                 (not (get-text-property 2 'face))
+                 (eq (get-text-property 3 'face) 'a)
                  (eq (get-text-property 4 'face) 'a)
                  (= (point) 3) (= position 6)
                  (not changes) (not (buffer-modified-p)))

@@ -1,4 +1,6 @@
 ;;; Exercise successful re-entry and both guards in a single session.
+;; Keep the provided test feature local in both binding modes.
+(defvar features)
 (defvar miriel-test-load-count 0)
 (defvar miriel-test-load-kind nil)
 (let ((features features)

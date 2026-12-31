@@ -28,7 +28,8 @@
 
 (defun el-json-write-string (string out)
   (write-char #\" out)
-  (loop for i below (length string) for code = (el-multibyte-code string i) do
+  (loop with data = (el-string-data string)
+        for i below (length data) for code = (el-multibyte-code data i) do
     (case code
       (34 (write-string "\\\"" out))
       (92 (write-string "\\\\" out))

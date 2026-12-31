@@ -36,7 +36,7 @@
                    (expanded (macroexpand-all form)))
                (cconv-closure-convert expanded)
                (eval expanded lexical-binding)))))
-      (funcall compiler form))))
+      (if (native-comp-function-p fn) fn (funcall compiler form)))))
 
 ;; bytecomp may compile its own definitions between providing the feature
 ;; and returning from load. Install the advice when the feature is provided.
@@ -380,6 +380,9 @@
 (defvar history-add-new-input t)
 (defvar read-minibuffer-restore-windows t)
 (defvar read-hide-char nil)
+(miriel-target-case
+ (:node (defvar mirimacs--batch-input nil))
+ (:browser nil))
 (defvar enable-recursive-minibuffers nil)
 (defvar read-buffer-function nil)
 (defvar read-buffer-completion-ignore-case nil)
@@ -512,6 +515,16 @@
               (unless (memq mirimacs--completion-window windows)
                 (mirimacs--hide-completions)))))))))
 
+(defun mirimacs--read-batch-line (prompt)
+  ;; Only the Node launcher supplies stdin. An embedded batch editor
+  ;; still prints the prompt and sees EOF without waiting for key events.
+  (let ((reader (miriel-target-case (:node mirimacs--batch-input) (:browser nil))))
+    (unless reader
+      (princ prompt t)
+      (when (characterp read-hide-char) (terpri t)))
+    (or (and reader (funcall reader prompt))
+        (signal 'end-of-file '("Error reading from stdin")))))
+
 (defun mirimacs--read-from-minibuffer (prompt &optional initial keymap read hist default inherit)
   (when inhibit-interaction (signal 'inhibited-interaction nil))
   (when (and (active-minibuffer-window) (not enable-recursive-minibuffers))
@@ -521,6 +534,9 @@
     (signal 'wrong-type-argument (list 'keymapp keymap)))
   (let* ((text (if (consp initial) (car initial) (or initial "")))
          (pos (cdr-safe initial))
+         ;; A keyboard macro drives the ordinary minibuffer even in
+         ;; batch mode. Rebinding noninteractive doesn't change stdin.
+         (batch (and mirimacs--batch-output (not executing-kbd-macro)))
          (minibuffer-history-variable (or (if (symbolp hist) hist (car-safe hist))
                                           'minibuffer-history))
          (minibuffer-history-position (or (cdr-safe hist) 0))
@@ -529,11 +545,12 @@
                                       mirimacs--prompt-window (selected-window))))
     (unless (stringp text) (signal 'wrong-type-argument (list 'stringp text)))
     (unless (or (not pos) (fixnump pos)) (signal 'wrong-type-argument (list 'fixnump pos)))
-    (unless (boundp minibuffer-history-variable) (set minibuffer-history-variable nil))
-    (let* ((result (mirimacs--read-in-minibuffer prompt text pos (or keymap minibuffer-local-map)
-                                                 default inherit))
+    (unless (or batch (boundp minibuffer-history-variable)) (set minibuffer-history-variable nil))
+    (let* ((result (if batch (mirimacs--read-batch-line prompt)
+                     (mirimacs--read-in-minibuffer prompt text pos (or keymap minibuffer-local-map)
+                                                   default inherit)))
            (value (if (equal result "") (if (consp default) (car default) default) result)))
-      (when (and (stringp value) history-add-new-input (not (eq minibuffer-history-variable t)))
+      (when (and (not batch) (stringp value) history-add-new-input (not (eq minibuffer-history-variable t)))
         (add-to-history minibuffer-history-variable value))
       (if read
           (let* ((source (if (stringp value) value result))

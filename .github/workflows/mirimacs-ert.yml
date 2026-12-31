@@ -70,12 +70,12 @@ jobs:
       - run: just _test-mirimacs-ert
 
   mirimacs-ert:
-    name: GNU ERT / mirimacs ${{ matrix.shard }}
+    name: GNU ERT / browser ${{ matrix.shard }}
     needs: site
     if: needs.site.outputs.available == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    strategy:
+    strategy: &ert-strategy
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
@@ -94,4 +94,30 @@ jobs:
         with:
           name: mirimacs-ert-${{ matrix.shard }}
           path: build/mirimacs-ert-*.jsonl
+          if-no-files-found: error
+
+  node:
+    name: GNU ERT / Node terminal ${{ matrix.shard }}
+    needs: site
+    if: needs.site.outputs.available == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy: *ert-strategy
+    steps:
+      - *checkout
+      - *emacs-sources
+      - uses: ./.github/actions/setup-miricl
+      - *mirimacs-site
+      - name: Run whole GNU Emacs test files through the Node terminal launcher
+        env:
+          EMACS_TEST_TIMEOUT: '3600'
+        run: |
+          # Downloaded artifacts lose the mode needed by tests that reinvoke the editor.
+          chmod +x build/mirimacs/node.mjs
+          node mirimacs/tests/ert-node.mjs build/mirimacs ${{ matrix.shard }} ${{ strategy.job-total }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mirimacs-node-ert-${{ matrix.shard }}
+          path: build/mirimacs-node-ert-${{ matrix.shard }}/
           if-no-files-found: error

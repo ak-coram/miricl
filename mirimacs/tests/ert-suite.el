@@ -1,11 +1,16 @@
 ;;; Whole-file GNU ERT driver for one restored editor.  -*- lexical-binding: t; -*-
 
-;; Tests can find fixtures relative to either a source or a library.
-;; Resolve both to the same mounted test tree.  Normalize before changing
-;; the prefix so ../lisp and ../etc still refer to the private installation.
-(defconst mirimacs-ert--test-root "/test")
+;; Tests find fixtures relative to libraries and libraries relative to
+;; fixtures. Give both paths the layout of a single GNU source tree.
+(defconst mirimacs-ert--test-root
+  (miriel-target-case
+   (:browser "/test")
+   (:node (directory-file-name default-directory))))
 (defconst mirimacs-ert--installed-tests
   (concat "\\`" (regexp-quote (expand-file-name "../test" data-directory)) "\\(/\\|\\'\\)"))
+(defconst mirimacs-ert--source-root (file-name-directory mirimacs-ert--test-root))
+(defconst mirimacs-ert--source-libraries
+  (concat "\\`" (regexp-quote mirimacs-ert--source-root) "\\(?:lisp\\|etc\\)\\(?:/\\|\\'\\)"))
 
 (defun mirimacs-ert--expand-test-file (operation name directory)
   (let ((inhibit-file-name-handlers
@@ -14,20 +19,25 @@
                     inhibit-file-name-handlers)))
         (inhibit-file-name-operation operation)
         (case-fold-search nil))
-    (replace-regexp-in-string mirimacs-ert--installed-tests
-                              (concat mirimacs-ert--test-root "\\1")
-                              (expand-file-name name directory) t)))
+    (let ((path (expand-file-name name directory)))
+      (if (string-match-p mirimacs-ert--source-libraries path)
+          (expand-file-name (substring path (length mirimacs-ert--source-root))
+                            (expand-file-name ".." data-directory))
+        (replace-regexp-in-string mirimacs-ert--installed-tests
+                                  (concat mirimacs-ert--test-root "\\1") path t)))))
 
 (put 'mirimacs-ert--expand-test-file 'operations '(expand-file-name))
 (add-to-list 'file-name-handler-alist
              (cons mirimacs-ert--installed-tests #'mirimacs-ert--expand-test-file))
+(add-to-list 'file-name-handler-alist
+             (cons mirimacs-ert--source-libraries #'mirimacs-ert--expand-test-file))
 
 (defun mirimacs-ert--setup ()
   ;; Match test/Makefile.in.  Restoring the editor resets its environment.
   (setq noninteractive t
         mirimacs--batch-output t
         default-directory (file-name-as-directory mirimacs-ert--test-root)
-        source-directory "/")
+        source-directory mirimacs-ert--source-root)
   (setenv "HOME" "/nonexistent")
   (setenv "LANG" "C")
   (setenv "EMACS_TEST_DIRECTORY" mirimacs-ert--test-root)
@@ -44,8 +54,8 @@
 
 (defun mirimacs-ert--list ()
   ;; ERT's universe of named tests includes those registered by macros.
-  ;; Use mapatoms because apropos-internal isn't available in mirimacs.
-  ;; A failed load can register tests without updating load-history.
+  ;; Walk the obarray directly. A load can register tests before
+  ;; updating load-history.
   (let (tests)
     (mapatoms (lambda (symbol)
                 (when (ert-test-boundp symbol)
@@ -69,12 +79,28 @@
            (concat (symbol-name (car condition)) " (unprintable data)")
          "Unprintable ERT condition"))))
 
+(defun mirimacs-ert--browser-process-failure-p (condition)
+  ;; Only the host's missing capability is expected. Assertions, bad
+  ;; arguments, and unrelated failures in process tests stay visible.
+  (miriel-target-case
+   (:browser
+    (or (and (memq (car-safe condition) '(file-missing file-error))
+             (equal (nth 1 condition) "Searching for program")
+             (equal (nth 2 condition) "Subprocesses are unavailable in the browser"))
+        (and (eq (car-safe condition) 'void-function)
+             (memq (nth 1 condition) '(make-network-process list-system-processes
+                                      process-attributes)))))
+   (:node nil)))
+
 (defun mirimacs-ert--run (name)
   (condition-case err
       (let* ((noninteractive t)
              (test (ert-get-test (intern-soft name)))
              (result (ert-run-or-rerun-test mirimacs-ert--stats test #'ignore))
-             (expected (ert-test-result-expected-p test result))
+             (expected (or (ert-test-result-expected-p test result)
+                           (and (ert-test-failed-p result)
+                                (mirimacs-ert--browser-process-failure-p
+                                 (ert-test-result-with-condition-condition result)))))
              (status (cond ((ert-test-skipped-p result) "skip")
                            ((not expected) "unexpected")
                            ((ert-test-passed-p result) "pass")

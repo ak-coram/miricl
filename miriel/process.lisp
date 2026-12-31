@@ -17,7 +17,11 @@
            (concatenate 'string "wasm-miricl-"
                         (miricl:target-case (:portable "portable") (:node "node")
                                             (:browser "browser") (:wasi "wasi"))))
-(def-el "system-name" () (string-downcase (symbol-name (miricl:host-kind))))
+(defun el-system-label ()
+  (miricl:target-case (:browser "browser") (:node "node")
+                      (t (string-downcase (symbol-name (miricl:host-kind))))))
+(el-defvar (el-intern "system-name") (el-system-label))
+(def-el "system-name" () (el-value (el-intern "system-name")))
 ;; No launcher starts in daemon mode or inherits an Emacs server socket.
 (def-el "daemonp" () nil)
 (el-defvar (el-intern "internal--daemon-sockname") nil)
@@ -79,6 +83,27 @@
         ((eq query (el-intern "current")) (el-host-processors nil))
         (t (let ((count (or *el-omp-threads* (el-host-processors nil))))
              (if *el-omp-limit* (min count *el-omp-limit*) count)))))
+
+(def-el "load-average" (&optional use-floats)
+  "Return the available 1, 5 and 15 minute system load averages.
+Use integers in hundredths unless USE-FLOATS is non-nil.
+Signal an error if the system does not provide load averages."
+  (declare (ignorable use-floats))
+  (or (miricl:target-case
+        (:browser)
+        (:wasi)
+        (t
+         ;; Node always reports three placeholder zeros on Windows.
+         (when (and (miricl:node-p)
+                    (not (equal (js:from-js (js:property (js:global "process") "platform")) "win32")))
+           (handler-case
+               (let* ((os (js:invoke (js:global "process") "getBuiltinModule" (js:to-js "node:os")))
+                      (loads (js:invoke os "loadavg")))
+                 (loop for i below (el-from-js (js:property loads "length"))
+                       for load = (js:from-js (js:property loads i))
+                       collect (if use-floats load (truncate (* load 100)))))
+             (js:javascript-error () nil)))))
+      (el-error "load-average not implemented for this operating system")))
 
 (def-el "emacs-pid" ()
   ;; A browser worker and a standalone WASI image each have one process
@@ -252,7 +277,7 @@ In an explicit nonempty ENV, return t for a name with no value."
   ;; Host input is available only on session restore. Do not retain any
   ;; JS objects or put paths from the machine building the image in it.
   (let ((*el-locals* nil) (entries (list "HOME=/")) (separator ":")
-        (login "unknown") (full-name "unknown"))
+        (login "unknown") (full-name "unknown") (system-name (el-system-label)))
     (setq *el-user-uid* -1 *el-real-uid* -1 *el-group-gid* -1 *el-real-gid* -1)
     (setq *el-process-available* nil *el-omp-threads* nil *el-omp-limit* nil)
     (miricl:target-case
@@ -268,6 +293,12 @@ In an explicit nonempty ENV, return t for a name with no value."
                  *el-omp-limit* (el-omp-count (js:from-js (js:property env "OMP_THREAD_LIMIT"))))
            (setq *el-process-available* (not (eq value js:+undefined+)))
            (when (and *el-process-available* (not (eq value js:+null+)))
+             ;; Only a mounted Node host supplies machine identity. Keep
+             ;; the VM's name during image creation and in private sessions.
+             (handler-case
+                 (let ((os (js:invoke (js:global "process") "getBuiltinModule" (js:to-js "node:os"))))
+                   (setq system-name (js:from-js (js:invoke os "hostname"))))
+               (js:javascript-error () nil))
              (setq separator (js:from-js (js:property host "separator"))
                    login (js:from-js (js:property host "login"))
                    full-name (js:from-js (js:property host "fullName"))
@@ -280,6 +311,7 @@ In an explicit nonempty ENV, return t for a name with no value."
                  (push (el-process-entry (js:from-js (js:property vars i))) entries))))))))
     (el-set (el-intern "initial-environment") (copy-list entries))
     (el-set (el-intern "process-environment") entries)
+    (el-set (el-intern "system-name") system-name)
     (el-set (el-intern "user-login-name")
             (el-process-string (or (el-environment-entry "LOGNAME" entries)
                                    (el-environment-entry "USER" entries) login)))
@@ -303,18 +335,23 @@ In an explicit nonempty ENV, return t for a name with no value."
                           (when directory (list directory))))))))
   (values))
 
-(defun el-require-process-host ()
-  ;; Libraries probing optional executables catch file-error when a
-  ;; program cannot be run, including on hosts with no process service.
+(defun el-require-process-host (program args)
+  ;; A detached JS session has no executables. Let libraries probing
+  ;; optional programs handle the same condition as a failed lookup.
   (let ((message (miricl:target-case
                    (:browser "Subprocesses are unavailable in the browser")
-                   (:wasi "Subprocesses are unavailable on WASI")
+                   (:wasi (el-signal "file-error" (list "Subprocesses are unavailable on WASI")))
                    (t (unless *el-process-available* "Subprocesses are unavailable in this session")))))
-    (when message (el-signal "file-error" (list message)))))
+    (when message
+      ;; Do not hide malformed calls behind a missing-program handler.
+      (let ((command (el-process-string program)))
+        (dolist (arg args) (el-process-string arg))
+        (el-signal (if (zerop (length command)) "file-error" "file-missing")
+                   (list "Searching for program" message program))))))
 
 (defun el-run-process (program args &key capture (merge t) (input "") background wake separate)
   (declare (ignorable program args capture merge input background wake separate))
-  (el-require-process-host)
+  (el-require-process-host program args)
   (miricl:target-case
     (:browser)
     (:wasi)
@@ -383,7 +420,7 @@ With DESTINATION 0, discard output and return nil immediately."
   "Send the region, the entire buffer for nil START, or string START to PROGRAM.
 If DELETE is non-nil, delete the region before running PROGRAM."
   (declare (ignore display))
-  (el-require-process-host)
+  (el-require-process-host program args)
   (unless (el-string-p program) (el-wrong-type "stringp" program))
   (let ((input (cond ((el-string-p start)
                       (when delete (el-wrong-type "integer-or-marker-p" start))
@@ -392,38 +429,106 @@ If DELETE is non-nil, delete the region before running PROGRAM."
                      (t (el-error "Buffer process input requires an editor")))))
     (el-call-process program input destination args)))
 
+(defun el-address-number (text start end radix bits)
+  ;; Require digits only and reject overflow before accumulating a bignum
+  ;; proportional to the input length.
+  (when (< start end)
+    (loop with n = 0 with limit = (ash 1 bits)
+          for i from start below end for c = (char text i)
+          for digit = (and (< (char-code c) 128) (digit-char-p c radix))
+          unless digit return nil
+          do (setq n (+ (* n radix) digit))
+          when (>= n limit) return nil
+          finally (return n))))
+
+(defun el-ipv4-number (text start end extended)
+  ;; In a numeric lookup, each component before the last supplies one byte.
+  ;; The final component holds all remaining bits. An IPv6 dotted tail and
+  ;; Node interface addresses always require four decimal octets.
+  (loop with address = 0
+        for bits downfrom 32 to 8 by 8
+        for i = start then (1+ dot)
+        for dot = (position #\. text :start i :end end)
+        for stop = (or dot end)
+        for zero = (and (< (1+ i) stop) (char= (char text i) #\0))
+        for hex = (and extended zero (find (char text (1+ i)) "xX"))
+        for part = (el-address-number text (if hex (+ i 2) i) stop
+                                      (cond (hex 16) ((and extended zero) 8) (t 10))
+                                      (if dot 8 bits))
+        unless (and part (or extended (not zero))) return nil
+        unless dot return (when (or extended (= bits 8)) (+ address part))
+        do (incf address (ash part (- bits 8)))))
+
+(defun el-ipv4-vector (number)
+  (vector (ldb (byte 8 24) number) (ldb (byte 8 16) number)
+          (ldb (byte 8 8) number) (ldb (byte 8 0) number) 0))
+
+(defun el-interface-address (text ipv6 &optional extended)
+  ;; Emacs reserves a final zero for the port. Numeric scope IDs do not
+  ;; appear in the resulting vector.
+  (when (stringp text)
+    (unless ipv6
+      (let ((n (el-ipv4-number text 0 (length text) extended)))
+        (return-from el-interface-address (when n (el-ipv4-vector n)))))
+    (let* ((scope (position #\% text)) (size (or scope (length text))))
+      (when (and scope (not (el-address-number text (1+ scope) (length text) 10 32)))
+        (return-from el-interface-address nil))
+      (labels ((parts (start end)
+                 (when (< start end)
+                   (loop for i = start then (1+ next)
+                         for next = (position #\: text :start i :end end)
+                         for stop = (or next end)
+                         for count from 1
+                         when (> count 8) do (return-from el-interface-address nil)
+                         if (and (= stop size) (find #\. text :start i :end end))
+                           append (let ((n (el-ipv4-number text i end nil)))
+                                    (unless n (return-from el-interface-address nil))
+                                    (list (ash n -16) (logand n #xffff)))
+                         else collect
+                           (or (and (<= (- stop i) 4) (el-address-number text i stop 16 16))
+                               (return-from el-interface-address nil))
+                         while next))))
+        (let* ((gap (search "::" text :end2 size))
+               (left (parts 0 (or gap size)))
+               (right (and gap (parts (+ gap 2) size)))
+               (zeros (- 8 (length left) (length right))))
+          (when (if gap (plusp zeros) (zerop zeros))
+            (concatenate 'vector left (make-list zeros :initial-element 0) right '(0))))))))
+
+(defun el-numeric-address (text family)
+  (if (find #\: text)
+      (let ((addr (el-interface-address text t)))
+        (cond ((not (eq family (el-intern "ipv4"))) addr)
+              ;; An IPv4-mapped IPv6 address has a 0:0:0:0:0:ffff prefix.
+              ((and addr (= (aref addr 5) #xffff)
+                    (loop for i below 5 always (zerop (aref addr i))))
+               (el-ipv4-vector (+ (ash (aref addr 6) 16) (aref addr 7))))))
+      (unless (eq family (el-intern "ipv6")) (el-interface-address text nil t))))
+
+(def-el "network-lookup-address-info" (name &optional family hints)
+  "Return a list of numeric addresses for ASCII NAME, or nil on failure.
+FAMILY may restrict results to ipv4 or ipv6. HINTS may be numeric.
+Only local numeric conversion is available. No DNS queries are sent."
+  (setq name (el-check-string name))
+  (unless (or (null family) (eq family (el-intern "ipv4")) (eq family (el-intern "ipv6")))
+    (el-error "Unsupported family"))
+  (unless (or (null hints) (eq hints (el-intern "numeric")))
+    (el-error "Unsupported hints value"))
+  ;; process.c checks the whole string before passing a NUL-terminated
+  ;; name to getaddrinfo. A unibyte name has one byte per character.
+  (let* ((raw (el-display-string name)) (nul (position (code-char 0) raw))
+         (text (if nul (subseq raw 0 nul) raw)))
+    (unless (= (el-string-bytes name) (length name))
+      (el-error "Non-ASCII hostname ~A detected, please use ‘puny-encode-domain’" text))
+    (let ((addr (el-numeric-address text family)))
+      (cond (addr (list addr))
+            (t (el-funcall (el-intern "message") "%s/0 No matching numeric address" text)
+               nil)))))
+
 (miricl:target-case
   (:browser)
   (:wasi)
   (t
-   (defun el-interface-address (text ipv6)
-     ;; Node supplies numeric addresses, including compressed IPv6 and
-     ;; possibly a dotted IPv4 tail. Emacs reserves a final zero for the port.
-     (when (stringp text)
-       (labels ((parts (start end v6)
-                  (when (< start end)
-                    (loop for i = start then (1+ next)
-                          for next = (position (if v6 #\: #\.) text :start i :end end)
-                          if (and v6 (not next) (find #\. text :start i :end end))
-                            append (let ((bytes (parts i end nil)))
-                                     (unless (= (length bytes) 4)
-                                       (return-from el-interface-address nil))
-                                     (loop for (hi lo) on bytes by #'cddr collect (+ (* hi 256) lo)))
-                          else collect
-                            (multiple-value-bind (n stop)
-                                (parse-integer text :start i :end (or next end)
-                                                   :radix (if v6 16 10) :junk-allowed t)
-                              (unless (and n (= stop (or next end)) (<= 0 n (if v6 65535 255)))
-                                (return-from el-interface-address nil))
-                              n)
-                          while next))))
-         (let* ((gap (and ipv6 (search "::" text)))
-                (left (parts 0 (or gap (length text)) ipv6))
-                (right (and gap (parts (+ gap 2) (length text) t)))
-                (zeros (- (if ipv6 8 4) (length left) (length right))))
-           (when (if gap (plusp zeros) (zerop zeros))
-             (concatenate 'vector left (make-list zeros :initial-element 0) right '(0)))))))
-
    (defun el-interface-entry (name entry full ipv6)
      (let ((addr (el-interface-address (js:from-js (js:property entry "address")) ipv6))
            (mask (when full (el-interface-address (js:from-js (js:property entry "netmask")) ipv6))))

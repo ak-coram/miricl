@@ -46,4 +46,21 @@
     (kill-buffer buf))
   (unless (and (not (buffer-live-p buf)) (buffer-live-p (thread-join child)))
     (error "Killed buffer remained current in child")))
+
+;; The worker has finished before the editor reads either special event.
+(let ((special-event-map (make-sparse-keymap))
+      (unread-command-events nil)
+      seen)
+  (define-key special-event-map [thread-event]
+              (lambda (event)
+                (interactive "e")
+                (push (list (eq main-thread (current-thread)) (car event) (cddr event)) seen)))
+  (thread-join (make-thread (lambda ()
+                              (thread-signal main-thread 'error '("first"))
+                              (thread-signal main-thread 'error '("second")))))
+  (when seen (error "Thread events ran before the input wait"))
+  (read-event nil nil 0.01)
+  (unless (equal (nreverse seen)
+                 '((t thread-event (error ("first"))) (t thread-event (error ("second")))))
+    (error "Main thread signals lost their order or context")))
 'editor-threads-ok

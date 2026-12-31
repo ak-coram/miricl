@@ -6,7 +6,9 @@
   (unwind-protect
        (labels ((check-view (height width)
                   (multiple-value-bind (patch row col number left top offset size) (el-viewport height width)
-                    (let* ((contents (el-buffer-string))
+                    ;; Compare Unicode characters with the host's text,
+                    ;; including when an ASCII buffer uses multibyte storage.
+                    (let* ((contents (el-string (el-buffer-string)))
                            (point (1- (el-point)))
                            (start (1+ (or (position #\Newline contents :end point :from-end t) -1)))
                            (line (1+ (count #\Newline contents :end point)))
@@ -85,6 +87,23 @@
            (assert (= 4 (length (check-view 4 8))))
            (assert (= previous-top 7))))
     (el-reset-viewport)
+    (el-set-buffer home)
+    (el-kill-buffer buffer)))
+
+;; A mark belonging to an indirect buffer can point into its base.
+;; After reset, setting it again should move it just once per edit.
+(let* ((home *el-buffer*) (buffer (el-create-buffer (el-unique-buffer-name " *reset*")))
+       (other (el-indirect-buffer buffer (el-unique-buffer-name " *peer*")))
+       (mark (el-buffer-mark other)))
+  (unwind-protect
+       (progn
+         (el-set-buffer buffer)
+         (el-set-marker mark 1 buffer)
+         (el-buffer-reset "abcd")
+         (assert (null (el-marker-buffer mark)))
+         (el-set-marker mark 3 buffer)
+         (el-insert "x")
+         (assert (= 4 (el-marker-position mark))))
     (el-set-buffer home)
     (el-kill-buffer buffer)))
 

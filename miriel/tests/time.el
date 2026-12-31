@@ -1,6 +1,9 @@
 ;;; Clocks, timestamp resolution, host and explicit time zones.  -*- lexical-binding: t; -*-
 (let ((stamp (time-convert '(1 2 3 4) t)))
   (unless (and (equal (time-convert stamp 'list) '(1 2 3 4))
+             (equal (time-convert '(1 2 3 4 ignored nil) t) stamp)
+             (equal (time-convert '(1 2 . 3) t) (time-convert '(1 2 3) t))
+             (condition-case nil (progn (time-convert '(1 2 3 nil ignored) t) nil) (error t))
              (equal (time-convert -1.125 'list) '(-1 65534 875000 0))
              (equal (time-convert '(5 . 2) 7) '(17 . 7))
              (= (time-convert '(-5 . 2) 'integer) -3)

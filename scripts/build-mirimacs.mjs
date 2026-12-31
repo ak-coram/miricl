@@ -3,15 +3,16 @@ import {execFileSync} from 'node:child_process';
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import {availableParallelism} from 'node:os';
 import path from 'node:path';
+import {serialize} from 'node:v8';
 import {Worker} from 'node:worker_threads';
 import {bundle, loaderSource} from './build-adapter.mjs';
-import {writeMcpAssets} from './build-launcher.mjs';
+import {writeLibraries} from './mirimacs-archive.mjs';
 import {packageCharsets} from './mirimacs-charsets.mjs';
 import {packageDoc} from './mirimacs-doc.mjs';
 import {buildLibraries} from './mirimacs-libraries.mjs';
 import {collectAutoloads, packageEshellModules} from './mirimacs-loaddefs.mjs';
 
-const [base = 'miricl.wasm', site = 'build/mirimacs'] = process.argv.slice(2);
+const [base = 'miricl.wasm', site = 'build/mirimacs', staging] = process.argv.slice(2);
 const component = await readFile(path.join(path.dirname(base), 'miricl-repl.wasm'));
 const root = path.resolve(import.meta.dirname, '..');
 const upstream = path.join(root, 'miriel/upstream');
@@ -72,8 +73,9 @@ const generated = await packageCharsets(upstream, sources, data);
 const leim = 'leim/leim-list.el', emoji = 'international/emoji-labels.el';
 const quail = dictionaries.map(([, file]) => 'leim/quail/' + file);
 const parsers = grammars.map(([, file]) => 'cedet/' + file);
+const indexes = ['finder-inf.el', 'cus-load.el'];
 generated.push(packageEshellModules(sources), leim, emoji, ...quail, ...parsers);
-for (const name of autoloadOutputs) {
+for (const name of [...autoloadOutputs, ...indexes]) {
   if (catalog.includes(name) || generated.includes(name)) throw Error('Duplicate Lisp library ' + name);
 }
 catalog.push(...generated);
@@ -90,7 +92,7 @@ await write('DEPENDENCY-LICENSES.txt', notices.join('\n\n'));
 // generated files, in dependency order. Only Unicode discovers new names.
 const outputs = {
   node: {unicode: null, leim: [...quail, leim], loaddefs: [emoji, ...autoloadOutputs]},
-  browser: {grammars: parsers},
+  browser: {grammars: parsers, indexes},
 };
 const parallel = availableParallelism() > 1;
 const workers = new Map();
@@ -146,11 +148,13 @@ try {
   await Promise.allSettled([...workers.values()].map(worker => worker.terminate()));
   throw error;
 }
-const images = await buildLibraries({checkpoints: new Map(checkpoints), site, sources, dataRoot, data});
-for (const [target, image] of images) {
-  const filename = 'mirimacs-' + target + '.wasm';
-  await write(filename, image);
-  console.log('Built', filename, image.length, 'bytes');
-  if (target === 'node')
-    await writeMcpAssets(path.join(site, 'mcp'), 'miriel', image, component);
-}
+// Both images install the same bundles in archive order. CI transfers
+// the checkpoints and the complete generated corpus to the compile jobs.
+const files = [...sources.keys()].sort().map((name, index) => ({name, index, size: sources.get(name).length}));
+const inputs = {checkpoints: new Map(checkpoints), files, dataRoot, data, component,
+  peak: process.resourceUsage().maxRSS * 1024};
+if (staging) {
+  await mkdir(staging, {recursive: true});
+  await writeLibraries(path.join(site, 'lisp.tar'), sources);
+  await writeFile(path.join(staging, 'editors.bin'), serialize(inputs));
+} else await buildLibraries(site, inputs, sources);

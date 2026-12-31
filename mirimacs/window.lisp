@@ -5,6 +5,9 @@
 ;; before a display attaches. The 25 lines include mode and echo lines.
 (defvar *editor-columns* 80)
 (defvar *editor-rows* 23)
+;; A Lisp resize can change the layout without resizing the terminal.
+(defvar *editor-terminal-width* *editor-columns*)
+(defvar *editor-terminal-height* (+ 2 *editor-rows*))
 (defvar *editor-prompt*)
 (defvar *editor-redisplaying* nil)
 ;; A live window holds a buffer, a combination holds ordered children
@@ -334,6 +337,12 @@
 (def-el "tty-top-frame" (&optional terminal)
   (editor-terminal terminal)
   (unless (editor-initial-frame-p) *editor-frame*))
+(defun editor-native-height ()
+  (+ (el-window-y (el-frame-root *editor-frame*)) 2 *editor-rows*))
+(def-el "tty-frame-at" (x y)
+  ;; term.c includes the far edges for mouse events at the frame border.
+  (when (and (integerp x) (integerp y) (<= 0 x *editor-columns*) (<= 0 y (editor-native-height)))
+    (list *editor-frame* x y)))
 (el-defvar (el-intern "mirimacs--tty-type") nil)
 (def-el "tty-type" (&optional terminal)
   (editor-terminal terminal)
@@ -352,9 +361,33 @@
     (prog1 (cdr entry)
       (if entry (setf (cdr entry) value)
           (push (cons parameter value) (el-terminal-parameters term))))))
-;; Both adapters exchange Unicode text. The Node terminal uses UTF-8.
+(def-el "send-string-to-terminal" (string &optional terminal)
+  (editor-terminal terminal)
+  ;; Use the VM's output stream even if Lisp has rebound standard-output.
+  ;; The host exchanges UTF-8 text, including terminal control sequences.
+  (let ((data (el-check-string string)))
+    (el-output (if (el-byte-string-p data) (el-utf8-decode data) data) t))
+  nil)
+
+;; The host delivers decoded input. Keep the keyboard settings used by
+;; mule.el separate from unread-command-events, which are already events.
+(defvar *editor-keyboard-coding* (el-intern "utf-8-unix"))
+(defvar *editor-input-meta* 0)
+(def-el "current-input-mode" ()
+  (list t nil (if (editor-initial-frame-p) t *editor-input-meta*) 7))
+(def-el "set-input-meta-mode" (meta &optional terminal)
+  (editor-terminal terminal)
+  (unless (editor-initial-frame-p)
+    (setq *editor-input-meta* (if (or (null meta) (eq meta t) (eq meta (el-intern "encoded"))) meta 0)))
+  nil)
+(def-el "set-keyboard-coding-system-internal" (coding-system &optional terminal)
+  (editor-terminal terminal)
+  (setq coding-system (or (el-check-symbol coding-system) (el-intern "no-conversion")))
+  (el-coding coding-system)
+  (setq *editor-keyboard-coding* coding-system)
+  nil)
 (def-el "terminal-coding-system" (&optional terminal) (editor-terminal terminal) (el-intern "utf-8-unix"))
-(def-el "keyboard-coding-system" (&optional terminal) (editor-terminal terminal) (el-intern "utf-8-unix"))
+(def-el "keyboard-coding-system" (&optional terminal) (editor-terminal terminal) *editor-keyboard-coding*)
 (def-el "last-nonminibuffer-frame" () *editor-frame*)
 (def-el "frame-list" () (list *editor-frame*))
 (defvar *editor-frame-state* nil)
@@ -378,31 +411,44 @@
               (t (setq *editor-frame-state* state)))
         t))))
 
-;; The host owns the size and visibility of the single text frame.
-;; Keep other parameters, including settings for graphical displays.
+;; The single text frame has explicit size setters. Changing its parameter
+;; alist does not resize it.
 (defvar *editor-frame-properties*
   (mapcar #'el-intern '("width" "height" "buffer-list" "minibuffer" "modeline"
                         "unsplittable" "visibility")))
 (defvar *editor-frame-parameters*
   (list (cons (el-intern "tab-bar-lines") 0)
-        (cons (el-intern "menu-bar-lines") 0)
         (cons (el-intern "display-type") (el-intern "color"))
         (cons (el-intern "background-mode")
               (el-intern (miricl:target-case (:browser "light") (:node "dark"))))))
 
+(defun editor-frame-top ()
+  ;; GNU's initial terminal reserves a menu line on resize. The attached
+  ;; displays put their first text row at the top of the viewport.
+  (let ((menu (assoc (el-intern "menu-bar-lines") *editor-frame-parameters*)))
+    (cond ((null menu) (if (editor-initial-frame-p) 1 0))
+          ((and (integerp (cdr menu)) (plusp (cdr menu))) 1)
+          (t 0))))
+
 (defun editor-frame-parameter (frame parameter)
   (editor-frame-for frame)
   (el-check-symbol parameter)
-  (cond ((eq parameter (el-intern "width")) *editor-columns*)
-        ((eq parameter (el-intern "height")) (+ 2 *editor-rows*))
+  (cond ((eq parameter (el-intern "width"))
+         (if (editor-initial-frame-p) *editor-terminal-width* *editor-columns*))
+        ((eq parameter (el-intern "height"))
+         (if (editor-initial-frame-p) *editor-terminal-height* (+ 2 *editor-rows*)))
+        ((eq parameter (el-intern "menu-bar-lines")) (editor-frame-top))
         ((eq parameter (el-intern "buffer-list")) (copy-list *el-buffers*))
         ((or (eq parameter (el-intern "minibuffer")) (eq parameter (el-intern "modeline"))
              (eq parameter (el-intern "visibility"))) t)
         (t (cdr (assoc parameter *editor-frame-parameters*)))))
 (el-primitives ("frame-parameter" (frame parameter) editor-frame-parameter))
+(def-el "frame-parent" (&optional frame)
+  (editor-frame-parameter frame (el-intern "parent-frame")))
 (def-el "frame-parameters" (&optional frame)
-  (nconc (loop for key in *editor-frame-properties* collect (cons key (editor-frame-parameter frame key)))
-         (copy-alist *editor-frame-parameters*)))
+  (let ((menu (el-intern "menu-bar-lines")))
+    (nconc (loop for key in *editor-frame-properties* collect (cons key (editor-frame-parameter frame key)))
+           (acons menu (editor-frame-top) (remove menu (copy-alist *editor-frame-parameters*) :key #'car)))))
 
 (def-el "modify-frame-parameters" (frame alist)
   (editor-frame-for frame)
@@ -447,13 +493,13 @@
 (def-el "frame-char-width" (&optional frame) (editor-frame-for frame) 1)
 (def-el "frame-char-height" (&optional frame) (editor-frame-for frame) 1)
 (def-el "frame-native-width" (&optional frame) (editor-frame-for frame) *editor-columns*)
-(def-el "frame-native-height" (&optional frame) (editor-frame-for frame) (+ 2 *editor-rows*))
+(def-el "frame-native-height" (&optional frame) (editor-frame-for frame) (editor-native-height))
 (def-el "tty-display-pixel-width" (&optional display)
   (declare (ignore display))
-  *editor-columns*)
+  *editor-terminal-width*)
 (def-el "tty-display-pixel-height" (&optional display)
   (declare (ignore display))
-  (+ 2 *editor-rows*))
+  *editor-terminal-height*)
 (def-el "frame-text-width" (&optional frame) (editor-frame-for frame) *editor-columns*)
 (def-el "frame-text-height" (&optional frame) (editor-frame-for frame) (+ 2 *editor-rows*))
 (defvar *editor-bell* nil)
@@ -1142,8 +1188,9 @@
                (decf weight normal)))))
 
 (defun editor-arrange-frame (&optional axis)
-  (editor-arrange (el-frame-root *editor-frame*) 0 0 *editor-columns* (1+ *editor-rows*) axis)
-  (editor-set-rectangle (el-frame-minibuffer *editor-frame*) 0 (1+ *editor-rows*) *editor-columns* 1)
+  (let ((top (editor-frame-top)) (height (1+ *editor-rows*)))
+    (editor-arrange (el-frame-root *editor-frame*) 0 top *editor-columns* height axis)
+    (editor-set-rectangle (el-frame-minibuffer *editor-frame*) 0 (+ top height) *editor-columns* 1))
   (el-reset-viewport))
 
 (defun editor-check-resize (win horizontal expected accessor)
@@ -1263,10 +1310,62 @@
   nil)
 
 (defun editor-resize-frame (columns rows)
+  (setq *editor-terminal-width* columns *editor-terminal-height* (+ 2 rows))
   (let ((root (el-frame-root *editor-frame*)))
-    (unless (and (= columns (el-window-width root)) (= (1+ rows) (el-window-height root)))
+    (unless (and (= columns (el-window-width root)) (= (1+ rows) (el-window-height root))
+                 (= (editor-frame-top) (el-window-y root)))
       (setq *editor-columns* columns *editor-rows* rows)
       (if (and (el-window-children root)
                (or (< columns (editor-min-cells root t)) (< (1+ rows) (editor-min-cells root nil))))
           (editor-keep-window (editor-window) root)
           (editor-arrange-frame)))))
+
+(defun editor-resize-root (horizontal size)
+  ;; For a split frame window.el apportions the change while respecting
+  ;; each child's minimum size and fixed-size buffers.
+  (let* ((root (el-frame-root *editor-frame*))
+         (old (if horizontal (el-window-width root) (el-window-height root))))
+    (when (and (el-window-children root) (/= size old))
+      (dolist (ignore '(nil t))
+        (el-funcall (el-intern "window--resize-root-window") root (- size old) horizontal ignore t)
+        (when (editor-check-resize root horizontal size #'el-window-new-pixel)
+          (return (if horizontal :width :height)))))))
+
+(defun editor-set-frame-size (frame width height pretend)
+  (editor-frame-for frame)
+  ;; frame.c's check_frame_pixels takes a signed C int. A pixel on a
+  ;; text terminal is one cell, so both units have the same bounds.
+  (dolist (size (list width height))
+    (unless (integerp size) (el-wrong-type "integerp" size))
+    (unless (<= -2147483648 size 2147483647)
+      (el-signal "args-out-of-range" (list size -2147483648 2147483647))))
+  ;; A Lisp resize respects the minima of all existing windows, including
+  ;; the minibuffer. Only a host resize can force us to discard a split.
+  (flet ((minimum (horizontal)
+           (let ((size (el-funcall (el-intern "frame-windows-min-size") frame horizontal nil t)))
+             (unless (integerp size) (el-wrong-type "integerp" size))
+             size)))
+    (setq width (max width (minimum t)) height (max height (minimum nil))))
+  (let ((terminal (not (or pretend (editor-initial-frame-p)))))
+    (unless (= width *editor-columns*)
+      (let ((axis (editor-resize-root t width)))
+        (setq *editor-columns* width)
+        (when terminal (setq *editor-terminal-width* width))
+        (editor-arrange-frame axis)))
+    (unless (and (= height (+ 2 *editor-rows*))
+                 (= (editor-frame-top) (el-window-y (el-frame-root *editor-frame*))))
+      (let ((axis (editor-resize-root nil (1- height))))
+        (setq *editor-rows* (- height 2))
+        (when terminal (setq *editor-terminal-height* height))
+        (editor-arrange-frame axis))))
+  nil)
+
+(def-el "set-frame-width" (frame width &optional pretend pixelwise)
+  (declare (ignore pixelwise))
+  (editor-set-frame-size frame width (+ 2 *editor-rows*) pretend))
+(def-el "set-frame-height" (frame height &optional pretend pixelwise)
+  (declare (ignore pixelwise))
+  (editor-set-frame-size frame *editor-columns* height pretend))
+(def-el "set-frame-size" (frame width height &optional pixelwise)
+  (declare (ignore pixelwise))
+  (editor-set-frame-size frame width height nil))

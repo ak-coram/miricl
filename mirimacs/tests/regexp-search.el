@@ -127,4 +127,22 @@
                    (eq (re-search-backward "\\<a\\s-aλaba\\>" 4) 4))
         (error "Syntax properties misaligned at search bounds")))))
 
+(with-temp-buffer
+  (insert "xλy")
+  (goto-char 2)
+  (let ((view (make-indirect-buffer (current-buffer) (generate-new-buffer-name " *search*"))))
+    (unless (looking-at "λy") (error "Initial search failed"))
+    (with-temp-buffer
+      (insert "xβy")
+      (goto-char 2)
+      (unless (= (re-search-forward "βy") 4) (error "Search used another buffer's text")))
+    (with-current-buffer view
+      (narrow-to-region 2 3)
+      (goto-char 2)
+      (unless (looking-at "^λ$") (error "Search ignored the indirect buffer's narrowing")))
+    (unless (looking-at "λy") (error "Search inherited the indirect buffer's narrowing"))
+    (with-current-buffer view (subst-char-in-region 2 3 ?λ ?δ t))
+    (unless (and (looking-at "δy") (= (match-end 0) 4))
+      (error "Search missed a same-length edit in an indirect buffer"))))
+
 'regexp-search-ok

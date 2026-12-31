@@ -3,7 +3,10 @@
 (require 'ert)
 
 (defun mirimacs-ert-run-test (name)
+  ;; Match --batch.  Binding noninteractive alone leaves the terminal
+  ;; interactive, so a bell would abort a running keyboard macro.
   (let* ((noninteractive t)
+         (mirimacs--batch-output t)
          (test (ert-get-test (intern name)))
          (result (ert-run-test test)))
     (unless (ert-test-passed-p result)

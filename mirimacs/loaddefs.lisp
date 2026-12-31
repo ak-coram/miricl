@@ -49,8 +49,10 @@
       (with-open-file (out output
                            :direction :output :if-exists :supersede)
         (write-line ";;; Generated from GNU Emacs Lisp.  -*- lexical-binding: t; -*-" out)
+        ;; Inline cookies are buffer substrings containing source text.
+        ;; Only forms read from the following line need the Lisp printer.
         (loop for (nil . form) in (stable-sort (nreverse forms) #'string< :key #'car)
-              do (write-line (if (stringp form) form (print-elisp form)) out))
+              do (write-line (if (el-string-p form) (el-string form) (print-elisp form)) out))
         (format out "(provide '~A)~%" (subseq base 0 (- (length base) 3)))))))
 
 (in-package #:cl-user)

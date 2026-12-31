@@ -475,6 +475,15 @@
 (defvar *el-class-names* (make-hash-table :test 'eq))
 (defvar *el-class-options* (make-hash-table :test 'eq))
 (defvar *el-slot-types* (make-hash-table :test 'eq))
+;; EIEIO instances of one CLOS class can have different record tags.
+;; Keep index zero out of the guest's named slots and initargs.
+(defclass el-eieio-instance () (record-tag))
+
+(defun el-allocate-object (class tag)
+  (let ((object (allocate-instance class)))
+    (setf (slot-value object 'record-tag) tag)
+    object))
+
 ;; GNU's oset-default also accepts instance slots. Store only explicit
 ;; replacements. Other defaults still run through CLOS shared-initialize.
 (defvar *el-instance-defaults* (make-hash-table :test 'eq))
@@ -495,12 +504,13 @@
 
 (defun el-publish-class (name class description &optional complete)
   ;; Both public designators identify the same private dispatch class.
-  (let ((record (el-funcall (el-intern "miriel--publish-class") description
-                            (and complete (el-class-prototype class)))))
+  (let* ((prototype (and complete (el-class-prototype class)))
+         (record (el-funcall (el-intern "miriel--publish-class") description prototype)))
     (setf (gethash name *el-classes*) class (gethash record *el-classes*) class
           (gethash class *el-class-names*) name)
-    (when complete
-      (setf (gethash class *el-class-options*)
+    (when prototype
+      (setf (slot-value prototype 'record-tag) record
+            (gethash class *el-class-options*)
             (el-funcall (el-intern "eieio--class-options") record)))))
 
 (defun el-layout-slots (class)
@@ -508,7 +518,8 @@
   ;; A pending parent contributes ancestry only. CLOS may also expose
   ;; slots through it, including new ones when the parent finishes loading.
   (let ((direct (miricl-mop:class-direct-slots class))
-        (slots (miricl-mop:class-slots class)))
+        (slots (remove 'record-tag (miricl-mop:class-slots class)
+                       :key #'miricl-mop:slot-definition-name)))
     (if (= (length direct) (length slots)) slots
         (loop for slot in slots
               when (find (miricl-mop:slot-definition-name slot) direct
@@ -736,7 +747,8 @@
                                     (mapcar #'el-class-descriptor parents) slots (copy-list options)))
            (class (handler-case
                      (miricl-mop:ensure-class (if old (class-name old) (gensym (el-symbol-name name)))
-                                              :direct-superclasses parents
+                                              :direct-superclasses
+                                              (or parents (list (find-class 'el-eieio-instance)))
                                               :direct-slots direct)
                    (elisp-error (c) (error c))
                    (error () (el-error "Invalid class definition for ~A" name)))))
@@ -774,7 +786,7 @@
   (let* ((class (el-full-class name))
          (abstract (el-class-option ":abstract" (gethash class *el-class-options*))))
     (when abstract (el-error "Cannot instantiate abstract class ~A" name))
-    (allocate-instance class)))
+    (el-allocate-object class (el-class-descriptor class))))
 
 (def-el "miriel--initialize-instance" (object args defaults)
   (let* ((class (el-object-class object))

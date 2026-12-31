@@ -1,7 +1,14 @@
 ;;; Local programs, also used with an editor buffer.
 (unless (and (symbolp system-type) (stringp system-configuration)
-             (stringp (system-name)) (stringp emacs-version))
+             (stringp (system-name)) (equal (system-name) system-name)
+             (stringp emacs-version))
   (error "Missing system identification"))
+(let ((original (system-name)))
+  (unless (and (special-variable-p 'system-name)
+               (let ((system-name "test-system")) (eq (system-name) system-name))
+               (let ((system-name nil)) (null (system-name)))
+               (equal (system-name) original))
+    (error "Incorrect system-name binding")))
 (when (gnutls-available-p)
   (error "Unexpected GnuTLS backend"))
 (let ((address [0 254 65535 0 0 0 0 0 2000]))
@@ -10,6 +17,26 @@
                (null (format-network-address [0 0 0 0 -1]))
                (equal (format-network-address [0 0 0 0 -1] t) "0.0.0.0"))
     (error "Unexpected network address or port formatting")))
+;; Check the converted values, including the zero port, and recovery after
+;; malformed components. All lookups here are local.
+(unless (and (condition-case nil
+                 (progn (network-lookup-address-info "1" (make-symbol "ipv4") 'numeric) nil)
+               (error t))
+             (condition-case nil
+                 (progn (network-lookup-address-info "1" nil (make-symbol "numeric")) nil)
+               (error t))
+             (condition-case nil
+                 (progn (network-lookup-address-info "1\000ß" nil 'numeric) nil)
+               (error t))
+             (null (network-lookup-address-info "127.0x1000000" nil 'numeric))
+             (null (network-lookup-address-info "::ffff:127.01.0.1" nil 'numeric))
+             (equal (network-lookup-address-info "0177.0x0102" 'ipv4 'numeric)
+                    '([127 0 1 2 0]))
+             (equal (network-lookup-address-info "::1\000tail" nil 'numeric)
+                    '([0 0 0 0 0 0 0 1 0]))
+             (equal (network-lookup-address-info "::FFFF:192.0.2.1" 'ipv6 'numeric)
+                    '([0 0 0 0 0 65535 49152 513 0])))
+  (error "Numeric address conversion or validation failed"))
 ;; Exercise the Node bridge without consulting this machine's interfaces.
 (let* ((os (js-invoke (js-global "process") "getBuiltinModule" "node:os"))
        (original (js-get os "networkInterfaces")))
@@ -63,6 +90,24 @@
                (natnump (num-processors 'all)) (> (num-processors 'all) 0)
                (equal (num-processors t) (num-processors)))
     (error "Expected positive processor counts")))
+;; Use a fixed sample so the averages cannot change between calls.
+(let* ((host (js-global "process"))
+       (os (js-invoke host "getBuiltinModule" "node:os"))
+       (original (js-get os "loadavg")))
+  (unwind-protect
+      (progn
+        (js-set os "loadavg" nil)
+        (unless (condition-case nil (progn (load-average) nil) (error t))
+          (error "Expected an error when the system load is unavailable"))
+        (unless (equal (js-get host "platform") "win32")
+          (js-set os "loadavg" (lambda () (js-array 0 1.125 2.375)))
+          (unless (and (equal (load-average) '(0 112 237))
+                       (equal (load-average 'floats) '(0.0 1.125 2.375)))
+            (error "Incorrect system load conversion"))
+          (js-set os "loadavg" (lambda () (js-array 1.5)))
+          (unless (equal (load-average nil) '(150))
+            (error "Expected just the available load averages"))))
+    (js-set os "loadavg" original)))
 (let ((default-directory "/work/")
       (literal "λ😀 ; * \"$HOME\" $(echo hello)")
       observed)

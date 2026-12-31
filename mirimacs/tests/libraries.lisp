@@ -244,9 +244,16 @@
          (both (el-funcall insert tree "ten" 2)))
     (assert (= 2 (el-funcall (el-intern "radix-tree-count") both)))
     (assert (= 1 (el-funcall (el-intern "radix-tree-count") (el-funcall insert both "tea" nil)))))
-  (let ((fn (el-function (el-intern "count-words"))))
+  (let* ((name (el-intern "count-words")) (fn (el-function name)))
     (progv (list (el-intern "current-prefix-arg")) '(5)
-      (assert (equal '(nil nil 5) (editor-eval-interactive fn (second (editor-interactive-form fn)))))))
+      (assert (equal '(nil nil 5) (editor-eval-interactive fn (second (editor-interactive-form fn)))))
+      ;; Advice inherits the argument reader either directly from a
+      ;; symbol or via EVAL in the saved closure's lexical environment.
+      (dolist (target (list name fn))
+        (let ((wrapper (el-funcall (el-intern "advice--make") (el-intern ":override")
+                                   (el-intern "list") target nil)))
+          (assert (and (test-mirimacs-callable-p wrapper) (el-funcall (el-intern "commandp") wrapper)))
+          (assert (equal '(nil nil 5) (el-funcall (el-intern "call-interactively") wrapper)))))))
   ;; The initial keymaps are built before pcase and Easy Menu are loaded.
   ;; Both branches must work in the restored editor without late expansion.
   (let ((map (el-funcall (el-intern "define-keymap") (el-intern ":name") "Example"
@@ -260,6 +267,247 @@
   (let ((labels (el-intern "emoji-labels")))
     (assert (and (not (el-feature-p labels)) (eq labels (el-require labels))
                  (hash-table-p (editor-variable "emoji--names"))))))
+
+;; Check the CCL definitions in obsolete/pgg-parse.el and term/android-win.el.
+;; The latter's conversions are executable independently of its display.
+(let ((*el-evaluation-mode* :native) (*el-allow-compilation* nil))
+  (flet ((program (name)
+           (let* ((entry (assoc (el-intern name) *el-native-ccl-programs*))
+                  (code (second entry)))
+             (unless entry (error "Missing native CCL program ~A" name))
+             (test-mirimacs-native name (el-native-ccl-worker code))
+             (copy-seq code))))
+    (let ((crc (program "pgg-parse-crc24")))
+      ;; Keep the groups declared by this load out of the startup state check.
+      (progv (list (el-intern "custom-current-group-alist")) '(nil)
+        (el-require (el-intern "pgg-parse")))
+      (test-mirimacs-definition "pgg-parse-crc24-string" "obsolete/pgg-parse.el")
+      (assert (equalp crc (editor-variable "pgg-parse-crc24")))
+      (assert (el-string-equal (el-funcall (el-intern "pgg-parse-crc24-string") "foo")
+                               (map 'string #'code-char '(#x4f #xc2 #x55)))))
+    (let* ((run (el-intern "ccl-execute-on-string"))
+           (text (coerce (list #\A (code-char 0) #\λ) 'string))
+           (bytes (el-funcall run (program "android-encode-jni") (make-array 9 :initial-element nil)
+                              text nil t)))
+      (assert (equalp bytes #(65 192 128 206 187)))
+      (assert (el-string-equal text (el-funcall run (program "android-decode-jni")
+                                                (make-array 9 :initial-element nil) bytes))))))
+
+;; Load the generated indexes without consulting the source archive or
+;; compiling the Custom macro. Check package headers and a versioned option.
+(let ((*el-allow-compilation* nil) (*el-evaluation-mode* :native))
+  (dolist (name '("finder-inf" "cus-load"))
+    (let ((feature (el-intern name)))
+      (assert (and (not (el-feature-p feature)) (eq feature (el-require feature))))))
+  (test-mirimacs-definition "custom-put-if-not" "cus-load.el")
+  (assert (assoc (el-intern "ansi-color") (editor-variable "package--builtins")))
+  (assert (member (el-intern "5x5") (el-gethash (el-intern "games") (editor-variable "finder-keywords-hash"))))
+  (assert (member (el-intern "animate")
+                  (cdr (assoc "29.1" (editor-variable "custom-versions-load-alist") :test #'equal)))))
+
+;; Calendar and Todo map EVAL over the current date format. Check the
+;; installed expressions and both branches of the optional weekday.
+(let ((*el-allow-compilation* nil) (*el-evaluation-mode* :native)
+      (key (el-intern "calendar-date-display-form")) (date (el-intern "calendar-date-string")))
+  ;; The restored editor has no user home until it connects to its host.
+  (progv (mapcar #'el-intern '("user-emacs-directory" "custom-current-group-alist")) (list "/" nil)
+    (el-require (el-intern "calendar")))
+  (test-mirimacs-definition "calendar-date-string" "calendar/calendar.el")
+  (loop for (style full short) in '(("american" "Tuesday, February 3, 2026" "February 3, 2026")
+                                    ("european" "Tuesday, 3 February 2026" "3 February 2026")
+                                    ("iso" "2026-02-03" "2026-02-03"))
+        for forms = (editor-variable (concatenate 'string "calendar-" style "-date-display-form")) do
+    (dolist (form forms)
+      (when (consp form) (test-mirimacs-native style (el-saved-form form *el-eval-entries*))))
+    (progv (list key) (list (el-binding-value key forms))
+      (assert (equal full (el-funcall date '(2 3 2026))))
+      (assert (equal short (el-funcall date '(2 3 2026) nil t))))))
+
+;; Grep passes explicit cells to EVAL. Font Lock evaluates a face
+;; expression in lexical mode with match data from the current buffer.
+(let ((*el-allow-compilation* nil) (*el-evaluation-mode* :native))
+  (progv (mapcar #'el-intern '("user-emacs-directory" "custom-current-group-alist")) (list "/" nil)
+    (el-require (el-intern "grep")))
+  (test-mirimacs-definition "grep-expand-template" "progmodes/grep.el")
+  (progv (mapcar #'el-intern '("case-fold-search" "grep-highlight-matches")) '(nil nil)
+    (assert (equal "here|files|-n -v|topic|ignore"
+                   (el-funcall (el-intern "grep-expand-template") "<D>|<F>|<C>|<R>|<X>"
+                               "topic" "files" "here" "ignore" '("-n" "-v")))))
+  (let* ((keywords (editor-variable "grep-expand-keywords"))
+         (form (cdr (assoc "<D>" keywords :test #'equal)))
+         (dir (el-intern "dir")) (slot (cons dir "first"))
+         (env (list dir slot (cons dir "second"))))
+    (dolist (item keywords)
+      (when (consp (cdr item))
+        (test-mirimacs-native (car item) (el-saved-form (cdr item) *el-eval-entries*))))
+    (assert (equal "first" (eval-form form env)))
+    (assert (handler-case (progn (eval-form form (list slot 7)) nil)
+              (elisp-error (c) (eq (el-error-symbol c) (el-intern "wrong-type-argument")))))
+    (rplacd slot nil)
+    (assert (equal "." (eval-form form env))))
+  (let ((home *el-buffer*) (buffer (el-create-buffer (el-unique-buffer-name " *grep-test*") t)))
+    (unwind-protect
+         (progn
+           (el-set-buffer buffer)
+           (el-funcall (el-intern "insert") "name" 0 "31-text" 10)
+           (el-funcall (el-intern "grep-mode"))
+           (el-funcall (el-intern "font-lock-mode") 1)
+           (el-funcall (el-intern "font-lock-ensure"))
+           (assert (el-equal "-" (el-funcall (el-intern "get-text-property") 5 (el-intern "display")))))
+      (el-set-buffer home)
+      (el-funcall (el-intern "kill-buffer") buffer))))
+
+;; Diff builds its face expressions with backquote. The context rules
+;; combine lexical LET bindings with a search that saves the match data.
+(let ((*el-allow-compilation* nil) (*el-evaluation-mode* :native)
+      (home *el-buffer*) (face (el-intern "face")))
+  (progv (mapcar #'el-intern '("user-emacs-directory" "custom-current-group-alist")) (list "/" nil)
+    (el-require (el-intern "diff-mode")))
+  (test-mirimacs-definition "diff-mode" "vc/diff-mode.el")
+  (dolist (changed '(nil t))
+    (let ((buffer (el-create-buffer (el-unique-buffer-name " *diff-test*") t)))
+      (unwind-protect
+           (progn
+             (el-set-buffer buffer)
+             (el-funcall (el-intern "insert") "*** old
+--- new
+***************
+*** 1 ****
+! old
+--- 1 ----
+! new
+")
+             (progv (mapcar #'el-intern '("diff-use-changed-face" "diff-font-lock-syntax" "diff-refine"))
+                 (list changed nil nil)
+               (el-funcall (el-intern "diff-mode"))
+               (el-funcall (el-intern "font-lock-mode") 1)
+               (el-funcall (el-intern "font-lock-ensure"))
+               (el-funcall (el-intern "goto-char") 1)
+               (dolist (expected '("diff-removed" "diff-added"))
+                 (let ((start (el-funcall (el-intern "search-forward") "! ")))
+                   (assert (eq (el-funcall (el-intern "get-text-property") start face)
+                               (el-intern (if changed "diff-changed-unspecified" expected))))))))
+        (el-set-buffer home)
+        (el-funcall (el-intern "kill-buffer") buffer)))))
+
+;; The same datum can have separate compiled entries for the two
+;; dialects. An explicit EVAL environment must bypass both.
+(let* ((*el-evaluation-mode* :native) (*el-dynamic-eval-entries* nil) (*el-lexical-eval-entries* nil)
+       (variable (make-symbol "slot")) (form (list (el-intern "identity") variable)))
+  (el-register-closed-eval form t (constantly :lexical) nil nil)
+  (assert (null (el-saved-closed-eval form nil)))
+  (el-register-closed-eval form nil (constantly :dynamic) nil nil)
+  (assert (eq :lexical (eval-form form t)))
+  (assert (eq :dynamic (eval-form form)))
+  (assert (eq :captured (eval-form form (list (cons variable :captured))))))
+
+;; The operator and its macro expander can each be an alias. Replacing
+;; either target must let EVAL see the new expansion.
+(let* ((*el-evaluation-mode* :native) (*el-allow-compilation* nil)
+       (*el-dynamic-eval-entries* nil) (*el-lexical-eval-entries* nil)
+       (alias (make-symbol "alias")) (target (make-symbol "target"))
+       (expander (make-symbol "expander")) (original (constantly 11))
+       (macro (el-intern "macro")) (form (list (el-intern "progn") (list alias))))
+  (unwind-protect
+       (progn
+         (el-store-function alias target)
+         (dolist (lexical '(nil t))
+           (el-store-function expander original)
+           (el-store-function target (cons macro expander))
+           (el-register-closed-eval form lexical (constantly 11) nil (list alias))
+           (assert (el-saved-closed-eval form lexical))
+           (el-store-function expander (constantly 12))
+           (assert (= 12 (eval-form form lexical)))
+           (el-store-function expander original)
+           (assert (el-saved-closed-eval form lexical))
+           (el-store-function target (cons macro (constantly 13)))
+           (assert (= 13 (eval-form form lexical)))
+           (el-store-function target (el-intern "and"))
+           (el-register-closed-eval form lexical (constantly t) nil (list alias))
+           (assert (el-saved-closed-eval form lexical))
+           (el-store-function target (el-intern "list"))
+           (assert (null (eval-form form lexical)))
+           ;; A macro autoload has no expander to compare yet.
+           (el-store-function target (list (el-intern "autoload") "missing" nil nil macro))
+           (el-register-closed-eval form lexical (constantly 11) nil (list alias))
+           (assert (null (el-saved-closed-eval form lexical)))))
+    (dolist (name (list alias target expander)) (remhash name *el-functions*))))
+
+;; CC Mode dynamically evaluates the same initializer for several modes.
+;; Its C++ result calls a second, quoted syntax-table maker.
+(let* ((*el-allow-compilation* nil) (*el-evaluation-mode* :native)
+       (mode (el-intern "c-buffer-is-cc-mode")) (cpp (el-intern "c++-mode")))
+  (progv (mapcar #'el-intern '("user-emacs-directory" "custom-current-group-alist")) (list "/" nil)
+    (el-require (el-intern "cc-langs")))
+  (test-mirimacs-definition "c-get-lang-constant" "progmodes/cc-defs.el")
+  (let* ((name (el-intern "c-no-parens-syntax-table"))
+         (form (second (assoc name (editor-variable "c-lang-variable-inits"))))
+         (head (car form)) (args (cdr form)))
+    (test-mirimacs-native name (el-saved-closed-eval form nil))
+    (assert (null (el-saved-closed-eval form t)))
+    (let* ((macro (el-intern "c-lang-const")) (original (gethash macro *el-functions*)))
+      (unwind-protect
+           (progn
+             (setf (gethash macro *el-functions*) (cons (el-intern "macro") (constantly nil)))
+             (assert (null (el-saved-closed-eval form nil))))
+        (setf (gethash macro *el-functions*) original)))
+    (progv (list mode) (list (el-binding-value mode (el-intern "c-mode")))
+      (assert (null (eval-form form))))
+    (progv (list mode) (list (el-binding-value mode cpp))
+      (unwind-protect
+           (progn
+             (setf (car form) (el-intern "identity") (cdr form) (list 42))
+             (assert (eql 42 (eval-form form))))
+        (setf (car form) head (cdr form) args))
+      (let* ((maker (el-funcall (el-intern "c-get-lang-constant")
+                                (el-intern "c-make-no-parens-syntax-table")))
+             (bad (copy-tree maker)) (bindings (second (third bad))))
+        (setf (cdr bindings) bindings)
+        (assert (handler-case (progn (eval-form bad) nil)
+                  (elisp-error (c) (eq (el-error-symbol c) (el-intern "circular-list")))))
+        (assert (test-mirimacs-callable-p (eval-form maker)))
+        (let ((table (eval-form form)))
+          (assert (and (el-syntax-table-p table)
+                       (eql (el-syntax-class (el-char-ref table (char-code #\()))
+                            (el-syntax-class-code #\.)))))))))
+
+;; The first SRecode table for a mode generates an assignment and a
+;; callback that must update buffers already visiting files in that mode.
+(let* ((*el-allow-compilation* nil) (*el-evaluation-mode* :native)
+       (mode (make-symbol "test-mode")) (slot (el-intern "srecode-table"))
+       (tracker (el-intern "srecode-mode-table-list")))
+  (progv (mapcar #'el-intern '("user-emacs-directory" "custom-current-group-alist")) (list "/" nil)
+    (el-require (el-intern "srecode/table")))
+  (test-mirimacs-definition "srecode-make-mode-table")
+  (let* ((make (el-intern "srecode-make-mode-table"))
+         (setter (el-intern "setq-mode-local")) (original (gethash setter *el-functions*))
+         (home *el-buffer*) (buffer (el-create-buffer (el-unique-buffer-name " *srecode-test*") t)))
+    (unwind-protect
+         (progv (list tracker) (list (el-binding-value tracker nil))
+           (el-set-buffer buffer)
+           (editor-set "major-mode" mode)
+           (editor-set "buffer-file-name" "/srecode-test")
+           ;; A changed macro can return a cyclic binding list. Validate
+           ;; the expansion before running either of its assignments.
+           (setf (gethash setter *el-functions*)
+                 (cons (el-intern "macro")
+                       (lambda (&rest args)
+                         (let* ((form (apply (cdr original) args)) (bindings (second form)))
+                           (setf (cdr bindings) bindings)
+                           form))))
+           (progv (list tracker) (list (el-binding-value tracker nil))
+             (assert (handler-case (progn (el-funcall make mode) nil)
+                       (elisp-error (c) (eq (el-error-symbol c) (el-intern "circular-list"))))))
+           (setf (gethash setter *el-functions*) original)
+           (assert (null (el-funcall (el-intern "mode-local-value") mode slot)))
+           (let ((table (el-funcall make mode)))
+             (assert (and table (eq table (el-funcall (el-intern "mode-local-value") mode slot))
+                          (el-funcall (el-intern "local-variable-p") slot)
+                          (eq table (el-value slot))))))
+      (setf (gethash setter *el-functions*) original)
+      (el-set-buffer home)
+      (el-kill-buffer buffer)
+      (remhash mode *el-plists*))))
 
 ;; Nested native loads share parsed syntax across binding modes. The
 ;; load's keys must survive edits to the caller's pattern.

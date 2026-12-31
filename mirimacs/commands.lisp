@@ -174,30 +174,32 @@
 (defstruct editor-prompt label callback complete (input "") (cursor 0)
   search-start search-origin forward failed)
 
+(defun editor-set-prompt (prompt depth)
+  ;; Both resumable prompts and recursive reads activate the minibuffer.
+  ;; Keep its window and depth in sync while the display awaits input.
+  (let ((window (el-frame-minibuffer *editor-frame*))
+        (buffer (editor-minibuffer depth)))
+    (setf *editor-prompt* prompt *editor-minibuffer-depth* depth
+          (el-window-contents window) buffer)
+    (editor-remember-point window)))
+
 (defun editor-prompt (label callback &optional complete)
   (unless (el-string-p label) (el-wrong-type "stringp" label))
   (when *editor-prompt*
     (el-signal "user-error" (list "Command attempted to use minibuffer while in minibuffer")))
-  (setq *editor-prompt* (make-editor-prompt :label (el-display-string label)
-                                             :callback callback :complete complete))
+  (editor-set-prompt (make-editor-prompt :label (el-display-string label)
+                                        :callback callback :complete complete) 1)
   nil)
 
 (def-el "mirimacs--read-in-minibuffer" (prompt text pos map default inherit)
   ;; The host takes its display snapshot on another thread. Publish the
   ;; innermost prompt there too, and restore it even after a throw or quit.
-  (let* ((window (el-frame-minibuffer *editor-frame*))
-         (saved *editor-prompt*)
-         (buffer (editor-minibuffer (1+ *editor-minibuffer-depth*)))
-         (view (make-editor-prompt :label (el-display-string prompt))))
+  (let ((saved *editor-prompt*) (depth *editor-minibuffer-depth*))
     (unwind-protect
          (progn
-           (incf *editor-minibuffer-depth*)
-           (setf *editor-prompt* view (el-window-contents window) buffer)
-           (editor-remember-point window)
+           (editor-set-prompt (make-editor-prompt :label (el-display-string prompt)) (1+ depth))
            (el-funcall (el-intern "mirimacs--edit-minibuffer") prompt text pos map default inherit))
-      (decf *editor-minibuffer-depth*)
-      (setf *editor-prompt* saved (el-window-contents window) (editor-minibuffer *editor-minibuffer-depth*))
-      (editor-remember-point window))))
+      (editor-set-prompt saved depth))))
 
 ;; Only the display snapshot lives here. The minibuffer holds the actual
 ;; text, properties and point while the command awaits another event.
@@ -214,9 +216,11 @@
 
 (defun editor-cancel ()
   (editor-hide-completions)
-  (when (and *editor-prompt* (editor-prompt-search-start *editor-prompt*))
-    (el-goto (editor-prompt-search-start *editor-prompt*)))
-  (setq *editor-prompt* nil *editor-keys* #() *editor-raw-keys* #() *editor-single-start* 0 *editor-prefix* "")
+  (when *editor-prompt*
+    (when (editor-prompt-search-start *editor-prompt*)
+      (el-goto (editor-prompt-search-start *editor-prompt*)))
+    (editor-set-prompt nil 0))
+  (setq *editor-keys* #() *editor-raw-keys* #() *editor-single-start* 0 *editor-prefix* "")
   (editor-set "prefix-arg" nil))
 
 (defun editor-confirm (message callback)
@@ -274,7 +278,7 @@
              (let ((result (el-funcall (editor-prompt-complete prompt) (subseq input 0 cursor))))
                (when (el-string-p result) (replace-text 0 cursor (el-display-string result)))))
             ((equal key "RET")
-             (setq *editor-prompt* nil)
+             (editor-set-prompt nil 0)
              (when (editor-prompt-callback prompt)
                (editor-call-with-input (lambda () (funcall (editor-prompt-callback prompt) input)))))
             ((and searching (member key '("C-s" "C-r") :test #'equal))
@@ -305,10 +309,20 @@
                    ("P" "set-mark-command" "recenter" "move-to-window-line" "eval-last-sexp" "start-kbd-macro")
                    ("^P" "scroll-up" "scroll-down")
                    (,(format nil "^P~%p") "scroll-left" "scroll-right")
+                   (,(read-elisp "(set-frame-property--interactive \"Frame width: \" (frame-width))")
+                    "set-frame-width")
+                   (,(read-elisp "(set-frame-property--interactive \"Frame height: \" (frame-height))")
+                    "set-frame-height")
                    ("" "undo" "newline" "kill-line" "yank" "beginning-of-buffer" "end-of-buffer" "eval-buffer"
                     "widen" "do-auto-save")
                    ("r" "kill-region" "kill-ring-save" "copy-region-as-kill" "delete-region" "eval-region"
                     "narrow-to-region" "base64-encode-region" "base64url-encode-region" "base64-decode-region")
+                   ("MSearch: " "search-forward")
+                   ("MSearch backward: " "search-backward")
+                   ("sRE search: " "re-search-forward")
+                   ("sRE search backward: " "re-search-backward")
+                   ("sPosix search: " "posix-search-forward")
+                   ("sPosix search backward: " "posix-search-backward")
                    (,(read-elisp "(if (< (length mark-ring) 2)
                                        (error \"Other region must be marked before transposing two regions\")
                                      (let* ((n (if current-prefix-arg
@@ -370,17 +384,23 @@
                     (when (symbolp command)
                       (el-load-autoload command fn)
                       (editor-interactive-form command))))
-              (let ((form (or (getf info :interactive) (getf (gethash fn *editor-commands*) :interactive)
-                              (when (el-guest-form-p fn "lambda")
-                                (el-list-length fn)
-                                (find-if (lambda (x) (el-guest-form-p x "interactive")) (cddr fn))))))
+              (let* ((declared (getf info :interactive))
+                     (reader (if declared info (gethash fn *editor-commands*)))
+                     (form (or declared (getf reader :interactive)
+                               (when (el-guest-form-p fn "lambda")
+                                 (el-list-length fn)
+                                 (find-if (lambda (x) (el-guest-form-p x "interactive")) (cddr fn))))))
+                (when (and *el-interactive-readers* (not modes) (getf reader :interactive-entry)
+                           (eq (second form) (getf reader :interactive-spec)))
+                  (push reader (car *el-interactive-readers*)))
                 (cond (modes (cddr form))
-                      ((or (getf info :interactive) (cddr form)) (list (car form) (second form)))
+                      ((or declared (cddr form)) (list (car form) (second form)))
                       (form)
                       ;; OClosure types store their tag in the documentation slot.
                       ;; Advice computes its spec from the current wrapped command.
                       ((and tag (symbolp tag) (el-symbol-function (el-intern "oclosure-interactive-form")))
-                       (el-funcall (el-intern "oclosure-interactive-form") fn)))))))))
+                       (let ((*el-interactive-readers* (or *el-interactive-readers* (list nil))))
+                         (el-funcall (el-intern "oclosure-interactive-form") fn))))))))))
 
 (def-el "command-modes" (command) (editor-interactive-form command t))
 
@@ -397,9 +417,11 @@
 
 (el-defvar (el-intern "mouse-leave-buffer-hook") nil)
 
-(defun editor-eval-interactive (fn spec)
+(defun editor-eval-interactive (fn spec &optional readers)
   (let* ((info (el-lambda-info fn))
-         (reader (if (eq spec (getf info :interactive-spec)) info (gethash fn *editor-commands*))))
+         (reader (or (and (eq spec (getf info :interactive-spec)) info)
+                     (find spec (car readers) :key (lambda (item) (getf item :interactive-spec)))
+                     (gethash fn *editor-commands*))))
     (if (and spec (eq spec (getf reader :interactive-spec)))
         (progn
           (when (and *el-compiling-library* (not (getf reader :interactive-entry)))
@@ -408,8 +430,9 @@
                        (error "Missing interactive argument reader for ~A" (getf reader :name)))))
         ;; New forms, including user overrides, retain the command's
         ;; original environment and file-local defvar declarations.
-        (eval-form spec (and (getf info :lexical)
-                             (or (append (getf info :specials) (getf info :env)) t))))))
+        (let ((*el-interactive-readers* readers))
+          (eval-form spec (and (getf info :lexical)
+                               (or (append (getf info :specials) (getf info :env)) t)))))))
 
 ;; Prefixes of an interactive string take effect before reading arguments.
 ;; The first parameterized event still supplies the first "e" argument.
@@ -506,8 +529,12 @@
                        (gethash original *editor-display-commands*)))
          (fn (or adapter original))
          (primitive (gethash fn *editor-commands*))
-         (form (or (editor-interactive-form (or adapter command) nil primitive)
-                   (el-wrong-type "commandp" command)))
+         ;; A computed OClosure spec may delegate to a component command.
+         ;; Retain just the readers consulted during this lookup.
+         (readers (list nil))
+         (form (let ((*el-interactive-readers* readers))
+                 (or (editor-interactive-form (or adapter command) nil primitive)
+                     (el-wrong-type "commandp" command))))
          (raw (second form)) (spec (if (el-string-p raw) (el-string raw) raw))
          (arg (editor-variable "current-prefix-arg"))
          (event-index 0) kinds release)
@@ -614,7 +641,7 @@
                   (lambda (text)
                     (if (and (char= kind #\f)
                              (or (equal text "") (not (editor-entry-exists-p text))))
-                        (setq *editor-prompt* prompt)
+                        (editor-set-prompt prompt 1)
                         (accept kind text next)))
                   (case kind
                     ((#\f #\F #\G) (el-intern "mirimacs--complete-file"))
@@ -629,7 +656,7 @@
                               (el-funcall (el-intern "mirimacs--save-message")))
                             (el-intern "mirimacs--complete-file")))
             ((not (stringp spec))
-             (let* ((before *editor-input-count*) (args (and spec (editor-eval-interactive fn spec))))
+             (let* ((before *editor-input-count*) (args (and spec (editor-eval-interactive fn spec readers))))
                (when (/= before *editor-input-count*) (setq record t))
                (invoke args)))
             (t (arguments (editor-interactive-start spec (or keys *editor-keys*)) nil))))))
@@ -946,7 +973,7 @@
       (miricl-threads:without-interrupts
         (setf (editor-input-waiting state) (or deadline (if sequence :sequence t)))
         (miricl-threads:signal-semaphore (editor-input-ready state))
-        (miricl-threads:wait-on-semaphore (editor-input-resume state)))
+        (el-thread-wait (lambda () (miricl-threads:wait-on-semaphore (editor-input-resume state)))))
       (let ((key (editor-input-key state)))
         (cond ((null key) (el-signal "quit"))
               ;; read-key-sequence treats C-g as ordinary input. A
@@ -1178,15 +1205,45 @@
                       t nil (el-key-position keys t))
       (el-key-binding keys t)))
 
-(defun editor-remap-keys (keys remaps prompt)
+(defun editor-event-binding (keys count preview)
+  ;; A translation can produce a mouse event, just like the terminal.
+  ;; Try the same simpler bindings whenever we replay a sequence.
+  (let* ((index (1- count)) (event (aref keys index))
+         (head (and (consp event) (symbolp (car event)) (car event)))
+         (prefix (if (= count (length keys)) keys (subseq keys 0 count))))
+    (multiple-value-bind (binding original) (editor-input-binding prefix)
+      (when (and head (not binding) (not preview))
+        (let* ((parts (el-event-parts head)) (bits (second parts)))
+          (loop while (logtest bits #x37) do
+            (cond ((logbitp 5 bits) (setq bits (logxor bits #x30)))
+                  ((logbitp 4 bits) (setq bits (logandc2 bits #x10)))
+                  ((logbitp 2 bits) (setq bits (logandc2 bits #x04)))
+                  (t (return-from editor-event-binding (values nil nil t))))
+            (setf (aref prefix index) (list (el-modified-event (first parts) bits)
+                                           (el-key-event-start event)))
+            (multiple-value-setq (binding original) (editor-input-binding prefix))
+            (when binding
+              (setf (aref keys index) (aref prefix index))
+              (return))
+            (setf (aref prefix index) event))))
+      (values binding original))))
+
+(defun editor-remap-keys (keys remaps prompt &optional preview)
   (let ((decode (aref remaps 0)) (function-key (aref remaps 1)) (translation (aref remaps 2))
         (count (length keys)) changed)
     (flet ((adjust (state delta)
              (incf (editor-remap-start state) delta)
              (incf (editor-remap-end state) delta)))
       (loop while (plusp (length keys)) do
-        (multiple-value-bind (binding original)
-            (editor-input-binding (if (= count (length keys)) keys (subseq keys 0 count)))
+        (multiple-value-bind (binding original discard) (editor-event-binding keys count preview)
+          (when discard
+            (unless changed (return (values nil nil t)))
+            ;; Drop the consumed escape sequence with the unbound press.
+            ;; The next event must go through input decoding again.
+            (let ((at (1- count)))
+              (loop for state across remaps when (> (editor-remap-end state) at) do
+                (editor-reset-remap state (min at (editor-remap-start state))))
+              (return (values (subseq keys 0 at) nil t t))))
           (editor-set "last-nonmenu-event" (aref keys (1- count)))
           (let ((new (editor-remap-stage keys decode count prompt))
                 (undefined (or (not binding) (eq binding (el-intern "undefined")))))
@@ -1238,17 +1295,6 @@
                                         (member (el-symbol-name area) '("menu-bar" "tab-bar" "tool-bar")
                                                 :test #'equal))))))
          (next (concatenate 'vector keys (if prefix (vector area event) (vector event)))))
-    (when (and head (not (editor-input-binding next)))
-      (let* ((parts (el-event-parts head)) (bits (second parts)))
-        (loop while (logtest bits #x37) do
-          (cond ((logbitp 5 bits) (setq bits (logxor bits #x30)))
-                ((logbitp 4 bits) (setq bits (logandc2 bits #x10)))
-                ((logbitp 2 bits) (setq bits (logandc2 bits #x04)))
-                (t (return-from editor-input-sequence (values nil t))))
-          (let ((click (list (el-modified-event (first parts) bits) posn)))
-            (setf (aref next (1- (length next))) click)
-            (when (editor-input-binding next) (return))
-            (setf (aref next (1- (length next))) event)))))
     (multiple-value-bind (mapped binding pending replay original) (editor-remap-keys next remaps prompt)
       (let* ((index (1- (length mapped))) (last (when (>= index 0) (aref mapped index)))
              (lower (and (not pending) (null binding)
@@ -1566,7 +1612,7 @@
       ;; through key-translation-map to time link clicks itself.
       (let ((event (editor-mouse-event kind start)))
         (editor-set "last-input-event" event)
-        (editor-remap-keys (vector event) (editor-remaps) nil))
+        (editor-remap-keys (vector event) (editor-remaps) nil t))
       (return-from editor-mouse nil))
     (editor-cancel)
     ;; Dismissing a prompt may also have removed its completions window.

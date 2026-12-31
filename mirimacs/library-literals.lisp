@@ -45,11 +45,7 @@
                       (equal (getf metadata :file) ,(getf info :file))
                       (eq (getf metadata :name) ',(getf info :name))
                       (equal (getf metadata :args) ',(getf info :args))
-                      (every (lambda (entry)
-                               (and (functionp entry)
-                                    (miricl-compiler::compiler-primitive 26 entry)
-                                    (not (miricl-compiler::compiler-primitive 44 entry))))
-                             (list fn (el-compiled-body fn))))
+                      (el-native-entry-p fn) (el-native-entry-p (el-compiled-body fn)))
            (error "Missing native library callback at ~S" ',reference)))
        fn)))
 
@@ -117,6 +113,12 @@
          ;; Text properties are held outside the string, in a weak table.
          (let ((runs (el-string-runs object)))
            (when runs
+             ;; FASL compaction merges CL strings by characters alone.
+             ;; Give each property-bearing string its own creation record,
+             ;; shared by all references, before attaching its runs below.
+             ;; Byte and wide vectors already have distinct array records.
+             (when (stringp object)
+               (setf (gethash object recipes) (list `(copy-seq ',(copy-seq object)))))
              (push runs work)
              (push `(el-store-string-runs ',object ',runs) initialize))))
         ((vectorp object)

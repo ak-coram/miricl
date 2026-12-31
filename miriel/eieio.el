@@ -185,6 +185,8 @@
                (or (stringp (car initargs)) (null (car initargs))))
       (pop initargs))
     (initialize-instance object initargs)
+    ;; Initializers see the class descriptor even for legacy instances.
+    (when eieio-backward-compatibility (aset object 0 class))
     object))
 
 (cl-defgeneric initialize-instance (object &optional slots)

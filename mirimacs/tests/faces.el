@@ -71,6 +71,31 @@
                (wrong-type-argument t)))
   (error "Text frame font queries failed"))
 
+(unless (and (null (fontp (face-attribute 'default :font)))
+             (null (fontp "monospace" 'font-object))
+             (null (fontp (record 'font-spec) 'font-spec))
+             (equal (condition-case err (fontp nil 'face)
+                      (wrong-type-argument err))
+                    '(wrong-type-argument font-extra-type face))
+             (null (fontp nil 'font-entity)))
+  (error "Text frame font predicate failed"))
+
+(let ((spec (font-spec :name "*-fixed-bold-*-12-*-iso8859-1"
+                       :weight 'light :spacing 'M)))
+  (unless (and (fontp spec) (fontp spec 'font-spec) (eq (type-of spec) 'font-spec)
+               (not (fontp spec 'font-object))
+               (eq (font-get spec :registry) 'iso8859-1)
+               (eq (font-get spec :size) 12)
+               (eq (font-get spec :weight) 'light)
+               (eq (font-get spec :spacing) 100)
+               (condition-case nil (progn (font-get (record 'font-spec) :family) nil)
+                 (wrong-type-argument t))
+               (condition-case nil (progn (font-spec :name "-incomplete") nil) (error t))
+               (condition-case nil (progn (font-spec :size -1) nil) (error t))
+               (equal (font-spec :family "Mono" :size 9)
+                      (font-spec :size 9 :family 'Mono)))
+    (error "Font spec properties or error recovery failed")))
+
 (when (eq system-type 'mirimacs)
   (require 'face-remap)
   (with-temp-buffer

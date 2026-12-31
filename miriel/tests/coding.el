@@ -289,6 +289,82 @@
                (integerp (register-ccl-program name [0 3 22])) (ccl-program-p name))
     (error "CCL type checks or recovery failed")))
 
+;; Registration only resolves operands. Before execution, reject bad
+;; widths, register groups, jumps into data, nonterminating jump chains
+;; and invalid EOF handlers. A failed operation must not commit registers.
+(let ((regs (vector 2147483647 2 3 4 5 6 7 8))
+      (name (make-symbol "increment"))
+      (code (vector 0 4 23 1 22)))      ; r0 += 1
+  (dolist (bad '([0 3 260 22] [0 5 260 34 22 22] [0 2 34]
+                 [0 3 134217728 22] [0 3 -252 22] [0 5 540 16 8 22]
+                 [0 3 213016 22] [0 3 14 22] [0 3 17 22] [0 5 1 49175 0 22]))
+    (unless (and (condition-case err (progn (ccl-execute bad regs) nil)
+                   (error (string-match "CCL" (cadr err))))
+                 (equal regs [2147483647 2 3 4 5 6 7 8]))
+      (error "CCL accepted %S or committed a partial result" bad)))
+  (register-ccl-program name code)
+  (aset code 3 2)
+  (unless (and (condition-case nil (progn (ccl-execute code 0) nil)
+                 (wrong-type-argument t))
+               (condition-case nil (progn (ccl-execute code []) nil) (error t))
+               (null (ccl-execute name regs)) (= (aref regs 0) -2147483648)
+               (null (ccl-execute code regs)) (= (aref regs 0) -2147483646)
+               (register-ccl-program name [0 3 1 22])
+               (null (ccl-execute name regs)) (= (aref regs 0) 0))
+    (error "CCL register initialization, overflow or program replacement failed")))
+
+;; Resolve a forward table reference and keep looking up the current
+;; slot on every call, including after a failed lookup.
+(let* ((name (make-symbol "lookup"))
+       (table (make-symbol "translation"))
+       (translation-hash-table-vector (vector (cons table (make-hash-table))))
+       (code (vector 2 4 328319 (cons table 'translation-hash-table-id) 22))
+       (regs (vector 8 9 2 65 6 5 4 3))) ; lookup-character table r2 r3
+  (register-ccl-program name code)
+  (unless (condition-case nil (progn (ccl-execute name regs) nil) (error t))
+    (error "CCL executed an unresolved reference"))
+  (put table 'translation-hash-table-id 0)
+  (ccl-execute name regs)
+  (unless (equal regs [8 9 2 65 6 5 4 0]) (error "CCL miss changed the key"))
+  (dolist (invalid '(nil [] [nil] [(translation . 0)]))
+    (let ((translation-hash-table-vector invalid))
+      (unless (condition-case nil (progn (ccl-execute name regs) nil) (error t))
+        (error "CCL accepted an invalid translation table slot"))))
+  (let ((replacement (make-hash-table)))
+    (aset translation-hash-table-vector 0 (cons table replacement))
+    (puthash 65 nil replacement)
+    (unless (condition-case nil (progn (ccl-execute name regs) nil) (error t))
+      (error "CCL treated nil as a miss"))
+    (puthash 65 -9 replacement)
+    (ccl-execute name regs)
+    (unless (equal regs [8 9 -9 65 6 5 4 1]) (error "CCL used a stale table"))
+    (puthash -1 7 replacement)
+    (aset regs 2 2)
+    (aset regs 3 #x110000)
+    (ccl-execute name regs)
+    (unless (equal regs [8 9 7 #x110000 6 5 4 1]) (error "CCL unmapped code failed"))))
+
+;; Read pairs, write each pair in reverse order, and append '.' at EOF.
+(let ((code [2 7 270 46 305 17 -1276 11796 22])
+      (regs (make-vector 9 nil)))
+  (dolist (bad '([1 2 14 22] [1 3 270 22] [1 4 14 2 0 22] [0 4 14 17 22]))
+    (unless (condition-case err (progn (ccl-execute-on-string bad (make-vector 9 nil) "a") nil)
+              (error (string-match "CCL" (cadr err))))
+      (error "CCL accepted invalid I/O program %S" bad)))
+  (unless (and (condition-case nil (progn (ccl-execute-on-string code regs nil) nil)
+                 (wrong-type-argument t))
+               (condition-case nil
+                   (progn (ccl-execute-on-string [1 4 2 0 22] (make-vector 9 3) "") nil)
+                 (error t))
+               (multibyte-string-p (ccl-execute-on-string code regs "a" t))
+               (equal regs [97 0 0 0 0 0 0 0 3])
+               (equal (ccl-execute-on-string code regs "λbc") "λacb.")
+               (equal regs [-1 99 0 0 0 0 0 0 8])
+               (equal (ccl-execute-on-string code regs "ignored") "")
+               (equal (ccl-execute-on-string code (make-vector 9 nil) "aλ" nil t)
+                      (unibyte-string #xbb ?a ?.)))
+    (error "CCL grouped read, continuation or byte output failed")))
+
 (let* ((code-conversion-map-vector (make-vector 1 nil))
        (name (make-symbol "map"))
        (index (register-code-conversion-map name [0 1]))

@@ -33,6 +33,49 @@
       (progn (macroexpand (list 'setf place t)) (error "Invalid place %S accepted" place))
     (wrong-number-of-arguments nil)))
 
+;; Hashing must follow EQUAL through different sharing and circular
+;; structure, including a positioned nil in a dotted tail.
+(let ((symbols-with-pos-enabled t)
+      (table (make-hash-table :test 'equal))
+      (one (list 'x)) (two (list 'x 'x))
+      (shared (vector (list 'key))))
+  (setcdr one one)
+  (setcdr (cdr two) two)
+  (dolist (pair (list (cons one two)
+                      (cons (list shared shared) (list (vector (list 'key)) (vector (list 'key))))
+                      (cons (list 'key) (cons 'key (position-symbol nil 0)))))
+    (let ((left (car pair)) (right (cdr pair)))
+      (puthash left 'found table)
+      (unless (and (equal left right) (= (sxhash-equal left) (sxhash-equal right))
+                   (eq 'found (gethash right table)))
+        (error "Equal nested keys disagree in a hash table")))))
+
+;; Map conversions and hierarchy traversal rely on the order observed
+;; in GNU Emacs, including after growth and reuse of a removed entry.
+(dolist (test '(eq eql equal))
+  (let ((table (make-hash-table :test test))
+        (keys (lambda (h)
+                (let (out)
+                  (maphash (lambda (key _value) (push key out)) h)
+                  (nreverse out)))))
+    (dotimes (n 9) (puthash n n table))
+    (remhash 6 table)
+    (remhash 2 table)
+    (let ((other (copy-hash-table table)))
+      (dolist (h (list table other))
+        (puthash 9 9 h)
+        (puthash 10 10 h)
+        (unless (equal (funcall keys h) '(0 1 9 3 4 5 10 7 8))
+          (error "Reused slots out of order for %S" test)))
+      (maphash (lambda (key value)
+                 (if (zerop (% key 2)) (remhash key table)
+                   (puthash key (1+ value) table))) table)
+      (unless (and (equal (funcall keys table) '(1 9 3 5 7))
+                   (= (gethash 3 table) 4) (= (gethash 3 other) 3)
+                   (eq (clrhash table) table) (zerop (hash-table-count table))
+                   (null (puthash nil nil table)) (equal (funcall keys table) '(nil)))
+        (error "Map mutation changed a copy or lost an entry for %S" test)))))
+
 ;; A comparison may read the same table and write a different one
 ;; using the very same test.  Neither may release the outer guard.
 (let (table other attempt)

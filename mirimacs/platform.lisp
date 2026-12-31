@@ -32,12 +32,13 @@
     (el-defvar (el-intern name) nil))
   (dolist (name '("delete-auto-save-files" "mouse-highlight" "make-pointer-invisible"
                   "use-system-tooltips" "menu-prompting" "minibuffer-follows-selected-frame"
-                  "open-paren-in-column-0-is-defun-start"
+                  "open-paren-in-column-0-is-defun-start" "auto-resize-tab-bars"
                   "visible-cursor" "make-cursor-line-fully-visible"
                   "mode-line-in-non-selected-windows" "auto-hscroll-mode"
                   "display-hourglass" "display-line-numbers-current-absolute"))
     (el-defvar (el-intern name) t))
-  (dolist (name '("word-wrap" "indicate-empty-lines" "indicate-buffer-boundaries"
+  (dolist (name '("word-wrap" "line-prefix" "wrap-prefix"
+                  "indicate-empty-lines" "indicate-buffer-boundaries"
                   "fringe-indicator-alist" "fringe-cursor-alist"
                   "scroll-up-aggressively" "scroll-down-aggressively" "line-spacing"
                   "display-line-numbers-width" "display-line-numbers-widen"
@@ -126,6 +127,9 @@
   (el-defvar (el-intern "dump-mode") "pbootstrap")
   (el-defvar (el-intern "max-lisp-eval-depth") 1600)
   (el-defvar (el-intern "noninteractive") t)
+  ;; Node emits terminal escapes directly and the browser draws on a
+  ;; canvas. Neither adapter consults a terminfo database.
+  (el-defvar (el-intern "system-uses-terminfo") nil)
   ;; Neither display adapter exposes a serial port speed. Use the same
   ;; estimate as GNU Emacs's text console in term.c.
   (el-defvar (el-intern "baud-rate") 19200)
@@ -437,6 +441,113 @@
 
 (setq *el-digest-buffer* #'editor-digest-buffer)
 
+;; Web Crypto omits SHA-224 and SHA-3. Process encoded octets a block
+;; at a time, keeping only the working state and synthesizing padding.
+(miricl:target-case
+  (:node nil)
+  (:browser
+   ;; FIPS 180-4, sections 4.1.2, 4.2.2, 5 and 6.2–6.3.
+   (defun editor-sha224 (bytes)
+     (let* ((k #(#x428a2f98 #x71374491 #xb5c0fbcf #xe9b5dba5 #x3956c25b #x59f111f1 #x923f82a4 #xab1c5ed5
+                  #xd807aa98 #x12835b01 #x243185be #x550c7dc3 #x72be5d74 #x80deb1fe #x9bdc06a7 #xc19bf174
+                  #xe49b69c1 #xefbe4786 #x0fc19dc6 #x240ca1cc #x2de92c6f #x4a7484aa #x5cb0a9dc #x76f988da
+                  #x983e5152 #xa831c66d #xb00327c8 #xbf597fc7 #xc6e00bf3 #xd5a79147 #x06ca6351 #x14292967
+                  #x27b70a85 #x2e1b2138 #x4d2c6dfc #x53380d13 #x650a7354 #x766a0abb #x81c2c92e #x92722c85
+                  #xa2bfe8a1 #xa81a664b #xc24b8b70 #xc76c51a3 #xd192e819 #xd6990624 #xf40e3585 #x106aa070
+                  #x19a4c116 #x1e376c08 #x2748774c #x34b0bcb5 #x391c0cb3 #x4ed8aa4a #x5b9cca4f #x682e6ff3
+                  #x748f82ee #x78a5636f #x84c87814 #x8cc70208 #x90befffa #xa4506ceb #xbef9a3f7 #xc67178f2))
+            (state (vector #xc1059ed8 #x367cd507 #x3070dd17 #xf70e5939
+                           #xffc00b31 #x68581511 #x64f98fa7 #xbefa4fa4))
+            (size (length bytes)) (end (* 64 (ceiling (+ size 9) 64)))
+            (w (make-array 64)) (result (make-array 28 :element-type '(unsigned-byte 8))))
+       (flet ((octet (i)
+                (cond ((< i size) (aref bytes i)) ((= i size) #x80) ((< i (- end 8)) 0)
+                      (t (ldb (byte 8 (* 8 (- end i 1))) (* size 8)))))
+              (u32 (x) (logand #xffffffff x))
+              (rotr (x n) (logior (ash x (- n)) (logand #xffffffff (ash x (- 32 n))))))
+         (loop for start from 0 below end by 64 do
+           (dotimes (i 16)
+             (let ((p (+ start (* i 4))))
+               (setf (aref w i) (logior (ash (octet p) 24) (ash (octet (+ p 1)) 16)
+                                        (ash (octet (+ p 2)) 8) (octet (+ p 3))))))
+           (loop for i from 16 below 64
+                 for x = (aref w (- i 15)) for y = (aref w (- i 2))
+                 do (setf (aref w i)
+                          (u32 (+ (aref w (- i 16)) (logxor (rotr x 7) (rotr x 18) (ash x -3))
+                                  (aref w (- i 7)) (logxor (rotr y 17) (rotr y 19) (ash y -10))))))
+           (let ((a (aref state 0)) (b (aref state 1)) (c (aref state 2)) (d (aref state 3))
+                 (e (aref state 4)) (f (aref state 5)) (g (aref state 6)) (h (aref state 7)))
+             (dotimes (i 64)
+               (let ((t1 (+ h (logxor (rotr e 6) (rotr e 11) (rotr e 25))
+                            (logxor (logand e f) (logandc2 g e)) (aref k i) (aref w i)))
+                     (t2 (+ (logxor (rotr a 2) (rotr a 13) (rotr a 22))
+                            (logxor (logand a b) (logand a c) (logand b c)))))
+                 (setq h g g f f e e (u32 (+ d t1)) d c c b b a a (u32 (+ t1 t2)))))
+             (loop for word in (list a b c d e f g h) for i from 0
+                   do (setf (aref state i) (u32 (+ word (aref state i))))))))
+       ;; SHA-224 emits the first seven state words in big-endian order.
+       (dotimes (i 28 result)
+         (setf (aref result i) (ldb (byte 8 (* 8 (- 3 (mod i 4)))) (aref state (floor i 4)))))))
+
+   ;; FIPS 202, section 3. Keccak-f[1600] stores lane (x,y) at x + 5y.
+   (defun editor-keccak-f (a b c)
+     (let ((rho #(0 1 62 28 27 36 44 6 55 20 3 10 43 25 39 41 45 15 21 8 18 2 61 56 14))
+           (rc #(#x0000000000000001 #x0000000000008082 #x800000000000808a #x8000000080008000
+                 #x000000000000808b #x0000000080000001 #x8000000080008081 #x8000000000008009
+                 #x000000000000008a #x0000000000000088 #x0000000080008009 #x000000008000000a
+                 #x000000008000808b #x800000000000008b #x8000000000008089 #x8000000000008003
+                 #x8000000000008002 #x8000000000000080 #x000000000000800a #x800000008000000a
+                 #x8000000080008081 #x8000000000008080 #x0000000080000001 #x8000000080008008)))
+       (flet ((rotl (x n) (logior (logand #xffffffffffffffff (ash x n)) (ash x (- n 64)))))
+         (loop for constant across rc do
+           ;; Theta uses the column parities of the previous state.
+           (dotimes (x 5)
+             (setf (aref c x) (logxor (aref a x) (aref a (+ x 5)) (aref a (+ x 10))
+                                      (aref a (+ x 15)) (aref a (+ x 20)))))
+           (dotimes (x 5)
+             (let ((d (logxor (aref c (mod (1- x) 5)) (rotl (aref c (mod (1+ x) 5)) 1))))
+               ;; Rho and pi rotate each updated lane into its new position.
+               (dotimes (y 5)
+                 (let ((i (+ x (* 5 y))) (j (+ y (* 5 (mod (+ (* 2 x) (* 3 y)) 5)))))
+                   (setf (aref b j) (rotl (logxor (aref a i) d) (aref rho i)))))))
+           ;; Chi mixes each row, then iota adds the round constant.
+           (loop for row from 0 below 25 by 5 do
+             (dotimes (x 5)
+               (setf (aref a (+ row x))
+                     (logxor (aref b (+ row x))
+                             (logandc2 (aref b (+ row (mod (+ x 2) 5)))
+                                       (aref b (+ row (mod (1+ x) 5))))))))
+           (setf (aref a 0) (logxor (aref a 0) constant))))))
+
+   ;; FIPS 202, sections 5 and 6.1. All four outputs fit in one rate block.
+   (defun editor-sha3 (bytes count)
+     (let ((rate (- 200 (* 2 count))) (size (length bytes))
+           (state (make-array 25 :initial-element 0)) (b (make-array 25)) (c (make-array 5))
+           (result (make-array count :element-type '(unsigned-byte 8))))
+       (flet ((absorb (i octet)
+                (let ((j (floor i 8)))
+                  (setf (aref state j) (logxor (aref state j) (ash octet (* 8 (mod i 8))))))))
+         (loop for start from 0 to size by rate for n = (min rate (- size start)) do
+           (dotimes (i n) (absorb i (aref bytes (+ start i))))
+           (when (< n rate)
+             ;; SHA-3 suffix and pad10*1 may share the same final byte.
+             (absorb n #x06)
+             (absorb (1- rate) #x80))
+           (editor-keccak-f state b c)))
+       (dotimes (i count result)
+         (setf (aref result i) (ldb (byte 8 (* 8 (mod i 8))) (aref state (floor i 8)))))))))
+
+(defun editor-byte-digests ()
+  (cons (cons (el-intern "md5") #'el-md5-bytes)
+        (miricl:target-case
+          (:node nil)
+          (:browser
+           (list (cons (el-intern "sha224") #'editor-sha224)
+                 (cons (el-intern "sha3-224") (lambda (bytes) (editor-sha3 bytes 28)))
+                 (cons (el-intern "sha3-256") (lambda (bytes) (editor-sha3 bytes 32)))
+                 (cons (el-intern "sha3-384") (lambda (bytes) (editor-sha3 bytes 48)))
+                 (cons (el-intern "sha3-512") (lambda (bytes) (editor-sha3 bytes 64))))))))
+
 ;; files.el asks which digests it can use for file-name transforms. Query
 ;; the running host, since the image may have been built on another one.
 (defun editor-digest-methods ()
@@ -461,7 +572,7 @@
                      api))))))))
 
 (def-el "secure-hash-algorithms" ()
-  (cons (el-intern "md5") (mapcar #'car (editor-digest-methods))))
+  (append (mapcar #'car (editor-byte-digests)) (mapcar #'car (editor-digest-methods))))
 
 (defun editor-buffer-bytes (buffer)
   ;; Hash the entire text, including inaccessible portions, without moving
@@ -522,14 +633,14 @@
 
 (def-el "secure-hash" (algorithm object &optional start end binary)
   (let* ((algorithm (el-check-symbol algorithm))
-         (md5 (eq algorithm (el-intern "md5")))
+         (digest (cdr (assoc algorithm (editor-byte-digests))))
          (content (cond ((eq object (el-intern "iv-auto")) (editor-random-bytes start))
                         ;; Use the host's UTF-8 conversion for complete Unicode strings.
-                        ((and (not md5) (stringp object) (not start) (not end)) object)
+                        ((and (not digest) (stringp object) (not start) (not end)) object)
                         ((or (el-string-p object) (el-buffer-p object))
                          (el-digest-input object start end))
                         (t (el-signal "error" (list "Invalid object argument" (or object "nil"))))))
-         (data (if md5
-                   (el-md5-bytes (if (js:valuep content) (editor-digest-octets content) content))
+         (data (if digest
+                   (funcall digest (if (js:valuep content) (editor-digest-octets content) content))
                    (editor-host-digest algorithm content))))
     (if binary data (el-hash-hex data))))

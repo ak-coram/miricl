@@ -93,6 +93,7 @@ try {
     assert.equal(value, name + '-ok');
   }
   vm.mountFile('/mirimacs/tests/library-functions.el', Buffer.from(await read('library-functions.el')));
+  vm.mountFile('/mirimacs/tests/launcher.el', Buffer.from(await read('launcher.el')));
   for (const file of ['../library-literals.lisp', '../compile-library.lisp', 'native-entry.lisp', 'library-functions.lisp']) {
     const result = await vm.evaluateAsync(await read(file), {source: '/mirimacs/tests/' + file, eof: true});
     assert.ok(!result.incomplete && !result.quit, file);

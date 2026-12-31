@@ -89,18 +89,22 @@ try {
     assert.equal(await readFile(path.join(sandbox, 'outside'), 'utf8'), 'unchanged');
   assert.equal(visitedSeconds(), await diskSeconds(file));
 
+  const minibufferDepth = editor.vm.elispFunction('minibuffer-depth');
   await command('C-f');
+  assert.equal(minibufferDepth(), 1);
   await send('text', '../');
   const choices = await send('key', 'TAB');
   assert.equal(choices.echo, 'Find file: ../');
   assert.ok(choices.windows?.some(win => win.mode.includes('*Completions*') &&
     win.lines.some(line => line.includes('one.txt')) && win.lines.some(line => line.includes('sub/'))));
   assert.ok(!(await send('key', 'C-g')).windows);
+  assert.equal(minibufferDepth(), 0);
   assert.equal(visited(), '/sub/one.txt');
   await command('C-f');
   assert.equal(await complete('../su'), 'Find file: ../sub/');
   assert.equal(await complete('on'), 'Find file: ../sub/one.txt');
   await send('key', 'RET');
+  assert.equal(minibufferDepth(), 0);
   assert.equal(visited(), '/sub/one.txt');
   await command('C-w');
   assert.equal(await complete('~/on'), 'Write file: ~/one.txt');
@@ -133,8 +137,10 @@ try {
 
   // Same basename in another directory is a separate buffer. Visiting
   // the first one again must keep its edits and its previous file state.
+  const visitedName = editor.vm.elispFunction('mirimacs-test-visited-name');
   await send('text', '!');
-  assert.match((await visit('../one.txt')).mode, /one\.txt<2>/u);
+  assert.match((await visit('../one.txt')).mode, /one\.txt<>/u);
+  assert.equal(visitedName('/sub/one.txt'), 'one.txt</sub>');
   assert.equal(await exported(), 'other');
   await visit('/sub/./one.txt');
   const edited = '\ufeff界\r\n!α😀\r\nend';
@@ -153,6 +159,8 @@ try {
   assert.match((await command('C-w', '../bad.txt')).echo, /already exists/iu);
   assert.deepEqual(await readFile(at('bad.txt')), Buffer.of(0x61, 0xc3));
   assert.equal(visited(), '/sub/one.txt');
+  assert.equal(visitedName('/sub/one.txt'), 'one.txt</sub>');
+  assert.equal(visitedName('/one.txt'), 'one.txt<>');
   await utimes(at(file), 946684800, 946684800);
   assert.match((await save()).echo, /changed on disk/iu);
   assert.equal(visitedSeconds(), saved);
@@ -160,6 +168,8 @@ try {
   assert.equal(await disk('sub/copy.txt'), edited);
   assert.equal(visited(), '/sub/copy.txt');
   assert.equal(visitedIdentity(), true);
+  assert.equal(visitedName('/sub/copy.txt'), 'copy.txt');
+  assert.equal(visitedName('/one.txt'), 'one.txt');
   assert.match((await visit('../bad.txt')).echo, /UTF-8/iu);
   assert.equal(await exported(), edited);
   // A file in the mount cannot supply a missing private library.
@@ -194,6 +204,7 @@ try {
   assert.equal((await execute('rename-file')).echo, 'Rename file: ');
   await send('text', '/part.');
   assert.equal((await send('key', 'RET')).echo, 'Rename file: /part.');
+  assert.equal(minibufferDepth(), 1);
   assert.equal(await complete('t'), 'Rename file: /part.txt');
   assert.equal((await send('key', 'RET')).echo, 'Rename /part.txt to file: ');
   await send('text', '/one.txt');

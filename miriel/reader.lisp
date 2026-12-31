@@ -398,6 +398,20 @@
 (defun el-string-p (object)
   (or (stringp object) (el-byte-string-p object) (el-wide-string-p object)))
 
+;; CLEAR-STRING can change both element type and length. Keep the
+;; original vector as the guest object, including in EQ tables, and
+;; follow its new storage only when accessing the contents.
+(defvar *el-cleared-strings* nil)
+
+(defun el-string-data (object)
+  (if (and *el-cleared-strings* (vectorp object))
+      (values (gethash object *el-cleared-strings* object))
+      object))
+
+(defun el-check-string (object)
+  (unless (el-string-p object) (el-wrong-type "stringp" object))
+  (el-string-data object))
+
 (defun el-restore-string-codes (text extra)
   ;; A CL string stream holds Unicode scalars. Keep the exceptional
   ;; Emacs codes at their output offsets across escapes and delimiters.
@@ -464,14 +478,14 @@
 (defvar *el-string-properties* nil)
 
 (defun el-string-runs (string)
-  (when *el-string-properties* (values (gethash string *el-string-properties*))))
+  (when *el-string-properties* (values (gethash (el-string-data string) *el-string-properties*))))
 
 (defun el-store-string-runs (string runs)
   (cond ((some #'cdr runs)
          (unless *el-string-properties*
            (setq *el-string-properties* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
-         (setf (gethash string *el-string-properties*) runs))
-        (*el-string-properties* (remhash string *el-string-properties*)))
+         (setf (gethash (el-string-data string) *el-string-properties*) runs))
+        (*el-string-properties* (remhash (el-string-data string) *el-string-properties*)))
   string)
 
 (defun el-string-literal (items position)
@@ -705,6 +719,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
 (defvar *el-print-to-unibyte* nil)
 
 (defun el-print-string (string out noescape &optional bits truncated)
+  (setq string (el-string-data string))
   (when noescape (write-string (el-string string) out) (return-from el-print-string nil))
   (write-char #\" out)
   (let ((lines (el-cell (el-intern "print-escape-newlines")))
@@ -755,11 +770,25 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
             ((and (plusp depth) (eq op (el-intern ","))) (values "," (1- depth)))
             ((and (plusp depth) (eq op (el-intern ",@"))) (values ",@" (1- depth)))))))
 
+(defun el-printable-closure-p (x)
+  ;; Only source closures expose all the public slots. Native functions
+  ;; without retained source still use the unreadable-object printer.
+  (and (functionp x) (fboundp 'el-lambda-info)
+       (getf (el-lambda-info x) :source-body)))
+
+(defun el-print-elements (x)
+  (cond ((vectorp x) x)
+        ((functionp x)
+         (let ((slots (make-array (el-closure-length (el-lambda-info x)))))
+           (dotimes (i (length slots) slots)
+             (setf (aref slots i) (el-closure-ref x i)))))
+        (t (el-record-components x))))
+
 (defun el-print-candidate-p (x gensyms)
   (or (consp x)
       (and (vectorp x) (plusp (length x)) (not (bit-vector-p x)))
       (and gensyms (symbolp x) (not (el-initial-symbol-p x)))
-      (hash-table-p x) (el-record-object-p x)))
+      (hash-table-p x) (el-record-object-p x) (el-printable-closure-p x)))
 
 (defun el-print-numbers (object gensyms &optional preprocess)
   ;; Allocate labels on the second visit, in traversal order. Negative
@@ -775,27 +804,27 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                      old))
          (count 0) (todo (list object)))
     (when (and table (not preprocess))
-      (maphash (lambda (x mark)
-                 (when (and (typep mark 'fixnum) (el-print-candidate-p x t))
-                   (setq count (max count (abs mark)))))
-               table))
+      (el-maphash (lambda (x mark)
+                    (when (and (typep mark 'fixnum) (el-print-candidate-p x t))
+                      (setq count (max count (abs mark)))))
+                  table))
     (loop while todo for x = (pop todo) when (el-print-candidate-p x gensyms) do
       (unless table (setq table (make-hash-table :test 'eq)))
-      (let ((mark (gethash x table)))
+      (let ((mark (el-gethash x table)))
         (cond ((or (eq mark t) (and continuous (symbolp x) (not mark)))
-               (setf (gethash x table) (- (incf count))))
+               (el-puthash x (- (incf count)) table))
               ((not mark)
-               (setf (gethash x table) t)
+               (el-puthash x t table)
                (cond ((consp x) (when (cdr x) (push (cdr x) todo)) (push (car x) todo))
                      ((el-string-p x) (dolist (run (el-string-runs x)) (push (cdr run) todo)))
                      ((hash-table-p x)
                       (el-maphash (lambda (k v) (push v todo) (push k todo)) x))
                      ((not (symbolp x))
-                      (let ((slots (if (vectorp x) x (el-record-components x))))
+                      (let ((slots (el-print-elements x)))
                         (loop for i downfrom (1- (length slots)) to 0
                               do (push (aref slots i) todo)))))))))
     (when (and table (not preprocess))
-      (maphash (lambda (key mark) (when (eq mark t) (remhash key table))) table))
+      (el-maphash (lambda (key mark) (when (eq mark t) (el-remhash key table))) table))
     (when (or table (not preprocess)) (el-set slot table nil))
     table))
 
@@ -820,6 +849,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
 (defun el-print-fields (string)
   ;; Charset properties survive the default setting if any non-ASCII
   ;; character has an unexpected charset. Never alter the source plist.
+  (setq string (el-string-data string))
   (let ((runs (el-string-runs string)))
     (when runs
       (let* ((charset (el-intern "charset"))
@@ -847,10 +877,10 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
               finally (return fields))))))
 
 (defun el-print-reference (x numbers out)
-  (let ((n (and numbers (gethash x numbers))))
+  (let ((n (and numbers (el-gethash x numbers))))
     (cond ((integerp n)
            (if (minusp n)
-               (progn (format out "#~D=" (- n)) (setf (gethash x numbers) (- n)) nil)
+               (progn (format out "#~D=" (- n)) (el-puthash x (- n) numbers) nil)
                (progn (format out "#~D#" n) t)))
           ((el-string-p n) (write-string (el-string n) out) t))))
 
@@ -907,7 +937,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
             (:tail
              (let ((n (car x)) (tail (cdr x)))
                (cond ((null tail))
-                     ((or (not (consp tail)) (and numbers (gethash tail numbers)))
+                     ((or (not (consp tail)) (and numbers (el-gethash tail numbers)))
                       (write-string " . " out) (queue :object tail))
                      ((and limit (>= n limit)) (write-string " ..." out))
                      ((gethash tail active) (format out " . #~D" (gethash tail active)))
@@ -963,10 +993,10 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                          (if (eql limit 0)
                              (write-string "..." out)
                              (progn (queue :tail (cons 1 (cdr x))) (queue :object (car x))))))))
-               ((or (vectorp x) (el-record-object-p x))
-                (write-string (if (vectorp x) "[" "#s(") out)
-                (enter x (if (vectorp x) "]" ")"))
-                (queue :elements (cons 0 (if (vectorp x) x (el-record-components x)))))
+               ((or (vectorp x) (el-record-object-p x) (el-printable-closure-p x))
+                (write-string (cond ((vectorp x) "[") ((functionp x) "#[") (t "#s(")) out)
+                (enter x (if (or (vectorp x) (functionp x)) "]" ")"))
+                (queue :elements (cons 0 (el-print-elements x))))
                ((hash-table-p x)
                 (multiple-value-bind (header items truncated) (el-hash-description x limit)
                   (write-string "#s(" out)

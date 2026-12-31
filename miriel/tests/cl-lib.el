@@ -155,6 +155,15 @@
 
 ;; These walks do not terminate on circular inputs in GNU Emacs.
 (when (fboundp 'miriel-build-target)
+  (let* ((name (make-symbol "dynamic"))
+         (names (list name name)))
+    (setcdr (cdr names) names)
+    (unless (and (condition-case nil (cl-progv names nil nil) (circular-list t))
+                 (condition-case nil (cl-progv (list name 1) nil nil) (wrong-type-argument t))
+                 (not (boundp name))
+                 (null (catch 'done (cl-progv (list name) nil (throw 'done (symbol-value name)))))
+                 (not (boundp name)))
+      (error "cl-progv failed to validate dynamic bindings or restore an unbound variable")))
   (let ((circle (list 1 2 3)) (other (list 1 2 3 4 5)))
     (setcdr (last circle) circle)
     (setcdr (last other) other)

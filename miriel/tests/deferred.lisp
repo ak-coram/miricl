@@ -112,7 +112,16 @@
         (interactive (list (setq deferred-test-arg (1+ deferred-test-arg))))
         (list n deferred-test-arg)))"
    :mode :native :file "lexical-command.el" :lexical t)
-  (el-finish-definitions))
+  (let ((fn (el-function (el-intern "deferred-test-dynamic-command")))
+        (capturing (el-function (el-intern "deferred-test-lexical-command")))
+        (native (el-intern "native-comp-function-p")))
+    ;; Observing a pending body must not force its compilation.
+    (assert (not (el-funcall native fn)))
+    (assert (not (el-compiled-body fn)))
+    (el-finish-definitions)
+    (assert (el-funcall native fn))
+    (assert (equal (el-funcall (el-intern "subr-arity") fn) '(1 . 1)))
+    (assert (not (el-funcall native capturing)))))
 
 ;; An edited body supplied to make-interpreted-closure is new input.
 ;; Even a structurally equal replacement for a quoted object must retain

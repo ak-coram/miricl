@@ -115,6 +115,38 @@
           (setq start stop)))
       width)))
 
+(defun el-column-alignment (pos column end)
+  ;; A specified space replaces the whole display run. As in indent.c
+  ;; check_display_width, only :relative-width and :align-to accept floats.
+  (flet ((width-from (value start)
+           (when (and (realp value) (<= start value (+ start #x7fffffff)))
+             (- (if (integerp value) value (floor (+ value 0.5d0))) start)))
+         (first-width ()
+           ;; MULTIBYTE_BYTES_WIDTH counts glyphs in a display vector.
+           (let* ((code (el-char-at pos)) (table (editor-display-table))
+                  (glyphs (and table (el-char-ref table code))))
+             (if (el-character-vector-p glyphs)
+                 (min 1000 (length glyphs))
+                 (editor-character-width code (editor-variable "char-width-table")
+                                         (editor-tab-width) (if (editor-variable "ctl-arrow") 2 4))))))
+    (let* ((display (el-intern "display"))
+           (pair (el-get-char-property pos display nil nil t))
+           (spec (car pair)) (overlay (cdr pair)))
+      (when (and (consp spec) (el-eq (car spec) (el-intern "space")))
+        (let* ((props (cdr spec))
+               (absolute (el-plist-get props (el-intern ":width")))
+               (relative (el-plist-get props (el-intern ":relative-width")))
+               (width (or (and (integerp absolute) (width-from absolute 0))
+                          (width-from relative 0)
+                          (width-from (el-plist-get props (el-intern ":align-to")) column))))
+          (when width
+            ;; GNU scales the selected width after rounding.
+            (when (and relative (editor-variable "enable-multibyte-characters"))
+              (setq width (* width (first-width))))
+            (values (+ column width)
+                    (if overlay (min end (el-marker-position (el-overlay-rear overlay)))
+                        (el-property-change pos nil end nil display)))))))))
+
 (defun el-scan-column (end &optional goal (line (el-current-line)))
   ;; Return the column and position reached, the tab containing GOAL
   ;; if any, and the last glyph's starting column. Hidden text is
@@ -127,28 +159,31 @@
          (width (editor-tab-width)) (arrow (editor-variable "ctl-arrow"))
          (selective (eq t (editor-variable "selective-display")))
          (properties (or (el-text-properties text) (some #'el-marker-owner (el-text-markers text))))
-         (boundary (if properties pos end)) (column 0) hidden tab before)
+         (boundary (if properties pos end)) (column 0) hidden alignment tab before)
     ;; Ordinary column queries can measure the whole prefix in one call.
     (when (and (null goal) (not properties) arrow (not selective))
       (return-from el-scan-column
         (values (truncate (editor-cells (el-buffer-substring pos end) width)) end)))
     (loop while (< pos end) do
       (when (= pos boundary)
-        (setq hidden (eq (el-invisible-p pos) t)
-              boundary (el-char-property-change pos end nil)))
+        (setq hidden (eq (el-invisible-p pos) t))
+        (multiple-value-setq (alignment boundary)
+          (unless hidden (el-column-alignment pos column end)))
+        (unless alignment (setq boundary (el-char-property-change pos end nil))))
       (when (and (not hidden) goal (>= column goal)) (return))
       (multiple-value-bind (code next) (el-scan-code text byte nil)
         (unless hidden
           (setq before column)
-          (cond ((or (= code 10) (and selective (= code 13))) (return))
-                ((= code 9)
-                 (incf column (- width (mod column width)))
-                 (when (and goal (> column goal)) (setq tab pos)))
+          (cond (alignment (setq column alignment))
+                ((or (= code 10) (and selective (= code 13))) (return))
+                ((= code 9) (incf column (- width (mod column width))))
                 ((<= 32 code 126) (incf column))
                 ((< code 128) (incf column (if arrow 2 4)))
-                (t (incf column (truncate (editor-cells (string (code-char (el-display-code code))) width))))))
-        (incf pos)
-        (setq byte next)))
+                (t (incf column (truncate (editor-cells (string (code-char (el-display-code code))) width)))))
+          (when (and (= code 9) goal (> column goal)) (setq tab pos)))
+        (if alignment
+            (setq pos boundary byte (el-byte-offset text (1- pos)))
+            (setq pos (1+ pos) byte next))))
     (values column pos tab before)))
 
 (def-el "move-to-column" (column &optional force)
@@ -157,12 +192,13 @@
     (el-goto pos)
     (cond ((and force tab)
            (el-goto tab)
+           ;; Re-indent to the original end column. A tab with a display
+           ;; property need not have ended at an ordinary tab stop.
            (el-insert-char 32 (- column before))
-           (unless (editor-variable "indent-tabs-mode")
-             (let ((target (el-point)))
-               (el-delete-char 1)
-               (el-insert-char 32 (- reached column))
-               (el-goto target)))
+           (let ((target (el-point)))
+             (el-delete-char 1)
+             (editor-indent-from column reached)
+             (el-goto target))
            column)
           ((and (eq force t) (< reached column)) (editor-indent-from reached column))
           (t reached))))

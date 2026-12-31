@@ -191,6 +191,41 @@
         (not (frame-parameter nil key)))
    'frame-parameters))
 
+(save-window-excursion
+  (let* ((width (frame-text-width)) (height (frame-text-height))
+         (right (split-window-right (/ width 3)))
+         (minimum (frame-windows-min-size nil t nil t)))
+    (unwind-protect
+        (mirimacs-window-check
+         (and (condition-case err (progn (set-frame-size nil (1+ width) 'bad) nil)
+                (wrong-type-argument (equal err '(wrong-type-argument integerp bad))))
+              (= width (frame-text-width))
+              (condition-case nil (progn (set-frame-width nil (ash 1 31)) nil)
+                (args-out-of-range t))
+              (condition-case nil (progn (set-frame-height 'bad height) nil)
+                (wrong-type-argument t))
+              (let ((current-prefix-arg (+ 4 width))) (null (call-interactively 'set-frame-width)))
+              (null (set-frame-height (selected-frame) (+ height 3) t t))
+              (= (+ width 4) (frame-text-width) (nth 2 (window-edges right)))
+              (= (+ height 3) (frame-text-height))
+              (= (nth 3 (window-edges right)) (window-top-line (minibuffer-window)))
+              (null (set-frame-size nil 1 height))
+              (window-live-p right)
+              (>= (window-total-width) (window-min-size nil t))
+              (>= (window-total-width right) (window-min-size right t))
+              (= minimum (frame-text-width)))
+         'text-frame-resize)
+      (set-frame-size nil width height))))
+
+(mirimacs-window-check
+ (and (null (frame-parent)) (null (frame-parent nil))
+      (condition-case err (progn (frame-parent 42) nil)
+        (wrong-type-argument (equal err '(wrong-type-argument frame-live-p 42))))
+      (condition-case nil (progn (set-frame-parameter nil 'parent-frame (selected-frame)) nil)
+        (error t))
+      (null (frame-parent (selected-frame))))
+ 'frame-parent)
+
 (let ((old (frame-parameter nil 'left-fringe)))
   (unwind-protect
       (mirimacs-window-check
@@ -231,6 +266,22 @@
       (condition-case err (progn (tty-top-frame 'invalid) nil)
         (wrong-type-argument (equal err '(wrong-type-argument terminal-live-p invalid)))))
  'invalid-terminal)
+
+(let ((coding (keyboard-coding-system)))
+  (unwind-protect
+      (mirimacs-window-check
+       (and (condition-case nil (progn (send-string-to-terminal nil) nil)
+              (wrong-type-argument t))
+            (condition-case nil (progn (send-string-to-terminal "" 1) nil)
+              (wrong-type-argument t))
+            (null (send-string-to-terminal "" (selected-frame)))
+            (condition-case nil (progn (set-keyboard-coding-system-internal 'bad-coding) nil)
+              (coding-system-error t))
+            (eq coding (keyboard-coding-system))
+            (null (set-keyboard-coding-system-internal nil (frame-terminal)))
+            (eq (keyboard-coding-system (selected-frame)) 'no-conversion))
+       'terminal-io)
+    (set-keyboard-coding-system-internal coding)))
 
 (mirimacs-window-check
  (and (memq (frame-terminal) (terminal-list))

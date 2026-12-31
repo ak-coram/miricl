@@ -16,7 +16,11 @@
        (shorthands (el-file-shorthands source))
        (names (el-intern "read-symbol-shorthands"))
        (*el-compiling-library* t)
-       (*el-functions* (el-funcall (el-intern "copy-hash-table") *el-functions*))
+       ;; Function cells are read directly with CL:GETHASH. An Elisp
+       ;; hash table can store slot numbers in that index.
+       (*el-functions* (let ((copy (make-hash-table :test 'eq :size (hash-table-count *el-functions*))))
+                         (maphash (lambda (k v) (setf (gethash k copy) v)) *el-functions*)
+                         copy))
        (*el-definitions* (make-hash-table :test 'equal))
        (*el-parameters* (make-hash-table :test 'eq))
        (*el-documents* (make-hash-table :test 'eq))

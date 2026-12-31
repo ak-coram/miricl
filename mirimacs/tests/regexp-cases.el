@@ -7,7 +7,9 @@
                (equal (upcase "µßǅıſ") "ΜSSǄıſ")
                (equal (downcase "ẞ ǅΣ ſİ") "ß ǆς ſi̇")
                (equal (upcase-initials "ǆ xX ӓ ßﬁ") "ǅ XX Ӓ Ssﬁ")
-               (string-match "ß" "ẞ") (string-match "σσ" "Σς"))
+               (string-match "ß" "ẞ") (string-match "σσ" "Σς")
+               (equal (string-match "[e-hb-da-fΣz]" "IH") 1)
+               (not (string-match "[^e-hb-da-fΣz]" "ς")))
     (error "Inconsistent Unicode case mappings or regexp equivalences")))
 
 (with-temp-buffer
@@ -68,6 +70,25 @@
                    (wrong-type-argument t))
                  (eq (current-case-table) original))
       (error "Invalid case table changed current buffer"))))
+
+;; A malformed permutation need not return to its starting character.
+;; Mirimacs detects this when the first range test needs the full cycle.
+(when (eq system-type 'mirimacs)
+  (with-temp-buffer
+    (let* ((case-fold-search t)
+           (table (set-case-table (make-char-table 'case-table)))
+           (eqv (char-table-extra-slot table 2))
+           (pattern "[BZ]"))
+      (aset eqv ?X ?B)
+      (aset eqv ?B ?B)
+      (unless (and (string-match "[ZB]" "X")
+                   (condition-case nil (progn (string-match pattern "X") nil) (error t))
+                   (not (string-match "[z-a]" "X")))
+        (error "Wrong validation of a cyclic case table"))
+      (aset eqv ?B ?X)
+      (unless (string-match pattern "X")
+        (error "Case search did not recover after repairing the permutation")))))
+
 (with-temp-buffer
   (insert "01aßC23")
   (put-text-property 3 6 'case-origin 'body)

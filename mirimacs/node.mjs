@@ -21,13 +21,54 @@ if (process.argv[2] === '--mcp') {
 } else {
   const editor = await openEditor({target: 'node', image, ...geometry(process.stdout),
     onOutput: text => process.stdout.write(text)});
+  // Keep the terminal and MCP streams untouched unless the batch
+  // minibuffer requests input. One chunk can contain several replies.
+  let input, pending = Buffer.alloc(0);
+  async function readLine(prompt, mask) {
+    const raw = mask && process.stdin.isTTY && !process.stdin.isRaw;
+    if (raw) process.stdin.setRawMode(true);
+    try {
+      process.stdout.write(prompt);
+      input ??= process.stdin[Symbol.asyncIterator]();
+      const parts = [];
+      while (true) {
+        if (!pending.length) {
+          const chunk = await input.next();
+          if (chunk.done) return parts.length ? Buffer.concat(parts).toString() : false;
+          pending = chunk.value;
+        }
+        // minibuf.c stops at either CR or LF and masks each input byte.
+        const end = pending.findIndex(byte => byte === 10 || byte === 13);
+        const part = end < 0 ? pending : pending.subarray(0, end);
+        pending = pending.subarray(part.length + 1);
+        if (raw && part.includes(3)) throw Error('Quit');
+        if (mask) process.stdout.write(mask.repeat(part.length));
+        parts.push(part);
+        if (end >= 0) return Buffer.concat(parts).toString();
+      }
+    } finally {
+      if (raw) process.stdin.setRawMode(false);
+      if (mask) process.stdout.write('\n');
+    }
+  }
   try {
     const launch = editor.vm.elispFunction('mirimacs--launcher')();
-    const result = await launch(process.argv.slice(2), !!(process.stdin.isTTY && process.stdout.isTTY));
+    const exited = Promise.withResolvers();
+    function exit(status) {
+      // Suspend the guest until the finally block closes its VM. Let Node
+      // drain output normally, even when stdout is a pipe.
+      exited.resolve({status});
+      return new Promise(() => {});
+    }
+    const tty = !!(process.stdin.isTTY && process.stdout.isTTY);
+    const result = await Promise.race([launch(process.argv.slice(2), tty, exit, readLine), exited.promise]);
     if (result.error) throw Error(result.error.replace(/[\x00-\x1f\x7f-\x9f]/gu, '?'));
     if (result.terminal) {
       editor.frame = await editor.dispatch('resize');
       await terminal(editor);
     } else process.exitCode = result.status;
-  } finally {await editor.close();}
+  } finally {
+    try {await input?.return();}
+    finally {await editor.close();}
+  }
 }

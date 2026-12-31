@@ -19,7 +19,7 @@
   (cond ((< ch 256) ch) ((>= ch #x3fff80) (- ch #x3fff00)) (t -1)))
 
 (defun el-to-multibyte (string)
-  (unless (el-string-p string) (el-wrong-type "stringp" string))
+  (setq string (el-check-string string))
   ;; A high byte belongs to the eight-bit charset.  Even an ASCII-only
   ;; result needs the multibyte representation, including an empty one.
   (cond ((el-byte-string-p string)
@@ -47,7 +47,7 @@
   ;; ASCII-only CL strings already have unibyte semantics. Only the
   ;; eight-bit charset, not ordinary Latin-1 text, represents high bytes.
   (flet ((invalid (i) (el-error "Cannot convert character at index ~D to unibyte" i)))
-    (cond ((el-byte-string-p string) string)
+    (cond ((el-byte-string-p (el-string-data string)) string)
           ((stringp string)
            (let ((i (position-if (lambda (c) (> (char-code c) 127)) string)))
              (if i (invalid i) string)))
@@ -59,7 +59,7 @@
           (t (el-wrong-type "stringp" string)))))
 
 (defun el-base64-encode (string url option)
-  (unless (el-string-p string) (el-wrong-type "stringp" string))
+  (setq string (el-check-string string))
   (let* ((alphabet (if url "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
                            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
          (size (length string))
@@ -86,7 +86,7 @@
     result))
 
 (defun el-base64-decode (string &optional url ignore-invalid)
-  (unless (el-string-p string) (el-wrong-type "stringp" string))
+  (setq string (el-check-string string))
   (let* ((size (length string))
          (bytes (make-array (floor (* 3 size) 4) :element-type '(unsigned-byte 8)))
          (out 0) (bits 0) (count 0) pad)
@@ -252,6 +252,7 @@
 (el-defvar (el-intern "locale-coding-system") (el-intern "utf-8-unix"))
 (el-defvar (el-intern "last-coding-system-used") nil)
 (defvar *el-coding-receiver* nil)
+(defvar *el-coding-filter* nil)
 (el-defvar (el-intern "inhibit-null-byte-detection") nil)
 (el-defvar (el-intern "inhibit-eol-conversion") nil)
 
@@ -367,6 +368,7 @@
 (defvar *el-charset-codec* #'el-latin-codec)
 
 (defun el-utf8-encode (string &optional emacs)
+  (setq string (el-string-data string))
   (cond ((el-byte-string-p string) (copy-seq string))
         ((and (el-wide-string-p string) (some #'el-nonscalar-p string))
          ;; A raw byte is emitted directly to a file. Inside an Emacs
@@ -440,6 +442,7 @@
               finally (return (if (= out (length part)) part (subseq part 0 out)))))))
 
 (defun el-as-multibyte (string)
+  (setq string (el-string-data string))
   (el-to-multibyte
    (if (el-byte-string-p string)
        (el-decode-emacs-utf8 string 0 (length string) :reinterpret)
@@ -617,9 +620,9 @@
       (when finish (emit nil)))
     (subseq bytes 0)))
 
-(defun el-decode-charset-string (string coding convert eol)
+(defun el-decode-charset-string (string coding convert eol unibyte)
   (let* ((size (length string)) (units (make-array size :element-type '(unsigned-byte 32)))
-         (i 0) (out 0) last runs)
+         (i 0) (out 0) (extra 0) last runs)
     (loop while (< i size) for byte = (el-data-octet string i) do
       (multiple-value-bind (c width charset)
           ;; The DOS decoder needs one byte of lookahead after CR.
@@ -646,14 +649,21 @@
     (when (< out size) (setq units (subseq units 0 out)))
     (when (vectorp eol)
       (setq eol (el-byte-eol units) coding (el-coding-ending coding eol)))
+    ;; coding.c:produce_annotation counts decoded characters even when
+    ;; the destination stores their individual bytes.  End the final run
+    ;; at that count before decode_eol deletes CRs at buffer positions.
+    (when unibyte
+      (setq units (el-utf8-encode units t)
+            extra (- (length units) out))
+      (when (and (plusp extra) (cdar runs)) (push (list out) runs)))
     (setq units (el-convert-unit-eol units eol nil runs))
     (when runs (el-store-string-runs units runs))
-    (values units coding)))
+    (values units coding (- (length units) extra))))
 
-(defun el-convert-charset-string (string coding spec encode eol)
+(defun el-convert-charset-string (string coding spec encode eol unibyte)
   (multiple-value-bind (convert finish) (funcall *el-charset-codec* spec encode)
     (if encode (values (el-encode-charset-string string spec convert eol finish) coding)
-        (el-decode-charset-string string coding convert eol))))
+        (el-decode-charset-string string coding convert eol unibyte))))
 
 (defun el-detect-byte-codings (bytes &optional prefer-utf-8)
   ;; Only nominate decoders available in this runtime. In particular,
@@ -684,7 +694,7 @@
                (nconc candidates (list (el-intern "raw-text"))))))))
 
 (defun el-detect-coding-string (string &optional highest)
-  (unless (el-string-p string) (el-wrong-type "stringp" string))
+  (setq string (el-check-string string))
   (let* ((bytes (if (el-byte-string-p string) string (el-utf8-encode string t)))
          (choices (el-detect-byte-codings bytes))
          (ending (el-byte-eol bytes)))
@@ -710,10 +720,20 @@
               (if (eq choice (el-intern "undecided")) base choice))))
    ending))
 
-(defun el-convert-string (string coding encode &optional region nocopy)
-  (unless (el-string-p string) (el-wrong-type "stringp" string))
-  (let* ((spec (el-coding coding))
-         (attrs (el-coding-plist spec))
+(defun el-iso-2022-ascii-p (string attrs encode)
+  ;; ISO 2022 is stateful even with seven-bit input. Plain text in the
+  ;; initial ASCII designation needs only EOL conversion. Never consume
+  ;; a shift, escape sequence or non-ASCII byte as ordinary text.
+  (let* ((registers (el-plist-get attrs (el-intern ":designation")))
+         (g0 (and (vectorp registers) (plusp (length registers)) (aref registers 0))))
+    (and (eq (if (consp g0) (car g0) g0) (el-intern "ascii"))
+         (not (el-plist-get attrs (el-intern (if encode ":pre-write-conversion" ":post-read-conversion"))))
+         (not (el-plist-get attrs (el-intern (if encode ":encode-translation-table" ":decode-translation-table"))))
+         (loop for i below (length string) for c = (el-string-code string i)
+               always (or (<= 32 c 126) (member c '(9 10 13)))))))
+
+(defun el-convert-octets (string coding spec encode eol region)
+  (let* ((attrs (el-coding-plist spec))
          (type (el-plist-get attrs (el-intern ":coding-type")))
          (base (el-coding-base spec))
          (auto (eq base (el-intern "utf-8-auto")))
@@ -721,29 +741,17 @@
          (prefer-utf-8 (and undecided (el-plist-get attrs (el-intern ":prefer-utf-8"))))
          (raw (eq base (el-intern "raw-text")))
          (signature (or auto (eq base (el-intern "utf-8-with-signature"))))
-         ;; Detection still reports line endings when conversion is inhibited.
-         (eol (unless (el-value (el-intern "inhibit-eol-conversion")) (el-coding-eol spec)))
-         (used (or coding base))
+         (used coding)
          (result
-           (cond ((not coding) (if nocopy string (el-subseq string)))
-                 ;; As in code_convert_string, an identity conversion can
-                 ;; preserve the input's representation only with NOCOPY.
-                 ;; Buffers always go through the actual converter.
-                 ((and (not region) (el-plist-get attrs (el-intern ":ascii-compatible-p"))
-                       (loop with eol-char = (unless (or (null eol) (eql eol 0)) (if encode 10 13))
-                             for i below (length string) for c = (el-string-code string i)
-                             always (and (< c 128) (not (eql c eol-char)))))
-                  (cond (nocopy string)
-                        (encode (el-utf8-encode string))
-                        (t (el-to-multibyte (copy-seq string)))))
-                 ((or (eq (el-coding-category spec) (el-intern "coding-category-charset"))
+           (cond ((or (eq (el-coding-category spec) (el-intern "coding-category-charset"))
                       (eq (el-coding-category spec) (el-intern "coding-category-iso-8-2")))
-                  (return-from el-convert-string (el-convert-charset-string string coding spec encode eol)))
+                  (return-from el-convert-octets
+                    (el-convert-charset-string string coding spec encode eol (eq region :unibyte))))
                  ((and (not encode) (or undecided auto))
                   (let* ((bytes (if (el-byte-string-p string) string (el-utf8-encode string t)))
                          (choice (el-auto-decoder bytes base eol prefer-utf-8)))
                     (unless (eq (el-coding-base (el-coding choice)) base)
-                      (return-from el-convert-string (el-convert-string bytes choice nil region)))
+                      (return-from el-convert-octets (el-convert-string bytes choice nil region)))
                     ;; Pure ASCII can leave the coding system undecided.
                     (when (vectorp eol)
                       (setq eol (and (or region prefer-utf-8 (find 13 bytes)) (el-byte-eol bytes))
@@ -761,8 +769,9 @@
                   (if encode (el-utf8-encode string t) (el-to-multibyte (copy-seq string))))
                  ((and (eq base (el-intern "no-conversion")) (not encode))
                   (if (el-byte-string-p string) (copy-seq string) (el-to-multibyte (copy-seq string))))
-                 ((or raw undecided signature (eq base (el-intern "utf-8")) (eq base (el-intern "no-conversion"))
-                      (eq base (el-intern "utf-8-emacs")))
+                 ((or raw undecided signature (eq base (el-intern "no-conversion"))
+                      (eq (el-coding-category spec) (el-intern "coding-category-utf-8"))
+                      (and (eq type (el-intern "iso-2022")) (el-iso-2022-ascii-p string attrs encode)))
                   ;; CR and LF are ASCII, so transform their bytes even for
                   ;; strings containing non-Unicode Emacs raw characters.
                   (let ((bytes (if (and (not encode) (el-byte-string-p string)) string
@@ -782,14 +791,51 @@
                  (t (el-error "Unsupported string coding system: ~A" (el-symbol-name coding))))))
     (values result used)))
 
+(defun el-convert-string (string coding encode &optional region nocopy)
+  ;; REGION requests full conversion even for ASCII. A :BUFFER or
+  ;; :UNIBYTE destination also receives any pending post-read hook.
+  (let* ((original string)
+         (string (el-check-string string))
+         (spec (el-coding coding))
+         (attrs (el-coding-plist spec))
+         (eol (unless (el-value (el-intern "inhibit-eol-conversion")) (el-coding-eol spec))))
+    (unless coding
+      (return-from el-convert-string (values (if nocopy original (el-subseq string)) (el-coding-base spec))))
+    ;; code_convert_string allows the ASCII shortcut only for a string
+    ;; result. Mule clears :ascii-compatible-p for both UTF-7 variants.
+    (when (and (not region) (el-plist-get attrs (el-intern ":ascii-compatible-p"))
+               (loop with eol-char = (unless (or (null eol) (eql eol 0)) (if encode 10 13))
+                     for i below (length string) for c = (el-string-code string i)
+                     always (and (< c 128) (not (eql c eol-char)))))
+      (return-from el-convert-string
+        (values (cond (nocopy original)
+                      (encode (el-utf8-encode string))
+                      (t (el-to-multibyte (copy-seq string))))
+                coding)))
+    (let ((hook (el-plist-get attrs (el-intern (if encode ":pre-write-conversion"
+                                                   ":post-read-conversion")))))
+      (when (and hook (not *el-coding-filter*))
+        (el-error "Unsupported string coding system: ~A" (el-symbol-name coding)))
+      (when (and hook encode)
+        (setq string (funcall *el-coding-filter* hook string t)))
+      (if (or encode (null hook))
+          (el-convert-octets string coding spec encode eol region)
+          (multiple-value-bind (text used count) (el-convert-octets string coding spec nil eol region)
+            ;; Run the post-read function at the insertion point in the
+            ;; actual destination. Only string results use a work buffer.
+            (if (member region '(:buffer :unibyte))
+                (values text used count hook)
+                (values (funcall *el-coding-filter* hook text nil) used)))))))
+
 (defun el-code-string (string coding encode buffer &optional nocopy)
+  (setq coding (or coding (and buffer (el-intern "no-conversion"))))
   (multiple-value-bind (result used)
-      (el-convert-string string (or coding (and buffer (el-intern "no-conversion"))) encode
-                         (and buffer (not (eq buffer t))) nocopy)
-    (prog1 (cond ((or (null buffer) (eq buffer t)) result)
-                 (*el-coding-receiver* (funcall *el-coding-receiver* buffer result))
-                 (t (el-wrong-type "bufferp" buffer)))
-      (el-set (el-intern "last-coding-system-used") used))))
+      (cond ((or (null buffer) (eq buffer t))
+             (el-convert-string string coding encode nil nocopy))
+            (*el-coding-receiver* (funcall *el-coding-receiver* buffer string coding encode))
+            (t (el-check-string string) (el-coding coding) (el-wrong-type "bufferp" buffer)))
+    (el-set (el-intern "last-coding-system-used") used)
+    result))
 
 (def-el "decode-coding-string" (string coding &optional nocopy buffer)
   (el-code-string string coding nil buffer nocopy))
@@ -852,7 +898,7 @@
   ;; buffers it takes the accessible characters first, then encodes.
   (let ((string (el-string-p object)))
     (multiple-value-bind (text default)
-        (cond (string (values object nil))
+        (cond (string (values (el-string-data object) nil))
               (*el-digest-buffer* (funcall *el-digest-buffer* object start end))
               (t (el-wrong-type "string-or-buffer-p" object)))
       (setq coding (or coding default))

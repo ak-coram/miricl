@@ -18,10 +18,17 @@
            (values (ash (* sign mantissa) (max 0 exponent)) (ash 1 (max 0 (- exponent))))))
         ((and (consp time) (integerp (car time)) (integerp (cdr time)) (plusp (cdr time)))
          (values (car time) (cdr time)))
-        ((and (consp time) (<= 2 (el-list-length time) 4) (every #'integerp time))
-         (let ((ticks (+ (ash (first time) 16) (second time))) (hz 1))
-           (dolist (part (cddr time))
-             (setq ticks (+ (* ticks 1000000) part) hz (* hz 1000000)))
+        ((and (consp time) (integerp (car time)) (consp (cdr time)) (integerp (second time)))
+         ;; Like decode_lisp_time, read only the timestamp prefix.  Older
+         ;; timestamps can also put microseconds in the cdr after LOW.
+         (let ((ticks (+ (ash (first time) 16) (second time))) (hz 1) (tail (cddr time)))
+           (flet ((add-part (part)
+                    (unless (typep part 'fixnum) (el-error "Invalid time specification"))
+                    (setq ticks (+ (* ticks 1000000) part) hz (* hz 1000000))))
+             (cond ((consp tail)
+                    (add-part (car tail))
+                    (when (consp (cdr tail)) (add-part (cadr tail))))
+                   (tail (add-part tail))))
            (values ticks hz)))
         (t (el-error "Invalid time specification"))))
 
@@ -158,9 +165,11 @@
                   (left (when end (/ (- end (get-internal-real-time)) internal-time-units-per-second)))
                   (delay (if (and left next) (min left next) (or left next))))
              (when (and left (not (plusp left))) (return))
-             (cond (gate (miricl-threads:wait-on-semaphore gate :timeout delay))
-                   (delay (sleep delay))
-                   (t (return)))))
+             (unless (or gate delay) (return))
+             (el-thread-wait
+              (lambda ()
+                (if gate (miricl-threads:wait-on-semaphore gate :timeout delay)
+                    (sleep delay))))))
       (when gate
         (miricl-threads:without-interrupts
           (setq *el-process-waiters* (delete gate *el-process-waiters*)))))))
@@ -171,12 +180,16 @@
       (el-dispatch-process-output)
       (and ready (funcall ready)))))
 
-(def-el "sleep-for" (seconds &optional milliseconds)
+(defun el-sleep-for (seconds &optional (milliseconds nil supplied))
   (unless (realp seconds) (el-wrong-type "numberp" seconds))
   (when (and milliseconds (not (typep milliseconds 'fixnum))) (el-wrong-type "fixnump" milliseconds))
   (let ((duration (+ seconds (/ (or milliseconds 0) 1000))))
-    (when (plusp duration) (el-wait-with-timers duration)))
+    (when (plusp duration)
+      (let ((*el-frames* (el-primitive-frames
+                          (list* t (el-intern "sleep-for") seconds (when supplied (list milliseconds))))))
+        (el-wait-with-timers duration))))
   nil)
+(el-primitives ("sleep-for" (seconds &optional milliseconds) el-sleep-for))
 
 (def-el "funcall-with-delayed-message" (timeout message function)
   (unless (realp timeout) (el-wrong-type "numberp" timeout))

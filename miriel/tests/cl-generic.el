@@ -2,6 +2,15 @@
 (require 'cl-generic)
 (require 'map)
 
+;; The editor's Help signature keeps &key even though the dispatcher
+;; receives the keywords as a rest argument.
+(when (fboundp 'cl-generic-p)
+  (cl-defgeneric miriel-test-signature (_value &key mode))
+  (unless (equal (help-split-fundoc (documentation 'miriel-test-signature t)
+                                    'miriel-test-signature 'usage)
+                 "(miriel-test-signature VALUE &key MODE)")
+    (error "Generic documentation lost the original argument list")))
+
 (cl-defgeneric miriel-array-kind (value))
 (cl-defmethod miriel-array-kind ((value array)) (list 'array value))
 (cl-defmethod miriel-array-kind ((value string))

@@ -1239,8 +1239,8 @@ jobs:
             repl/build/miriel.html
           if-no-files-found: error
 
-  mirimacs-build:
-    name: Build mirimacs
+  mirimacs-prepare:
+    name: Prepare mirimacs editors and generated libraries
     needs: runtime
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -1251,7 +1251,63 @@ jobs:
         with:
           just: 'true'
       - *runtime-images
-      - run: just build-mirimacs
+      - run: |
+          just _js-tools
+          node scripts/build-mirimacs.mjs miricl.wasm build/mirimacs build/mirimacs-work
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mirimacs-checkpoints
+          path: |
+            build/mirimacs/
+            build/mirimacs-work/editors.bin
+          if-no-files-found: error
+          overwrite: true
+
+  # Both targets consume the same native bundles. Divide whole library
+  # directories between runners without changing their compile order.
+  mirimacs-libraries:
+    name: Compile mirimacs libraries / ${{ matrix.shard }}
+    needs: mirimacs-prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
+      - &mirimacs-checkpoints
+        uses: actions/download-artifact@v8
+        with:
+          name: mirimacs-checkpoints
+          path: build
+      - run: node scripts/mirimacs-libraries.mjs build/mirimacs build/mirimacs-work ${{ matrix.shard }} ${{ strategy.job-total }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mirimacs-libraries-${{ matrix.shard }}
+          path: build/mirimacs-work/libraries/*.wasm
+          if-no-files-found: error
+          overwrite: true
+
+  mirimacs-build:
+    name: Assemble and verify both mirimacs images
+    needs: mirimacs-libraries
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-miricl
+        with:
+          just: 'true'
+      - *mirimacs-checkpoints
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mirimacs-libraries-*
+          merge-multiple: true
+          path: build/mirimacs-work/libraries
+      - run: |
+          just _js-tools
+          node scripts/mirimacs-libraries.mjs build/mirimacs build/mirimacs-work install
       - uses: actions/upload-artifact@v7
         with:
           name: mirimacs-site

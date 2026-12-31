@@ -24,8 +24,12 @@
              (not (locate-library "radix-tree" t))
              (equal (locate-file "emacs-lisp" load-path nil (lambda (path)
                       (and (file-directory-p path) 'dir-ok))) "/.mirimacs/31.1/lisp/emacs-lisp")
-             (interpreted-function-p (symbol-function 'command-execute))
-             (not (compiled-function-p (symbol-function 'command-execute)))
+             (let ((fn (symbol-function 'command-execute)))
+               (and (compiled-function-p fn) (native-comp-function-p fn)
+                    (not (interpreted-function-p fn))))
+             (let ((fn (symbol-function 'last)))
+               (and (native-comp-function-p fn) (equal (subr-arity fn) '(1 . 2))
+                    (equal (help-function-arglist fn 'names) '(list &optional n))))
              (compiled-function-p (symbol-function 'point))
              (equal (format-time-string "%Y-%m-%d %H:%M:%S" 0 t) "1970-01-01 00:00:00")
              (= (car (current-time-zone 1704067200 "America/New_York")) -18000)
@@ -43,6 +47,34 @@
              (equal (interactive-form 'left-char) '(interactive "^p"))
              (not (featurep 'radix-tree)))
   (error "Invalid restored editor state"))
+
+;; Check the digests absent from Web Crypto on both editor targets.
+;; These lengths straddle SHA-224's length field and a full SHA3-256 block.
+(let ((algorithms (secure-hash-algorithms)))
+  (dolist (algorithm '(sha224 sha3-224 sha3-256 sha3-384 sha3-512))
+    (unless (memq algorithm algorithms)
+      (error "Missing secure-hash algorithm %S" algorithm)))
+  (unless (condition-case nil (progn (secure-hash (make-symbol "sha224") "") nil)
+            (error t))
+    (error "Accepted an uninterned digest name"))
+  (dolist (sample '((sha224 0 "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f")
+                    (sha224 55 "fb0bd626a70c28541dfa781bb5cc4d7d7f56622a58f01a0b1ddd646f")
+                    (sha224 56 "d40854fc9caf172067136f2e29e1380b14626bf6f0dd06779f820dcd")
+                    (sha3-224 0 "6b4e03423667dbb73b6e15454f0eb1abd4597f9a1b078e3f5b5a6bc7")
+                    (sha3-256 135 "8094bb53c44cfb1e67b7c30447f9a1c33696d2463ecc1d9c92538913392843c9")
+                    (sha3-256 136 "3fc5559f14db8e453a0a3091edbd2bc25e11528d81c66fa570a4efdcc2695ee1")))
+    (unless (equal (secure-hash (car sample) (make-string (cadr sample) ?a)) (nth 2 sample))
+      (error "Digest padding failed for %S" sample))))
+(unless (and (equal (secure-hash 'sha3-384 "λ😀")
+                    (concat "3d9de654a815184642c1bc352b23c4ff3808a1e25b3262cb"
+                            "23f8a21821a52f174895ea7aa53e2bb5be6975ddc0d97cfe"))
+             (equal (secure-hash 'sha3-512 (unibyte-string 0 255 1 128))
+                    (concat "f40f06c2edc8fce462db2f851498854d16abab3b8766d01b9f911caa3ab1ff3d"
+                            "19b5913911d9ae01f1638998beeafdc81bb49ee232047f49f6463ff8fa0ad4c9"))
+             (equal (secure-hash 'sha3-224 "λ😀" nil nil t)
+                    (unibyte-string 97 192 139 106 239 4 104 169 214 154 74 55 226 198
+                                    214 210 83 141 126 47 177 255 22 42 101 2 207 196)))
+  (error "Mismatched Unicode or binary digest"))
 
 (message "Ready %d" 1)
 (let ((inhibit-message t))
@@ -114,6 +146,7 @@
                (autoloadp (symbol-function 'srecode-compile-templates))
                (autoloadp (symbol-function 'dired-do-find-regexp))
                (autoloadp (symbol-function 'erc-track-minor-mode))
+               (autoloadp (symbol-function 'erc-autojoin-mode))
                (autoloadp (symbol-function 'org-element-cache-map))
                (consp tramp--startup-hook)
                (autoloadp (symbol-function 'ibuffer-do-print))
@@ -277,6 +310,17 @@
                       (lambda (button)
                         (kill-local-variable 'mouse-1-click-follows-link)
                         (message "Followed %s" (button-label button)))))
+
+;; Neither embedded editor has a stdin reader. A batch confirmation
+;; must stop at EOF, leaving the next command's events untouched.
+(let ((mirimacs--batch-output t) (noninteractive nil) (use-short-answers nil)
+      (unread-command-events '(?n ?o ?\r))
+      (minibuffer-setup-hook (list (lambda () (error "Batch read entered the minibuffer")))))
+  (unless (and (condition-case nil (progn (yes-or-no-p "Save?") nil)
+                 (end-of-file t))
+               (equal unread-command-events '(?n ?o ?\r))
+               (zerop (minibuffer-depth)))
+    (error "Batch confirmation did not stop at EOF")))
 
 (defun mirimacs-test-reader ()
   (interactive)

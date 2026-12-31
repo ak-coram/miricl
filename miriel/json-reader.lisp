@@ -104,7 +104,7 @@
       (values number i))))
 
 (defun el-json-read (source args bufferp)
-  (unless (el-string-p source) (el-wrong-type "stringp" source))
+  (setq source (el-check-string source))
   (multiple-value-bind (null false object array) (el-json-options args t)
     ;; Scan punctuation at original offsets. Check the original codes
     ;; inside quoted strings, where non-ASCII characters are permitted.

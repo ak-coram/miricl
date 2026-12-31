@@ -65,6 +65,29 @@
           (error "Missing parameter binding during an arity error"))))
   (remove-variable-watcher 'miriel-watch-dynamic #'miriel-watch-record))
 
+;; A function compiled before DEFVARALIAS must bind the current target.
+;; Cleanup can remove a watcher before either binding is unwound.
+(defvar miriel-watch-alias 'initial)
+(defun miriel-watch-let-alias ()
+  (let ((miriel-watch-alias 'temporary))
+    (unwind-protect (throw 'escape miriel-watch-dynamic)
+      (remove-variable-watcher 'miriel-watch-dynamic #'miriel-watch-record))))
+
+(unwind-protect
+    (progn
+      (defvaralias 'miriel-watch-alias 'miriel-watch-dynamic)
+      (setq miriel-watch-events nil)
+      (unless (and (eq (catch 'escape
+                         (let ((miriel-watch-dynamic 'outer))
+                           (add-variable-watcher 'miriel-watch-dynamic #'miriel-watch-record)
+                           (miriel-watch-let-alias)))
+                       'temporary)
+                   (eq miriel-watch-dynamic 'initial)
+                   (equal miriel-watch-events '((outer temporary let nil))))
+        (error "Late alias binding or watcher removal failed")))
+  (remove-variable-watcher 'miriel-watch-dynamic #'miriel-watch-record)
+  (internal-delete-indirect-variable 'miriel-watch-alias))
+
 ;; A default write through an alias first notifies for the alias, then
 ;; uses SET on the plain variable. Its watcher may veto that final write.
 (let* ((var (make-symbol "plain")) (alias (make-symbol "alias"))

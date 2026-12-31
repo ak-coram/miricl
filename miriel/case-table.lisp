@@ -121,22 +121,39 @@
           ((/= code (el-case-code down code)) :upper)
           ((/= code (el-case-code (el-cases-up cases) code)) :lower))))
 
-(defun el-case-in-range (code lo hi cases)
-  (or (<= lo code hi)
-      (and cases (<= lo (el-case-fold-code code cases) hi))
-      (and cases
-           (if (and (eq (el-cases-down cases) *el-bootstrap-case-table*)
-                    (<= 128 code #x10ffff) (not (el-char-ref (el-cases-eqv cases) code)))
-               (<= lo (char-code (char-upcase (code-char code))) hi)
-               ;; A user-supplied permutation can be malformed. Detect
-               ;; cycles that never return to CODE without a size limit.
-               (let ((eqv (el-cases-eqv cases)) (slow code) (step nil))
-                 (loop for c = (el-char-ref eqv code) then (el-char-ref eqv c)
-                       while (and c (/= (el-check-char-code c) code))
-                       when (<= lo c hi) return t
-                       do (when step (setq slow (el-char-ref eqv slow)))
-                          (setq step (not step))
-                          (when (eql c slow) (el-error "Malformed case equivalences for ~S" code))))))))
+(defun el-case-range-member (code spans)
+  (loop with low = 0 with high = (length spans)
+        while (< low high)
+        for mid = (ash (+ low high) -1)
+        for span = (aref spans mid)
+        do (cond ((< code (car span)) (setq high mid))
+                 ((> code (cdr span)) (setq low (1+ mid)))
+                 (t (return t)))))
+
+(defun el-case-in-range (code ranges cases)
+  ;; Walk the live case table once per character. Only a hit in the
+  ;; first range can stop validation early. A later hit must wait until
+  ;; the first test finishes, since a malformed permutation can signal.
+  (let ((lo (caar ranges)) (hi (cdar ranges)) (more (cdr ranges)) found)
+    (flet ((match (c)
+             (cond ((<= lo c hi) t)
+                   ((and more (not found)) (setq found (el-case-range-member c more)) nil))))
+      (or (match code)
+          (and cases (match (el-case-fold-code code cases)))
+          (and cases
+               (if (and (eq (el-cases-down cases) *el-bootstrap-case-table*)
+                        (<= 128 code #x10ffff) (not (el-char-ref (el-cases-eqv cases) code)))
+                   (match (char-code (char-upcase (code-char code))))
+                   ;; Detect cycles that never return to CODE without a size limit.
+                   (let ((eqv (el-cases-eqv cases)) (slow code) (step nil))
+                     (loop for c = (el-char-ref eqv code) then (el-char-ref eqv c)
+                           while (and c (/= (el-check-char-code c) code))
+                           when (match c) return t
+                           do (when step (setq slow (el-char-ref eqv slow)))
+                              (setq step (not step))
+                              (when (eql c slow)
+                                (el-error "Malformed case equivalences for ~S" code))))))
+          found))))
 
 ;;; Case conversion, including the word boundaries used by capitalize.
 (el-defvar (el-intern "case-symbols-as-words") nil)
@@ -189,6 +206,7 @@
     (logior (logand event #xfc00000) (if byte (logand 255 result) result))))
 
 (defun el-casify-string (text action cases &optional buffer)
+  (setq text (el-string-data text))
   (let* ((size (length text))
          (bytes (if buffer (not (el-value (el-intern "enable-multibyte-characters")))
                     (el-byte-string-p text)))

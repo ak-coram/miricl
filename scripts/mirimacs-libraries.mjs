@@ -1,28 +1,37 @@
 // Compile the shared Elisp archive in disposable editors. Only native bundles
 // cross from the compiler VMs to the clean Node and browser checkpoints.
-import {copyFile, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {copyFile, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {availableParallelism, tmpdir} from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {deserialize} from 'node:v8';
 import {isMainThread, parentPort, Worker, workerData} from 'node:worker_threads';
 import {loadMiricl} from './miricl-loader.mjs';
 import {writeLibraries} from './mirimacs-archive.mjs';
 
-export async function buildLibraries({checkpoints, site, sources, dataRoot, data}) {
+export function libraryJobs(files, index, total) {
   // Use the entire archive, including generated files that become visible
   // only after preload. Keep compilation order within a directory independent
   // of CPU count, so scheduling cannot change the available macros.
-  const files = [...sources.keys()].sort().map((name, index) => ({name, index}));
   const groups = Map.groupBy(files, file => path.posix.dirname(file.name));
+  if (!Number.isSafeInteger(index) || !Number.isSafeInteger(total) || index < 0 ||
+      index >= total || total > groups.size) throw Error('Invalid library shard');
   const jobs = [...groups].map(([name, files]) => ({
-    name, files, size: files.reduce((total, file) => total + sources.get(file.name).length, 0),
-  })).sort((a, b) => a.size - b.size);
+    name, files, size: files.reduce((sum, file) => sum + file.size, 0),
+  })).sort((a, b) => b.size - a.size);
+  // Schedule the largest directories first on the least loaded runner.
+  const loads = Array(total).fill(0);
+  return jobs.filter(job => {
+    const runner = loads.indexOf(Math.min(...loads));
+    loads[runner] += job.size;
+    return runner === index;
+  }).reverse();
+}
+
+async function runJobs(site, directory, archive, {checkpoints, files, dataRoot, data, component, peak}, jobs) {
   // Budget the observed peak of the entire preceding bootstrap (including
   // concurrent target builds) for each worker. Never start more than one per CPU.
-  const peak = process.resourceUsage().maxRSS * 1024;
-  const count = Math.max(1, Math.min(jobs.length, availableParallelism(), Math.floor(process.availableMemory() / peak)));
-  const directory = await mkdtemp(path.join(tmpdir(), 'mirimacs-libraries-'));
-  const archive = path.join(directory, 'lisp.tar');
+  const count = Math.max(1, Math.min(availableParallelism(), Math.floor(process.availableMemory() / peak)));
   const active = new Set();
   function run(task) {
     return new Promise((resolve, reject) => {
@@ -40,31 +49,69 @@ export async function buildLibraries({checkpoints, site, sources, dataRoot, data
       });
     });
   }
-  async function compile() {
-    while (jobs.length) {
-      const job = jobs.pop();
-      console.log('Compiling', job.files.length, 'Elisp libraries in', job.name);
-      // Compile-time dependencies such as org-persist create temporary
-      // directories. The browser checkpoint owns a private Wasm filesystem.
-      // The Node editor would need access to the build machine's files.
-      await run({checkpoint: checkpoints.get('browser'), ...job});
-    }
-  }
   try {
-    await writeLibraries(archive, sources);
-    console.log('Compiling', files.length, 'Elisp libraries with', count, 'workers');
-    await Promise.all(Array.from({length: count}, compile));
-    const images = new Map();
-    for (const [target, checkpoint] of checkpoints) {
-      console.log('Installing Elisp libraries for', target);
-      images.set(target, await run({checkpoint, target, files, dataRoot, data}));
+    if (jobs) {
+      const workers = Math.min(count, jobs.length);
+      console.log('Compiling', jobs.reduce((n, job) => n + job.files.length, 0), 'Elisp libraries with', workers, 'workers');
+      await Promise.all(Array.from({length: workers}, async () => {
+        while (jobs.length) {
+          const job = jobs.pop();
+          console.log('Compiling', job.files.length, 'Elisp libraries in', job.name);
+          // Compile-time dependencies such as org-persist create temporary
+          // directories. Only the browser checkpoint has a private filesystem.
+          await run({checkpoint: checkpoints.get('browser'), ...job});
+        }
+      }));
+      return;
     }
-    await copyFile(archive, path.join(site, 'lisp.tar'));
-    return images;
+    // Both installers consume every bundle. A missing file fails the build.
+    const images = new Map();
+    const targets = checkpoints.entries();
+    await Promise.all(Array.from({length: Math.min(count, checkpoints.size)}, async () => {
+      for (const [target, checkpoint] of targets) {
+        console.log('Installing Elisp libraries for', target);
+        images.set(target, await run({checkpoint, target, files, dataRoot, data}));
+      }
+    }));
+    const installed = path.join(site, 'lisp.tar');
+    if (archive !== installed) await copyFile(archive, installed);
+    const {writeMcpAssets} = await import('./build-launcher.mjs');
+    for (const [target, image] of images) {
+      const filename = 'mirimacs-' + target + '.wasm';
+      await writeFile(path.join(site, filename), image);
+      console.log('Built', filename, image.length, 'bytes');
+      if (target === 'node') await writeMcpAssets(path.join(site, 'mcp'), 'miriel', image, component);
+    }
   } finally {
-    jobs.length = 0;
+    if (jobs) jobs.length = 0;
     await Promise.allSettled([...active].map(worker => worker.terminate()));
+  }
+}
+
+export async function buildLibraries(site, inputs, sources) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'mirimacs-libraries-'));
+  try {
+    const archive = path.join(directory, 'lisp.tar');
+    await writeLibraries(archive, sources);
+    await runJobs(site, directory, archive, inputs, libraryJobs(inputs.files, 0, 1));
+    await runJobs(site, directory, archive, inputs);
+  } finally {
     await rm(directory, {recursive: true, force: true});
+  }
+}
+
+if (isMainThread && import.meta.main) {
+  const [site, staging, shard, total] = process.argv.slice(2);
+  const inputs = deserialize(await readFile(path.join(staging, 'editors.bin')));
+  const directory = path.join(staging, 'libraries');
+  const archive = path.join(site, 'lisp.tar');
+  if (shard === 'install') await runJobs(site, directory, archive, inputs);
+  else {
+    // Deserialized views share the entire staging buffer. Each directory
+    // worker only needs a copy of the browser checkpoint.
+    inputs.checkpoints.set('browser', new Uint8Array(inputs.checkpoints.get('browser')));
+    await mkdir(directory, {recursive: true});
+    await runJobs(site, directory, archive, inputs, libraryJobs(inputs.files, Number(shard), Number(total)));
   }
 }
 

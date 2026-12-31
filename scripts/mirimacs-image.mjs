@@ -57,7 +57,7 @@ async function build() {
     if (vm.evaluateClojure || vm.evaluateElisp) throw Error('Build mirimacs from plain miricl.');
     for (const file of [
       ...['packages', 'reader', 'runtime', 'numbers', 'builder', 'lower', 'cl-seq', 'cl-lib', 'library-loader',
-        'eieio', 'struct', 'terminal', 'coding', 'json', 'json-reader', 'char-table', 'case-table',
+        'eieio', 'struct', 'terminal', 'coding', 'ccl', 'json', 'json-reader', 'char-table', 'case-table',
         'category', 'syntax', 'regexp', 'completion', 'threads',
         'process', 'pipe', 'interop', 'time', 'session'].map(name => 'miriel/' + name + '.lisp'),
       'compatibility/utf8.lisp',
@@ -123,7 +123,7 @@ async function build() {
       sources.set('leim/leim-list.el', await vm.readFile('/mirimacs/leim-list.el'));
       publish('leim');
     }
-    vm.mountFile('/mirimacs/libraries', lines(autoloadOutputs));
+    vm.mountFile('/mirimacs/libraries', lines([...autoloadOutputs, ...outputs.browser.indexes]));
     await stage('applications');
     phase = 'save';
     const image = await extendImageAdapter(vm.saveImage(), '../miriel/session.mjs');
@@ -156,6 +156,14 @@ async function build() {
       for (const [, file] of grammars)
         sources.set('cedet/' + file, await vm.readFile('/mirimacs/cedet/' + file));
       publish('grammars');
+      // Scan the complete corpus, including the generated parsers. Custom
+      // needs the original preload history without the grammar generators.
+      vm.close();
+      vm = await loadMiricl(image, options);
+      await stage('indexes');
+      for (const name of outputs.browser.indexes)
+        sources.set(name, await vm.readFile('/mirimacs/' + name));
+      publish('indexes');
     }
     return image;
   } catch (error) {

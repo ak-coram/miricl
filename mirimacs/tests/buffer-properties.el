@@ -50,6 +50,27 @@
       (error "A nil face must mask a category until removed"))))
 
 (with-temp-buffer
+  (insert "abcdefg")
+  (put-text-property 2 6 'tag 'value)
+  (narrow-to-region 3 5)
+  (let ((target (current-buffer)))
+    (with-temp-buffer
+      (unless (and (null (next-property-change 3 target))
+                   (null (previous-property-change 5 target))
+                   (null (next-single-property-change 3 'tag target))
+                   (null (previous-single-property-change 5 'tag target))
+                   (= 6 (next-single-property-change 3 'tag target 7))
+                   (= 2 (previous-single-property-change 5 'tag target 1))
+                   (condition-case nil (progn (next-property-change 2 target) nil)
+                     (args-out-of-range t))
+                   (condition-case nil (progn (previous-property-change 6 target) nil)
+                     (args-out-of-range t)))
+        (error "Property scans lost the target buffer's restriction or explicit limit"))))
+  (put-text-property 3 4 'tag 'other)
+  (unless (= 4 (next-property-change 3) (previous-single-property-change 5 'tag))
+    (error "Property scans missed a change inside a restriction")))
+
+(with-temp-buffer
   (let* ((tag (list 'a)) (other (list 'a))
          (s (propertize "界😀abc" 'tag tag)))
     (put-text-property 1 4 'face 'italic s)

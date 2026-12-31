@@ -1,4 +1,43 @@
 ;;; Explicit coding with markers, text properties and buffer destinations.
+(let* ((bytes (string-as-unibyte "one\r\ntwo\r\n"))
+       (text (decode-coding-string bytes 'iso-2022-7bit)))
+  (unless (and (eq last-coding-system-used 'iso-2022-7bit-dos)
+               (equal text "one\ntwo\n") (multibyte-string-p text)
+               (let ((encoded (encode-coding-string text 'iso-2022-7bit-dos)))
+                 (and (equal bytes encoded) (not (multibyte-string-p encoded)))))
+    (error "ASCII text in the initial ISO 2022 designation lost its line endings")))
+
+;; The pre-write function in utf-7.el switches to another work buffer.
+;; Region conversion must consume that buffer and preserve the source.
+(with-temp-buffer
+  (insert "<A+πあ>")
+  (goto-char 2)
+  (let ((source (current-buffer))
+        (bytes (encode-coding-region 2 6 'utf-7 t)))
+    (unless (and (eq (current-buffer) source) (equal (buffer-string) "<A+πあ>")
+                 (= (point) 2) (eq last-coding-system-used 'utf-7)
+                 (equal bytes "A+-+A8AwQg") (not (multibyte-string-p bytes))
+                 (= (encode-coding-region 2 6 'utf-7) (length bytes))
+                 (equal (buffer-string) (concat "<" bytes ">"))
+                 (= (decode-coding-region 2 (+ 2 (length bytes)) 'utf-7) 4)
+                 (equal (buffer-string) "<A+πあ>") (= (point) 2))
+      (error "UTF-7 conversion lost the source, encoded bytes or point"))))
+
+;; A post-read conversion runs at the insertion point in the destination.
+;; Its nested UTF-16BE conversion inserts individual bytes in this buffer.
+(with-temp-buffer
+  (set-buffer-multibyte nil)
+  (insert "<>")
+  (goto-char 2)
+  (let ((bytes (encode-coding-string "a&bあ\n" 'utf-8)))
+    (unless (and (condition-case nil (progn (decode-coding-string "&x" 'utf-7-imap) nil)
+                   (wrong-type-argument t))
+                 (= (decode-coding-string "a&-b&MEI-\r\n" 'utf-7-imap nil (current-buffer))
+                    (length bytes))
+                 (eq last-coding-system-used 'utf-7-imap-dos)
+                 (equal (buffer-string) (concat "<" bytes ">")) (= (point) 2))
+      (error "UTF-7 IMAP post-read conversion lost bytes, count or point"))))
+
 (with-temp-buffer
   (insert "x" (propertize "é𝄞A" 'face 'bold) "y")
   (let ((m (copy-marker 3)) (n (copy-marker 3 t))
@@ -40,14 +79,58 @@
           (error "Decoded destination lost charset, text or point"))))
     (with-temp-buffer
       (set-buffer-multibyte nil)
-      (let ((target (current-buffer)))
+      (let* ((target (current-buffer)) changes
+             (after-change-functions
+              (list (lambda (&rest args) (push (cons (point) args) changes)))))
         (with-current-buffer source
           (unless (= 2 (decode-coding-region 1 4 'latin-9 target))
             (error "Wrong number of decoded characters")))
         (unless (and (= 1 (point)) (equal (buffer-string) (unibyte-string 226 130 172 10))
+                     (eq (get-text-property 3 'charset) 'iso-8859-15)
+                     (null (get-text-property 4 'charset))
                      (= 1 (decode-coding-string (unibyte-string 195 169) 'utf-8 nil target))
-                     (equal (buffer-string) (unibyte-string 195 169 226 130 172 10)))
-          (error "Wrong bytes in unibyte destination"))))))
+                     (equal (buffer-string) (unibyte-string 195 169 226 130 172 10))
+                     (equal changes '((1 1 2 0) (1 1 3 0))))
+          (error "Wrong bytes or change notification in unibyte destination"))))))
+
+(with-temp-buffer
+  (insert "<>")
+  (goto-char 2)
+  (let* (changes
+         (before-change-functions (list (lambda (&rest _) (goto-char (point-max)))))
+         (after-change-functions
+          (list (lambda (&rest args) (push (cons (point) args) changes) (goto-char 1)))))
+    (unless (and (= 0 (decode-coding-string "" 'utf-8 nil (current-buffer)))
+                 (= 1 (point))
+                 (= 2 (encode-coding-string "é" 'utf-8 nil (current-buffer)))
+                 (= 1 (point))
+                 (equal changes '((3 3 5 0) (3 3 3 0))))
+      (error "Coding conversion ignored point changes made by hooks"))))
+
+;; Charset ranges count decoded characters even when a unibyte buffer
+;; receives more bytes.  Switching representation relocates those ranges.
+(dolist (in-place '(nil t))
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert "<>")
+    (goto-char 2)
+    (let* ((input (unibyte-string ?A #xfa #xc4 ?!))
+           (text "AЗд!")
+           (start (point))
+           (end (+ start (length text)))
+           (count (if in-place
+                      (progn (insert input) (decode-coding-region start (point) 'koi8-r))
+                    (decode-coding-string input 'koi8-r nil (current-buffer)))))
+      (unless (and (= count (length text))
+                   (= (point) (if in-place (+ start (string-bytes text)) start))
+                   (eq (get-text-property (1- end) 'charset) 'koi8-r)
+                   (not (get-text-property end 'charset)))
+        (error "Decoding misplaced the unibyte charset boundary")))
+    (set-buffer-multibyte t)
+    (unless (and (equal (buffer-string) "<AЗд!>")
+                 (eq (get-text-property 4 'charset) 'koi8-r)
+                 (not (get-text-property 5 'charset)))
+      (error "Changing representation lost the decoded charset"))))
 
 ;; Both XML detectors temporarily prefer UTF-8 when no encoding is given.
 (with-temp-buffer
@@ -67,6 +150,7 @@
                  (condition-case nil (encode-coding-region 1 4 'utf-8 t) (args-out-of-range t))
                  (condition-case nil (decode-coding-region 2 4 'bogus t) (coding-system-error t))
                  (condition-case nil (decode-coding-region 2 4 'utf-8 'bad) (wrong-type-argument t))
+                 (condition-case nil (decode-coding-string "a" 'utf-8 nil 'bad) (wrong-type-argument t))
                  (equal (decode-coding-region 2 4 'utf-8 t) "bc"))
       (error "Region validation, error recovery or read-only access failed"))))
 ;; Use the editor's Mule maps for a single-byte coding with unmapped bytes.

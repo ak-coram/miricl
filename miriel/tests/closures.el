@@ -29,6 +29,33 @@
 (let ((args (list (symbol-name 'computed))))
   (unless (equal (documentation (lambda () (:documentation (car args)) t) t) "computed")
     (error "Computed documentation failed")))
+;; An EVAL environment shares its cells even across a nested factory.
+;; Print the same live cells that the debugger sees, including cycles.
+(let* ((cell (cons 'balance 17))
+       (env (list (cons 'unused nil) cell))
+       (factory (eval '(lambda () (lambda () (setq balance (1+ balance)))) env))
+       (inc (funcall factory))
+       (show (eval '(lambda () balance) env))
+       (cycle (eval '(let (self) (setq self (lambda () self))) t))
+       (print-circle t))
+  (unless (and (eq cell (assq 'balance (aref inc 2)))
+               (not (assq 'unused (aref factory 2)))
+               (= (funcall inc) (funcall show) (cdr cell) 18)
+               (string-match-p "balance . 18" (prin1-to-string show))
+               (string-match-p "#[0-9]+#" (prin1-to-string cycle)))
+    (error "Source closure lost a shared or circular binding")))
+;; Rebuilding a factory from its source needs the special declaration
+;; even when only the innermost lambda binds the variable.
+(let* ((factory (eval '(lambda ()
+                         (lambda ()
+                           (let ((miriel-closure-nested 1))
+                             (boundp 'miriel-closure-nested))))
+                      '((unused . 0) miriel-closure-unused miriel-closure-nested)))
+       (env (aref factory 2))
+       (copy (make-interpreted-closure nil (aref factory 1) env)))
+  (unless (and (funcall (funcall factory)) (funcall (funcall copy))
+               (not (memq 'miriel-closure-unused env)))
+    (error "Source closure lost a nested special declaration")))
 ;; The same lambda site produces separate live cells.  A capture can
 ;; refer back to the closure, and a sibling can change its value.
 (when lexical-binding

@@ -1,11 +1,16 @@
 ;;;; Load compiled libraries and user source with the same Emacs load state.
 (in-package #:miriel)
 
-(el-defvar (el-intern "features") nil)
+;; As in GNU fns.c, the core feature precedes any library loads and the
+;; variable can be shadowed lexically without changing REQUIRE's state.
+(let ((features (el-intern "features")))
+  (unless (el-toplevel-boundp features)
+    (el-set features (list (el-intern "emacs")))))
 (el-defvar (el-intern "load-file-name") nil)
 (el-defvar (el-intern "load-in-progress") nil)
 (el-defvar (el-intern "current-load-list") nil)
 (el-defvar (el-intern "load-history") nil)
+(el-defvar (el-intern "coding-system-for-read") nil)
 (el-defvar (el-intern "debug-on-error") nil)
 (el-defvar (el-intern "debugger") (el-intern "debug"))
 (el-defvar (el-intern "load-path") (list "." "/miriel" "/miriel/upstream/lisp/emacs-lisp"))
@@ -20,11 +25,26 @@
     (let ((target (miricl:build-target)))
       (if (consp target) (mapcar #'guest-key target) (guest-key target)))))
 
-(defun el-source-text (file)
-  (with-open-file (stream file :direction :input :if-does-not-exist nil)
+(defun el-decode-load-source (bytes coding)
+  ;; Decode before looking for the dialect cookie or reading the first
+  ;; symbol. Keep exceptional Emacs character positions in decoded units.
+  (multiple-value-bind (text used) (el-convert-string bytes coding nil t)
+    (el-set (el-intern "last-coding-system-used") used)
+    (multiple-value-bind (source codes) (el-reader-source text)
+      (values source (cdr codes)))))
+
+(defun el-source-text (file &optional loading)
+  (with-open-file (stream file :direction :input :if-does-not-exist nil
+                          :element-type (if loading '(unsigned-byte 8) 'character))
     (when stream
-      (with-output-to-string (out)
-        (loop for ch = (read-char stream nil) while ch do (write-char ch out))))))
+      (if loading
+          (let ((bytes (make-array (file-length stream) :element-type '(unsigned-byte 8))))
+            (unless (= (read-sequence bytes stream) (length bytes))
+              (el-signal "file-error" (list "Incomplete file read" file)))
+            (el-decode-load-source bytes (or (el-value (el-intern "coding-system-for-read"))
+                                             (el-intern "utf-8-auto"))))
+          (with-output-to-string (out)
+            (loop for ch = (read-char stream nil) while ch do (write-char ch out)))))))
 
 ;; A submission can have the same source name as a packaged library.
 ;; Only the actual LOAD frame can supply native replacements, once.
@@ -66,6 +86,10 @@
 (defvar *el-library-root* nil)
 (defvar *el-library-files* nil)
 (defvar *el-library-reader* nil)
+;; In the editor a source filename is a literal filesystem key. Both
+;; lookup and reading must agree, including for names containing '*'.
+(defvar *el-source-file-p* #'probe-file)
+(defvar *el-source-reader* #'el-source-text)
 ;; Standalone images index packaged libraries by absolute source paths.
 ;; The editor additionally reserves an entire private source directory.
 (defvar *el-native-libraries* nil)
@@ -110,7 +134,7 @@
                      (when (and *el-native-libraries* (eq kind :external))
                        (or (gethash path *el-native-libraries*)
                            (el-error "Missing native library ~A" path)))))))
-        ((probe-file path) path)
+        ((funcall *el-source-file-p* path) path)
         ((and (not *el-library-root*) *el-native-libraries*)
          ;; PROBE-FILE has checked wildcards and traversal above the
          ;; mount root. Resolve the same aliases for a source-free entry.
@@ -124,8 +148,20 @@
                   (library (gethash name *el-native-libraries*)))
              (when library (values name library)))))))
 
-(defun el-locate-library (file nosuffix must-suffix)
-  (unless (el-string-p file) (el-wrong-type "stringp" file))
+(defun el-load-candidate (name file lookup)
+  ;; As in openp, a handler for file-exists-p supplies the readability
+  ;; check even when the file has no local backing.
+  (when (and lookup (el-funcall lookup name (el-intern "file-exists-p")))
+    (unless (el-funcall (el-intern "file-readable-p") name)
+      (return-from el-load-candidate nil))
+    ;; A newly resolved name is independent of any inhibition of 'load
+    ;; on the original name.
+    (let ((handler (el-funcall lookup name (if (equal name file) (el-intern "load") t))))
+      (when handler
+        (return-from el-load-candidate (values name nil handler)))))
+  (el-library-candidate name))
+
+(defun el-locate-library (file nosuffix must-suffix lookup)
   (setq file (el-string file))
   (let ((suffixes (el-file-suffixes nosuffix must-suffix))
         (dirs (if (and (plusp (length file)) (char= (char file 0) #\/))
@@ -138,18 +174,21 @@
       (let ((path (if (or (not dir) (equal dir ".")) file
                       (concatenate 'string (string-right-trim "/" dir) "/" file))))
         (dolist (suffix suffixes)
-          (multiple-value-bind (candidate library)
-              (el-library-candidate (concatenate 'string path (el-string suffix)))
+          (multiple-value-bind (candidate library handler)
+              (el-load-candidate (concatenate 'string path (el-string suffix)) file lookup)
             (when candidate
-              (return-from el-locate-library (values candidate library)))))))))
+              (return-from el-locate-library (values candidate library handler)))))))))
 
-(defun el-read-library (path)
+(defun el-read-library (path &optional loading)
   ;; The optional second value preserves Emacs codes outside Unicode.
   (when path
     (if (and *el-library-reader* (el-private-library-p path)
              (eq (gethash path *el-library-files*) :external))
         (funcall *el-library-reader* path)
-        (el-source-text path))))
+        ;; Packaged sources already have a fixed encoding. File visits
+        ;; and metadata queries also need the original text and offsets.
+        (funcall *el-source-reader* path
+                 (and loading (not *el-compiling-library*) (not (el-private-library-p path)))))))
 
 ;; With buffers, use the parser in shorthands.el and files.el. Standalone
 ;; miriel has neither. Read just the literal shorthand list there, never
@@ -236,13 +275,22 @@
       (eval-source source :file file :mode *el-evaluation-mode* :include include)))
 
 (defun el-load (file &optional missing-ok nomessage nosuffix must-suffix)
-  (declare (ignore nomessage))
-  (multiple-value-bind (path library) (el-locate-library file nosuffix must-suffix)
+  (unless (el-string-p file) (el-wrong-type "stringp" file))
+  (multiple-value-bind (path library handler)
+      (let* ((find (el-intern "find-file-name-handler"))
+             (lookup (and (el-fboundp find) find))
+             (op (el-intern "load"))
+             (direct (and lookup (el-funcall lookup file op))))
+        (when direct
+          (return-from el-load (el-funcall direct op file missing-ok nomessage nosuffix must-suffix)))
+        (el-locate-library file nosuffix must-suffix lookup))
+    (when handler
+      (return-from el-load (el-funcall handler (el-intern "load") path missing-ok nomessage t)))
     (let* ((*el-load-regexp-programs*
              (or *el-load-regexp-programs* (and library (make-hash-table :test 'equal))))
            (*el-source-codes* nil)
            (source (unless library
-                     (multiple-value-bind (text codes) (el-read-library path)
+                     (multiple-value-bind (text codes) (el-read-library path t)
                        (when codes (setq *el-source-codes* (cons text codes)))
                        text))))
       (unless (or library source)

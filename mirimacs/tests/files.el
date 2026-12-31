@@ -1,6 +1,9 @@
 ;;; File visits and undo in the mounted editor.  -*- lexical-binding: t; -*-
 (defun mirimacs-test-visited-seconds ()
   (time-convert (visited-file-modtime) 'integer))
+(defun mirimacs-test-visited-name (file)
+  (let ((buffer (get-file-buffer file)))
+    (and buffer (buffer-name buffer))))
 (defun mirimacs-test-visited-identity ()
   (let* ((file (buffer-file-name))
          (target (file-truename file)))

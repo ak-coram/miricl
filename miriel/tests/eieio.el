@@ -15,7 +15,22 @@
   ((step :initarg :step :initform 3 :type integer)))
 
 (cl-defmethod initialize-instance :after ((counter miriel-counter) &optional _args)
+  (unless (eq (aref counter 0) (find-class (eieio-object-class counter)))
+    (error "Initializer lost the class descriptor"))
   (miriel-label-set counter "ready"))
+
+;; Changing compatibility does not retag an existing record or its copy.
+(let* ((class (find-class 'miriel-stepper))
+       (legacy (let ((eieio-backward-compatibility t)) (miriel-stepper :value 4)))
+       (modern (let ((eieio-backward-compatibility nil)) (miriel-stepper :value 4))))
+  (unless (and (eq (aref legacy 0) 'miriel-stepper)
+               (eq (aref modern 0) class)
+               (eq (type-of modern) 'miriel-stepper)
+               (not (equal legacy modern))
+               (eq (aref (copy-sequence modern) 0) class)
+               (let ((eieio-backward-compatibility nil))
+                 (eq (aref (copy-sequence legacy) 0) 'miriel-stepper)))
+    (error "EIEIO instance lost its record tag")))
 
 (cl-defgeneric miriel-demo-step (counter amount))
 

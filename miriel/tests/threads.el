@@ -24,6 +24,7 @@
   (let* ((name "worker") (child (make-thread #'miriel-thread-child name)))
     (unless (and (eq (thread-name child) name)
                  (eq (thread-join child) 23) (eq (thread-join child) 23)
+                 (equal (format "%s" child) "#<thread worker>")
                  (eq miriel-thread-var 'parent) (eq miriel-thread-shared 'done)
                  (not (thread-live-p child)) (not (memq child (all-threads))))
       (error "Thread state, join, shared variable or dynamic binding failed"))))
@@ -42,8 +43,14 @@
              (condition-variable-p miriel-thread-cv)
              (eq (type-of miriel-thread-cv) 'condition-variable)
              (eq (condition-mutex miriel-thread-cv) miriel-thread-mut)
-             (equal (condition-name miriel-thread-cv) "ready"))
+             (equal (condition-name miriel-thread-cv) "ready")
+             (equal (prin1-to-string miriel-thread-cv) "#<condvar ready>"))
   (error "Incorrect synchronization object"))
+(let ((mutex (make-mutex)))
+  (unless (and (null (mutex-name mutex))
+               (equal (prin1-to-string mutex) (format "%s" mutex))
+               (not (equal (prin1-to-string mutex) (prin1-to-string (make-mutex)))))
+    (error "Anonymous mutex identity was lost")))
 (defun miriel-thread-wait ()
   (with-mutex miriel-thread-mut
     (with-mutex miriel-thread-mut
@@ -53,9 +60,16 @@
 (let ((child (make-thread #'miriel-thread-wait)))
   (while (and (thread-live-p child) (not (eq (thread--blocker child) miriel-thread-cv)))
     (thread-yield))
-  (with-mutex miriel-thread-mut
-    (setq miriel-thread-ready t)
-    (condition-notify miriel-thread-cv t))
+  (unwind-protect
+      (let ((frame (and (thread-live-p child) (car (backtrace--frames-from-thread child)))))
+        (unless (equal frame (list t 'condition-wait miriel-thread-cv))
+          (error "Incorrect waiting frame %S" frame))
+        (setcar (cddr frame) nil)
+        (unless (eq (nth 2 (car (backtrace--frames-from-thread child))) miriel-thread-cv)
+          (error "Backtrace shared argument list with suspended thread")))
+    (with-mutex miriel-thread-mut
+      (setq miriel-thread-ready t)
+      (condition-notify miriel-thread-cv t)))
   (unless (eq (thread-join child) 'woke) (error "Recursive condition wait failed")))
 
 ;; Interrupt a blocked child and verify that unwinding releases the mutex.
@@ -70,6 +84,8 @@
     (error "Lost thread error")))
 
 (unless (and (condition-case nil (progn (thread-join main-thread) nil) (error t))
+             (condition-case nil (progn (backtrace--frames-from-thread 0) nil)
+               (wrong-type-argument t))
              (condition-case nil (progn (thread-name 0) nil) (wrong-type-argument t))
              (condition-case nil (progn (make-thread #'ignore 1) nil) (wrong-type-argument t))
              (condition-case nil (progn (make-mutex 'bad) nil) (wrong-type-argument t))

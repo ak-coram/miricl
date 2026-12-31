@@ -31,6 +31,8 @@
                  ("display-warning" "emacs-lisp/warnings.el")
                  ("cl-mapcar" "emacs-lisp/cl-lib.el") ("cl-reduce" "emacs-lisp/cl-seq.el")
                  ("cl-loop" "emacs-lisp/cl-macs.el") ("cl-find-method" "emacs-lisp/cl-generic.el")
+                 ("cl--generic-search-method" "emacs-lisp/cl-generic.el")
+                 ("cl--generic-search-method-make-form-matcher" "emacs-lisp/cl-generic.el")
                  ("seq-first" "emacs-lisp/seq.el") ("map-nested-elt" "emacs-lisp/map.el")))
   (apply #'test-mirimacs-definition entry))
 ;; LOAD in loadup.el must not displace the shared CLOS implementations.

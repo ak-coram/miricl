@@ -1,4 +1,24 @@
 ;;; Lazy charset maps in the two applications.  -*- lexical-binding: t; -*-
+;; CCL translation registers refer to stable charset IDs. An alias
+;; follows the original definition through a subsequent replacement.
+(define-charset 'mirimacs-lookup "Small range." :code-space [1 10] :code-offset 7000)
+(define-charset-alias 'mirimacs-lookup-alias 'mirimacs-lookup)
+(require 'ccl)
+(let* ((id (charset-id-internal 'mirimacs-lookup))
+       (translation-hash-table-vector nil)
+       (key (make-symbol "lookup"))
+       (table (make-hash-table :test 'eq))
+       (regs (vector id 2 0 0 0 0 0 0)))
+  (define-translation-hash-table key table)
+  (puthash 7001 -42 table)
+  (ccl-execute (ccl-compile `(2 ((lookup-character ,key r0 r1)))) regs)
+  (define-charset 'mirimacs-lookup "New range." :code-space [1 10] :code-offset 8000)
+  (unless (and (equal regs [-42 2 0 0 0 0 0 1])
+               (= id (charset-id-internal 'mirimacs-lookup))
+               (= id (charset-id-internal 'mirimacs-lookup-alias))
+               (= (decode-char 'mirimacs-lookup-alias 1) 8000))
+    (error "Unstable charset identity")))
+
 ;; The second charset owns the overlapping part of the private range.
 ;; Code 34 is at different indices in the two maps.
 (define-charset 'mirimacs-overlap-a "First private range."

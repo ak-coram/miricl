@@ -56,14 +56,29 @@
                  (when (member arg (cdr entry)) (throw 'found entry)))))
         arg)))
 
-(defvar mirimacs--starting nil)
+(defvar mirimacs--exit-function nil)
 (defvar kill-emacs-hook nil)
 (defun kill-emacs (&optional exit-data restart)
   (interactive)
   (when restart (error "Restarting the editor is unavailable"))
-  (run-hooks 'kill-emacs-hook)
-  (if mirimacs--starting
-      (throw 'mirimacs--exit (if (integerp exit-data) exit-data 0))
+  (if (not noninteractive)
+      (run-hooks 'kill-emacs-hook)
+    ;; As in safe_run_hooks, one bad batch hook must not prevent the
+    ;; others from running or replace the process exit status.
+    (let ((inhibit-quit t))
+      (run-hook-wrapped
+       'kill-emacs-hook
+       (lambda (fn)
+         (condition-case err (funcall fn)
+           (t (message "Error in kill-emacs-hook (%S): %S" fn err)
+              (remove-hook 'kill-emacs-hook fn
+                           (and (local-variable-p 'kill-emacs-hook)
+                                (consp kill-emacs-hook) (memq fn kill-emacs-hook)))))
+         nil))))
+  (if mirimacs--exit-function
+      ;; Exiting the process ends execution here.  Throwing to the
+      ;; launcher would run unwind-protect cleanups after kill-emacs.
+      (js-await (js-call mirimacs--exit-function (if (integerp exit-data) exit-data 0)))
     (mirimacs--quit)))
 
 (defun mirimacs--startup (args tty)
@@ -118,15 +133,29 @@
           command-line-default-directory default-directory
           command-line-processed t
           inhibit-startup-screen t
-          command-line-args (cons "mirimacs" (append script (nreverse actions) (when kill '("--kill")))))
+          command-line-args (cons (concat invocation-directory invocation-name)
+                                  (append script (nreverse actions) (when kill '("--kill")))))
     (let ((initial-scratch-message nil)
           (inhibit-startup-buffer-menu t))
       (command-line-1 (cdr command-line-args)))
     (when batch (kill-emacs 0))))
 
-(defun mirimacs--launch (arguments tty)
+(defun mirimacs--launch (arguments tty exit-function input-function)
   (condition-case err
-      (let ((mirimacs--starting t) args)
+      (let ((mirimacs--exit-function exit-function)
+            (mirimacs--batch-input
+             (lambda (prompt)
+               (js-await (js-call input-function prompt
+                                  (and (characterp read-hide-char)
+                                       (char-to-string read-hide-char))))))
+            args)
+        ;; Use the actual launcher for Lisp programs that reinvoke the
+        ;; editor. The npm shim restarts in npm-run.mjs for Node flags.
+        (let ((program (js-get (js-get (js-global "process") "argv") 1)))
+          (setq invocation-directory (file-name-directory program)
+                invocation-name (file-name-nondirectory program))
+          (when (equal invocation-name "npm-run.mjs")
+            (setq invocation-name "node.mjs")))
         (dotimes (i (js-get arguments "length")) (push (js-get arguments i) args))
         (let ((status (catch 'mirimacs--exit (mirimacs--startup (nreverse args) tty))))
           (js-object "terminal" (null status) "status" (or status 0))))

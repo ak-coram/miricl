@@ -1,4 +1,12 @@
 ;;; Exercise both macro flags used by Emacs 31.1.
+(unless (and (not (special-variable-p 'features))
+             (eq (require 'emacs) 'emacs)
+             (let ((features nil))
+               (and (null features) (eq (featurep 'emacs) (and lexical-binding t)))))
+  (error "Built-in feature or binding of features differs from GNU Emacs"))
+
+;; Isolate the temporary features from later loads in this image.
+(defvar features)
 (defvar miriel-test-load-hook nil)
 (defun miriel-test-prior () 'old)
 (defun miriel-test-dependency-hook () 'original)
@@ -24,6 +32,34 @@
                  (cyclic-function-indirection (eq (cadr err) 'miriel-test-prior)))
                (eq (miriel-test-link) 'new))
     (error "Restoring a function alias allowed a cycle")))
+
+;; Reloading the same file should retain the definition before its
+;; first change, even if another library intervened.
+(let ((name (make-symbol "reloaded")) (current-load-list '("one.el")))
+  (fset name 'car)
+  (defalias name 'cdr)
+  (defalias name 'list)
+  (setq current-load-list '("two.el"))
+  (defalias name 'cons)
+  (setq current-load-list (list (copy-sequence "one.el")))
+  (defalias name 'length)
+  (fset name 'identity)
+  (unless (equal (get name 'function-history) '("one.el" cons "two.el" car))
+    (error "Reload lost the previous definition")))
+
+(let ((name (make-symbol "malformed")) (history (list "other.el" 'cdr "one.el" 'cons))
+      (current-load-list '("one.el")))
+  (fset name 'car)
+  (setcdr (nthcdr 3 history) history)
+  (put name 'function-history history)
+  (unless (and (condition-case nil (progn (defalias name 'list) nil)
+                 (circular-list t))
+               (eq (symbol-function name) 'car))
+    (error "Malformed function history corrupted a definition"))
+  (put name 'function-history nil)
+  (defalias name 'list)
+  (unless (equal (get name 'function-history) '("one.el" car))
+    (error "Failed to recover after malformed function history")))
 
 (let ((load-suffixes '(".source" ".el"))
       (load-file-rep-suffixes '("" ".gz")))

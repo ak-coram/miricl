@@ -5,8 +5,23 @@
                 "semantic/wisent/python-wy" "srecode/srt-wy"))
   (unless (locate-library name) (error "Missing generated library %s" name)))
 
-;; Install a Bovine grammar and run a Wisent parser. Bovine's matching
-;; loop expects its actions to be byte-compiled, as in GNU's .elc files.
+;; Bovine distinguishes rule actions from tokens with compiled-function-p.
+(require 'semantic/bovine)
+(require 'semantic/bovine/c-by)
+(with-temp-buffer
+  (insert "stdio.h")
+  (let* ((semantic--parse-table semantic-c-by--parse-table)
+         (rule (assq 'spp-system-include (cdr (assq 'macro semantic--parse-table))))
+         (action (car (last rule)))
+         (parsed (semantic-bovinate-stream '((spp-system-include "stdio.h" 1 . 8)))))
+    (unless (and (compiled-function-p action) (native-comp-function-p action)
+                 (not (byte-code-function-p action))
+                 (equal parsed (list nil (funcall action '("stdio.h") 1 8)))
+                 (equal (semantic-tag-name (cadr parsed)) "stdio.h")
+                 (eq (semantic-tag-class (cadr parsed)) 'include))
+      (error "Generated C include action was skipped"))))
+
+;; Install a Bovine grammar and run a Wisent parser.
 (require 'semantic/bovine/scm)
 (require 'scheme)
 (require 'srecode/srt-mode)

@@ -163,7 +163,7 @@
 
 (defun editor-face (name frame &optional missing-ok)
   (let ((attrs (if (eq frame t)
-                   (cdr (gethash name (editor-variable "face--new-frame-defaults")))
+                   (cdr (el-gethash name (editor-variable "face--new-frame-defaults")))
                    (progn (editor-frame-for frame) (gethash name *editor-frame-faces*)))))
     ;; Both hash tables and their contents are visible to Lisp.
     (unless (or (and missing-ok (null attrs))
@@ -184,8 +184,7 @@
     (unless global
       (setq global (editor-empty-face))
       (el-put name (el-intern "face") *editor-next-face-id*)
-      (setf (gethash name (editor-variable "face--new-frame-defaults"))
-            (cons *editor-next-face-id* global))
+      (el-puthash name (cons *editor-next-face-id* global) (editor-variable "face--new-frame-defaults"))
       (incf *editor-next-face-id*))
     (if frame
         (setf (gethash name *editor-frame-faces*) (editor-empty-face))
@@ -205,6 +204,294 @@
   (when (member (el-check-symbol attr)
                 (mapcar #'el-intern '(":underline" ":overline" ":strike-through" ":inverse-video" ":extend")))
     (list t nil)))
+
+;; Both text hosts can describe a font without opening it. Check only
+;; registered built-in types, since a record can report any type name.
+(defstruct el-font-spec properties)
+(setf (gethash 'el-font-spec *el-struct-types*) (el-intern "font-spec")
+      (gethash 'el-font-spec *el-equal-components*) #'el-font-spec-properties)
+
+(def-el "fontp" (object &optional extra-type)
+  (flet ((font-type-p (type)
+           (or (el-eq type (el-intern "font-spec"))
+               (el-eq type (el-intern "font-entity"))
+               (el-eq type (el-intern "font-object")))))
+    (let ((type (gethash (type-of object) *el-struct-types*)))
+      (cond ((el-eq extra-type nil) (font-type-p type))
+            ((font-type-p extra-type) (el-eq type extra-type))
+            (t (el-wrong-type "font-extra-type" extra-type))))))
+
+;; Keep aliases together with their numeric values, as in font.c.
+(defvar *editor-font-style-table*
+  (loop for (key . groups) in
+        '((":weight" (0 "thin") (40 "ultra-light" "ultralight" "extra-light" "extralight")
+           (50 "light") (55 "semi-light" "semilight" "demilight")
+           (80 "regular" "normal" "unspecified" "book") (100 "medium")
+           (180 "semi-bold" "semibold" "demibold" "demi-bold" "demi") (200 "bold")
+           (205 "extra-bold" "extrabold" "ultra-bold" "ultrabold")
+           (210 "black" "heavy") (250 "ultra-heavy" "ultraheavy"))
+          (":slant" (0 "reverse-oblique" "ro") (10 "reverse-italic" "ri")
+           (100 "normal" "r" "unspecified") (200 "italic" "i" "ot") (210 "oblique" "o"))
+          (":width" (50 "ultra-condensed" "ultracondensed")
+           (63 "extra-condensed" "extracondensed") (75 "condensed" "compressed" "narrow")
+           (87 "semi-condensed" "semicondensed" "demicondensed")
+           (100 "normal" "medium" "regular" "unspecified")
+           (113 "semi-expanded" "semiexpanded" "demiexpanded") (125 "expanded")
+           (150 "extra-expanded" "extraexpanded") (200 "ultra-expanded" "ultraexpanded" "wide")))
+        collect (cons (el-intern key)
+                      (loop for (number . names) in groups collect (cons number (mapcar #'el-intern names))))))
+
+(defun editor-font-style (table value &optional register)
+  ;; A numeric style encodes the value, row and alias index. Return
+  ;; the alias matching the caller's spelling, including for XLFD names.
+  (let ((name (and (el-symbol-p value) (el-symbol-name (el-check-symbol value)))))
+    (or (loop for (number . aliases) in (cdr table) for row from 0
+              thereis (cond (name (find name aliases :test #'string-equal :key #'el-symbol-name))
+                            ((integerp value)
+                             (let ((index (- value (ash number 8) (ash row 4))))
+                               (and (<= 0 index) (< index (length aliases)) (nth index aliases))))))
+        ;; A recognized Fontconfig shorthand (e.g. roman) can introduce
+        ;; a new spelling for subsequent explicit properties.
+        (when register
+          (nconc table (list (list 100 value)))
+          value))))
+
+(defun editor-font-spacing (value)
+  (cond ((typep value '(integer 0 110)) value)
+        ((el-symbol-p value)
+         (let ((name (el-symbol-name (el-check-symbol value))))
+           (when (= (length name) 1)
+             (case (char-upcase (char name 0)) (#\P 0) (#\D 90) (#\M 100) (#\C 110)))))))
+
+(defun editor-font-intern (word)
+  (el-intern-in word (el-obarray nil)))
+
+(defun editor-font-value (key value &optional shorthand)
+  (flet ((invalid () (el-signal "error" (list "invalid font property" (cons key value)))))
+    (cond ((null value) nil)
+          ((assoc key *editor-font-style-table*)
+           (or (editor-font-style (assoc key *editor-font-style-table*) value shorthand) (invalid)))
+          ((eq key (el-intern ":spacing")) (or (editor-font-spacing value) (invalid)))
+          ((member key (mapcar #'el-intern '(":size" ":dpi" ":avgwidth")))
+           (if (and (or (typep value 'fixnum) (floatp value)) (>= value 0)) value (invalid)))
+          ((member key (mapcar #'el-intern '(":type" ":foundry" ":family" ":adstyle"
+                                            ":registry" ":script" ":lang")))
+           (let ((sym (cond ((el-string-p value) (editor-font-intern (copy-seq (el-string value))))
+                            ((el-symbol-p value) (el-check-symbol value))
+                            (t (invalid)))))
+             (if (eq key (el-intern ":registry"))
+                 (editor-font-intern (string-downcase (el-symbol-name sym))) sym)))
+          ((eq key (el-intern ":otf"))
+           (if (and (consp value) (<= (el-list-length value) 4)
+                    (el-symbol-p (first value)) (el-symbol-p (second value))
+                    (loop for tags in (cddr value)
+                          always (and (el-list-length tags) (every #'el-symbol-p tags))))
+               value (invalid)))
+          (t value))))
+
+(defun editor-font-store (spec key value)
+  (when (stringp key) (setq key (el-intern key)))
+  (let ((entry (assoc key (el-font-spec-properties spec))))
+    (if entry (setf (cdr entry) value)
+        (push (cons key value) (el-font-spec-properties spec)))))
+
+(defun editor-font-number (word)
+  (when (and (plusp (length word)) (= (el-decimal-end word 0) (length word)))
+    (loop with n = 0 for c across word
+          do (setq n (+ (* n 10) (digit-char-p c)))
+             (unless (typep n 'fixnum) (el-signal "overflow-error" (list word)))
+          finally (return n))))
+
+(defun editor-font-gtk (spec name)
+  ;; Look for a trailing size, then scan styles from the right. Once
+  ;; the first unknown word is reached, the entire prefix is the family.
+  (loop with end = (length name) with seen
+        initially
+          (let ((start (1+ (or (position #\Space name :from-end t) -1))))
+            (when (and (< start end) (= (el-decimal-end name start) end))
+              (editor-font-store spec ":size" (el-decimal-float name start end end end))
+              (setq end (1- start))))
+        while (plusp end)
+        do (let* ((space (loop for i downfrom (1- end) to 0
+                                when (and (char= (char name i) #\Space)
+                                          (or (zerop i) (char/= (char name (1- i)) #\\)))
+                                  return i))
+                  (word (subseq name (if space (1+ space) 0) end))
+                  (key (cond ((member word '("Ultra-Light" "Light" "Book" "Medium" "Semi-Bold" "Bold")
+                                      :test #'equal) ":weight")
+                             ((member word '("Italic" "Oblique") :test #'equal) ":slant")
+                             ((member word '("Semi-Condensed" "Condensed") :test #'equal) ":width"))))
+             (unless key
+               (editor-font-store spec ":family" (editor-font-intern (subseq name 0 end)))
+               (return))
+             (unless (member key seen :test #'equal)
+               (editor-font-store spec key (el-intern (string-downcase word)))
+               (push key seen))
+             (setq end (or space 0)))))
+
+(defun editor-font-fc-property (spec item)
+  (let ((equals (position #\= item)))
+    (cond (equals
+           (let ((key (subseq item 0 equals)) (word (subseq item (1+ equals))))
+             (when (equal key "pixelsize") (setq key "size"))
+             (when (member key '("foundry" "family" "adstyle" "registry" "weight" "slant"
+                                 "width" "size" "dpi" "spacing" "avgwidth" "lang") :test #'equal)
+               (let ((property (el-intern (concatenate 'string ":" key))))
+                 (editor-font-store spec property
+                                    (editor-font-value property (or (editor-font-number word)
+                                                                    (editor-font-intern word))))))))
+          ((member item '("proportional" "mono" "charcell") :test #'equal)
+           (editor-font-store spec ":spacing" (editor-font-spacing (el-intern (subseq item 0 1)))))
+          (t (let ((key (cond ((member item '("thin" "ultra-light" "light" "semi-light" "book"
+                                             "medium" "normal" "semibold" "demibold" "bold"
+                                             "ultra-bold" "black" "heavy" "ultra-heavy") :test #'equal)
+                               (el-intern ":weight"))
+                              ((member item '("roman" "italic" "oblique") :test #'equal)
+                               (el-intern ":slant")))))
+               (when key (editor-font-store spec key (editor-font-value key (el-intern item) t))))))))
+
+(defun editor-font-fcname (spec name)
+  ;; An unescaped colon or a dash followed by a point size selects
+  ;; Fontconfig syntax. Spaces before either belong to the family.
+  (let* ((dash nil)
+         (colon (loop for i below (length name)
+                      do (case (char name i) (#\\ (incf i)) (#\- (setq dash i)) (#\: (return i)))))
+         (word (when dash (subseq name (1+ dash) colon)))
+         (size (when (and word (every (lambda (c) (find c "0123456789.")) word)
+                          (<= (count #\. word) 1))
+                 (let ((n (length word)))
+                   (if (zerop n) 0d0 (el-decimal-float word 0 (or (position #\. word) n) n n)))))
+         (end (if size dash colon)))
+    (if (null end) (editor-font-gtk spec name)
+        (progn
+          (when (plusp end)
+            (editor-font-store spec ":family" (editor-font-intern (subseq name 0 end))))
+          (when size (editor-font-store spec ":size" size))
+          (loop while colon
+                do (let ((start (1+ colon)))
+                     (setq colon (position #\: name :start start))
+                     (editor-font-fc-property spec (subseq name start colon))))))))
+
+(defun editor-font-xlfd-fields (name)
+  ;; In a full XLFD the last twelve fields follow the family, which
+  ;; can itself contain dashes. A leading * can stand for the foundry.
+  (let* ((dash (position #\- name))
+         (start (cond ((or (equal name "*") (and (eql dash 1) (char= (char name 0) #\*))) 0)
+                      (dash (1+ dash))
+                      (t (return-from editor-font-xlfd-fields nil))))
+         (count (1+ (count #\- name :start start))))
+    (loop for index below count
+          for stop = (position #\- name :start start)
+          when (and (= index 1) (> count 14))
+            do (loop repeat (- count 14)
+                     do (setq stop (position #\- name :start (1+ stop))))
+          collect (subseq name start stop)
+          while stop do (setq start (1+ stop)))))
+
+(defun editor-font-xlfd-slots (word start end final)
+  ;; In shortened names font.c distinguishes a pixel size (up to 48)
+  ;; from decipoints, resolution and average width by magnitude.
+  (let ((number (editor-font-number word)))
+    (cond (final '(13))
+          (number (cond ((zerop number) '(6 7 8 9 11)) ((<= number 48) '(6)) (t '(7 8 9 11))))
+          ((zerop (length word)) '(0 5))
+          ((zerop start) '(0))
+          (t (let ((value (editor-font-intern word)))
+               (or (loop for table in *editor-font-style-table* for i from 2
+                         when (and (<= start i end) (editor-font-style table value))
+                           return (list i))
+                   (if (editor-font-spacing value) '(10) '(1 5 12))))))))
+
+(defun editor-font-expand-xlfd (fields)
+  ;; Each * in an abbreviated XLFD can span one or more fields. Try the
+  ;; earliest compatible slot that also leaves room for the rest. The
+  ;; grammar bounds the search and recursion to the fourteen XLFD fields.
+  (let ((result (make-array 14 :initial-element "*")))
+    (labels ((place (words start wildcard)
+               (let ((word (car words)) (end (- 14 (length words))))
+                 (cond ((null words) (or wildcard (= start 14)))
+                       ((equal word "*") (place (cdr words) (1+ start) t))
+                       (t (loop for i in (editor-font-xlfd-slots word start end (null (cdr words)))
+                                when (and (<= start i end) (or wildcard (= start i))
+                                          (place (cdr words) (1+ i) nil))
+                                  return (setf (aref result i) word)))))))
+      (when (place fields 0 nil) (coerce result 'list)))))
+
+(defun editor-font-matrix-size (word)
+  ;; In an XLFD size matrix [A B C D], D is the scalar height.
+  (let ((end (1- (length word))))
+    (when (and (plusp end) (char= (char word 0) #\[) (char= (char word end) #\]))
+      (loop with pos = 1 repeat 4
+            for start = (position-if-not (lambda (c) (char= c #\Space)) word :start pos :end end)
+            for stop = (and start (or (position #\Space word :start start :end end) end))
+            for value = (and start (el-decimal (substitute #\- #\~ (subseq word start stop))))
+            unless value return nil
+            do (setq pos stop)
+            finally (return (when (and (= pos end) (<= 0 value most-positive-fixnum))
+                              (truncate value)))))))
+
+(defun editor-font-xlfd (spec name)
+  (let ((fields (editor-font-xlfd-fields name)))
+    (when (< (length fields) 14) (setq fields (and fields (editor-font-expand-xlfd fields))))
+    (unless fields (el-error "Invalid font name: ~A" name))
+    (labels ((field (i) (let ((s (nth i fields))) (unless (equal s "*") s)))
+             (number (i)
+               (let ((s (field i)))
+                 (when s
+                   (when (and (= i 11) (plusp (length s)) (char= (char s 0) #\~))
+                     (setq s (subseq s 1)))
+                   (or (editor-font-number s) (el-error "Invalid font name: ~A" name))))))
+      (loop for key in '(":foundry" ":family" ":weight" ":slant" ":width" ":adstyle")
+            for i from 0 for word = (field i)
+            for value = (and word (editor-font-intern word))
+            if (<= 2 i 4)
+              do (when value
+                   (let ((table (assoc (el-intern key) *editor-font-style-table*)))
+                     (editor-font-store spec key (or (editor-font-style table value)
+                                                     (el-error "Invalid font name: ~A" name)))))
+            else do (editor-font-store spec key value))
+      (let ((size (or (and (field 6) (or (editor-font-matrix-size (field 6)) (number 6)))
+                      (and (field 7) (let ((matrix (editor-font-matrix-size (field 7))))
+                                       (if matrix (float matrix 0d0) (/ (number 7) 10d0)))))))
+        (when size (editor-font-store spec ":size" size)))
+      (editor-font-store spec ":dpi" (number 9))
+      (when (field 10)
+        (editor-font-store spec ":spacing"
+                           (or (editor-font-spacing (or (editor-font-number (field 10))
+                                                        (editor-font-intern (field 10))))
+                               (el-error "Invalid font name: ~A" name))))
+      (editor-font-store spec ":avgwidth" (number 11))
+      (when (or (field 12) (field 13))
+        (editor-font-store spec ":registry"
+                           (editor-font-intern (concatenate 'string (nth 12 fields) "-" (nth 13 fields))))))))
+
+(defun editor-font-name (spec value)
+  (unless (el-string-p value) (el-wrong-type "stringp" value))
+  (let ((name (el-string value)))
+    (cond ((zerop (length name)) (el-error "Invalid font name: ~A" name))
+          ((or (char= (char name 0) #\-) (find #\* name) (find #\? name))
+           (editor-font-xlfd spec name))
+          (t (editor-font-fcname spec name))))
+  value)
+
+(def-el "font-spec" (&rest args)
+  "Create a font specification from property and value pairs."
+  (let ((spec (make-el-font-spec)))
+    (loop for tail on args by #'cddr for key = (el-check-symbol (car tail)) for value = (cadr tail)
+          unless (cdr tail) do (el-error "No value for key ‘~A’" (el-symbol-name key))
+          do (editor-font-store spec key (if (eq key (el-intern ":name"))
+                                             (editor-font-name spec value)
+                                             (editor-font-value key value))))
+    ;; Equal specs compare independently of the order of the arguments.
+    (setf (el-font-spec-properties spec)
+          (sort (delete-if-not #'cdr (el-font-spec-properties spec)) #'string<
+                :key (lambda (item) (el-symbol-name (car item)))))
+    spec))
+
+(def-el "font-get" (font property)
+  "Return the value of PROPERTY in FONT, or nil if it is unspecified."
+  (unless (el-font-spec-p font) (el-wrong-type "font" font))
+  (cdr (assoc (el-check-symbol property) (el-font-spec-properties font))))
 
 ;; Text frames have no per-character device fonts. For a future frame,
 ;; face-font reports the requested non-normal styles instead.
@@ -261,19 +548,6 @@
                    (let ((attrs (editor-face key frame t)))
                      (when attrs (push (aref attrs index) pending)))))))))
 
-(defvar *editor-font-styles*
-  (mapcar (lambda (entry) (mapcar #'el-intern entry))
-          '((":weight" "thin" "ultra-light" "ultralight" "extra-light" "extralight" "light"
-             "semi-light" "semilight" "demilight" "regular" "normal" "book" "medium"
-             "semi-bold" "semibold" "demibold" "demi-bold" "demi" "bold" "extra-bold"
-             "extrabold" "ultra-bold" "ultrabold" "black" "heavy" "ultra-heavy" "ultraheavy")
-            (":slant" "reverse-oblique" "ro" "reverse-italic" "ri" "normal" "r" "italic"
-             "i" "ot" "oblique" "o")
-            (":width" "ultra-condensed" "ultracondensed" "extra-condensed" "extracondensed"
-             "condensed" "compressed" "narrow" "semi-condensed" "semicondensed" "demicondensed"
-             "normal" "medium" "regular" "semi-expanded" "semiexpanded" "demiexpanded"
-             "expanded" "extra-expanded" "extraexpanded" "ultra-expanded" "ultraexpanded" "wide"))))
-
 (defun editor-face-value (name attr value)
   (let ((key (el-symbol-name attr)))
     (cond ((eq value (el-intern "unspecified")) value)
@@ -294,8 +568,8 @@
           ((and (equal key ":box") (eq value t)) 1)
           ((or (and (member key '(":extend" ":inverse-video") :test #'equal)
                     (not (or (null value) (eq value t))))
-               (let ((styles (assoc attr *editor-font-styles*)))
-                 (and styles (not (member value (cdr styles)))))
+               (let ((styles (assoc attr *editor-font-style-table*)))
+                 (and styles (not (loop for row in (cdr styles) thereis (member value (cdr row))))))
                (and (member key '(":underline" ":overline" ":strike-through" ":box") :test #'equal)
                     (not (or (null value) (eq value t)
                              (and (el-string-p value) (plusp (length value)))

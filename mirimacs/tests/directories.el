@@ -239,6 +239,27 @@
           (insert-file-contents crlf)
           (unless (equal (buffer-string) (cadr entry))
             (error "Raw text write lost bytes or line endings for %S" (car entry))))))
+    ;; A forced encoding inherits the system EOL. A buffer-local one
+    ;; can inherit the default EOL, even through a charset alias.
+    (with-temp-buffer
+      (let ((original (default-value 'buffer-file-coding-system))
+            (select-safe-coding-system-function nil))
+        (unwind-protect
+            (progn
+              (setq-default buffer-file-coding-system 'utf-8-dos)
+              (setq buffer-file-coding-system 'iso-8859-15)
+              (dolist (entry '((iso-8859-15 iso-latin-9-unix (164 10))
+                               (latin-9-mac latin-9-mac (164 13))
+                               (nil iso-latin-9-dos (164 13 10))))
+                (let ((coding-system-for-write (car entry)))
+                  (write-region "€\n" nil crlf nil 'silent)
+                  (unless (and (eq last-coding-system-used (cadr entry))
+                               (with-temp-buffer
+                                 (set-buffer-multibyte nil)
+                                 (insert-file-contents-literally crlf)
+                                 (equal (append (buffer-string) nil) (nth 2 entry))))
+                    (error "Incorrect file coding or bytes for %S" (car entry))))))
+          (setq-default buffer-file-coding-system original))))
     ;; Confirm that the detector actually ran and saw the original bytes
     ;; on both file services, even when it exits before decoding.
     (with-temp-buffer
@@ -286,6 +307,82 @@
 
 (defun mirimacs-test-written (file)
   (with-temp-buffer (insert-file-contents file) (buffer-string)))
+
+;; Literal visits keep the original bytes, including invalid UTF-8.
+;; Use a normally recognized extension to exercise mode selection.
+(let* ((file (make-temp-file (expand-file-name "literal-") nil ".el"))
+       (bytes (unibyte-string #xef #xbb #xbf #xce #xbb 13 10 0 #xff))
+       (caller (current-buffer))
+       (make-backup-files nil) (require-final-newline t)
+       (find-file-hook (list (lambda () (error "Hook during literal visit"))))
+       (coding-system-for-read 'utf-8-dos)
+       buffer)
+  (unwind-protect
+      (progn
+        (let ((coding-system-for-write 'no-conversion))
+          (write-region bytes nil file nil 'silent))
+        (setq buffer (find-file-noselect file nil t))
+        (unless (and (eq caller (current-buffer)) (eq buffer (find-file-noselect file nil t)))
+          (error "Literal visit selected the buffer or did not reuse it"))
+        (with-current-buffer buffer
+          (unless (and (eq major-mode 'fundamental-mode) find-file-literally
+                       (local-variable-p 'find-file-literally) (not enable-multibyte-characters)
+                       (eq buffer-file-coding-system 'no-conversion) (equal (buffer-string) bytes)
+                       (equal buffer-file-name file) (verify-visited-file-modtime)
+                       (not (buffer-modified-p)))
+            (error "Literal visit decoded bytes or lost the file identity"))
+          (goto-char (point-max))
+          (insert "!")
+          (save-buffer)
+          (unless (and (not (buffer-modified-p)) (verify-visited-file-modtime)
+                       (with-temp-buffer
+                         (set-buffer-multibyte nil)
+                         (insert-file-contents-literally file)
+                         (equal (buffer-string) (concat bytes "!"))))
+            (error "Literal save changed the bytes or added a newline"))))
+    (when buffer (kill-buffer buffer))
+    (delete-file file)))
+
+;; Switching representation reuses the visit.  Declining both save
+;; and discard must leave the edited literal bytes intact.
+(let* ((file (make-temp-file (expand-file-name "revisit-") nil ".txt"))
+       (caller (current-buffer))
+       (bytes (unibyte-string #xce #xb1 13 10))
+       (auto-save-default nil) (make-backup-files nil)
+       buffer answers)
+  (unwind-protect
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) (pop answers))))
+        (let ((coding-system-for-write 'utf-8-dos))
+          (write-region "α\n" nil file nil 'silent))
+        (setq buffer (find-file-noselect file)
+              answers '(t))
+        (unless (and (eq buffer (find-file-noselect file t 'literal))
+                     (null answers) (eq caller (current-buffer))
+                     (with-current-buffer buffer
+                       (and find-file-literally (not enable-multibyte-characters)
+                            (equal (buffer-string) bytes) (verify-visited-file-modtime))))
+          (error "Revisiting literally failed to restore the file bytes"))
+        (with-current-buffer buffer (goto-char (point-max)) (insert "!"))
+        (setq answers '(nil nil))
+        (unless (and (condition-case nil (progn (find-file-noselect file t) nil) (error t))
+                     (null answers)
+                     (with-current-buffer buffer
+                       (and find-file-literally (buffer-modified-p)
+                            (equal (buffer-string) (concat bytes "!")))))
+          (error "Declining a normal visit lost edits"))
+        (setq answers '(nil t))
+        (unless (and (eq buffer (find-file-noselect file t)) (null answers)
+                     (eq caller (current-buffer))
+                     (with-current-buffer buffer
+                       (and (not find-file-literally) enable-multibyte-characters
+                            (equal (buffer-string) "α\n") (not (buffer-modified-p))
+                            (equal buffer-file-name file) (verify-visited-file-modtime)
+                            (equal buffer-file-number (file-attribute-file-identifier (file-attributes file))))))
+          (error "Discarding edits did not restore the decoded visit")))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer (set-buffer-modified-p nil))
+      (kill-buffer buffer))
+    (delete-file file)))
 
 ;; Both the browser's regular locks and the terminal's symbolic locks
 ;; must protect a replacement entry, including a copy of the old one.
@@ -547,6 +644,11 @@
                                 '("child" "." "..")) '(t t t))
                  (not (file-attribute-type attrs))
                  (integerp (file-attribute-user-id attrs))
+                 (miriel-target-case
+                  (:browser (and (= (user-uid) (file-attribute-user-id attrs))
+                                 (= (group-gid) (file-attribute-group-id attrs))
+                                 (file-ownership-preserved-p (file-name-quote file) t)))
+                  (:node t))
                  (= 3 (file-attribute-size attrs))
                  (equal id (file-attribute-file-identifier (file-attributes file)))
                  (equal (mapcar #'car (directory-files-and-attributes dir t "\\.txt\\'" nil 'string))
@@ -643,6 +745,25 @@
                      (not (copy-file file "dest/" t nil nil t))
                      (equal (mirimacs-test-written copy) text))
           (error "Timestamp, overwrite or directory target lost during copy"))
+
+        (when browser
+          ;; The overwrites above kept the same names. Only changes to
+          ;; directory entries should invalidate the saved timestamps.
+          (let ((mtime (lambda (dir) (file-attribute-modification-time (file-attributes dir)))))
+            (delete-file "dest/missing")
+            (rename-file copy copy t)
+            (unless (time-equal-p dir-stamp (funcall mtime "dest/"))
+              (error "An unchanged directory acquired a new timestamp"))
+            (copy-file file "dest/new" t)
+            (unless (and (time-equal-p dir-stamp (funcall mtime "src"))
+                         (time-less-p dir-stamp (funcall mtime "dest")))
+              (error "Copy should update only the destination directory"))
+            (set-file-times "dest" dir-stamp)
+            (rename-file "dest/new" "src/new")
+            (unless (and (time-less-p dir-stamp (funcall mtime "src/"))
+                         (time-less-p dir-stamp (funcall mtime "dest")))
+              (error "Rename did not update both directories"))
+            (delete-file "src/new")))
 
         (unless (file-name-case-insensitive-p root)
           (unless (and (= (file-modes "src") #o700) (= (file-modes copy) #o754)
@@ -759,6 +880,28 @@
                  (wrong-type-argument (eq (cadr err) 'stringp))))
     (error "Generated file components changed during library lookup")))
 
+;; A UTF-8 signature precedes the lexical cookie. Only automatic or
+;; signature-aware decoding consumes it, even through a quoted name.
+(defvar mirimacs-test-loaded-source nil)
+(let ((file (make-temp-file (expand-file-name "signed-") nil ".el"))
+      (load-history load-history) (mirimacs-test-loaded-source nil))
+  (unwind-protect
+      (progn
+        (let ((coding-system-for-write 'utf-8-with-signature-dos))
+          (write-region (concat ";; -*- lexical-binding: t -*-\n"
+                                "(setq mirimacs-test-loaded-source (list lexical-binding \"a\nb\"))\n")
+                        nil file nil 'silent))
+        (unless (and (let ((coding-system-for-read 'utf-8))
+                       (condition-case err (progn (load file nil t t) nil)
+                         (void-variable (equal (symbol-name (cadr err)) (string #xfeff)))))
+                     (not mirimacs-test-loaded-source)
+                     (with-temp-buffer
+                       (set-buffer-multibyte nil)
+                       (load (file-name-quote file) nil t t))
+                     (equal mirimacs-test-loaded-source '(t "a\nb")))
+          (error "Loading UTF-8 source ignored coding, line endings or lexical binding")))
+    (delete-file file)))
+
 ;; The browser filesystem and POSIX hosts permit literal '*' characters.
 (unless (equal path-separator ";")
   (let* ((root (make-temp-file (expand-file-name "literal-") t))
@@ -774,9 +917,10 @@
                        (not (file-attributes file)) (file-writable-p dir))
             (error "A literal name matched a sibling"))
           (make-directory dir)
-          (write-region "body" nil file nil 'silent)
+          (write-region "nil\n" nil file nil 'silent)
           (unless (and (file-directory-p dir) (file-accessible-directory-p dir)
                        (file-exists-p file) (file-readable-p file) (file-regular-p file)
+                       (load (file-name-quote file) nil t t)
                        (not (file-exists-p (expand-file-name "*.txt" dir)))
                        (not (insert-directory-wildcard-in-dir-p file))
                        (equal file (locate-file "a*" (list dir) '(".txt") 'readable))
@@ -788,12 +932,44 @@
                          (equal (directory-files "literal-test:" nil "^[^.]") '("a*.txt")))
                        (equal (file-name-completion "a" dir) "a*.txt"))
             (error "Literal file lookup or listing failed"))
+          (let* ((unmatched (expand-file-name "miss?.txt" dir))
+                 (literal (find-file-noselect file))
+                 (new (find-file-noselect unmatched nil nil t)))
+            (unwind-protect
+                (unless (and (equal (buffer-file-name literal) file)
+                             (eq literal (find-file-noselect (file-name-quote file) nil nil t))
+                             (equal (buffer-file-name new) unmatched)
+                             (let ((find-file-wildcards nil))
+                               (eq literal (find-file-noselect file nil nil t)))
+                             (equal (find-file-noselect file nil nil t) (list literal)))
+                  (error "Wildcard visits confused literal names, matches and unmatched patterns"))
+              (kill-buffer literal)
+              (kill-buffer new)))
           (copy-file file copy)
           (rename-file copy file t)
-          (unless (and (not (file-exists-p copy))
-                       (equal (with-temp-buffer (insert-file-contents file) (buffer-string))
-                              "body"))
-            (error "A literal copy or rename lost the file")))
+          (unless (and (not (file-exists-p copy)) (equal (mirimacs-test-written file) "nil\n"))
+            (error "A literal copy or rename lost the file"))
+          ;; Visit the quoted name first. Keep its spelling in the
+          ;; buffer while reading, identifying and saving the same file.
+          (let* ((quoted (file-name-quote file))
+                 (buffer (find-file-noselect quoted nil nil t))
+                 (make-backup-files nil))
+            (unwind-protect
+                (with-current-buffer buffer
+                  (unless (and (equal buffer-file-name quoted)
+                               (equal default-directory (file-name-directory quoted))
+                               (equal buffer-file-truename (abbreviate-file-name (file-truename quoted)))
+                               (equal buffer-file-number (file-attribute-file-identifier (file-attributes file)))
+                               (equal (buffer-string) "nil\n") (verify-visited-file-modtime)
+                               (eq buffer (find-file-noselect file)))
+                    (error "Quoted visit lost the literal file or its identity"))
+                  (goto-char (point-min))
+                  (insert ";")
+                  (save-buffer)
+                  (unless (and (equal buffer-file-name quoted) (verify-visited-file-modtime)
+                               (equal (mirimacs-test-written file) ";nil\n"))
+                    (error "Saving a quoted visit lost the literal file")))
+              (kill-buffer buffer))))
       (delete-directory root t))))
 
 ;; executable-find quotes default-directory even with an empty exec-path.

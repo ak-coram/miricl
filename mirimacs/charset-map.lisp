@@ -121,6 +121,13 @@
                      for n = (- code delta)
                      thereis (and (<= low n high) (el-decode-charset parent n))))))))
 
+(defun editor-ccl-decode-charset (id code)
+  (when (<= 0 id (1- (length *el-charsets-by-id*)))
+    ;; CCL can translate the DECODE_CHAR failure value as a table key.
+    (or (el-decode-charset (aref *el-charsets-by-id* id) code) -1)))
+
+(setq *el-ccl-charset-decoder* #'editor-ccl-decode-charset)
+
 (defun el-encode-charset (cs char)
   (when (and (el-charset-ascii cs) (< char 128)) (return-from el-encode-charset char))
   (let* ((offset (el-charset-offset cs))
@@ -378,9 +385,7 @@
   (let* ((attrs (el-coding-plist spec))
          (sets (el-encoding-charsets attrs))
          (tables (el-encoding-tables attrs (not encode))))
-    (unless (and sets
-                 (not (el-plist-get attrs (el-intern (if encode ":pre-write-conversion"
-                                                         ":post-read-conversion")))))
+    (unless sets
       (el-error "Unsupported string coding system: ~A" (el-symbol-name (el-coding-base spec))))
     (cond ((eq (el-coding-category spec) (el-intern "coding-category-iso-8-2"))
            (editor-euc-codec attrs sets tables encode))

@@ -151,9 +151,9 @@ libraries run their saved initializers when =load=, =require= or an
 autoload requests them. This runs the library's top-level forms, updates
 =load-history= and runs load hooks without reading or compiling the
 bundled source. Platform-specific code still depends on host facilities.
-Emacs =.elc= bytecode and =.eln= modules are unsupported. This affects
-some generated parsers, including the Bovine grammars for C, Make
-and Scheme, which expect byte-compiled actions.
+Emacs =.elc= bytecode and =.eln= modules are unsupported. The editor
+compiles Bovine grammar actions to Wasm. GNU's parser recognizes them
+through =compiled-function-p=.
 
 Recursive reads use a separate minibuffer at each depth when
 =enable-recursive-minibuffers= is set. Text yanked from the system
@@ -192,17 +192,32 @@ using =load-history=.
 
 =just test-mirimacs= also runs the [[file:tests/ert-suite.mjs][GNU ERT suites]] one file at a time
 in fresh browser-target VMs. To run just those suites against a built
-site, use =node mirimacs/tests/ert-suite.mjs build/mirimacs=. Each
-shard runs native tests first, then HIR. Its report in
+site, use =node mirimacs/tests/ert-suite.mjs build/mirimacs=. Each report in
 =build/mirimacs-ert-<shard>.jsonl= includes the file inventory, test
 names and outcomes, and failures during loading or execution.
+Browser tests still run when they use external programs. Direct errors
+for unavailable subprocesses, network processes and system process
+queries count as expected failures. The report retains the original
+condition. Node uses GNU ERT's own expectations.
 
 Release CI runs the project's editor, application, adapter and launcher
 tests. After CI on =main=, the [[file:../.github/workflows/mirimacs-ert.yml][mirimacs GNU ERT workflow]] checks out
 the same commit and runs the selected GNU tests and the whole-file
-shards against that run's =mirimacs-site= artifact. The shards upload
-their JSONL reports even on failure. Publishing can proceed independently
-of these upstream tests.
+shards against that run's =mirimacs-site= artifact. Browser shards upload
+JSONL reports. Node shards run the same files through the terminal
+launcher with =-Q --batch= and GNU's =ert-run-tests-batch-and-exit=,
+uploading a log per file. Both upload results even on failure. Publishing
+can proceed independently of these upstream tests.
+
+Both targets run every test file in native mode. The shared
+[[file:tests/ert-suite.mjs][shard selector]] gives the slowest files a dedicated shard on each target.
+It distributes the remaining files round-robin. New files join the
+rotation automatically.
+
+The Node launcher can access host files and run external programs.
+Run the whole Node suite only on disposable runners. The local
+=just test-mirimacs= command keeps whole-file tests in the browser's
+private filesystem.
 
 The browser tests use the repository's Chromium harness. Set =CHROMIUM=
 if necessary. The optional =--emacs= comparison uses GNU Emacs 31.1

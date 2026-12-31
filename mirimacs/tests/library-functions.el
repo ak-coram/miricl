@@ -1,5 +1,43 @@
 ;;; Generated functions embedded in library constants.  -*- lexical-binding: t; -*-
 
+(defun mirimacs-test-dynamic-bindings (names values)
+  (cl-progv names values (mapcar #'symbol-value names)))
+
+(defconst mirimacs-test-actions
+  (list (lambda (item &optional width &rest extra)
+          "Return the arguments."
+          (list item width extra))))
+
+(defun mirimacs-test-action-check ()
+  (let* ((fn (car mirimacs-test-actions))
+         (name (make-symbol "test-action"))
+         (macro (cons 'macro fn))
+         (arity (subr-arity fn)))
+    (setcar arity 0)
+    (unless (and (condition-case err (progn (subr-type name) nil)
+                   (wrong-type-argument (equal (cdr err) (list 'subrp name))))
+                 (not (fboundp name)))
+      (error "Subroutine inspection affected an unbound name"))
+    (fset name fn)
+    (aset (subr-name fn) 0 ?*)
+    (and (equal (subr-name fn) "test-action") (equal (symbol-name name) "test-action")
+         (compiled-function-p fn) (subrp fn) (native-comp-function-p fn)
+         (not (or (primitive-function-p fn) (closurep fn)
+                  (byte-code-function-p fn) (interpreted-function-p fn)
+                  (native-comp-function-p name) (native-comp-function-p macro)))
+         (eq (type-of fn) 'subr) (eq (cl-type-of fn) 'native-comp-function)
+         (equal (subr-arity fn) '(1 . many))
+         (equal (func-arity name) (func-arity fn))
+         (equal (func-arity macro) (subr-arity fn))
+         (progn (setcdr macro (symbol-function 'identity))
+                (equal (func-arity macro) '(1 . 1)))
+         (equal (internal-subr-documentation fn) (documentation fn t))
+         (equal (help-split-fundoc (documentation fn t) fn 'doc) "Return the arguments.")
+         (equal (help-function-arglist fn 'names) '(item &optional width &rest extra))
+         (equal (funcall name 1 2 3) '(1 2 (3)))
+         (eq fn (mirimacs--compiled-closure #'error name))
+         (eq fn (mirimacs--compiled-closure #'error fn)))))
+
 (eval-when-compile
   (setq mirimacs-test-expansions 0)
   (defmacro mirimacs-test-expand ()
@@ -32,6 +70,11 @@
 
 (defconst mirimacs-test-again (eval-when-compile mirimacs-test-saved))
 
+;; Equal characters can carry different properties. The first styled
+;; string also occurs inside its own properties and again in the vector.
+(defconst mirimacs-test-styled-strings
+  ["note" #1=#("note" 0 4 (face bold owner #1#)) #("note" 0 4 (face italic)) #1#])
+
 ;; Like GNU's prefilled dispatchers, quote a callback from a record
 ;; created before the detached compiler started.
 (defconst mirimacs-test-dispatch
@@ -39,6 +82,14 @@
     (let ((fn (cl--generic-generalizer-specializers-function
                cl--generic-t-generalizer)))
       (vector fn (eval `(lambda (tag) (cons ',fn (funcall ',fn tag))) t)))))
+
+;; Macros can see this file's declarations before initialization.
+(defvar mirimacs-test-declared)
+(eval-when-compile
+  (unless (and (memq 'mirimacs-test-declared byte-compile-bound-variables)
+               (not (boundp 'mirimacs-test-declared))
+               (not (memq 'mirimacs-test-previous byte-compile-bound-variables)))
+    (error "Wrong file declarations during macro expansion")))
 
 ;; The detached compiler starts with a macro autoload for this file.
 ;; Its temporary expander and properties must stay local to compilation.

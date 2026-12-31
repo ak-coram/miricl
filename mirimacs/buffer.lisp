@@ -689,8 +689,11 @@
     (unless (eq old next)
       (when old
         (unless next (setf (el-marker-detached marker) (el-marker-position marker)))
-        (let ((text (el-buffer-text old)))
-          (setf (el-text-markers text) (delete marker (el-text-markers text)))))
+        ;; Each marker occurs once. Saving and restoring point usually
+        ;; detaches the most recently attached marker.
+        (let* ((text (el-buffer-text old)) (markers (el-text-markers text)))
+          (setf (el-text-markers text)
+                (if (eq marker (car markers)) (cdr markers) (delete marker markers)))))
       (when next (push marker (el-text-markers (el-buffer-text next)))))
     (setf (el-marker-buffer marker) next (el-marker-position marker) value)
     marker))
@@ -995,15 +998,14 @@
   ;; or at the start of STRING, with a zero byte at the physical end.
   (multiple-value-bind (code unibyte)
       (if string
-          (progn
-            (unless (el-string-p string) (el-wrong-type "stringp" string))
+          (let ((data (el-check-string string)))
             (when position
               (unless (and (typep position 'fixnum) (>= position 0))
                 (el-wrong-type "wholenump" position))
-              (when (>= position (length string))
+              (when (>= position (length data))
                 (el-signal "args-out-of-range" (list string position))))
-            (values (if (zerop (length string)) 0 (el-string-code string (or position 0)))
-                    (el-byte-string-p string)))
+            (values (if (zerop (length data)) 0 (el-string-code data (or position 0)))
+                    (el-byte-string-p data)))
           (let ((pos (el-position (or position (el-point)))) (text (el-current-text)))
             (when (and position (or (< pos (el-point-min)) (>= pos (el-point-max))))
               (el-signal "args-out-of-range" (list position (el-point-min) (el-point-max))))
@@ -1229,7 +1231,10 @@
             (el-buffer-last-window-start buffer) 1 (el-buffer-goal buffer) nil
             (el-buffer-auto-save-tick buffer) nil
             (el-buffer-pending-undo buffer) nil
-            (gethash (el-intern "buffer-undo-list") (el-buffer-locals buffer)) nil)
+            (gethash (el-intern "buffer-undo-list") (el-buffer-locals buffer)) nil))
+    ;; An indirect buffer's mark can point into its base. Switch all
+    ;; owners before unlinking marks from their shared text.
+    (dolist (buffer (el-text-buffers text))
       (el-set-marker (el-buffer-mark buffer) nil))
     (setf (el-buffer-file *el-buffer*) file))
   nil)
@@ -1239,9 +1244,10 @@
   (let ((text (el-current-text)))
     (el-buffer-output (el-text-slice text 0 (el-text-bytes text) t) *el-buffer*)))
 
-;; Share the last decoded slice across searches. In particular, a Lisp
-;; loop using looking-at on each line should not copy the remaining
-;; text once per line. A weak key lets the buffer go away between calls.
+;; Keep one decoded slice per text so a line-by-line search can visit
+;; another buffer without copying the remaining text on every return.
+;; Indirect buffers share the weak key and character tick, but have
+;; independent narrowing. The entire slice must still be accessible.
 ;; LOW and HIGH bound consumption in zero-based characters. Assertions
 ;; can inspect one neighbor on either side, even at a zero-width match.
 (defvar *el-search-cache* (js:make-weak-hash-table :test 'eq :weakness :key :size 1))
@@ -1254,8 +1260,7 @@
              (<= first (second slice) base) (<= end (+ (second slice) (length (third slice))) last))
         (values (third slice) (second slice))
         (let* ((body (el-text-slice text (el-byte-offset text base) (el-byte-offset text end) t))
-               (string (el-buffer-output body *el-buffer*)))
-          (unless slice (clrhash *el-search-cache*))
+               (string (el-buffer-output body *el-buffer* t)))
           (setf (gethash text *el-search-cache*) (list tick base string))
           (values string base)))))
 
@@ -1272,7 +1277,7 @@
       (el-text-slice text (el-byte-offset text (1- a)) (el-byte-offset text (1- b)) guest))))
 
 (defun el-buffer-input (string)
-  (unless (el-string-p string) (el-wrong-type "stringp" string))
+  (setq string (el-check-string string))
   (cond ((not (el-value (el-intern "enable-multibyte-characters")))
          ;; insdel.c:copy_text keeps the low byte of each character.
          (map 'string (lambda (c) (code-char (logand (if (characterp c) (char-code c) c) 255)))
@@ -1280,9 +1285,12 @@
         ((el-byte-string-p string) (el-to-multibyte string))
         (t string)))
 
-(defun el-buffer-output (string buffer)
+(defun el-buffer-output (string buffer &optional private)
   (if (gethash (el-intern "enable-multibyte-characters") (el-buffer-locals buffer))
-      string
+      ;; Even an empty or ASCII-only slice retains the buffer's
+      ;; representation when concatenated with raw bytes. Only the
+      ;; private search and reader cache can keep ASCII as a CL string.
+      (if private string (el-to-multibyte string))
       (map '(vector (unsigned-byte 8))
            (lambda (c) (logand (if (characterp c) (char-code c) c) 255))
            string)))
@@ -1480,7 +1488,10 @@
                            (gethash (cdr bounds) positions) t))))
     (dotimes (i (el-run-count runs))
       (setf (gethash (el-run-info runs i) positions) t))
-    (setf (gethash (1+ (el-text-size text)) positions) t)
+    ;; EL-MAP-PROPERTY-RUNS visits the unmarked prefix even when the
+    ;; first stored property boundary comes later.
+    (setf (gethash 1 positions) t
+          (gethash (1+ (el-text-size text)) positions) t)
     (loop with pos = 1 and byte = 1
           for p in (sort (loop for k being the hash-keys of positions collect k) #'<) do
             (loop while (< (if decode byte pos) p) do
@@ -1706,10 +1717,13 @@
           (el-text-modified text) t)
     (unless string deleted)))
 
-(defun el-insert (string &optional before-markers inherit)
+(defun el-insertion-text (string)
   (let ((text (el-buffer-input string)))
     (unless (eq string text) (el-store-string-runs text (el-string-runs string)))
-    (el-edit (el-point) (el-point) text before-markers inherit))
+    text))
+
+(defun el-insert (string &optional before-markers inherit)
+  (el-edit (el-point) (el-point) (el-insertion-text string) before-markers inherit)
   nil)
 
 (defun el-insert-args (args before-markers &optional inherit)

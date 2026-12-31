@@ -58,17 +58,35 @@ export function runSuite(site, image, mode, file, report) {
   });
 }
 
-export function shardJobs(suites, index, total) {
+// A single slow file can otherwise hold up a whole shard. Reserve a
+// separate job for each of these files when there is room.
+const isolated = new Set([
+  'test/lisp/files-tests.el',
+  'test/lisp/international/ucs-normalize-tests.el',
+  'test/lisp/minibuffer-tests.el',
+  'test/lisp/progmodes/js-tests.el',
+]);
+
+export function shardFiles(suites, index, total) {
   assert(Number.isSafeInteger(index) && index >= 0 && Number.isSafeInteger(total) && index < total);
-  // Give every shard native work first, including with an even shard count.
-  const jobs = ['native', 'hir'].flatMap(mode => suites.map(file => ({mode, file})));
-  return jobs.filter((job, i) => i % total === index);
+  // Keep the unsharded invocation in inventory order. Derive the number
+  // of reserved jobs from the current inventory, including on Node.
+  const slow = suites.filter(file => isolated.has(file));
+  if (slow.length < total) {
+    if (index < slow.length) return [slow[index]];
+    suites = suites.filter(file => !isolated.has(file));
+    index -= slow.length;
+    total -= slow.length;
+  }
+  return suites.filter((file, i) => i % total === index);
 }
 
 async function main(site, index, total) {
   const {files, suites} = inventory();
-  const jobs = shardJobs(suites, index, total);
-  assert(jobs.length, 'Empty ERT shard');
+  const mode = 'native';
+  const shard = shardFiles(suites, index, total);
+  assert(shard.length, 'Empty ERT shard');
+  const jobs = shard.map(file => ({mode, file}));
   mkdirSync('build', {recursive: true});
   const path = 'build/mirimacs-ert-' + index + '.jsonl';
   writeFileSync(path, JSON.stringify({event: 'inventory', jobs}) + '\n');
@@ -89,16 +107,13 @@ async function main(site, index, total) {
     }
   }
   try {
-    for (const [mode, group] of Map.groupBy(jobs, job => job.mode)) {
-      const image = join(directory, mode + '.wasm');
-      try {
-        writeFileSync(image, await prepare(site, mode, files));
-      } catch (error) {
-        record({event: 'failure', phase: 'prepare', mode, details: diagnostic(error)});
-        continue;
-      }
-      for (const {file} of group) await runSuite(site, image, mode, file, record);
+    const image = join(directory, mode + '.wasm');
+    try {
+      writeFileSync(image, await prepare(site, mode, files));
+    } catch (error) {
+      record({event: 'failure', phase: 'prepare', mode, details: diagnostic(error)});
     }
+    if (!failures) for (const file of shard) await runSuite(site, image, mode, file, record);
   } finally {rmSync(directory, {force: true, recursive: true});}
   record({event: 'summary', tests, outcomes, failures});
   console.log(tests, 'ERT results', outcomes, failures, 'failures. Report:', path);

@@ -185,6 +185,7 @@
   (lambda (item seq start &optional end from-end)
     ;; cl-position, cl-search, removal and substitution all bind the test
     ;; around cl--position. Keep those bindings and the public wrappers.
+    (setq seq (el-string-data seq))
     (let ((test (if (or (el-cell (el-intern-literal "cl-test"))
                         (el-cell (el-intern-literal "cl-if"))
                         (el-cell (el-intern-literal "cl-key")))
@@ -210,6 +211,7 @@
             (t (funcall original item seq start end from-end))))))
 
 (defun el-cl-seq-count (item seq keys test)
+  (setq seq (el-string-data seq))
   (let* ((start (or (el-cl-seq-option (el-intern-literal ":start") keys) 0))
          (end (or (el-cl-seq-option (el-intern-literal ":end") keys) (el-public-length seq)))
          (hits 0))

@@ -4,8 +4,25 @@
 (defvar *el-cl-library-files* nil)
 
 (defun el-cl-library-files (directory)
-  (loop for name in '("cl-lib" "cl-extra" "cl-seq")
+  (loop for name in '("cl-lib" "cl-extra" "cl-seq" "cl-macs")
         collect (cons (el-intern name) (concatenate 'string directory name ".el"))))
+
+;; GNU cl-progv builds a LET at run time and evaluates it around a
+;; closure. Compile the closure with its caller and pass the computed
+;; bindings through the same dynamic binding path as an ordinary LET.
+(defun el-cl-progv-expansion (symbols values &rest body)
+  (list (el-intern "miriel--progv") symbols values
+        (list (el-intern "function") (list* (el-intern "lambda") nil body))))
+
+(def-el "miriel--progv" (symbols values body)
+  ;; A watcher can change either input. Snapshot the pairs before
+  ;; entering the first binding. Ignore excess values, including their
+  ;; tails, and supply nil when the values run out.
+  (el-list-length symbols)
+  (let* ((names (mapcar #'el-writable-symbol symbols))
+         (inputs (loop repeat (length names) collect
+                       (if (listp values) (pop values) (el-wrong-type "listp" values)))))
+    (el-bind-variables names inputs (lambda () (el-funcall body)) nil)))
 
 (defun el-cl-integer-entry (op original)
   ;; GNU computes floating remainders separately and can round a quotient
@@ -82,12 +99,14 @@
       ((and (listp seq) more (null (cdr more)) (listp (car more)))
        (el-cl-map-pair op fn seq (car more)))
       ((and (vectorp seq) (loop for input in more always (vectorp input)))
-       (let ((callback (el-cl-map-callback fn (cons seq more))))
+       (let* ((inputs (cons seq more))
+              (inputs (if *el-cleared-strings* (mapcar #'el-string-data inputs) inputs))
+              (callback (el-cl-map-callback fn inputs)))
          (ecase op
-           (mapcar (apply #'map 'list callback seq more))
-           (mapc (apply #'map nil callback seq more) seq)
-           (some (apply #'some callback seq more))
-           (every (apply #'every callback seq more)))))
+           (mapcar (apply #'map 'list callback inputs))
+           (mapc (apply #'map nil callback inputs) seq)
+           (some (apply #'some callback inputs))
+           (every (apply #'every callback inputs)))))
       ;; Mixed inputs use GNU's live list cursors alongside indexed AREF.
       ;; It also supports char-tables in the multiple-sequence case.
       (t (apply original fn seq more)))))
@@ -135,7 +154,8 @@
   (flet ((install (name body &optional specialize)
            (let* ((sym (el-intern name))
                   (fn (el-symbol-function sym))
-                  (info (and (functionp fn) (el-lambda-info fn))))
+                  (info (and (or (functionp fn) (el-guest-form-p fn "macro"))
+                             (el-lambda-info fn))))
              (when (and info (eq (getf info :name) sym) (eq (getf info :mode) :native)
                         (equal (getf info :file) file)
                         (not (getf info :interactive-spec))
@@ -153,6 +173,8 @@
                (el-install-prepared-definition
                 info (el-primitive-entry sym (el-lambda-parameters (getf info :args) nil t) body))))))
     (cond
+      ((eq feature (el-intern "cl-macs"))
+       (install "cl-progv" #'el-cl-progv-expansion))
       ((eq feature (el-intern "cl-lib"))
        ;; The source aliases and cl-pairlis already delegate to native
        ;; functions. PAIRLIS itself would require lists of equal length.

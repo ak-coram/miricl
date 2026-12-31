@@ -21,8 +21,8 @@ if (process.platform === 'win32') {
   const drive = /^c:/iu.test(cwd) ? 'D:' : 'C:';
   env[key] = `${drive}\\npm bin;${env[key] ?? ''}`;
 }
-function run(args, status = 0) {
-  const result = spawnSync(command, [...prefix, ...args], {cwd, env, encoding: 'utf8'});
+function run(args, status = 0, input) {
+  const result = spawnSync(command, [...prefix, ...args], {cwd, env, input, encoding: 'utf8'});
   if (result.error) throw result.error;
   assert.equal(result.status, status, args.join(' ') + '\n' + result.stdout + result.stderr);
   return result;
@@ -77,6 +77,11 @@ try {
     '--eval=(message "diagnostic")', '--eval', "(require 'radix-tree)"]);
   assert.equal(result.stdout, 'loaded a\nαbc');
   assert.match(result.stderr, /diagnostic/u);
+  const batch = run(['--batch', '--chdir', work, '-L', 'lib one', '-l', 'mirimacs-test-launch',
+    '-f', 'mirimacs-test-batch-input'], 0, 'αβ\n\nxyz\nend');
+  assert.equal(batch.stdout, 'first> second> masked> !!!\ntail> eof> ' +
+    '("αβ" 42 3 "end" (end-of-file "Error reading from stdin") (unchanged))');
+  assert.doesNotMatch(batch.stderr, /xyz/u);
   assert.equal(run(['-batch', '--chdir=' + work, '--file', '--batch', '+2:3', '--visit=one.txt',
     '--eval', '(prin1 (list (buffer-name) (point) (buffer-live-p (get-buffer "--batch"))))']).stdout,
     '("one.txt" 5 t)');
@@ -89,7 +94,10 @@ try {
     assert.equal(run(['--batch', 'editor project\\one.txt', '--eval', '(princ (buffer-string))']).stdout, 'a\nαbc');
   }
   assert.equal(run(['--kill', '--eval', '(princ "done")']).stdout, 'done');
-  run(['--batch', '--eval', '(kill-emacs 18)'], 18);
+  await copyFile(new URL('exit.el', import.meta.url), at('exit.el'));
+  const exit = run(['--batch', '-l', at('exit.el')], 18);
+  assert.equal(exit.stdout, 'hook');
+  assert.match(exit.stderr, /Error in kill-emacs-hook .*Failed exit hook/u);
   run(['--batch', '--chdir', work, '--', '--batch']);
   assert.match(run(['--batch', '--eval'], 1).stderr, /Missing argument/u);
   assert.match(run(['--batch', '--not-an-option'], 1).stderr, /Unknown option/u);

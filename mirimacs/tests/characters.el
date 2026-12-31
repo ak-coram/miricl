@@ -256,6 +256,45 @@
         (equal (find-composition 4) '(4 5 nil)))
    'composition-edit))
 
+(save-window-excursion
+  (with-temp-buffer
+    (insert "xABC!yz")
+    (goto-char 1)
+    (let ((composition-function-table (make-char-table nil))
+          (case-fold-search t) called)
+      ;; The rule for B matches at A, even when B is at the search
+      ;; limit or there is a later static composition.
+      (aset composition-function-table ?B '(["aBC" 1 folded] ["ABC" 1 exact]))
+      (mirimacs-character-check (null (find-composition 2)) 'undisplayed-composition)
+      (set-window-buffer (selected-window) (current-buffer))
+      (compose-region 6 8)
+      (string-match "b" "abc")
+      (let* ((data (match-data))
+             (auto-composition-function
+              (lambda (func from to font string _direction)
+                (setq called func)
+                (goto-char (point-max))
+                (string-match "." "x")
+                (composition-get-gstring from to font string)))
+             (info (find-composition 1 8 nil t)))
+        (mirimacs-character-check
+         (and (eq called 'exact) (= (point) 1) (equal (match-data) data)
+              (equal (list (car info) (cadr info)) '(2 5))
+              (equal (aref (nth 2 info) 0) (vector (terminal-coding-system) ?A ?B ?C))
+              (null (find-composition 1 2)) (= (cadr (find-composition 1 3)) 5)
+              (equal (find-composition 6) '(6 8 t))
+              (let ((auto-composition-mode nil)) (null (find-composition 2))))
+         'automatic-composition)))))
+
+(mirimacs-character-check
+ (and (condition-case nil (progn (composition-get-gstring 0 0 nil "") nil) (error t))
+      (condition-case nil (progn (composition-get-gstring 0 1 nil (unibyte-string 255)) nil) (error t))
+      (condition-case nil (progn (composition-get-gstring -5 -1 nil "abc") nil) (args-out-of-range t))
+      (let ((glyphs (composition-get-gstring -2 nil nil "xa\u0301")))
+        (and (equal (aref glyphs 0) (vector (terminal-coding-system) ?a #x301))
+             (= (aref (aref glyphs 3) 4) 0))))
+ 'terminal-glyphs)
+
 (mirimacs-character-check
  (and (equal (mapcar #'unibyte-char-to-multibyte '(0 127 128 255)) '(0 127 #x3fff80 #x3fffff))
       (equal (mapcar #'multibyte-char-to-unibyte '(127 128 255 256 #x3fff7f #x3fff80 #x3fffff))

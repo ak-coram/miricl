@@ -4,6 +4,7 @@
 ;; The host can deliver successive input events on different callback
 ;; threads. They all represent the same logical main thread. Only live
 ;; children need a scheduler handle, never the main thread in the image.
+;; BLOCKER holds active waits, most recent first, as (object . frames).
 (defstruct el-thread name context disposition native started pending blocker result)
 (defvar *el-main-thread* (make-el-thread))
 (defvar *el-thread* *el-main-thread*)
@@ -41,13 +42,28 @@
         (setf (el-thread-native thread) nil (el-thread-context thread) nil
               *el-children* (delete thread *el-children*))))))
 
-(defun el-thread-check-name (name)
-  (when (and name (not (el-string-p name))) (el-wrong-type "stringp" name))
-  name)
+;; WasmGC has no printable address. Give anonymous objects stable identifiers
+;; without retaining them in a registry. Only strings are Elisp names.
+(defvar *el-thread-serial* 0)
+(defun el-thread-label (name)
+  (cond ((null name) (miricl-threads:without-interrupts (incf *el-thread-serial*)))
+        ((el-string-p name) name)
+        (t (el-wrong-type "stringp" name))))
+
+(defun el-thread-visible-name (label)
+  (and (el-string-p label) label))
+
+(defun el-thread-printer (kind accessor)
+  (lambda (object out noescape)
+    (declare (ignore noescape))
+    (let ((label (funcall accessor object)))
+      (format out "#<~A " kind)
+      (if (el-string-p label) (write-string (el-string label) out)
+          (format out "0x~X" (or label 0)))
+      (write-char #\> out))))
 
 (def-el "make-thread" (function &optional name buffer-disposition)
-  (el-thread-check-name name)
-  (let ((thread (make-el-thread :name name :disposition buffer-disposition))
+  (let ((thread (make-el-thread :name (el-thread-label name) :disposition buffer-disposition))
         (mode *el-evaluation-mode*))
     (miricl-threads:without-interrupts
       (setf (el-thread-context thread) (el-thread-context *el-thread*)
@@ -59,13 +75,42 @@
 
 (el-primitives ("threadp" (object) el-thread-p))
 (def-el "current-thread" () *el-thread*)
-(def-el "thread-name" (thread) (el-thread-name (el-check-thread thread)))
-(def-el "thread--blocker" (thread) (el-thread-blocker (el-check-thread thread)))
+(def-el "thread-name" (thread) (el-thread-visible-name (el-thread-name (el-check-thread thread))))
+
+;; The scheduler owns each suspended stack's dynamic bindings. Publish the
+;; Elisp frames at the wait itself, so inspection never wakes the thread.
+;; Interrupts can wait recursively, and callbacks sharing the logical main
+;; thread can resume out of order. Remove only this wait on every exit.
+(defun el-thread-wait (function &optional blocker frame)
+  (let* ((*el-frames* (if frame (el-primitive-frames frame) *el-frames*))
+         (wait (cons blocker *el-frames*)))
+    (unwind-protect
+         (progn
+           (miricl-threads:without-interrupts (push wait (el-thread-blocker *el-thread*)))
+           (funcall function))
+      (miricl-threads:without-interrupts
+        (setf (el-thread-blocker *el-thread*) (delete wait (el-thread-blocker *el-thread*)))))))
+
+(def-el "thread--blocker" (thread) (caar (el-thread-blocker (el-check-thread thread))))
+
+(def-el "backtrace--frames-from-thread" (thread)
+  (el-check-thread thread)
+  (flet ((snapshot (evaluated function args flags)
+           (declare (ignore flags))
+           (list* evaluated function args)))
+    (miricl-threads:without-interrupts
+      (let ((stack (if (eq thread *el-thread*)
+                       (el-primitive-frames (list t (el-intern "backtrace--frames-from-thread") thread))
+                       (cdar (el-thread-blocker thread)))))
+        (mapcar (lambda (frame) (el-apply-frame #'snapshot frame)) stack)))))
+
 (def-el "thread-live-p" (thread)
   (or (eq thread *el-main-thread*) (not (null (el-thread-native (el-check-thread thread))))))
 (def-el "all-threads" ()
   (miricl-threads:without-interrupts (cons *el-main-thread* (reverse *el-children*))))
-(def-el "thread-yield" () (miricl-threads:thread-yield) nil)
+(def-el "thread-yield" ()
+  (el-thread-wait #'miricl-threads:thread-yield nil (list t (el-intern "thread-yield")))
+  nil)
 (def-el "thread-last-error" (&optional cleanup)
   (miricl-threads:without-interrupts
     (prog1 *el-last-thread-error* (when cleanup (setq *el-last-thread-error* nil)))))
@@ -75,14 +120,13 @@
   (let ((native (el-thread-native (el-check-thread thread)))
         (pending (el-thread-pending thread)))
     (when (or native (eq thread *el-main-thread*))
-      (unwind-protect
-           (progn
-             (setf (el-thread-blocker *el-thread*) thread)
-             (if native (miricl-threads:join-thread native)
-                 ;; The main thread lives until shutdown. A child waiting on
-                 ;; it can still be interrupted with thread-signal.
-                 (miricl-threads:wait-on-semaphore (miricl-threads:make-semaphore))))
-        (setf (el-thread-blocker *el-thread*) nil)))
+      (el-thread-wait
+       (lambda ()
+         (if native (miricl-threads:join-thread native)
+             ;; The main thread lives until shutdown. A child waiting on
+             ;; it can still be interrupted with thread-signal.
+             (miricl-threads:wait-on-semaphore (miricl-threads:make-semaphore))))
+       thread (list t (el-intern "thread-join") thread)))
     (when pending (el-signal pending))
     (el-thread-result thread)))
 
@@ -141,6 +185,10 @@
 (defstruct el-condition-variable mutex name (native (miricl-threads:make-condition-variable)))
 (setf (gethash 'el-mutex *el-struct-types*) (el-intern "mutex")
       (gethash 'el-condition-variable *el-struct-types*) (el-intern "condition-variable"))
+(setf (gethash 'el-thread *el-object-printers*) (el-thread-printer "thread" #'el-thread-name)
+      (gethash 'el-mutex *el-object-printers*) (el-thread-printer "mutex" #'el-mutex-name)
+      (gethash 'el-condition-variable *el-object-printers*)
+      (el-thread-printer "condvar" #'el-condition-variable-name))
 
 (defun el-check-mutex (mutex)
   (unless (el-mutex-p mutex) (el-wrong-type "mutexp" mutex))
@@ -152,12 +200,11 @@
   (unless (eq (el-mutex-owner mutex) *el-thread*) (el-error "Mutex not held by current thread")))
 
 (defun el-wait (mutex condition blocker)
-  (unwind-protect
-       (progn
-         (setf (el-thread-blocker *el-thread*) blocker)
-         (miricl-threads:with-interrupts
-           (miricl-threads:condition-wait condition (el-mutex-gate mutex))))
-    (setf (el-thread-blocker *el-thread*) nil)))
+  (el-thread-wait
+   (lambda ()
+     (miricl-threads:with-interrupts
+       (miricl-threads:condition-wait condition (el-mutex-gate mutex))))
+   blocker (list t (el-intern (if (eq mutex blocker) "mutex-lock" "condition-wait")) blocker)))
 
 (defun el-release-mutex (mutex)
   (setf (el-mutex-owner mutex) nil (el-mutex-depth mutex) 0)
@@ -165,8 +212,8 @@
 
 (el-primitives ("mutexp" (object) el-mutex-p)
                ("condition-variable-p" (object) el-condition-variable-p))
-(def-el "make-mutex" (&optional name) (make-el-mutex :name (el-thread-check-name name)))
-(def-el "mutex-name" (mutex) (el-mutex-name (el-check-mutex mutex)))
+(def-el "make-mutex" (&optional name) (make-el-mutex :name (el-thread-label name)))
+(def-el "mutex-name" (mutex) (el-thread-visible-name (el-mutex-name (el-check-mutex mutex))))
 (def-el "mutex-lock" (mutex)
   (el-check-mutex mutex)
   (miricl-threads:without-interrupts
@@ -185,9 +232,10 @@
   nil)
 
 (def-el "make-condition-variable" (mutex &optional name)
-  (make-el-condition-variable :mutex (el-check-mutex mutex) :name (el-thread-check-name name)))
+  (make-el-condition-variable :mutex (el-check-mutex mutex) :name (el-thread-label name)))
 (def-el "condition-mutex" (cond) (el-condition-variable-mutex (el-check-condition cond)))
-(def-el "condition-name" (cond) (el-condition-variable-name (el-check-condition cond)))
+(def-el "condition-name" (cond)
+  (el-thread-visible-name (el-condition-variable-name (el-check-condition cond))))
 
 (defun el-condition-change (cv wait all)
   (let* ((mutex (el-condition-variable-mutex (el-check-condition cv)))

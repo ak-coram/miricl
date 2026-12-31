@@ -26,9 +26,11 @@
 (miricl:target-case
   (:node
    (delete-file "/mirimacs/leim-list.el")
-   (let ((*el-evaluation-mode* :native))
-     (el-load "/mirimacs/command-line.el")
-     (delete-file "/mirimacs/command-line.el")))
+   ;; The terminal launcher loads user files from an asynchronous callback
+   ;; outside editor-dispatch. Persist its default in the Node image.
+   (setq *el-evaluation-mode* :native)
+   (el-load "/mirimacs/command-line.el")
+   (delete-file "/mirimacs/command-line.el"))
   (:browser nil))
 ;; Register input method names now. Quail initializers run on activation.
 (let ((*el-evaluation-mode* :native))

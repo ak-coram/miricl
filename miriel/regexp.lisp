@@ -11,12 +11,11 @@
   (el-signal "invalid-regexp" (list reason)))
 
 (def-el "regexp-quote" (string)
-  (unless (el-string-p string) (el-wrong-type "stringp" string))
   (flet ((special (code)
            (and (< code 128) (find (code-char code) "\\[+*?.^$"))))
-    (let ((n (length string)) (extra 0))
+    (let* ((original string) (string (el-check-string string)) (n (length string)) (extra 0))
       (dotimes (i n) (when (special (el-string-code string i)) (incf extra)))
-      (if (zerop extra) string
+      (if (zerop extra) original
           (let ((out (make-array (+ n extra) :element-type (array-element-type string))) (j 0))
             (dotimes (i n out)
               (when (special (el-string-code string i))
@@ -24,6 +23,18 @@
                 (incf j))
               (setf (aref out j) (aref string i))
               (incf j)))))))
+
+(defun el-regexp-ranges (ranges)
+  ;; Keep the first test separate for case table validation. Only the
+  ;; remaining intervals can be reordered and merged for binary search.
+  (when (cdr ranges)
+    (let (merged)
+      (dolist (span (sort (cdr ranges) #'< :key #'car))
+        (if (and merged (<= (car span) (1+ (cdar merged))))
+            (setf (cdar merged) (max (cdr span) (cdar merged)))
+            (push span merged)))
+      (setf (cdr ranges) (coerce (nreverse merged) 'vector))))
+  ranges)
 
 (defun el-regexp-bracket (source s i)
   ;; Inside an Emacs set, backslash is literal and a leading ] (also
@@ -37,7 +48,7 @@
                          (or (search ":]" s :start2 (+ i 2)) (setq check-classes nil)))
           do (cond ((and (> i first) (char= ch #\]))
                     (return-from el-regexp-bracket
-                      (values (list :set negate ranges classes) (1+ i))))
+                      (values (list :set negate (el-regexp-ranges ranges) classes) (1+ i))))
                    (end (pushnew (el-skip-class (subseq s (+ i 2) end) #'el-invalid-regexp) classes)
                         (setq i (+ end 2)))
                    (t
@@ -103,7 +114,8 @@
 (defvar *el-regexp-programs* nil)
 
 (defun el-regexp-parse (regexp)
-  (let* ((spaces (el-value (el-intern-literal "search-spaces-regexp")))
+  (setq regexp (el-string-data regexp))
+  (let* ((spaces (el-string-data (el-value (el-intern-literal "search-spaces-regexp"))))
          (cache *el-load-regexp-programs*) (weak *el-regexp-programs*))
     (when (or spaces (not (stringp regexp)) (not (or cache weak)))
       (return-from el-regexp-parse (el-regexp-parse-uncached regexp spaces)))
@@ -296,8 +308,7 @@
               (:word-end (and boundary (eql l 2)))))))))))
 
 (defun el-regexp-in-set (code ranges classes fold table)
-  (or (loop for (lo . hi) in ranges
-            thereis (el-case-in-range code lo hi fold))
+  (or (and ranges (el-case-in-range code ranges fold))
       ;; Named classes use the syntax table without overriding text
       ;; properties. Raw bytes don't participate in any named class.
       (and (< code #x3fff80)
@@ -480,7 +491,7 @@
 
 (defun el-string-match (regexp string start inhibit-modify longest)
   (unless (el-string-p regexp) (el-wrong-type "stringp" regexp))
-  (unless (el-string-p string) (el-wrong-type "stringp" string))
+  (setq string (el-check-string string))
   (when (and start (not (integerp start))) (el-wrong-type "fixnump" start))
   (let ((pos (cond ((null start) 0) ((minusp start) (+ (length string) start)) (t start))))
     (unless (<= 0 pos (length string)) (el-signal "args-out-of-range" (list string start)))
