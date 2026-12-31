@@ -8,7 +8,7 @@ import {fricasFiles, fricasRevision} from './fricas-files.mjs';
 import {buildWorksheet} from './stage-worksheet.mjs';
 import {encodeFilesystem} from './filesystem-archive.mjs';
 import {prepareFriCASLibraries} from './prepare-fricas-libraries.mjs';
-import {copyCompressedVariants} from './wasm-size.mjs';
+import {publishedGzip} from './wasm-size.mjs';
 const root = path.resolve(import.meta.dirname, '..');
 const [imagePath = 'miricl.wasm', corePath = 'build/fricas/fricas-optimized.wasm',
   native = 'build/fricas/native', output = 'build/fricas/site'] = process.argv.slice(2);
@@ -19,14 +19,11 @@ const shipped = [...files.filter(([name]) => (name.startsWith('/fricas/algebra/'
   || name.startsWith('/fricas/share/') || name === '/fricas/lisp/fricas-package.lisp' || name === '/fricas-port.lisp'),
   ...libraries];
 await fs.mkdir(output, {recursive: true});
-const publishCompressed = process.env.MIRICL_PUBLISH_COMPRESSED === 'true';
-if (publishCompressed) {
-  copyCompressedVariants(imagePath, path.join(output, 'miricl.wasm'));
-  copyCompressedVariants(corePath, path.join(output, 'fricas.wasm'));
-}
+const runtime = process.env.MIRICL_PUBLISH_COMPRESSED === 'true'
+  ? publishedGzip(imagePath + '.gz', image) : gzipImage(image);
 await buildWorksheet('fricas', output, imagePath, {
-  'miricl.wasm.gz': publishCompressed ? path.join(output, 'miricl.wasm.gz') : gzipImage(image),
-  'fricas.wasm.gz': publishCompressed ? path.join(output, 'fricas.wasm.gz') : gzipImage(core),
+  'miricl.wasm.gz': runtime,
+  'fricas.wasm.gz': gzipImage(core),
   'filesystem.bin.gz': gzipSync(encodeFilesystem(shipped), {level: 9}),
   'LICENSE.txt': path.join(root, 'vendor/fricas/LICENSE.txt'),
   'LICENSE.AXIOM': path.join(root, 'vendor/fricas/license/LICENSE.AXIOM'),

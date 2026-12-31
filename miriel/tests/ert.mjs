@@ -9,6 +9,7 @@ import {loadMiricl} from '../../scripts/miricl-loader.mjs';
 const path = file => fileURLToPath(new URL(file, import.meta.url));
 const eieio = 'lisp/emacs-lisp/eieio-tests/eieio';
 const fixtures = {
+  'src/eval': ["(dolist (form '(let let*))"],
   'src/lread': ['(defun lread-test-read-and-print ', '(defconst lread-test-circle-cases\n'],
   'src/timefns': ['(defun timefns-tests--decode-time ', '(defun timefns-tests--have-leap-seconds '],
   'src/thread': ['(defvar threads-test-global ', '(defun threads-test-thread1 ',
@@ -52,7 +53,10 @@ const suites = {
     'special-round', 'big-round'],
   'src/print': ['test-dots', 'test-prin1-to-string-overrides'],
   'src/lread': ['lread-empty-int-literal', 'lread-long-hex-integer', 'lread-escaped-lf', 'lread-misc',
-    'lread-circle', 'lread-record-1'],
+    'lread-circle', 'lread-record-1', 'lread-lread--substitute-object-in-subtree',
+    'lread-char-modifiers', 'lread-char-escape-eof', 'lread-char-surrogate-1',
+    'lread-char-surrogate-2', 'lread-char-surrogate-3', 'lread-char-surrogate-4',
+    'lread-many-modifiers'],
   'src/editfns': ['format-with-field', 'format-properties', 'propertize/error-even-number-of-args',
     'format-c-float', 'format-binary-zero', 'format-binary-floats', 'format-binary-nonzero-integers',
     'format-sharp-0-x', 'format-%d-large-float', 'format-%x-large-float', 'read-large-integer',

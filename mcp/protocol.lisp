@@ -98,7 +98,7 @@
      (tool "repl_stop" "Drain accepted requests and close an MCP-started REPL matching the instance token. This discards live state."
            '("name" "instance") (js:object "name" text "instance" text "waitMs" wait))
      (tool "image_size"
-           "Measure sections and compression of a project-relative .wasm or .wasm.gz image and optionally compare it with a baseline image."
+           "Measure raw, download and section byte counts of a project-relative .wasm or .wasm.gz image and optionally compare it with a baseline image."
            '("file") (js:object "file" text "baseline" text) :read-only t))))
 
 ;; Validate the same small schema vocabulary advertised by tools/list.

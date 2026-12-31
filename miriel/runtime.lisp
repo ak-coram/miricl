@@ -998,6 +998,8 @@
       (map 'string (lambda (x) (code-char (if (< x 128) x 0))) s)))
 
 (defun el-string-equal (a b &optional fold)
+  (when (and (stringp a) (stringp b))
+    (return-from el-string-equal (if fold (string-equal a b) (string= a b))))
   (if (or (el-wide-string-p a) (el-wide-string-p b))
       (let ((left (el-string-name a)) (right (el-string-name b))
             (bytes (or (el-byte-string-p a) (el-byte-string-p b))))
@@ -1046,14 +1048,15 @@
 ;; Keep them in the same traversal so cycles through their contents terminate.
 (defvar *el-equal-components* (make-hash-table :test 'eq))
 
-(defun el-equal (x y &optional properties)
-  ;; General vectors compare by contents too. Remember pairs already
-  ;; traversed so shared subtrees and cyclic structures terminate.
-  (let ((todo (list (cons x y))) seen)
-    (loop while todo for task = (pop todo) for a = (car task) for b = (cdr task)
-          for components = nil
+(defun el-equal (a b &optional properties)
+  ;; Compare the initial pair directly. Only compound objects need a
+  ;; worklist and a record of pairs already visited to break cycles.
+  (let (todo seen)
+    (loop for components = nil
           unless (eql a b)
-            do (cond ((or (el-string-p a) (el-string-p b))
+            do (cond ((or (symbolp a) (symbolp b) (numberp a) (numberp b))
+                      (return-from el-equal nil))
+                     ((or (el-string-p a) (el-string-p b))
                       (unless (and (el-string-p a) (el-string-p b) (el-string-equal a b)
                                    (or (not properties) (el-equal-string-properties a b)))
                         (return-from el-equal nil)))
@@ -1075,8 +1078,10 @@
                                (push (cons (car a) (car b)) todo))
                               (t (loop for i below (length a)
                                        do (push (cons (aref a i) (aref b i)) todo))))))
-                     (t (return-from el-equal nil))))
-    t))
+                     (t (return-from el-equal nil)))
+          do (unless todo (return t))
+             (let ((task (pop todo)))
+               (setq a (car task) b (cdr task))))))
 
 (el-primitives ("equal" (obj1 obj2) el-equal))
 (def-el "equal-including-properties" (obj1 obj2) (el-equal obj1 obj2 t))

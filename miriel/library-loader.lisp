@@ -1,4 +1,4 @@
-;;;; Load .el files as source in the same HIR environment as the REPL.
+;;;; Load compiled libraries and user source with the same Emacs load state.
 (in-package #:miriel)
 
 (el-defvar (el-intern "features") nil)
@@ -55,6 +55,12 @@
 (defvar *el-library-root* nil)
 (defvar *el-library-files* nil)
 (defvar *el-library-reader* nil)
+;; NIL during bootstrap and in a stand-alone REPL. Once installed, the
+;; native catalog is authoritative for every packaged Lisp library.
+(defvar *el-native-libraries* nil)
+;; Share parsed patterns with nested loads and after-load hooks. Drop
+;; them when the outer native load returns or unwinds.
+(defvar *el-load-regexp-programs* nil)
 
 (defun el-private-library-p (path)
   (and *el-library-root*
@@ -168,14 +174,32 @@
 ;; intervening provide, but a fifth active occurrence signals a cycle.
 (defvar *el-requiring* nil)
 
+(defun el-initialize-library (path library)
+  (destructuring-bind (lexical shorthands . entries) library
+    (let ((*el-evaluation-mode* :native) (*el-lexical* lexical)
+          (*el-source-file* path) (*el-current-range* nil)
+          (*el-local-specials* nil) (*el-eval-bindings* nil)
+          (binding (el-intern "lexical-binding"))
+          (names (el-intern "read-symbol-shorthands")))
+      (progv (list names binding)
+          (list (el-binding-value names shorthands) (el-binding-value binding lexical))
+        (mapc #'funcall entries)))))
+
 (defun el-load (file &optional missing-ok nomessage nosuffix must-suffix)
   (declare (ignore nomessage))
   (let* ((path (el-locate-library file nosuffix must-suffix))
+         (library (when (and path *el-native-libraries*
+                             (eq (gethash path *el-library-files*) :external))
+                    (or (gethash path *el-native-libraries*)
+                        (el-error "Missing native library ~A" path))))
+         (*el-load-regexp-programs*
+           (or *el-load-regexp-programs* (and library (make-hash-table :test 'equal))))
          (*el-source-codes* nil)
-         (source (multiple-value-bind (text codes) (el-read-library path)
-                   (when codes (setq *el-source-codes* (cons text codes)))
-                   text)))
-    (unless source
+         (source (unless library
+                   (multiple-value-bind (text codes) (el-read-library path)
+                     (when codes (setq *el-source-codes* (cons text codes)))
+                     text))))
+    (unless (or library source)
       (if missing-ok (return-from el-load nil) (el-signal "file-missing" (list "Cannot open load file" file))))
     (when (> (count path *el-loading* :test #'equal) 3)
       (el-error "Recursive load of ~A" path))
@@ -187,8 +211,10 @@
         ;; Like lread.c, report deprecated literals once per file even
         ;; if loading aborts. The formatter is defined by byte-run.el.
         (unwind-protect
-             (el-call-with-file-shorthands source
-               (lambda () (eval-source source :file path :mode *el-evaluation-mode*)))
+             (if library
+                 (el-initialize-library path library)
+                 (el-call-with-file-shorthands source
+                   (lambda () (eval-source source :file path :mode *el-evaluation-mode*))))
           (when (el-cell unescaped)
             (let* ((fn (el-intern "byte-run--unescaped-character-literals-warning"))
                    (warning (and (el-symbol-function fn) (el-funcall fn))))

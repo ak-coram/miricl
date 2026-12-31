@@ -157,6 +157,7 @@ export async function terminal(editor, input = process.stdin, output = process.s
     catch (error) {stop(error);}
   };
   const send = (kind, value) => {
+    if (kind === 'key' && value === 'C-g' && editor.interrupt()) return;
     const {columns, rows} = geometry(output);
     pending = pending.then(async () => {
       if (stopped) return;

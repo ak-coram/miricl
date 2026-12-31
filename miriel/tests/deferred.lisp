@@ -88,6 +88,24 @@
                  (list (car deferred-test-cells) (funcall (nth 1 deferred-test-cells) 2)
                        (funcall (nth 2 deferred-test-cells)) (deferred-test-dynamic 10) deferred-test-special (deferred-test-hir 5))")))
 
+;; Save both a deferred command and a command with a captured binding.
+;; The first interactive call happens only after restoring the image.
+(let ((*el-compiling-library* t) (*el-deferred-functions* (list nil)))
+  (eval-source
+   "(defun deferred-test-read-arg () deferred-test-arg)
+    (defun deferred-test-dynamic-command (n)
+      (interactive (list (let ((deferred-test-arg (1+ deferred-test-arg)))
+                           (deferred-test-read-arg))))
+      n)"
+   :mode :native :file "dynamic-command.el")
+  (eval-source
+   "(let ((deferred-test-arg 10))
+      (defun deferred-test-lexical-command (n)
+        (interactive (list (setq deferred-test-arg (1+ deferred-test-arg))))
+        (list n deferred-test-arg)))"
+   :mode :native :file "lexical-command.el" :lexical t)
+  (el-finish-definitions))
+
 ;; Reject a retained form made circular after it was read, then retry.
 (let* ((*el-evaluation-mode* :native)
        (*el-deferred-functions* (list nil))

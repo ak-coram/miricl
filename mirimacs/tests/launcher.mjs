@@ -1,12 +1,17 @@
 // Exercise the built command and the offline npm installation away from the checkout.
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {copyFile, mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {launcherTimeouts} from '../../tests/launcher-fixture.mjs';
+import {complete, connect} from '../../tests/mcp-client.mjs';
 
 const launcher = path.resolve(process.argv[2] ?? 'build/mirimacs/node.mjs');
-const cwd = await mkdtemp(path.join(tmpdir(), 'mirimacs-launch-'));
+const command = launcher.endsWith('.mjs') ? process.execPath : launcher;
+const prefix = launcher.endsWith('.mjs') ? [launcher] : [];
+// Windows TEMP may use an 8.3 alias. The MCP queue uses canonical paths.
+const cwd = await mkdtemp(path.join(await realpath(tmpdir()), 'mirimacs-launch-'));
 const work = path.join(cwd, 'editor project');
 const at = name => path.join(work, name);
 const env = {...process.env, TMPDIR: work, TEMP: work, TMP: work, TERM: 'xterm-256color'};
@@ -17,12 +22,43 @@ if (process.platform === 'win32') {
   env[key] = `${drive}\\npm bin;${env[key] ?? ''}`;
 }
 function run(args, status = 0) {
-  const result = launcher.endsWith('.mjs')
-    ? spawnSync(process.execPath, [launcher, ...args], {cwd, env, encoding: 'utf8'})
-    : spawnSync(launcher, args, {cwd, env, encoding: 'utf8'});
+  const result = spawnSync(command, [...prefix, ...args], {cwd, env, encoding: 'utf8'});
   if (result.error) throw result.error;
   assert.equal(result.status, status, args.join(' ') + '\n' + result.stdout + result.stderr);
   return result;
+}
+
+async function testMcp() {
+  const file = 'mcp.el';
+  await copyFile(new URL(file, import.meta.url), at(file));
+  const code = await readFile(at(file), 'utf8');
+  const open = () => connect(command, [...prefix, '--mcp'], {cwd: work, env, timeouts: launcherTimeouts});
+  let client = await open();
+  try {
+    for (const [kind, mode] of [[undefined, 'native'], ['miriel-hir', 'hir']]) {
+      const {call} = client;
+      const name = 'editor-' + mode;
+      const ready = await complete(call, await call('repl_start', {name, kind}));
+      assert.equal(ready.state, 'ready', ready.error);
+      const target = {name, instance: ready.instance};
+      try {
+        assert.equal(ready.launcher, 'mirimacs');
+        assert.equal(ready.kind, kind ?? 'miriel');
+        assert.equal(ready.language, 'elisp');
+        assert.equal(ready.mode, mode);
+        assert.equal(ready.project, work);
+        const evaluate = async input => complete(call, await call('repl_eval', {...target, ...input}));
+        const edit = await evaluate({file});
+        assert.equal(edit.value, 'radix-tree', edit.error);
+        const result = await evaluate({code});
+        assert.equal(result.output, 'a\nαbc!', result.error);
+      } finally {
+        if (client.closed) client = await open();
+        const stopped = await client.call('repl_stop', target);
+        assert.ok(stopped.stopped, stopped.error);
+      }
+    }
+  } finally {await client.close();}
 }
 
 try {
@@ -58,5 +94,6 @@ try {
   assert.match(run(['--batch', '--eval'], 1).stderr, /Missing argument/u);
   assert.match(run(['--batch', '--not-an-option'], 1).stderr, /Unknown option/u);
   assert.match(run(['--node-arg', 'invalid'], 1).stderr, /Node flag/u);
-  console.log('mirimacs launcher, Node flags, command-line actions, scripts and exit statuses passed.');
-} finally {await rm(cwd, {recursive: true, force: true});}
+  await testMcp();
+  console.log('mirimacs launcher, Node flags, command-line actions, scripts, exit statuses and MCP passed.');
+} finally {await rm(cwd, {recursive: true, force: true, maxRetries: 3});}

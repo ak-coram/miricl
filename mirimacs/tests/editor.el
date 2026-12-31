@@ -226,6 +226,27 @@
   (error "Direct calls must not be interactive"))
 (keymap-set global-map "C-c t" #'mirimacs-test-command)
 
+;; The display requests a quit after the intermediate frame. Even
+;; without another host call, the running command must see the request.
+(defun mirimacs-test-quit ()
+  (interactive)
+  (let (pending cleaned)
+    (condition-case err
+        (unwind-protect
+            (progn
+              (let ((inhibit-quit t))
+                (message "Waiting for quit")
+                (redisplay)
+                (while (not quit-flag))
+                (setq pending t))
+              (error "Quit not delivered"))
+          (setq cleaned t))
+      (error (message "Unexpected error: %S" err))
+      (quit
+       (when (and pending cleaned (equal err '(quit)) (not quit-flag))
+         (message "Caught deferred quit"))))))
+(keymap-set global-map "C-c q" #'mirimacs-test-quit)
+
 (let (overlays)
   (keymap-set global-map "C-c j"
               (lambda ()

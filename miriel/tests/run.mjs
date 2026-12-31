@@ -110,8 +110,8 @@ const next = await loadMiricl(saved);
 try {
   assert.equal(next.elispFunction('js-test-offset')(43), 42);
   assert.equal((await next.terminal.readLine('(list * ** ***)')).value, '(nil nil nil)');
-  await next.evaluateAsync(await fixture('deferred-restored.lisp'),
-    {source: '/tests/deferred-restored.lisp', eof: true});
+  for (const file of ['deferred-restored.lisp', 'search-symbols.lisp'])
+    await next.evaluateAsync(await fixture(file), {source: '/tests/' + file, eof: true});
   // A signaling finalizer must neither escape nor run again on the next entry.
   for (const mode of ['hir', 'native'])
     assert.equal((await next.evaluateElisp('(miriel-finalizers-state)', {mode})).value, '(finalizer 2 1)');

@@ -62,10 +62,10 @@ if (existsSync(file('miricl-repl.wasm'))) files.push(['developmentRepl', 'miricl
 for (const [role, name] of files) {
   const measurement = {role, ...measureFile(file(name))};
   report.measurements.push(measurement);
-  console.log(`${role}: ${measurement.rawBytes} raw; ${measurement.gzipBytes} gzip; ${measurement.brotliBytes} Brotli bytes`);
+  console.log(`${role}: ${measurement.rawBytes} raw, ${measurement.downloadBytes} download bytes`);
 }
 report.production = {};
-for (const size of ['rawBytes', 'gzipBytes', 'brotliBytes'])
+for (const size of ['rawBytes', 'downloadBytes'])
   report.production[size] = report.measurements.filter(m => m.role !== 'developmentRepl')
     .reduce((sum, m) => sum + m[size], 0);
 report.validation = 'Fresh production load, immutable blinker, ten R-pentomino generations (11 cells), ASCII grid, built-in compiler, no ASDF';

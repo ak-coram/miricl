@@ -135,8 +135,10 @@ async function measure({file, baseline}) {
   const image = measureWasm(await localFile(file, true));
   if (baseline === undefined) return {image};
   const before = measureWasm(await localFile(baseline, true));
-  const delta = {};
-  for (const key of ['rawBytes', 'gzipBytes', 'brotliBytes']) delta[key] = image[key] - before[key];
+  const delta = {rawBytes: image.rawBytes - before.rawBytes,
+    downloadBytes: image.downloadBytes - before.downloadBytes};
+  if (image.gzipBytes !== undefined && before.gzipBytes !== undefined)
+    delta.gzipBytes = image.gzipBytes - before.gzipBytes;
   const sizes = new Map(before.sections.map(({name, bytes}) => [name, -bytes]));
   for (const {name, bytes} of image.sections) sizes.set(name, (sizes.get(name) ?? 0) + bytes);
   delta.sections = Object.fromEntries(sizes);
@@ -244,7 +246,8 @@ export async function runMcp(asset, options = {}) {
     defaultKind = cl ? 'native' : language;
     const available = cl ? ['native', 'interpreter'] : Object.keys(guests[language]);
     catalog = Object.fromEntries(available.map(kind => [kind,
-      {...catalog[kind], asset, launcher: language, startup: cl, sources: undefined}]));
+      {...catalog[kind], asset, launcher: options.launcher ?? language, open: options.open,
+        startup: cl, sources: undefined}]));
   }
   if (process.send && process.env.MIRICL_MCP_WORKER) {
     const config = JSON.parse(process.env.MIRICL_MCP_WORKER);

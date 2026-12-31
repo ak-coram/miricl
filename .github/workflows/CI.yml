@@ -139,7 +139,7 @@ jobs:
           if-no-files-found: warn
 
   runtime-distribution:
-    name: Compress runtime downloads
+    name: Compress the browser runtime
     needs: runtime
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -150,9 +150,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: miricl-images
-      - name: Compress runtime images for distribution
-        run: |
-          node scripts/wasm-size.mjs --write-compressed miricl.wasm miricl-interpreter.wasm miricl-cold.wasm miricl-repl.wasm miricl-asdf.wasm
+      - run: node scripts/compress-images.mjs miricl.wasm
       - uses: actions/upload-artifact@v7
         with:
           name: miricl-runtime
@@ -164,8 +162,7 @@ jobs:
             miricl-cold.wasm
             miricl-repl.wasm
             miricl-asdf.wasm
-            miricl*.wasm.gz
-            miricl*.wasm.br
+            miricl.wasm.gz
           if-no-files-found: error
 
   clysm:
@@ -188,8 +185,6 @@ jobs:
           node scripts/build-clysm.mjs miricl.wasm build/clysm/site
           node tests/clysm-packaging.mjs
           node tests/browser-clysm.mjs build/clysm/site/index.html
-      - name: Compress the Clysm source archive
-        run: node scripts/wasm-size.mjs --write-compressed build/clysm/site/filesystem.bin.gz
       - uses: actions/upload-artifact@v7
         with:
           name: application-clysm
@@ -361,23 +356,6 @@ jobs:
             build/miriclj/suite-report.jsonl
           if-no-files-found: ignore
 
-  miriclj-distribution:
-    name: Compress Clojure downloads
-    needs: miriclj
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-miricl
-      - *clojure-images
-      - name: Compress miriclj payloads for distribution
-        run: node scripts/wasm-size.mjs --write-compressed build/miriclj/site/*.wasm.gz build/miriclj/site/miriclj-repl.wasm
-      - uses: actions/upload-artifact@v7
-        with:
-          name: miriclj-runtime
-          path: build/miriclj/site/
-          if-no-files-found: error
-
   applications:
     name: Application / ${{ matrix.app }}
     needs: [runtime-distribution, common-lisp-editors]
@@ -536,8 +514,6 @@ jobs:
           if [ "$NATIVE_CACHE_HIT" != 'true' ]; then
             node scripts/probe-maxima.mjs miricl.wasm build/maxima/compile.json compile
             node scripts/optimize-maxima.mjs miricl.wasm build/maxima/maxima.wasm build/maxima/maxima-optimized.wasm
-          else
-            node scripts/wasm-size.mjs --write-compressed build/maxima/maxima-optimized.wasm
           fi
           node scripts/build-maxima.mjs miricl.wasm build/maxima/maxima-optimized.wasm build/maxima/site
           node tests/maxima.mjs miricl.wasm build/maxima/maxima-optimized.wasm
@@ -554,33 +530,10 @@ jobs:
           if [ "$NATIVE_CACHE_HIT" != 'true' ]; then
             node scripts/probe-fricas.mjs miricl.wasm build/fricas/native build/fricas/compile.json --build-only
             node scripts/optimize-fricas.mjs miricl.wasm build/fricas/fricas.wasm build/fricas/fricas-optimized.wasm
-          else
-            node scripts/wasm-size.mjs --write-compressed build/fricas/fricas-optimized.wasm
           fi
           node scripts/build-fricas.mjs miricl.wasm build/fricas/fricas-optimized.wasm build/fricas/native build/fricas/site
           node tests/fricas.mjs miricl.wasm
           node tests/browser-fricas-app.mjs build/fricas/site
-      - name: Compress application payloads for distribution
-        if: matrix.app != 'maxima'
-        env:
-          APPLICATION: ${{ matrix.app }}
-        run: |
-          case "$APPLICATION" in
-            game-of-life)
-              cp miricl.wasm.br game-of-life/build/
-              node scripts/wasm-size.mjs --write-compressed game-of-life/build/game-of-life.wasm.gz
-              ;;
-            ironclad)
-              cp miricl.wasm.br build/ironclad/site/
-              node scripts/wasm-size.mjs --write-compressed build/ironclad/site/ironclad.wasm.gz
-              ;;
-            fricas)
-              node scripts/wasm-size.mjs --write-compressed build/fricas/site/filesystem.bin.gz
-              ;;
-            mcclim|lem|quil)
-              node scripts/wasm-size.mjs --write-compressed "build/$APPLICATION/site/"*.wasm.gz
-              ;;
-          esac
       - uses: actions/upload-artifact@v7
         if: matrix.app == 'game-of-life'
         with:
@@ -590,10 +543,8 @@ jobs:
             game-of-life/build/miricl-loader.mjs
             game-of-life/build/miricl.wasm
             game-of-life/build/miricl.wasm.gz
-            game-of-life/build/miricl.wasm.br
             game-of-life/build/game-of-life.wasm
             game-of-life/build/game-of-life.wasm.gz
-            game-of-life/build/game-of-life.wasm.br
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: matrix.app != 'game-of-life'
@@ -767,15 +718,12 @@ jobs:
           node scripts/build-acl2.mjs miricl.wasm build/acl2/acl2.wasm build/acl2/preview --frontend-only
           node tests/acl2-books.mjs miricl.wasm build/acl2/books
           MIRICL_ACL2_TEST_PREFIX=/miricl/acl2 node tests/browser-acl2-app.mjs build/acl2/preview
-      - name: Compress the on-demand math books
-        run: node scripts/wasm-size.mjs --write-compressed build/acl2/books/filesystem.bin.gz
       - uses: actions/upload-artifact@v7
         with:
           name: acl2-math-books
           path: |
             build/acl2/books/manifest.json
             build/acl2/books/filesystem.bin.gz
-            build/acl2/books/filesystem.bin.br
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: always()
@@ -811,10 +759,6 @@ jobs:
         run: node scripts/build-acl2.mjs miricl.wasm build/acl2/acl2-native.wasm build/acl2/site --initialized-image build/acl2/acl2-image.wasm build/acl2/native-tests.json
       - name: Verify the restored native prover in Chromium
         run: MIRICL_ACL2_TEST_PREFIX=/miricl/acl2 node tests/browser-acl2-app.mjs build/acl2/site --initialized
-      - name: Compress the ACL2 image and include the compressed math books
-        run: |
-          node scripts/wasm-size.mjs --write-compressed build/acl2/site/acl2-image.wasm.gz
-          cp build/acl2/books/filesystem.bin.br build/acl2/site/books/
       - uses: actions/upload-artifact@v7
         with:
           name: application-acl2
@@ -953,8 +897,6 @@ jobs:
           node tests/coalton-session.mjs build/coalton/coalton-image.wasm --snapshot
           node tests/coalton-repl-session.mjs build/coalton/coalton-image.wasm --snapshot
           node tests/browser-coalton.mjs build/coalton/site
-      - name: Compress the initialized Coalton image
-        run: node scripts/wasm-size.mjs --write-compressed build/coalton/site/coalton-image.wasm.gz
       - uses: actions/upload-artifact@v7
         with:
           name: application-coalton
@@ -1104,17 +1046,14 @@ jobs:
           name: worksheet-input
           path: repl/build/app.mjs
           if-no-files-found: error
-      - name: Prepare editor downloads
-        run: |
-          cp editor/NOTICE editor-NOTICE.txt
-          node scripts/wasm-size.mjs --write-compressed miricl-swank.wasm miricl-slynk.wasm miricl-lsp.wasm
+      - run: cp editor/NOTICE editor-NOTICE.txt
       - uses: actions/upload-artifact@v7
         with:
           name: miricl-editors
           path: |
-            miricl-swank.wasm*
-            miricl-slynk.wasm*
-            miricl-lsp.wasm*
+            miricl-swank.wasm
+            miricl-slynk.wasm
+            miricl-lsp.wasm
             editor-images/miricl/
             editor-NOTICE.txt
             miricl.html
@@ -1217,16 +1156,13 @@ jobs:
         run: |
           just split-miriclj-editors
           just build-miriclj-launcher
-      - name: Prepare editor downloads
-        run: |
-          cp editor/lsp/kondo/NOTICE miriclj-lsp-NOTICE.txt
-          node scripts/wasm-size.mjs --write-compressed miriclj-nrepl.wasm miriclj-lsp.wasm
+      - run: cp editor/lsp/kondo/NOTICE miriclj-lsp-NOTICE.txt
       - uses: actions/upload-artifact@v7
         with:
           name: miriclj-editors
           path: |
-            miriclj-nrepl.wasm*
-            miriclj-lsp.wasm*
+            miriclj-nrepl.wasm
+            miriclj-lsp.wasm
             miriclj-lsp-NOTICE.txt
             editor-images/miriclj/
             build/launchers/miriclj
@@ -1262,7 +1198,6 @@ jobs:
           node scripts/build-miriel.mjs miricl.wasm build/miriel/site --wasi
           ros -L sbcl-bin run -- --dynamic-space-size "$MIRICL_SBCL_DYNAMIC_SPACE_SIZE" --load "$HOME/.roswell/lisp/quicklisp/setup.lisp" --script miriel/build-wasi.lisp miricl-repl.wasm
           just _test-miriel-tools
-          node scripts/wasm-size.mjs --write-compressed build/miriel/site/miriel{,-repl,-lsp}.wasm
       - uses: actions/upload-artifact@v7
         with:
           name: miriel
@@ -1343,7 +1278,6 @@ jobs:
             second: just _test-mirimacs-ert
           - suite: browser
             first: just _test-mirimacs-browser
-            second: node scripts/wasm-size.mjs --write-compressed build/mirimacs/mirimacs-browser.wasm
     steps:
       - uses: actions/checkout@v7
       - *emacs-sources
@@ -1355,7 +1289,10 @@ jobs:
         with:
           name: mirimacs-site
           path: build/mirimacs
+      - if: ${{ !matrix.second }}
+        run: ${{ matrix.first }}
       - name: Run both tasks and check both exit statuses
+        if: matrix.second
         run: |
           ${{ matrix.first }} &
           pid=$!
@@ -1363,35 +1300,13 @@ jobs:
           ${{ matrix.second }} || status=$?
           wait "$pid" || status=$?
           exit "$status"
-      - if: matrix.suite == 'browser'
-        uses: actions/upload-artifact@v7
-        with:
-          name: mirimacs-compressed
-          path: |
-            build/mirimacs/mirimacs-browser.wasm.gz
-            build/mirimacs/mirimacs-browser.wasm.br
-          if-no-files-found: error
-          compression-level: 0
-          overwrite: true
 
   mirimacs:
     name: Application / mirimacs
     needs: mirimacs-tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-miricl
       - *mirimacs-site
-      - uses: actions/download-artifact@v8
-        with:
-          name: mirimacs-compressed
-          path: build/mirimacs
-      - name: Check both downloads against the tested browser image
-        run: |
-          node --input-type=module <<'JS'
-          import {measureFile} from './scripts/wasm-size.mjs';
-          console.log(measureFile('build/mirimacs/mirimacs-browser.wasm', {compression: 'published'}));
-          JS
       - uses: actions/upload-artifact@v7
         with:
           name: mirimacs-node
@@ -1402,7 +1317,7 @@ jobs:
             !build/mirimacs/browser.mjs
             !build/mirimacs/canvas.mjs
             !build/mirimacs/worker.mjs
-            !build/mirimacs/mirimacs-browser.wasm*
+            !build/mirimacs/mirimacs-browser.wasm
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
@@ -1413,12 +1328,13 @@ jobs:
             !build/mirimacs/npm-run.mjs
             !build/mirimacs/terminal.mjs
             !build/mirimacs/node-files.mjs
+            !build/mirimacs/mcp/**
             !build/mirimacs/mirimacs-node.wasm
           if-no-files-found: error
 
   clojure-worksheet:
     name: Clojure worksheet and nREPL relays
-    needs: [common-lisp-editors, clojure-editor, miriclj-distribution]
+    needs: [common-lisp-editors, clojure-editor, miriclj]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -1435,10 +1351,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: miriclj-editors
-      - uses: actions/download-artifact@v8
-        with:
-          name: miriclj-runtime
-          path: build/miriclj/site
+      - *clojure-images
       - name: Build and test the standalone Clojure worksheet
         run: |
           chmod +x build/launchers/miricl
@@ -1756,7 +1669,7 @@ jobs:
           cp build/launchers/miricl build/launchers/miriclj build/launchers/miriel public/bin/
           cp -R build/miriel/site public/miriel
           cp repl/build/miriel.html public/miriel/offline.html
-          cp editor-NOTICE.txt miriclj-lsp-NOTICE.txt miricl.js miricl-loader.mjs miricl*.wasm miricl*.wasm.gz miricl*.wasm.br public/
+          cp editor-NOTICE.txt miriclj-lsp-NOTICE.txt miricl.js miricl-loader.mjs miricl*.wasm miricl.wasm.gz public/
           cp miricl.html public/index.html
           cp todo.html public/todo.html
           mv build/applications/application-game-of-life game-of-life/build

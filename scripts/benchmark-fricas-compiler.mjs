@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {gzipSync, brotliCompressSync} from 'node:zlib';
 import {fricasFiles} from './fricas-files.mjs';
 import {createFriCAS, lispString} from './fricas.mjs';
 
@@ -22,8 +21,7 @@ for (const file of args.length ? args : ['miricl.wasm']) {
   const image = await fs.readFile(file);
   variants.push({file, image, portablePipeline: indexed ? 'compile + shake' : 'compact compile',
     imageSha256: createHash('sha256').update(image).digest('hex'), imageBytes: image.length,
-    imageGzipBytes: gzipSync(image, {level: 9}).length,
-    imageBrotliBytes: brotliCompressSync(image).length, measurements: []});
+    measurements: []});
 }
 const expected = new Map();
 for (let round = 0; round < 3; round++) {

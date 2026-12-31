@@ -1,9 +1,20 @@
 ;;;; Check the installed callable itself on a restored VM.
 (in-package #:miriel)
+(defun test-mirimacs-native-p (function)
+  (and (functionp function)
+       (miricl-compiler::compiler-primitive 26 function)
+       (not (miricl-compiler::compiler-primitive 44 function))))
+
 (defun test-mirimacs-native (name function)
-  (unless (and (functionp function)
-               (miricl-compiler::compiler-primitive 26 function)
-               (not (miricl-compiler::compiler-primitive 44 function)))
+  (unless (test-mirimacs-native-p function)
     (error "Expected native Wasm code without retained HIR for ~A" name)))
+
+(defun test-mirimacs-definition (name &optional source)
+  (let* ((fn (el-indirect (el-intern name)))
+         (file (getf (el-lambda-info fn) :file)))
+    (when (and source (not (equal file (editor-expand source *editor-root*))))
+      (error "Unexpected source of ~A: ~S" name file))
+    (test-mirimacs-native name (if (el-guest-form-p fn "macro") (cdr fn) fn))
+    (test-mirimacs-native name (el-compiled-body fn))))
 (in-package #:cl-user)
 (values)

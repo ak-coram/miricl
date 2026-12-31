@@ -17,6 +17,9 @@
 (defvar *el-definitions* (make-hash-table :test 'equal))
 (defvar *el-catch-targets* nil)
 (defvar *el-deferred-functions* nil)
+(defvar *el-compiling-library* nil)
+(defvar *el-library-initializer* nil)
+(defvar *el-file-expander* nil)
 (defvar *el-frames* nil)
 
 (defun el-arity (form minimum &optional maximum)
@@ -445,6 +448,18 @@
   (when (el-guest-form-p function "macro") (setq function (cdr function)))
   (getf (el-lambda-info function) :entry function))
 
+(defun el-hir-interactive (spec environment)
+  ;; The argument reader and command body are siblings. The reader runs
+  ;; before the command's parameters are bound and shares its outer cells.
+  (el-hir-closure nil nil (lambda () (el-body (list spec) environment))))
+
+(defun el-hir-lambda-info (info environment)
+  (let ((spec (getf info :interactive-spec)))
+    (if spec
+        (el-hir-call 'list* (el-hir-constant :interactive-entry)
+                     (el-hir-interactive spec environment) (el-hir-constant info))
+        (el-hir-constant info))))
+
 (defun el-prepare-definition (info &optional loader)
   ;; A completed expansion survives a later macro failure. A macro can call
   ;; a prepared function before its file is emitted, using the same wire.
@@ -455,6 +470,7 @@
             (*el-source-file* (getf info :file))
             (*el-current-range* nil) (*el-source-ranges* nil) (*el-current-function* nil)
             (*el-lowering-path* nil) (*el-eval-bindings* nil)
+            (spec (getf info :interactive-spec))
             (wire (getf info :expanding)))
         (when (eq wire t)
           (el-error "Recursive expansion of ~A in ~A" (getf info :name) *el-source-file*))
@@ -469,12 +485,17 @@
                          (el-hir-payload
                           nil
                           (lambda ()
-                            (el-emit-lambda (getf info :name)
-                                            (el-lambda-parameters (getf info :args))
-                                            body nil))
+                            (let ((entry (el-emit-lambda (getf info :name)
+                                                         (el-lambda-parameters (getf info :args))
+                                                         body nil)))
+                              (if spec (el-hir-call 'cons entry (el-hir-interactive spec nil))
+                                  entry)))
                           nil))))
                (if loader
                    (let ((entry (funcall (funcall loader wire))))
+                     (when spec
+                       (setf (getf info :interactive-entry) (cdr entry))
+                       (setq entry (car entry)))
                      (setf (getf info :entry) entry (getf info :body) nil)
                      entry)
                    wire))
@@ -487,6 +508,8 @@
   ;; A reference obtained through symbol-function must keep its identity
   ;; across compilation, redefinition and image restore.
   (let ((info (list* :entry nil :expanding nil (copy-list description))))
+    ;; Reserve the slot before the queue and wrapper share this plist.
+    (when (getf info :interactive-spec) (setf (getf info :interactive-entry) nil))
     (push info (car *el-deferred-functions*))
     (el-install-lambda info)))
 
@@ -569,31 +592,35 @@
     ;; their macros are available. Lexical closures stay in the enclosing
     ;; HIR unit and share its ordinary capture cells.
     (let* ((closed (and (not environment) (not *el-eval-bindings*)
-                        (not (miricl-compiler::hir-function-parent miricl-compiler::*hir-function*))))
+                        (or (eq *el-library-initializer* miricl-compiler::*hir-function*)
+                            (not (miricl-compiler::hir-function-parent miricl-compiler::*hir-function*)))))
            (defer (and *el-deferred-functions* closed))
-           (argument-form (and *el-lexical* (consp (cdr interactive))
-                               (second interactive) (not (el-string-p (second interactive)))))
+           (argument-form (and (consp (cdr interactive)) (not (el-string-p (second interactive)))
+                               (second interactive)))
            (info (when (or doc computed defer (eq parameters :invalid)
+                           (and *el-compiling-library* interactive)
                            (and *el-lambda-metadata* (or closed interactive)))
                    (list :name name :args arguments :doc doc :interactive interactive
                          :declarations (nreverse declarations) :mode *el-evaluation-mode*
                          :lexical *el-lexical* :file *el-source-file*))))
-      ;; The interactive argument form runs later in this lexical scope.
-      ;; Deferred definitions already retain the file's bare defvars.
-      (when (and argument-form info *el-local-specials* (not defer))
+      ;; Keep the public declaration for interactive-form. A replacement
+      ;; installed by the user may still need the original lexical scope.
+      (when (and *el-compiling-library* argument-form)
+        (setf (getf info :interactive-spec) argument-form))
+      (when (and *el-lexical* argument-form info *el-local-specials* (or computed (not defer)))
         (setf (getf info :specials) *el-local-specials*))
       (cond ((eq parameters :invalid)
-             (el-hir-call 'el-invalid-lambda (el-hir-constant info)))
-            ((or computed (and argument-form info (or environment *el-eval-bindings*)))
+             (el-hir-call 'el-invalid-lambda (el-hir-lambda-info info environment)))
+            ((or computed (and *el-lexical* argument-form info (or environment *el-eval-bindings*)))
              (el-hir-call 'el-note-open-lambda (el-emit-lambda name parameters body environment)
                           (or computed (el-hir-constant doc)) (el-hir-open-environment environment)
-                          (el-hir-constant (or body '(nil))) (el-hir-constant info)))
+                          (el-hir-constant (or body '(nil))) (el-hir-lambda-info info environment)))
             (defer
              (el-hir-call 'el-defer-definition
                           (el-hir-constant (list* :body body :specials *el-local-specials* info))))
             ;; Commands defined after startup need an interactive spec too.
             (info (el-hir-call 'el-note-lambda (el-emit-lambda name parameters body environment)
-                               (el-hir-constant info)))
+                               (el-hir-lambda-info info environment)))
             (t (let ((fn (el-emit-lambda name parameters body environment)))
                  (if (eq *el-evaluation-mode* :native)
                      (el-hir-call 'el-note-native-parameters fn (el-hir-constant parameters))
@@ -727,13 +754,18 @@
 (defun el-lower-call (form environment)
   ;; Resolve the operator before evaluating arguments. An argument can
   ;; redefine it, but only a later call will observe that change.
-  (when (and (symbolp (car form)) (not (eq (car form) *el-current-function*))
+  ;; A file compiler resolves macros in the build environment. A remaining
+  ;; forward reference is a function call, even if its binding is installed
+  ;; later. Only interactive code can wait for an unknown macro definition.
+  (when (and (not *el-compiling-library*)
+             (symbolp (car form)) (not (eq (car form) *el-current-function*))
              (not (el-indirect (car form)))
              (miricl-compiler::hir-function-parent miricl-compiler::*hir-function*))
     (return-from el-lower-call (el-lower-late-call form environment)))
   (let* ((operator (car form))
          (function
            (cond ((symbolp operator) (el-hir-call 'el-function (el-hir-constant operator)))
+                 ((functionp operator) (el-hir-constant operator))
                  ((el-guest-form-p operator "lambda") (el-lower operator environment))
                  (t (el-signal "invalid-function" (list operator))))))
     (el-hir-invoke function (loop for arg in (cdr form) collect (el-lower arg environment)))))
@@ -824,7 +856,8 @@
 (defun el-lower (form environment)
   (if (atom form)
       (el-lower-expanded form environment)
-      (let* ((expanded (el-macroexpand form nil t))
+      (let* ((expanded (if *el-file-expander* (funcall *el-file-expander* form)
+                           (el-macroexpand form nil t)))
              (*el-current-range* (el-form-range form)))
         (when (member form *el-lowering-path* :test #'eq)
           (el-signal "circular-list" (list form)))
@@ -844,6 +877,18 @@
                          (lambda () (el-lower-expanded expanded environment)))))
    debug))
 
+(defun el-literal-form-p (form)
+  ;; FUNCTION of a lambda still has to construct a closure in this
+  ;; environment. An existing function object is already the value.
+  (or (el-self-evaluating-p form)
+      (and (consp form) (consp (cdr form)) (null (cddr form))
+           (case (el-operator (car form))
+             (:quote t)
+             (:function (not (el-guest-form-p (second form) "lambda")))))))
+
+(defun el-literal-value (form)
+  (if (consp form) (second form) form))
+
 (defun el-run-form (form cells debug)
   (let* ((*el-current-range* (el-form-range form))
          (expanded (el-macroexpand form nil t))
@@ -851,9 +896,21 @@
     (cond
       ;; Avoid compiling a one-use wrapper around a literal. Leave malformed
       ;; quotes to normal validation and retain source steps under the debugger.
-      ((and (not debug) (el-self-evaluating-p expanded)) expanded)
-      ((and (not debug) (eq op :quote) (consp (cdr expanded)) (null (cddr expanded)))
-       (second expanded))
+      ((and (not debug) (el-literal-form-p expanded)) (el-literal-value expanded))
+      ;; A bare variable needs just the same lookup as el-hir-variable.
+      ;; Explicit eval environments retain the first matching lexical cell.
+      ((and (not debug) (symbolp expanded))
+       (el-check-symbol expanded)
+       (loop for (name) in *el-eval-bindings* for cell in cells
+             when (eq name expanded) return (el-read-eval-cell cell)
+             finally (return (el-value expanded))))
+      ;; For example, defcustom evaluates (funcall (function CLOSURE)).
+      ;; Invoke the current binding with the original objects, without
+      ;; compiling a wrapper or expanding any operand speculatively.
+      ((and (not debug) (not *el-file-expander*) (not op) (consp expanded)
+            (or (symbolp (car expanded)) (functionp (car expanded)))
+            (el-list-length expanded) (every #'el-literal-form-p (cdr expanded)))
+       (el-apply (car expanded) (mapcar #'el-literal-value (cdr expanded))))
       ((member op '(:progn :eval-and-compile :eval-when-compile))
        ;; Top-level definitions take effect before expanding their siblings.
        (el-list-length expanded)
@@ -892,12 +949,18 @@ A cons specifies the lexical environment."
   ;; PROGN keeps a leading string or list in BODY executable. The caller
   ;; already separated documentation and the interactive declaration.
   (let* ((*el-deferred-functions* nil)
-         (form (list (el-intern "lambda") args (cons (el-intern "progn") body)))
-         (fn (eval-form (list (el-intern "function") form) env)))
-    (el-note-open-lambda (el-compiled-body fn) doc env body
-                         (list :name nil :args args :doc nil :interactive iform
-                               :mode *el-evaluation-mode* :lexical (not (null env))
-                               :file *el-source-file*))))
+         (forms (list (cons (el-intern "progn") body)))
+         (compiled (and *el-compiling-library* (el-guest-form-p iform "interactive")))
+         (form (list* (el-intern "lambda") args (if compiled (cons iform forms) forms)))
+         (fn (eval-form (list (el-intern "function") form) env))
+         (info (list :name nil :args args :doc nil :interactive iform
+                     :mode *el-evaluation-mode* :lexical (not (null env)) :file *el-source-file*)))
+    (when compiled
+      (let ((original (el-lambda-info fn)))
+        (when (getf original :interactive-entry)
+          (setf (getf info :interactive-spec) (getf original :interactive-spec)
+                (getf info :interactive-entry) (getf original :interactive-entry)))))
+    (el-note-open-lambda (el-compiled-body fn) doc env body info)))
 
 (defun eval-source (source &key (mode :hir) (file "<repl>")
                              (lexical (and (stringp source) (source-lexical-p source (equal file "<repl>"))))

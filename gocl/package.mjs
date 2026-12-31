@@ -2,7 +2,7 @@
 import {createHash} from 'node:crypto';
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
-import {brotliCompressSync, gzipSync} from 'node:zlib';
+import {gzipSync} from 'node:zlib';
 
 const output = path.resolve(process.argv[2] ?? 'build');
 const site = path.join(output, 'site');
@@ -23,10 +23,7 @@ for (const name of ['go.css', 'miricl-loader.mjs', 'miricl.wasm', 'study.wasm'])
   const wasm = name.endsWith('.wasm');
   const file = wasm ? name + '.gz' : name;
   const download = wasm ? gzipSync(bytes, {level: 9}) : bytes;
-  if (wasm) {
-    await write(name, bytes);
-    await write(name + '.br', brotliCompressSync(bytes));
-  }
+  if (wasm) await write(name, bytes);
   await write(file, download);
   hash.update(download);
   const type = wasm ? 'application/octet-stream' : name.endsWith('.css') ? 'text/css' : 'text/javascript';

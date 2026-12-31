@@ -164,10 +164,11 @@
     (el-funcall
      (el-intern "message") "%s"
      (el-concat (or context "")
-                (if (and (member label '("error" "user-error") :test #'equal)
-                         (el-string-p (second data)))
-                    (second data)
-                    (format nil "~A~@[ ~A~]" label (when (cdr data) (print-elisp (cdr data))))))))
+                (cond ((and (member label '("error" "user-error") :test #'equal)
+                            (el-string-p (second data)))
+                       (second data))
+                      ((eq (car data) (el-intern "quit")) "Quit")
+                      (t (format nil "~A~@[ ~A~]" label (when (cdr data) (print-elisp (cdr data)))))))))
   nil)
 
 (defstruct editor-prompt label callback complete (input "") (cursor 0)
@@ -321,11 +322,19 @@
                     "set-file-modes")
                    ("BSwitch to buffer: " "switch-to-buffer") ("bKill buffer: " "kill-buffer")
                    ("P" "save-buffer")))
-    (dolist (name (cdr group))
-      (let ((fn (el-function (el-intern name))))
-        (setf (gethash fn *editor-commands*) (list (el-intern "interactive") (car group)))))))
+    ;; These readers have no lexical environment. Compile once per group
+    ;; while building the image, without reading any command arguments yet.
+    (let* ((spec (car group))
+           (entry (unless (el-string-p spec)
+                    (let ((*el-lexical* nil) (*el-local-specials* nil) (*el-eval-bindings* nil))
+                      (el-load-code (el-hir-payload nil (lambda () (el-lower spec nil)) nil))))))
+      (dolist (name (cdr group))
+        (let ((fn (el-function (el-intern name))))
+          (setf (gethash fn *editor-commands*)
+                (list :interactive (list (el-intern "interactive") spec)
+                      :interactive-spec (and entry spec) :interactive-entry entry)))))))
 
-(defun editor-interactive-form (command &optional modes)
+(defun editor-interactive-form (command &optional modes primitive)
   (let* ((fn (el-indirect command))
          (info (and (functionp fn) (el-lambda-info fn)))
          (tag (getf info :doc))
@@ -333,6 +342,9 @@
     (when fn
       (or (loop for sym = command then (el-symbol-function sym)
                 while (and sym (symbolp sym)) thereis (el-get sym property))
+          ;; A resumable prompt can supply arguments to an upstream command.
+          ;; An explicit interactive-form property still takes precedence.
+          (getf primitive :interactive)
           (if (el-autoload-p fn)
               ;; Completion can inspect mode restrictions without loading
               ;; the library that supplies the interactive arguments.
@@ -342,7 +354,7 @@
                     (when (symbolp command)
                       (el-load-autoload command fn)
                       (editor-interactive-form command))))
-              (let ((form (or (getf info :interactive) (gethash fn *editor-commands*)
+              (let ((form (or (getf info :interactive) (getf (gethash fn *editor-commands*) :interactive)
                               (when (el-guest-form-p fn "lambda")
                                 (el-list-length fn)
                                 (find-if (lambda (x) (el-guest-form-p x "interactive")) (cddr fn))))))
@@ -370,11 +382,18 @@
 (el-defvar (el-intern "mouse-leave-buffer-hook") nil)
 
 (defun editor-eval-interactive (fn spec)
-  ;; callint.c evaluates a Lisp argument form in the command's original
-  ;; environment, including file-local defvar declarations.
-  (let ((info (el-lambda-info fn)))
-    (eval-form spec (and (getf info :lexical)
-                         (or (append (getf info :specials) (getf info :env)) t)))))
+  (let* ((info (el-lambda-info fn))
+         (reader (if (eq spec (getf info :interactive-spec)) info (gethash fn *editor-commands*))))
+    (if (and spec (eq spec (getf reader :interactive-spec)))
+        (progn
+          (when (and *el-compiling-library* (not (getf reader :interactive-entry)))
+            (el-force-definition reader))
+          (funcall (or (getf reader :interactive-entry)
+                       (error "Missing interactive argument reader for ~A" (getf reader :name)))))
+        ;; New forms, including user overrides, retain the command's
+        ;; original environment and file-local defvar declarations.
+        (eval-form spec (and (getf info :lexical)
+                             (or (append (getf info :specials) (getf info :env)) t))))))
 
 ;; Prefixes of an interactive string take effect before reading arguments.
 ;; The first parameterized event still supplies the first "e" argument.
@@ -470,11 +489,10 @@
          (adapter (and *editor-dispatching* *editor-display-commands*
                        (gethash original *editor-display-commands*)))
          (fn (or adapter original))
-         (form (or (editor-interactive-form (or adapter command)) (el-wrong-type "commandp" command)))
          (primitive (gethash fn *editor-commands*))
-         ;; A resumable file prompt supplies the argument to the upstream
-         ;; find-file command. Its usual reader waits in a recursive edit.
-         (raw (second (or primitive form))) (spec (if (el-string-p raw) (el-string raw) raw))
+         (form (or (editor-interactive-form (or adapter command) nil primitive)
+                   (el-wrong-type "commandp" command)))
+         (raw (second form)) (spec (if (el-string-p raw) (el-string raw) raw))
          (arg (editor-variable "current-prefix-arg"))
          (event-index 0) kinds release)
     (labels ((invoke (args)
@@ -835,6 +853,54 @@
 (defvar *editor-timer-event* (make-symbol "timer-event"))
 (defvar *editor-idle-start* nil)
 
+;; External callbacks run with fresh dynamic bindings. Share the actual
+;; scheduler handles only while each thread's error handler is installed.
+;; The dispatcher waits for a command on READY. Interrupting that wait
+;; would leave the command running without anyone collecting its result.
+(defvar *editor-dispatch-thread* nil)
+(defvar *editor-input-thread* nil)
+(defvar *editor-pending-quit* nil)
+
+(defmacro editor-with-command-thread (slot &body body)
+  `(miricl-threads:without-interrupts
+     (setq ,slot (miricl-threads:current-thread))
+     (unwind-protect
+          (miricl-threads:with-interrupts ,@body)
+       (when (eq *editor-pending-quit* ,slot) (setq *editor-pending-quit* nil))
+       (setq ,slot nil))))
+
+(defun editor-running-thread ()
+  (if *editor-composing*
+      (unless (editor-input-waiting *editor-composing*) *editor-input-thread*)
+      *editor-dispatch-thread*))
+
+(defun editor-request-quit ()
+  (let ((thread (miricl-threads:current-thread)))
+    (when (eq thread (editor-running-thread))
+      (let ((flag (el-intern "quit-flag")) (inhibit (el-intern "inhibit-quit")))
+        ;; Check the dynamic bindings on the target stack. While inhibited,
+        ;; keep just one check pending for the next unmasked poll. Lisp may
+        ;; clear the flag before leaving the binding, as in read-quoted-char.
+        (labels ((check-quit ()
+                   (when (eq thread *editor-pending-quit*)
+                     (cond ((null (el-value flag)) (setq *editor-pending-quit* nil))
+                           ((el-value inhibit)
+                            (miricl-threads:interrupt-thread thread #'check-quit))
+                           (t (setq *editor-pending-quit* nil)
+                              (el-set flag nil nil)
+                              (el-signal "quit"))))))
+          (setq *editor-pending-quit* thread)
+          (el-set flag t nil)
+          (check-quit))))))
+
+(def-el "mirimacs--interrupt" ()
+  (let ((thread (editor-running-thread)))
+    (when thread
+      (unless (eq thread *editor-pending-quit*)
+        (miricl-threads:interrupt-thread thread #'editor-request-quit)
+        (setq *editor-pending-quit* thread))
+      t)))
+
 (defun editor-read-deadline ()
   (let ((wait (and *editor-composing* (editor-input-waiting *editor-composing*))))
     (and (integerp wait) wait)))
@@ -844,11 +910,17 @@
         (deadline (and seconds (+ (get-internal-real-time)
                                   (ceiling (* seconds internal-time-units-per-second))))))
     (loop
-      (setf (editor-input-waiting state) (or deadline (if sequence :sequence t)))
-      (miricl-threads:signal-semaphore (editor-input-ready state))
-      (miricl-threads:wait-on-semaphore (editor-input-resume state))
+      ;; A deferred quit must not unwind between publishing WAITING
+      ;; and notifying the dispatcher, or while the display owns input.
+      (miricl-threads:without-interrupts
+        (setf (editor-input-waiting state) (or deadline (if sequence :sequence t)))
+        (miricl-threads:signal-semaphore (editor-input-ready state))
+        (miricl-threads:wait-on-semaphore (editor-input-resume state)))
       (let ((key (editor-input-key state)))
         (cond ((null key) (el-signal "quit"))
+              ;; read-key-sequence treats C-g as ordinary input. A
+              ;; single-event read can instead quit on this same stack.
+              ((and (eql key 7) (not sequence)) (editor-request-quit) (return key))
               ;; A timer may throw to a catch around read-event, as in
               ;; touch-screen.el. Run it on the suspended command's stack.
               ((eq key *editor-timer-event*)
@@ -866,8 +938,9 @@
         (*el-buffer* *el-buffer*) (*el-locals* *el-locals*))
     (unwind-protect
          (handler-case
-             (if event (setf (editor-input-result state) (editor-input-events function event nil))
-                 (funcall function))
+             (editor-with-command-thread *editor-input-thread*
+               (if event (setf (editor-input-result state) (editor-input-events function event nil))
+                   (funcall function)))
            (error (c) (setf (editor-input-failure state) c)))
       (setf (editor-input-done state) t)
       (unless (editor-input-waiting state)
@@ -884,14 +957,15 @@
 
 (defun editor-send-input (event &optional function record)
   (let ((state (or *editor-composing* (make-editor-input :record record))) (mode *el-evaluation-mode*))
-    (cond (function
-           (miricl-threads:make-thread (lambda () (editor-run-input state function event mode))
-                                       :name (if event "editor input method" "editor command")
-                                       :initial-bindings nil)
-           (setq *editor-composing* state))
-          (t (setf (editor-input-key state) event (editor-input-waiting state) nil)
-             (miricl-threads:signal-semaphore (editor-input-resume state))))
-    (miricl-threads:wait-on-semaphore (editor-input-ready state))
+    (miricl-threads:without-interrupts
+      (cond (function
+             (miricl-threads:make-thread (lambda () (editor-run-input state function event mode))
+                                         :name (if event "editor input method" "editor command")
+                                         :initial-bindings nil)
+             (setq *editor-composing* state))
+            (t (setf (editor-input-key state) event (editor-input-waiting state) nil)
+               (miricl-threads:signal-semaphore (editor-input-resume state))))
+      (miricl-threads:wait-on-semaphore (editor-input-ready state)))
     (editor-finish-input state (not (or event function)))))
 
 (defun editor-call-with-input (function)
@@ -1744,15 +1818,19 @@
       (el-error "Invalid editor input"))
     (editor-resize-frame columns rows)
     (handler-case
-        (progn (el-run-finalizers)
-               (editor-drain-events kind)
-               (editor-accept kind value name home)
-               (editor-drain-events)
-               (editor-deactivate-mark)
-               ;; Run the frame hook before taking any window snapshots.
-               (el-set-buffer (editor-window-buffer))
-               (editor-wait-frame (editor-refresh (equal kind "export"))))
+        (editor-with-command-thread *editor-dispatch-thread*
+          (el-run-finalizers)
+          (editor-drain-events kind)
+          (editor-accept kind value name home)
+          (editor-drain-events)
+          (editor-deactivate-mark)
+          ;; Run the frame hook before taking any window snapshots.
+          (el-set-buffer (editor-window-buffer))
+          (editor-wait-frame (editor-refresh (equal kind "export"))))
       (error (c)
+        ;; A quit can interrupt redisplay after it recorded a patch
+        ;; but before the display received it.
+        (el-reset-viewport)
         (editor-cancel)
         (editor-set "last-prefix-arg" nil)
         (editor-set "last-command" nil)

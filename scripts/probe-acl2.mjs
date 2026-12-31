@@ -5,7 +5,6 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {gzipSync, brotliCompressSync} from 'node:zlib';
 import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads';
 import {loadMiricl} from './miricl-loader.mjs';
 import {collectCompilationStatistics} from './compilation-statistics.mjs';
@@ -165,8 +164,6 @@ if (!isMainThread) {
       const portableReport = {passed: true, stages, sourceBytes, files, definition,
         validation: 'portable-unit-structure-only', initialized: false, units,
         bundle: {file: workerData.bundle, units: order, rawBytes: bundle.length,
-          gzipBytes: gzipSync(bundle, {level: 9}).length,
-          brotliBytes: brotliCompressSync(bundle).length,
           sha256: createHash('sha256').update(bundle).digest('hex')}};
       if (nativeBuild) {
         parentPort.postMessage({portableReport});

@@ -100,17 +100,28 @@
 (defvar *el-regexp-programs* nil)
 
 (defun el-regexp-parse (regexp)
+  ;; Only the syntax is reusable. Case, syntax tables and captures belong
+  ;; to each search. Copy mutable guest patterns before parsing so the
+  ;; load cache always owns the exact characters that produced the program.
+  (let* ((spaces (el-value (el-search-symbol "search-spaces-regexp")))
+         (plain (and (null spaces) (stringp regexp)))
+         (cache (and plain *el-load-regexp-programs*))
+         (entry (or (and cache (gethash regexp cache))
+                    (and plain *el-regexp-programs* (gethash regexp *el-regexp-programs*)))))
+    (cond (entry (values (car entry) (cdr entry)))
+          (cache
+           (let ((key (copy-seq regexp)))
+             (multiple-value-bind (program groups) (el-regexp-parse-uncached key nil)
+               (setf (gethash key cache) (cons program groups))
+               (values program groups))))
+          (t (el-regexp-parse-uncached regexp spaces)))))
+
+(defun el-regexp-parse-uncached (regexp spaces)
   ;; OPEN holds the enclosing alternatives, so the parser's call depth
   ;; is independent of group nesting. Alternatives stay in reverse order
   ;; ready to push onto the backtracking stack.
   (let* ((source regexp) (s (el-string-punctuation source)) (i 0) (n (length s))
-         (spaces (el-value (el-intern "search-spaces-regexp")))
          (highest 0) open seq branches resume)
-    ;; Only syntax is precomputed. Syntax tables, case and captures still
-    ;; come from the current search. Guest strings can be mutated in place.
-    (when (and *el-regexp-programs* (null spaces) (stringp regexp))
-      (let ((entry (gethash regexp *el-regexp-programs*)))
-        (when entry (return-from el-regexp-parse (values (car entry) (cdr entry))))))
     (flet ((next ()
              (when (= i n) (el-invalid-regexp "Premature end of regular expression"))
              (prog1 (char s i) (incf i)))
@@ -376,14 +387,14 @@
                                 (high (length string)) point longest properties)
   (unless (el-string-p regexp) (el-wrong-type "stringp" regexp))
   (multiple-value-bind (program groups) (el-regexp-parse regexp)
-    (let* ((fold (and (el-value (el-intern "case-fold-search")) (el-current-cases)))
+    (let* ((fold (and (el-value (el-search-symbol "case-fold-search")) (el-current-cases)))
            (table (el-syntax-table))
-           (properties (and (el-value (el-intern "parse-sexp-lookup-properties"))
+           (properties (and (el-value (el-search-symbol "parse-sexp-lookup-properties"))
                             (if point properties
                                 (when (el-string-runs string)
                                   (lambda (i)
                                     (el-lookup-char-property (el-string-properties-at i string)
-                                                             (el-intern "syntax-table")))))))
+                                                             (el-search-symbol "syntax-table")))))))
            (captures (make-array (1+ groups) :initial-element nil))
            (limit (if backward low high)) (step (if backward -1 1))
            (code (car program))
@@ -429,7 +440,7 @@
     (unless (<= 0 pos (length string)) (el-signal "args-out-of-range" (list string start)))
     (let ((data (el-match-string-indices regexp string pos nil pos (length string) nil longest)))
       (when (and data (not inhibit-modify)
-                 (not (el-value (el-intern "inhibit-changing-match-data"))))
+                 (not (el-value (el-search-symbol "inhibit-changing-match-data"))))
         (setq *el-match-data* data *el-match-buffer* nil))
       (car data))))
 

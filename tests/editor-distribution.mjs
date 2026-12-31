@@ -32,7 +32,7 @@ try {
 } finally {app.close();}
 
 for (const name of ['miricl-swank', 'miricl-slynk', 'miriclj-nrepl']) {
-  const {sections, ...sizes} = measureWasm(file(name + '.wasm'), {compression: 'published'});
+  const {sections, ...sizes} = measureWasm(file(name + '.wasm'));
   console.log(sizes);
 }
 for (const [image, command, libraries] of [

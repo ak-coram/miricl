@@ -26,6 +26,7 @@
 
 (el-defvar (el-intern "window-persistent-parameters") (list (cons (el-intern "clone-of") t)))
 (dolist (name '("default-frame-alist" "default-frame-scroll-bars" "default-minibuffer-frame"
+                "other-window-scroll-buffer" "track-mouse"
                 "window-combination-resize" "window-resize-pixelwise"
                 "window-point-insertion-type" "window-scroll-functions"
                 "window-configuration-change-hook" "buffer-list-update-hook"))
@@ -773,7 +774,7 @@
           (t (el-clip-position (el-position position))))))
 
 (defun editor-text-size (win from to x-limit y-limit mode-lines ignore-line-at-end)
-  ;; Both Mirimacs text displays clip long rows. Use the line index to
+  ;; Both mirimacs text displays clip long rows. Use the line index to
   ;; count rows, then stop scanning columns as soon as the limit is met.
   (let* ((offset (if (consp from) (cdr from) 0))
          (start (editor-measure-edge (if (consp from) (el-position (car from)) from) nil))

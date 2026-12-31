@@ -19,6 +19,6 @@ export function reportHistory(target, history) {
     if (loaded.has(file)) {count++; bytes += size;}
   }
   const fraction = (n, d) => n + '/' + d + ' (' + (100 * n / d).toFixed(2) + '%)';
-  console.log(target, 'load history covers', fraction(count, files.length), 'tracked Lisp files and',
+  console.log(target, 'initialized', fraction(count, files.length), 'tracked Lisp files and',
     fraction(bytes, total), 'source bytes.');
 }

@@ -889,10 +889,9 @@ sends for =d=.
 - =0013= routes contextual =loop= requests through the
   [[file:compatibility/ide-services/loop.lisp][shared clause parser]] without changes to either client.
 
-See the [[file:editor/NOTICE][distribution notices]] for revisions, licenses and the MetaSpec
-digest. The full 1.0.17 source is 4,867,848 bytes, 927,869 with gzip at
-level 9 or 654,528 with Brotli at quality 11. The Swank, Slynk and
-Common Lisp LSP downloads carry the rendered help.
+The Swank, Slynk and Common Lisp LSP downloads include rendered MetaSpec
+help. See the [[file:editor/NOTICE][distribution notices]] for revisions, licenses and the
+MetaSpec digest.
 
 * Build and verify
 

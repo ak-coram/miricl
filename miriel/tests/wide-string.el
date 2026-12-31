@@ -169,4 +169,16 @@
                (eq (intern name table) (intern-soft name table))
                (unintern name table))
     (error "String representation, mutation or recovery")))
+;; Numeric escapes can represent surrogate codes. They must survive
+;; internal string operations even though Unicode text cannot carry them.
+(let* ((s (string #xd800))
+       (bytes (unibyte-string #xed #xa0 #x80)))
+  (unless (and (equal (read (concat "\"" s "\"")) s)
+               (equal (string-to-list (downcase s)) '(#xd800))
+               (equal (string-to-list (string #xd800 ?λ #xdfff)) '(#xd800 ?λ #xdfff))
+               (equal (encode-coding-string s 'utf-8-emacs) bytes)
+               (equal (string-as-multibyte bytes) s)
+               (equal (string-to-list (decode-coding-string bytes 'utf-8))
+                      '(#x3fffed #x3fffa0 #x3fff80)))
+    (error "Surrogate code lost during string or byte conversion")))
 'wide-string-ok

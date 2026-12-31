@@ -68,8 +68,9 @@ directory across clients so they can find the same sessions.
   or `interpreter` for an image as loaded. Use `sbcl`, `ecl`, `ccl` or
   `miser` for plain native Lisp, `miriclj` or `miriclj-hir` for Clojure
   and `miriel` or `miriel-hir` for Emacs Lisp.
-  The packaged `miricl --mcp`, `miriclj --mcp` and `miriel --mcp` default to their own
-  images. Without MCP use the [shared file queue](scripts/kernel-repl.md).
+  The packaged `miricl --mcp`, `miriclj --mcp`, `miriel --mcp` and
+  `mirimacs --mcp` default to their own images. Without MCP use the
+  [shared file queue](scripts/kernel-repl.md).
 - For a specific build, pass a project-relative `image` to `repl_start`.
   Development versions can be null. Compare image IDs even when revision
   strings agree. A changed file on disk does not update the live compiler.
@@ -88,6 +89,33 @@ directory across clients so they can find the same sessions.
   `lisp_describe_symbol` for discovery. A configured Slynk client still
   needs a running listener. Avoid mutating an unrelated editor session.
 
+## REPL-first development
+
+Prefer a short feedback loop for all Lisp work. Start with a small
+reproducer in a persistent session, inspect the live state, reload the
+changed definitions and affected callers, and rerun the reproducer in
+that session. Turn the result into a focused regression test. Reuse
+matching images and restore a clean copy when a test needs isolation.
+Leave full builds and end-to-end validation to CI by default.
+
+- Use the SBCL host REPL for cross-compiler changes and a Wasm session
+  for guest behavior. Use the source compiler when redefining its internals.
+- Use the miriclj or miriel REPL for the corresponding language. Compare
+  HIR and native execution when relevant. Check both Elisp binding modes.
+- Use `mirimacs --mcp` for Elisp in a live editor. For browser work,
+  use `dev_start` and evaluate against the connected page's editor.
+  For Common Lisp editor internals or focused GNU ERT cases, reuse a
+  Node VM with the matching editor image, imports and library archive.
+  See `mirimacs/tests/run.mjs` and `mirimacs/tests/ert.mjs` for setup,
+  then use `vm.evaluateAsync` for Common Lisp and `vm.evaluateElisp` for Elisp.
+
+Verify that the failing path actually uses the reloaded definitions.
+Sealed calls and saved startup state can retain earlier behavior. If a
+local rebuild is necessary, explain what the live session cannot verify
+and rebuild only the affected artifact. Examples include changed runtime
+imports, object layouts and startup or image restoration behavior. Report
+which checks used reloaded code and which still await CI.
+
 ## Comparisons and browser checks
 
 - `repl_compare` evaluates one input sequentially in the named sessions
@@ -104,8 +132,9 @@ directory across clients so they can find the same sessions.
   actually contains the worker. Use `wasm-mcp` for specification lookups
   such as `instruction_get` and `type_get`. Confirm support in the target
   runtime and retain the project's stable-feature policy.
-- For a prepared browser app use `dev_start` with `{"directory":"gocl"}`
-  or `{"directory":"goclj","browser":"headless"}`. An existing combined
+- For a prepared browser app use `dev_start` with `{"directory":"gocl"}`,
+  `{"directory":"goclj","browser":"headless"}` or
+  `{"directory":"build/mirimacs"}`. An existing combined
   `--dev-server --mcp` launcher already owns a development session.
   Check `repl_sessions` for `browser.state` equal to `connected`, then pass
   `browser.id` as `browserId` to `repl_eval`. Check app readiness in the
@@ -138,6 +167,38 @@ rule applies to build scripts, packaging and tests as well as shipped code.
 Preserve the interpreted Wasm compiler stage before
 native self-compilation rather than compiling the whole compiler on the host.
 
+# Ahead-of-time native compilation
+
+Compile all shipped target code ahead of time to native Wasm by default.
+This applies across the repository, including miricl's own runtime, standard
+library and compiler, miriclj, miriel, mirimacs and every application and
+target. Ship the complete corpus in the startup image, including dependencies,
+optional and platform-specific libraries and generated code. Both mirimacs
+startup images must contain the whole editor and the entire Emacs Lisp corpus.
+Initialization may wait until first use. Compilation may not.
+
+Follow execution through wrappers, indirect calls, closures, callbacks,
+initializers, generic dispatch, methods and generated helpers. Cold paths,
+error handling and fallbacks must also run natively. A failed optimization
+may select a general native implementation. Never silently fall back to
+interpreting source, HIR or bytecode, or compiling bundled code at run time.
+
+Verify the complete input inventory against the installed code in a freshly
+restored shipping image. Trace actual callees and exercise first use and
+fallback paths with unexpected interpretation and compilation detected.
+Source availability, successful compilation in a temporary VM, a native
+entry point or COMPILED-FUNCTION-P alone cannot establish coverage. Fail
+the coverage check and identify each unexplained gap. Report unverified
+coverage as unfinished work.
+
+Keep the required interpreted bootstrap stage, deliberate interpreter and
+HIR modes, and interactive evaluation of new code and edits. These purposes
+do not justify interpreted fallbacks in native execution. Exceptions require
+a concrete reason. Document the exact code and targets affected, why native
+compilation is unsuitable, the evidence and tradeoff, and how the exception
+is tested. Keep each exception narrow and visible in coverage reports.
+An unsupported form or compiler failure alone is a bug to fix.
+
 # Runtime image distribution
 
 Public runtime images, including compiler-free interpreter images, carry a matching,
@@ -148,6 +209,9 @@ consistent with this contract.
 
 Report complete image sizes without repeating that the adapter is included.
 Mention the adapter separately when its size changes or it affects the comparison.
+Only compress artifacts that are actually consumed in compressed form.
+Use those artifacts for compressed sizes. Never run a compressor solely to
+produce a size or ratio.
 
 # Artifact compatibility
 
@@ -281,6 +345,13 @@ Use those requirements to guide the implementation and regression tests.
 
 # Emacs Lisp semantics
 
+Treat the upstream GNU Emacs Lisp corpus and its tests as read-only
+throughout the project. Compile, load and test the original sources.
+Do not patch them in place, rewrite copies during the build or ship
+modified versions. Fix compatibility and performance in our compiler,
+runtime, editor or build tooling. Keep project-specific tests here,
+outside the upstream checkout.
+
 Target the latest stable GNU Emacs release for miriel's core Emacs Lisp.
 Use the matching manual and tests when the online edition differs.
 Consult the [GNU Emacs Lisp Reference Manual](https://www.gnu.org/software/emacs/manual/html_node/elisp/index.html)
@@ -404,7 +475,7 @@ bootstrap host by MIRICL, above a small native substrate for representation and 
 operations. Migrate measured runtime slices incrementally, preserving target
 semantics and comparing emitted code with SBCL. Host macro expansion, type
 relationships and object representations are not target contracts. Measure
-raw and compressed image size alongside performance; host tooling must not
+raw image size and any compressed download size alongside performance. Host tooling must not
 become a dependency of the shipped interpreter or application images.
 Compile migrated runtime code as sealed modules with block compilation and
 private helper inlining. Keep checked boundaries before SAFETY 0 internals.
@@ -637,9 +708,9 @@ application benefit.
 
 Prefer direct Wasm implementations for performance-critical functions,
 especially frequently used primitives and allocation or traversal
-loops. Use the interpreter for functions where its performance impact
-is negligible. Follow the project's Common Lisp WAT integration style
-for direct Wasm implementations.
+loops. Follow the project's Common Lisp WAT integration style for direct
+Wasm implementations. Compile less frequently used functions to native
+Wasm too. Infrequent use alone does not justify interpretation.
 
 # Testing
 
@@ -706,14 +777,21 @@ inlining settings, complete results, raw samples and artifact/source provenance.
 Small diagnostic cases complement the original workloads and application
 benchmarks; performance measurements are not semantic proofs or conformance
 thresholds. Keep one-off scripts, generated artifacts and per-run measurements
-in temporary or ignored build directories. Continue reporting raw/compressed
-complete image sizes and JavaScript adapter growth separately.
+in temporary or ignored build directories. Report complete raw image sizes,
+actual compressed downloads and JavaScript adapter growth separately.
 
 # Documentation
 
-Spell the project names `miricl`, `miriclj` and `miriel` in lowercase. At the start of
-a sentence, `Miricl`, `Miriclj` and `Miriel` are also fine. Preserve the exact case of
-code identifiers and quoted output.
+Keep measured image, dependency and download sizes, compression ratios
+and other per-build results out of hand-written documentation throughout
+the repository. Link to the generated report or give the command that
+measures the current build. Document stable budgets and format limits
+where they are part of the contract.
+
+Spell the project names `miricl`, `miriclj`, `miriel` and `mirimacs` in
+lowercase. At the start of a sentence, `Miricl`, `Miriclj`, `Miriel` and
+`Mirimacs` are also fine. Preserve the exact case of code identifiers and
+quoted output.
 
 In application READMEs and examples, assume the `miricl`, `miriclj` and `miriel`
 launchers are on `PATH`. Invoke them directly by name without a shell

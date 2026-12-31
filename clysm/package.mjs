@@ -72,8 +72,7 @@ export async function build({output = path.join(root, 'build/site'), revision = 
   await fs.writeFile(path.join(output, 'index.html'), html);
   await fs.writeFile(path.join(output, 'filesystem.bin.gz'), compressedArchive);
   await fs.writeFile(path.join(output, 'build.json'), JSON.stringify({...metadata,
-    filesystem: 'filesystem.bin.gz', pageBytes: Buffer.byteLength(html),
-    pageGzipBytes: gzipSync(html, {level: 9}).length}, null, 2) + '\n');
+    filesystem: 'filesystem.bin.gz', pageBytes: Buffer.byteLength(html)}, null, 2) + '\n');
   console.log(`Packaged Clysm browser bootstrap: ${path.join(output, 'index.html')} (${Buffer.byteLength(html)} bytes).`);
   console.log(`MIRICL image ${image.length} raw / ${compressedImage.length} gzip bytes; sources ${archive.length} raw / ${compressedArchive.length} gzip bytes; adapter ${adapters[0].byteLength} gzip bytes.`);
 }

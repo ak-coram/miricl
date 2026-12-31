@@ -1,5 +1,6 @@
 ;;;; Load complete upstream sources in the order specified by loadup.el.
 (in-package #:miriel)
+(setq *el-compiling-library* t)
 (editor-initialize)
 (editor-enable-data)
 (editor-enable-libraries)
@@ -53,7 +54,18 @@
   ;; subr.el's cancel-change-group must bind this dynamically for undo-more.
   ;; Its defvar in simple.el runs later in loadup.
   (el-mark-special (el-intern "pending-undo-list"))
-  (editor-preload "window")
+  ;; GNU backquote-process uses push. Compiling push also expands a
+  ;; backquote in its generalized-place branch. Compile that branch with
+  ;; miriel's bootstrap backquote, then finish GNU backquote before subr
+  ;; replaces these early definitions.
+  (el-library-definitions (editor-expand "emacs-lisp/macroexp.el" *editor-root*)
+                          '("macroexp-progn" "macroexp-let2"))
+  (el-library-definitions (editor-expand "emacs-lisp/gv.el" *editor-root*) '("gv-letplace"))
+  (el-library-definitions (editor-expand "subr.el" *editor-root*) '("push" "when" "unless"))
+  (el-finish-definitions)
+  (editor-preload "emacs-lisp/backquote")
+  (el-finish-definitions)
+  (editor-preload "window" "emacs-lisp/backquote")
   ;; loadup.el inserts its bootstrap directories ahead of the catalog.
   ;; Keep that precedence without probing the same directory twice.
   (editor-set "load-path" (remove-duplicates (editor-variable "load-path")
@@ -62,6 +74,18 @@
   (el-load "emacs-lisp/macroexp")
   (el-load "emacs-lisp/pcase")
   (el-load "emacs-lisp/gv")
+  ;; Loading subr.el calls these before gv defines setf and bindings.el
+  ;; defines bound-and-true-p. Recompile for nonzero hook depths and
+  ;; warnings about obsolete files.
+  (el-library-definitions (editor-expand "subr.el" *editor-root*)
+                          '("add-hook" "do-after-load-evaluation"))
+  ;; Mule's XML coding detectors need this macro before autoloads.
+  (el-library-definitions (editor-expand "international/mule-util.el" *editor-root*)
+                          '("with-coding-priority"))
+  ;; bindings.el already called define-keymap before pcase was loaded.
+  ;; Compile it again with both macros used by its keyword and menu branches.
+  (el-library-definitions (editor-expand "emacs-lisp/easymenu.el" *editor-root*) '("easy-menu-define"))
+  (el-library-definitions (editor-expand "keymap.el" *editor-root*) '("define-keymap"))
   (el-library-definitions (editor-expand "simple.el" *editor-root*)
                           '("command-execute" "backward-word" "back-to-indentation"
                             "forward-to-indentation" "backward-to-indentation" "delete-horizontal-space"

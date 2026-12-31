@@ -86,12 +86,16 @@ async function open({kind, directory, project, image, config}) {
   const bytes = embedded ? config.asset('image') : await readMiriclFile(info.image);
   info.imageId = digest(bytes);
   const bridge = {};
-  const vm = await loadMiricl(bytes, {
+  const options = {
     modules: config.inspector ? {'miricl-inspect': bridge} : undefined,
     jsBundle: embedded ? await readPreparedJs() : undefined,
     moduleDirectory: process.cwd(),
-  });
-  let filesystem;
+  };
+  // An application can restore its own VM and project mount. Installing
+  // another filesystem would replace the application's file services.
+  const opened = config.open && await config.open(bytes, options);
+  const vm = opened?.vm ?? await loadMiricl(bytes, options);
+  let filesystem = opened?.filesystem;
   try {
     info.implementation = 'miricl';
     const version = config.asset ? config.asset('mcpVersion').toString() : await script('kernel-version.lisp');
@@ -103,7 +107,7 @@ async function open({kind, directory, project, image, config}) {
       await vm.evaluateAsync(config.asset('mcpNative').toString(), {eof: true});
       inspect = await config.inspector(vm, bridge, config.asset);
     }
-    filesystem = new HostFilesystem(vm, process.cwd(), Boolean(config.asset));
+    filesystem ??= new HostFilesystem(vm, process.cwd(), Boolean(config.asset));
     if (embedded && config.startup) await vm.evaluateAsync(config.asset('startup').toString(), {eof: true});
     let guest;
     if (config.connect) {

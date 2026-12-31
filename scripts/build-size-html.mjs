@@ -188,8 +188,10 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       : name.startsWith('build/fricas/site/') ? path.join(fricasDirectory, name.slice('build/fricas/site/'.length))
       : name.startsWith('build/maxima/site/') ? path.join(maximaDirectory, name.slice('build/maxima/site/'.length)) : path.join(directory, name);
     if (!measurements.has(name)) {
-      const compression = publishedPayloads && name !== mirimacsNode.file && /\.(?:wasm|gz)$/.test(name)
-        ? 'published' : undefined;
+      // Only the shared runtime and the bundled apps publish both forms.
+      // The other applications already name their actual .gz downloads.
+      const separateGzip = name === 'miricl.wasm' || bundledApps.some(([, image]) => image.file === name);
+      const compression = publishedPayloads && separateGzip ? 'published' : undefined;
       measurements.set(name, (wasm.has(name) ? measureWasm : measureFile)(file, {compression}));
       measuredFiles?.set(name, file);
     }
@@ -258,20 +260,19 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       ...(fs.existsSync(path.join(mcclimDirectory, 'miricl-mcclim.wasm.gz')) ? mcclimArtifacts : []),
       ...(fs.existsSync(path.join(lemDirectory, 'miricl-lem.wasm.gz')) ? lemArtifacts : [])];
   return {schemaVersion: 1, generatedAt, commit, runURL, ...(selection ? {selection} : {}),
-    compression: {imageGzip: 'miricl', gzipLevel: 9, brotliQuality: 11, brotliMode: 'generic'},
-    tools: {node: process.versions.node, zlib: process.versions.zlib, brotli: process.versions.brotli},
+    tools: {node: process.versions.node, zlib: process.versions.zlib},
     artifacts: selected.map(({files: names, ...artifact}) => {
       if (!names) return {...measure(artifact.file, artifact.kind), ...artifact};
       const files = names.map(name => measure(name));
-      const totals = Object.fromEntries(['rawBytes', 'gzipBytes', 'brotliBytes', 'downloadBytes'].map(key =>
+      const totals = Object.fromEntries(['rawBytes', 'downloadBytes'].map(key =>
         [key, files.reduce((sum, file) => sum + file[key], 0)]));
       return {...artifact, ...totals, files};
     })};
 }
 
-function imageDownloads(report, measuredFiles, outputDirectory, siteLayout, publishedPayloads) {
+function imageDownloads(report, measuredFiles, outputDirectory, siteLayout) {
   const links = new Map();
-  for (const {file, kind} of report.artifacts) {
+  for (const {file, kind, gzipBytes} of report.artifacts) {
     if (siteLayout && file === mirimacsNode.file) continue;
     const image = kind === 'wasm' || file.endsWith('.wasm.gz');
     if (!image && kind !== 'launcher' && !bundledApps.some(([, , offline]) => offline.file === file)) continue;
@@ -287,11 +288,7 @@ function imageDownloads(report, measuredFiles, outputDirectory, siteLayout, publ
       return './' + path.relative(outputDirectory, filename).split(path.sep).map(encodeURIComponent).join('/');
     };
     const entry = {file: url(served)};
-    if (publishedPayloads && image) {
-      const base = served.replace(/\.gz$/, '');
-      entry.gzip = url(base + '.gz');
-      entry.brotli = url(base + '.br');
-    }
+    if (gzipBytes !== undefined && !file.endsWith('.gz')) entry.gzip = url(served + '.gz');
     links.set(file, entry);
   }
   return links;
@@ -307,8 +304,10 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
     if (artifact.kind === 'launcher' && (!Number.isSafeInteger(artifact.mcpBytes) ||
         artifact.mcpBytes < 0 || artifact.mcpBytes > artifact.rawBytes))
       throw new Error('Invalid launcher MCP byte count.');
-    for (const key of ['rawBytes', 'gzipBytes', 'brotliBytes',
-      ...(artifact.downloadBytes === undefined ? [] : ['downloadBytes'])]) {
+    if (artifact.gzipBytes !== undefined && (!Number.isSafeInteger(artifact.gzipBytes) || artifact.gzipBytes < 0 ||
+        (artifact.file.endsWith('.gz') && artifact.gzipBytes !== artifact.downloadBytes)))
+      throw new Error(`Invalid gzipBytes for ${artifact.file}.`);
+    for (const key of ['rawBytes', 'downloadBytes']) {
       if (!Number.isSafeInteger(artifact[key]) || artifact[key] < 0) throw new Error(`Invalid ${key}.`);
       if (artifact.kind === 'application' && (!Array.isArray(artifact.files)
         || artifact.files.some(file => !Number.isSafeInteger(file[key]) || file[key] < 0)
@@ -326,12 +325,12 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
       ? `<small>Includes ${number(artifact.mcpBytes)} bytes for MCP. Run <code>${escape(path.basename(artifact.file))} --mcp</code> to start it.</small>` : '';
     const npm = artifact.file === mirimacsNode.file && Number.isSafeInteger(artifact.npmBytes)
       ? `<small>The complete npm package with launcher and Lisp sources downloads as ${number(artifact.npmBytes)} bytes.</small>` : '';
+    const gzip = artifact.gzipBytes !== undefined && !artifact.file.endsWith('.gz')
+      ? `<small>${download(links?.gzip, 'Gzip · ' + number(artifact.gzipBytes) + ' bytes')}</small>` : '';
     return `<tr data-artifact="${escape(artifact.file)}">
     <th scope="row">${download(links?.file, `<code>${escape(artifact.file)}</code>`)}<small>${escape(artifact.description)}</small>${mcp}${npm}</th>
     <td data-size="rawBytes">${size(artifact.rawBytes)}</td>
-    <td data-size="downloadBytes">${size(artifact.downloadBytes ?? artifact.rawBytes)}</td>
-    <td data-size="gzipBytes">${download(links?.gzip, size(artifact.gzipBytes))}</td>
-    <td data-size="brotliBytes">${download(links?.brotli, size(artifact.brotliBytes))}</td>
+    <td data-size="downloadBytes">${size(artifact.downloadBytes)}${gzip}</td>
   </tr>`;
   };
   const initializedAcl2 = report.artifacts.some(artifact => artifact.file.endsWith('/' + acl2ImageFile));
@@ -354,7 +353,7 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
     ['LEM', artifact => artifact.file === 'lem/' || artifact.file.startsWith('build/lem/')],
     ['McCLIM', artifact => artifact.file === 'mcclim/' || artifact.file.startsWith('build/mcclim/')],
     ['Quil', artifact => artifact.file === 'quil/' || artifact.file.startsWith('build/quil/')],
-  ].filter(([, matches]) => report.artifacts.some(matches)).map(([title, matches]) => `<tbody><tr class="group"><th colspan="5" scope="rowgroup">${title}</th></tr>\n` +
+  ].filter(([, matches]) => report.artifacts.some(matches)).map(([title, matches]) => `<tbody><tr class="group"><th colspan="3" scope="rowgroup">${title}</th></tr>\n` +
     report.artifacts.filter(matches).map(row).join('\n') + '</tbody>').join('\n');
   const sections = report.artifacts.filter(artifact => artifact.kind === 'wasm').map(artifact => {
     if (!Array.isArray(artifact.sections) || artifact.sections.some(section =>
@@ -372,7 +371,7 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
   }).join('\n');
   const commit = report.commit ? `<dt>Commit</dt><dd><code>${escape(report.commit)}</code></dd>` : '';
   const metadata = `<dl><dt>Measured at</dt><dd>${escape(report.generatedAt)} (UTC)</dd>${commit}
-    <dt>Compression tools</dt><dd>Node ${escape(report.tools?.node)} · zlib ${escape(report.tools?.zlib)}</dd></dl>
+    <dt>Measurement tools</dt><dd>Node ${escape(report.tools?.node)} · zlib ${escape(report.tools?.zlib)}</dd></dl>
     ${webURL(report.runURL) ? `<p><a href="${escape(report.runURL)}">Workflow run</a></p>` : ''}`;
   const appLink = (file, label) => report.artifacts.some(artifact => artifact.file === file)
     ? `<a href="${file}">${label}</a>` : '';
@@ -409,7 +408,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       ...(args[3] ? {applicationDirectory: args[3]} : {}),
       ...(args[4] ? {maximaDirectory: args[4]} : {}),
       ...(args[5] ? {fricasDirectory: args[5]} : {})})});
-  const downloads = imageDownloads(report, measuredFiles, path.dirname(path.resolve(output)), siteLayout, publishedPayloads);
+  const downloads = imageDownloads(report, measuredFiles, path.dirname(path.resolve(output)), siteLayout);
   const html = renderImageSizes(report, {replPage: args[2] ?? 'miricl.html', jsonPage: path.basename(json), downloads});
   fs.mkdirSync(path.dirname(path.resolve(output)), {recursive: true});
   fs.writeFileSync(json, JSON.stringify(report, null, 2) + '\n');

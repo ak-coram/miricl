@@ -1,9 +1,10 @@
 #+title: mirimacs
 
-Mirimacs runs an editor in a Node.js terminal and a browser
-Worker. The guest compiler in miricl compiles the Common Lisp editor and
-GNU Emacs Lisp to Wasm. Both images start with an editable =*scratch*=
-buffer and retain the compiler for new code.
+Mirimacs runs in a Node.js terminal and a browser Worker. Each startup
+image contains the Common Lisp editor and the full GNU Emacs Lisp tree
+compiled to native Wasm by the guest compiler in miricl. This includes
+optional, platform-specific and generated libraries. Both images open
+an editable =*scratch*= buffer and retain the compiler for new code.
 
 * Run
 
@@ -22,10 +23,27 @@ Run =mirimacs --help= for supported Emacs options. The launcher also
 accepts repeated =--node-arg FLAG= arguments before the Emacs options.
 =NODE= selects a different Node executable.
 
+** Interactive development
+
+Run =mirimacs --mcp= from a trusted project directory as your MCP
+client's stdio command. From a source build, use =just mirimacs --mcp=.
+Call =repl_start= with ={"name":"editor"}= for native Emacs Lisp or
+add ="kind":"miriel-hir"= for HIR evaluation. Use the returned name and
+instance with =repl_eval=. The session starts in =*scratch*=, maps the
+project directory to =/= and keeps buffers and definitions between calls.
+
+To work in the browser editor, call =dev_start= with
+={"directory":"build/mirimacs"}= from the checkout root and open the
+returned URL. Use =repl_sessions= to find the connected page's =browser.id=.
+Pass it as =browserId= with the session name and instance to =repl_eval=.
+The evaluation runs in the visible editor's Worker. Reloading discards
+its buffers and files. See the [[file:../mcp/README.org][MCP guide]] for session management.
+
 ** Build from source
 
-Use Node.js 26, the project's installed build tools, GNU Make, awk and a matching
-precompiled =miricl.wasm=. Follow the [[file:../README.org][miricl build instructions]] for the
+Use Node.js 26, the project's installed build tools, GNU Make, awk and
+matching =miricl.wasm= and =miricl-repl.wasm= files in the same directory.
+Follow the [[file:../README.org][miricl build instructions]] for the
 toolchain. The build reads the pinned GNU Emacs 31.1 checkout in
 =miriel/upstream= and verifies its revision, Lisp files and charset inputs.
 The pinned charset and Unicode rules run at build time with a POSIX
@@ -43,19 +61,19 @@ Set =PORT= to change the port. A static HTTP server can serve
 include the installed files from GNU Emacs's =etc/= tree and the generated
 charset maps. The browser opens =*scratch*= without fetching Lisp sources.
 
-Keep =lisp.tar= beside =host.mjs= for on-demand loading. The first member
-is =index.json=, followed by the pinned and generated Lisp sources under
-=lisp/=. Serve the archive uncompressed with HTTP byte ranges enabled.
-The browser reads the index on first use and requests the header and
-contents of each needed member. If the server ignores the range and
-returns the whole archive, the worker keeps that copy for the session.
-If the archive is missing, a load requiring its contents signals a file
-error. The editor never falls back to another site. The Node launcher
-reads the same archive locally. Use =tar -tf lisp.tar= to list the files.
+The build uses miriel to expand [[file:unicode.el][Lisp macros]] and generate Unicode libraries
+from the pinned GNU data. Both images include GNU help strings extracted
+from the same checkout into =etc/DOC=.
 
-During the build, Miriel expands [[file:unicode.el][Lisp macros]] to generate the Unicode
-libraries in =lisp.tar= from the pinned GNU data. Both images include
-GNU help strings extracted from the same checkout into =etc/DOC=.
+Keep =lisp.tar= beside =host.mjs= so programs can read the original and
+generated Lisp files, for example with =insert-file-contents=. The first
+member is =index.json=, followed by the sources under =lisp/=. Use
+=tar -tf lisp.tar= to list them. Node reads the archive locally.
+Serve it uncompressed with HTTP byte ranges enabled. On the first
+source read the browser fetches the index, then requests the header and
+contents of each needed member. If the server returns the whole archive,
+the Worker keeps that copy for the session. A missing archive signals a
+file error on a source read. The editor never tries another site.
 
 The browser draws text with Canvas 2D and GNU Emacs's light-background
 face colors. Forced colors use the system palette. Both text displays
@@ -110,8 +128,11 @@ CUA bindings.
 
 * Compatibility
 
-Both hosts load =.el= sources on demand and compile them to Wasm.
-The first use of a large library such as Org can take several minutes.
+Startup initializes the editor and its preloaded libraries. Other
+libraries run their saved initializers when =load=, =require= or an
+autoload requests them. This runs the library's top-level forms, updates
+=load-history= and runs load hooks without reading or compiling the
+bundled source. Platform-specific code still depends on host facilities.
 Emacs =.elc= bytecode and =.eln= modules are unsupported. This affects
 some generated parsers, including the Bovine grammars for C, Make
 and Scheme, which expect byte-compiled actions.
@@ -142,6 +163,11 @@ node mirimacs/tests/benchmark.mjs > build/mirimacs-benchmark.json
 node mirimacs/tests/browser-benchmark.mjs > build/mirimacs-browser-benchmark.json
 node mirimacs/tests/browser-benchmark.mjs build/mirimacs --highlight
 #+end_src
+
+The build restores each image and checks the installed native initializers
+against the complete library inventory. It exercises first use with
+compilation disabled. The test output reports initialization separately
+using =load-history=.
 
 The browser tests use the repository's Chromium harness. Set =CHROMIUM=
 if necessary. The optional =--emacs= comparison uses GNU Emacs 31.1

@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
-import {gzipSync, gunzipSync} from 'node:zlib';
+import {gunzipSync} from 'node:zlib';
 import {isRuntimeImport, runtimeImportName} from './native-imports.mjs';
 
 const magic = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
@@ -282,7 +282,6 @@ export function analyzeImage(file) {
   }
   return {schemaVersion: 1, file, sha256: createHash('sha256').update(bytes).digest('hex'),
     node: process.version, rawBytes: bytes.length, downloadBytes: download.length,
-    gzipBytes: gzipSync(bytes, {level: 9}).length,
     outerSections: outerSections.map(({name, bytes}) => ({name, bytes})),
     discovery: {method: 'Validated code-last modules importing m; canonical helper names', candidates,
       scanFailures: ranked(scanFailures)},

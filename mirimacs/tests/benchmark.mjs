@@ -1,8 +1,7 @@
 // Retain raw dispatch latency samples. The browser test measures the
 // separate navigation-to-ready interval, including layout and paint setup.
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
-import {gzipSync} from 'node:zlib';
+import {stat} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
@@ -70,7 +69,7 @@ try {
 } finally {await editor.close();}
 
 for (const target of ['node', 'browser']) {
-  const bytes = await readFile(path.join(site, 'mirimacs-' + target + '.wasm'));
-  report.sizes[target] = {bytes: bytes.length, gzip: gzipSync(bytes, {level: 9}).length};
+  const {size} = await stat(path.join(site, 'mirimacs-' + target + '.wasm'));
+  report.sizes[target] = {bytes: size};
 }
 console.log(JSON.stringify(report));

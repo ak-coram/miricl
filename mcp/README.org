@@ -15,6 +15,7 @@ loads the inspector when it starts a native Common Lisp REPL.
 | =miricl --mcp= | Work in Common Lisp with the launcher's ASDF and Quicklisp image. |
 | =miriclj --mcp= | Work in Clojure with the launcher's Clojure image. |
 | =miriel --mcp= | Work in Emacs Lisp with the launcher's miriel image. |
+| =mirimacs --mcp= | Evaluate Emacs Lisp in a running mirimacs editor with its bundled libraries. |
 | =miricl --dev-server --mcp --directory gocl= | Serve and attach to the Common Lisp development app. |
 | =miriclj --dev-server --mcp --directory goclj= | Serve and attach to the Clojure development app. |
 | =node mcp/server.mjs= | Work on the compiler from the miricl checkout, including host and guest comparisons. |
@@ -29,8 +30,10 @@ For a client that uses JSON configuration, a Common Lisp project can use
 }
 #+end_src
 
-The launchers use the working directory or =--directory PATH= as the
-project root. The checkout server uses its own checkout and requires
+The launchers use the working directory as the project root. With miricl,
+miriclj and miriel, =--directory PATH= can override it. Run =mirimacs --mcp=
+from the project directory. Mirimacs reserves =--directory= for the
+Emacs load path. The checkout server uses its own checkout and requires
 =miricl-interpreter.wasm=. Set =MIRICL_BUILD_DIR= for a separate build
 directory. The controller runs the Common Lisp protocol in an isolated
 instance. The Node host handles stdio, processes and files.
@@ -63,8 +66,8 @@ precompiled guest from a specific development image.
 | =interpreter= | miricl or checkout | Use an image as loaded. The checkout defaults to the compiler-free interpreter. |
 | =miriclj= | miriclj or checkout | Native Clojure evaluation, default with miriclj. |
 | =miriclj-hir= | miriclj or checkout | Clojure HIR evaluation. |
-| =miriel= | miriel or checkout | Native Emacs Lisp evaluation, default with miriel. |
-| =miriel-hir= | miriel or checkout | Emacs Lisp HIR evaluation. |
+| =miriel= | miriel, mirimacs or checkout | Native Emacs Lisp evaluation, default with miriel and mirimacs. |
+| =miriel-hir= | miriel, mirimacs or checkout | Emacs Lisp HIR evaluation. |
 | =wasm= | checkout | Load compiler sources into the cold image once. |
 | =host= | checkout | Load miricl through Quicklisp on SBCL. |
 | =sbcl=, =ecl=, =ccl=, =miser= | checkout | Plain native implementations, each with its own process. |
@@ -168,12 +171,17 @@ Set =CHROMIUM= to select its executable. Override =name=, =page=,
 The defaults are =dev.html= if present, otherwise =index.html= with
 development enabled, HTTP 8000 and WebSocket 4006.
 
-The app should already use its local =miricl-loader.mjs= with =dev=
-enabled. Only the MCP server wraps that module as it serves it. The
-wrapper delegates to the original loader and attaches the VM when its
-development WebSocket connects. An independent loopback stream carries
-requests and structured replies. Ordinary terminal output stays separate.
-App files, images and the ordinary =--dev-server= command stay unchanged.
+Only the MCP server wraps the app's local =miricl-loader.mjs= as it
+serves it. For apps using the loader's =dev= option, the wrapper attaches
+the VM when its development WebSocket connects. An independent loopback
+stream carries requests and structured replies. Ordinary terminal output
+stays separate.
+
+For mirimacs, pass ={"directory":"build/mirimacs"}= from the checkout
+root. The page forwards Emacs Lisp requests to the same Worker that
+handles keyboard input. Edits appear in the visible buffer. The editor
+keeps its browser filesystem and needs no terminal WebSocket. Static
+hosting and =just serve-mirimacs= leave MCP disabled.
 
 Check =repl_sessions= for =browser.state= and =browser.id=. Connected
 means the VM is available. App-specific initialization can still be
@@ -203,9 +211,11 @@ contents. It cannot establish which sources produced an image or track
 live redefinitions. Start a fresh session to select a rebuilt image.
 =server.restartRequired= concerns the MCP controller itself.
 
-Use =image_size= with =file= and optionally =baseline= to compare raw,
-gzip and Brotli sizes and section byte counts. A supplied gzip file
-retains its actual compressed size.
+Use =image_size= with =file= and optionally =baseline= to compare image
+sizes and section byte counts. =rawBytes= measures the uncompressed
+image and =downloadBytes= measures the supplied file. Only =.wasm.gz=
+inputs report =gzipBytes=. The comparison includes a =gzipBytes= delta
+when both files are compressed.
 
 * Checks
 

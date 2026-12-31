@@ -169,10 +169,11 @@ export function editorImports({
     caseInsensitive, access, regular, symlink, attributes, fileSystemInfo, accessibleDirectory}};
 }
 
-export async function openEditor({target, image, directory, file = '', columns = 80, rows = 22, onOutput}) {
+export async function openEditor({target, image, directory, file = '', columns = 80, rows = 22, onOutput,
+  jsBundle, moduleDirectory}) {
   let files, redisplay, cwd = '/', home = '/';
   const vm = await loadMiricl(image, {
-    onOutput,
+    onOutput, jsBundle, moduleDirectory,
     processDirectory: target === 'node' ? name => files.processDirectory(name) : false,
     imports: editorImports({
       redisplay: patch => redisplay?.(patch),
@@ -243,7 +244,10 @@ export async function openEditor({target, image, directory, file = '', columns =
       if (faces) frame.faces = faces;
       return frame;
     }
-    const editor = {dispatch, vm, close: () => vm.close()};
+    // A synchronous callback can request a quit while the command's
+    // async callback is suspended at a scheduler checkpoint.
+    const interrupt = vm.elispFunction('mirimacs--interrupt');
+    const editor = {dispatch, interrupt, vm, filesystem: files, close: () => vm.close()};
     // Lisp can request a frame in the middle of a command. Consume
     // every patch even when the display hasn't attached yet.
     redisplay = patch => {

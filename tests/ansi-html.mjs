@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {spawnSync} from 'node:child_process';
-import {gzipSync, brotliCompressSync, constants} from 'node:zlib';
+import {gzipSync} from 'node:zlib';
 import {renderAnsiReport} from '../scripts/build-ansi-html.mjs';
 import {measureWasmImages} from '../scripts/wasm-size.mjs';
 
@@ -15,8 +15,8 @@ const report = {
   profile: 'full', startedAt: '2026-11-03T12:00:00.000Z', elapsedMs: 1234,
   timeout: 10000, performanceBudgetMs: 2000, heapLimitMb: 512, inventory: 'SBCL inventory; WASM test bodies',
   imageSizes: [
-    {file: '/unavailable/miricl.wasm', rawBytes: 278479, gzipBytes: 128962, brotliBytes: 113743},
-    {file: '/unavailable/repl&"λ.wasm', rawBytes: 279578, gzipBytes: 129646, brotliBytes: 114337},
+    {file: '/unavailable/miricl.wasm', rawBytes: 278479, downloadBytes: 278479},
+    {file: '/unavailable/repl&"λ.wasm.gz', rawBytes: 279578, downloadBytes: 129646, gzipBytes: 129646},
   ],
   tests: [
     {name: 'CL-TEST::PASS', file: 'numbers/add.lsp', status: 'pass', output: ':PASS\n', elapsedMs: 2500, slow: true},
@@ -43,11 +43,9 @@ assert.match(renderAnsiReport({...report, execution: 'compiler',
 assert.match(renderAnsiReport({...report, execution: 'compiler'}),
   /Compiler bootstrap<\/dt><dd>Not recorded/);
 assert.match(html, /miricl\.wasm raw<\/dt><dd>278,479 bytes/);
-assert.match(html, /miricl\.wasm gzip \(level 9\)<\/dt><dd>128,962 bytes/);
-assert.match(html, /miricl\.wasm Brotli \(quality 11\)<\/dt><dd>113,743 bytes/);
-assert.match(html, /repl&amp;&quot;λ\.wasm raw<\/dt><dd>279,578 bytes/);
-assert.match(html, /repl&amp;&quot;λ\.wasm gzip \(level 9\)<\/dt><dd>129,646 bytes/);
-assert.match(html, /repl&amp;&quot;λ\.wasm Brotli \(quality 11\)<\/dt><dd>114,337 bytes/);
+assert.doesNotMatch(html, /miricl\.wasm gzip|NaN bytes/);
+assert.match(html, /repl&amp;&quot;λ\.wasm\.gz raw<\/dt><dd>279,578 bytes/);
+assert.match(html, /repl&amp;&quot;λ\.wasm\.gz gzip<\/dt><dd>129,646 bytes/);
 assert.match(renderAnsiReport({...report, imageSizes: undefined}), /Image sizes<\/dt><dd>Not recorded/);
 const upstream = renderAnsiReport({...report, runner: 'upstream', totalElapsedMs: 2345,
   loadElapsedMs: 321, loadTimeout: 120000});
@@ -97,8 +95,8 @@ function browserChecks() {
     check(!globalThis.injected, 'Report text executed as JavaScript');
     const runInfo = document.querySelector('.run-info');
     runInfo.querySelector('summary').click();
-    check(runInfo.open && runInfo.textContent.includes('128,962 bytes')
-      && runInfo.textContent.includes('114,337 bytes'), 'Compressed image sizes are missing');
+    check(runInfo.open && runInfo.textContent.includes('278,479 bytes')
+      && runInfo.textContent.includes('129,646 bytes'), 'Image sizes are missing');
     runInfo.querySelector('summary').click();
     check(document.querySelectorAll('.test-body img, .test-body script').length === 0, 'Report text became markup');
     check(!document.getElementById('controls').hidden, 'Filter controls are unavailable');
@@ -150,16 +148,20 @@ try {
   assert.ok(measureWasmImages(binary).some(image => image.file === binary),
     'Measure the requested image without requiring a WASI companion');
   fs.writeFileSync(companion, repl);
+  const download = gzipSync(core, {level: 0});
+  fs.writeFileSync(binary + '.gz', download);
   const imageSizes = measureWasmImages(binary);
   for (const [file, bytes] of [[binary, core], [companion, repl]]) {
     const image = imageSizes.find(image => image.file === file);
     assert.ok(image, `Missing measurements for ${file}`);
-    const expected = {rawBytes: bytes.length, downloadBytes: bytes.length,
-      gzipBytes: gzipSync(bytes, {level: 9}).length,
-      brotliBytes: brotliCompressSync(bytes,
-        {params: {[constants.BROTLI_PARAM_QUALITY]: 11}}).length};
-    for (const [key, value] of Object.entries(expected)) assert.equal(image[key], value, `${file}: ${key}`);
+    assert.equal(image.rawBytes, bytes.length, file);
+    assert.equal(image.downloadBytes, bytes.length, file);
+    assert.equal(image.gzipBytes, undefined, file);
   }
+  const [compressed] = measureWasmImages(binary + '.gz');
+  assert.equal(compressed.rawBytes, core.length);
+  assert.equal(compressed.downloadBytes, download.length);
+  assert.equal(compressed.gzipBytes, download.length);
   assert.equal(measureWasmImages(companion).filter(image => image.file === companion).length, 1,
     'Do not duplicate measurements for the requested image');
   fs.unlinkSync(binary);

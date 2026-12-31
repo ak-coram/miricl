@@ -188,19 +188,21 @@
                                  :modes (or modes (if library (if dir #o555 #o444)
                                                       (if dir #o755 #o644))))))))
 
-(defun editor-file-access-p (path mode)
+(defun editor-file-access-p (path mode &optional skip-directories)
   ;; files.el combines executable, writable and readable into bits 0..2.
   ;; The packaged libraries are read-only. The browser has one owner.
+  ;; A locate-file search only needs the file table in the private tree.
   (and (typep mode '(integer 0 7))
        (if (editor-private-path-p path)
            (and (not (logbitp 1 mode))
-                (or (editor-directory-p path)
+                (or (and (not skip-directories) (editor-directory-p path))
                     (and (not (logbitp 0 mode)) (not (null (gethash path *el-library-files*))))))
            (miricl:target-case
-             (:node (editor-host-access-p path mode))
+             (:node (and (editor-host-access-p path mode)
+                         (or (not skip-directories) (not (editor-directory-p path)))))
              (:browser
               (let ((file (probe-file path)))
-                (when file
+                (when (and file (or (not skip-directories) (pathname-name file)))
                   (let ((entry (editor-virtual-entry path (null (pathname-name file)) nil)))
                     (= mode (logand mode (ash (editor-entry-modes entry) -6)))))))))))
 
@@ -943,6 +945,8 @@
         (el-error "Cannot do file visiting in a non-empty buffer")))
     (setq beg (editor-file-offset beg) end (editor-file-offset end))
     (when (and beg end) (setq end (max beg end)))
+    (when (editor-directory-p path)
+      (el-signal "file-error" (list "Read error" "Is a directory" path)))
     (multiple-value-bind (source codes)
         (if (and (editor-private-path-p path) (not (eq (gethash path *el-library-files*) :data)))
             (when (gethash path *el-library-files*)

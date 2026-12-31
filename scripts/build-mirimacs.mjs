@@ -5,12 +5,14 @@ import {availableParallelism} from 'node:os';
 import path from 'node:path';
 import {Worker} from 'node:worker_threads';
 import {bundle, loaderSource} from './build-adapter.mjs';
+import {writeMcpAssets} from './build-launcher.mjs';
 import {packageCharsets} from './mirimacs-charsets.mjs';
 import {packageDoc} from './mirimacs-doc.mjs';
-import {writeLibraries} from './mirimacs-archive.mjs';
+import {buildLibraries} from './mirimacs-libraries.mjs';
 import {collectAutoloads, packageEshellModules} from './mirimacs-loaddefs.mjs';
 
 const [base = 'miricl.wasm', site = 'build/mirimacs'] = process.argv.slice(2);
+const component = await readFile(path.join(path.dirname(base), 'miricl-repl.wasm'));
 const root = path.resolve(import.meta.dirname, '..');
 const upstream = path.join(root, 'miriel/upstream');
 const revision = 'a360712c9d272d950d8d8255ef74570f7e90b7d9';
@@ -47,8 +49,7 @@ notices.push('Unicode 17.0 character and emoji data (https://www.unicode.org/lic
 notices.push(await readFile(path.join(root, 'mirimacs/UNICODE-LICENSE.txt'), 'utf8'));
 
 await mkdir(site, {recursive: true});
-// Keep optional libraries byte for byte, outside the startup download.
-// Use the very same bytes to build both images and the archive.
+// The compiler and the archive must see the same original source bytes.
 const sources = new Map();
 for (const name of catalog) {
   const bytes = await readFile(path.join(upstream, 'lisp', name));
@@ -129,20 +130,25 @@ function build(target) {
     });
     worker.once('exit', code => {
       if (code || !image) return fail(Error('Image worker exited without success (code ' + code + ')'));
-      const filename = 'mirimacs-' + target + '.wasm';
-      console.log('Built', filename, image.length, 'bytes in', Math.round(performance.now() - start), 'ms');
-      resolve([filename, image]);
+      console.log('Prepared', target, 'checkpoint in', Math.round(performance.now() - start), 'ms');
+      resolve([target, image]);
     });
   });
 }
 
-let images;
+let checkpoints;
 try {
-  images = parallel ? await Promise.all([build('node'), build('browser')])
+  checkpoints = parallel ? await Promise.all([build('node'), build('browser')])
     : [await build('node'), await build('browser')];
 } catch (error) {
   await Promise.allSettled([...workers.values()].map(worker => worker.terminate()));
   throw error;
 }
-for (const [filename, image] of images) await write(filename, image);
-await writeLibraries(path.join(site, 'lisp.tar'), sources);
+const images = await buildLibraries({checkpoints: new Map(checkpoints), site, sources, dataRoot, data});
+for (const [target, image] of images) {
+  const filename = 'mirimacs-' + target + '.wasm';
+  await write(filename, image);
+  console.log('Built', filename, image.length, 'bytes');
+  if (target === 'node')
+    await writeMcpAssets(path.join(site, 'mcp'), 'miriel', image, component);
+}

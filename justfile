@@ -29,7 +29,7 @@ editor_node := 'MIRICL_TEST_LAUNCHER=' + quote(build_dir / 'miricl.js') + ' ' + 
 default:
     @just --list
 
-# Build the two editors with the guest compiler in a matching miricl.wasm.
+# Build the editors and MCP support from matching miricl.wasm and miricl-repl.wasm.
 build-mirimacs: _js-tools
     {{ quote(node) }} scripts/build-mirimacs.mjs {{ quote(precompiled) }} {{ quote(mirimacs_site) }}
 
@@ -437,7 +437,7 @@ test-coalton:
     {{ quote(node) }} tests/coalton-session.mjs build/coalton/coalton-image.wasm --snapshot
     {{ quote(node) }} tests/coalton-repl-session.mjs build/coalton/coalton-image.wasm --snapshot
 
-# Build raw, gzip and Brotli size reports for the Wasm images and HTML pages.
+# Report raw and download sizes for the Wasm images and HTML pages.
 build-sizes: build build-asdf build-lsp build-html build-todo build-game-of-life build-maxima build-fricas
     {{ quote(node) }} scripts/build-size-html.mjs {{ quote(build_dir) }} {{ quote(build_dir / 'image-sizes.html') }} miricl.html {{ quote(absolute_path('game-of-life')) }}
 

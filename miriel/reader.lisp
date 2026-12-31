@@ -9,6 +9,17 @@
         ((equal name "t") t)
         (t (values (intern name *el-standard-obarray*)))))
 
+(defmacro el-search-symbol (name)
+  ;; Give each hot search lookup one private slot. Intern on first use
+  ;; and refresh after UNINTERN clears the symbol's home package. Only
+  ;; the symbol is reusable, never its dynamic or buffer-local value.
+  (unless (stringp name) (error "Expected a literal symbol name, got ~S" name))
+  `(let* ((slot (load-time-value (list nil)))
+          (symbol (car slot)))
+     (if (and symbol (eq (symbol-package symbol) *el-standard-obarray*))
+         symbol
+         (setf (car slot) (el-intern ,name)))))
+
 ;; Only the guest read functions honor rebinding of obarray.  Internal
 ;; compiler names and reader operators always use the standard obarray.
 (defvar *el-reading-obarray* nil)

@@ -88,11 +88,13 @@ export function renderAnsiReport(report, {commit = '', runURL = ''} = {}) {
     ['Performance budget', report.performanceBudgetMs ? `${number(report.performanceBudgetMs)} ms` : 'Not recorded'],
     ['Above performance budget', report.summary.slow ?? 0],
     ['Worker heap limit', report.heapLimitMb ? `${number(report.heapLimitMb)} MiB` : 'Not recorded'],
-    ...(report.imageSizes?.length ? report.imageSizes.flatMap(image => [
-      [`${path.basename(image.file)} raw`, `${number(image.rawBytes)} bytes`],
-      [`${path.basename(image.file)} gzip (level 9)`, `${number(image.gzipBytes)} bytes`],
-      [`${path.basename(image.file)} Brotli (quality 11)`, `${number(image.brotliBytes)} bytes`],
-    ]) : [['Image sizes', 'Not recorded']]),
+    ...(report.imageSizes?.length ? report.imageSizes.flatMap(({file, rawBytes, gzipBytes}) => {
+      const name = path.basename(file);
+      const rows = [[`${name} raw`, `${number(rawBytes)} bytes`]];
+      if (file.endsWith('.gz') && Number.isFinite(gzipBytes))
+        rows.push([`${name} gzip`, `${number(gzipBytes)} bytes`]);
+      return rows;
+    }) : [['Image sizes', 'Not recorded']]),
     ['Inventory', report.inventory ?? 'Not recorded'],
     ...(report.testInputCorrections?.length
       ? [['Test input corrections', report.testInputCorrections.join(' ')]] : []),

@@ -22,7 +22,26 @@ export function browserResult(data) {
   return result;
 }
 
-export async function connect(vm, options = {}) {
+// Capture output where the VM lives, including when it runs in a Worker.
+export async function browserEvaluation(vm, run) {
+  let result;
+  const output = [], original = vm.onOutput;
+  const forward = text => {output.push(text); original?.(text);};
+  try {
+    vm.onOutput = forward;
+    result = browserResult(await run());
+  } catch (e) {
+    result = {error: e?.message || String(e)};
+    for (const key of ['output', 'diagnostic', 'backtrace', 'warnings', 'namespace', 'trace'])
+      if (e?.[key] !== undefined) result[key] = e[key];
+    try { result = browserResult(result); }
+    catch { result = {error: String(result.error)}; }
+  } finally { if (vm.onOutput === forward) vm.onOutput = original; }
+  if (output.length) result.output = output.join('') + (result.output ?? '');
+  return result;
+}
+
+export async function connect({language = 'common-lisp', namespace, mode, clojureVersion, image, versionOf, evaluate}) {
   if (location.protocol !== 'http:' || location.hostname !== '127.0.0.1') return;
   const config = await fetch('/miricl-mcp-session.json', {cache: 'no-store', redirect: 'error'});
   if (!config.ok) return;
@@ -36,9 +55,7 @@ export async function connect(vm, options = {}) {
   const key = 'miricl-reload:' + endpoint;
   let token;
   try { token = sessionStorage.getItem(key); } catch { /* Evaluation can work without storage. */ }
-  const {language = 'common-lisp', namespace, mode, clojureVersion, image, evaluate = (source, file) =>
-    vm.evaluateAsync(source, {source: file && '/' + file, eof: true})} = options;
-  const version = (await vm.evaluateAsync(versionSource, {eof: true})).output.trim() || null;
+  const version = (await versionOf(versionSource)).output.trim() || null;
   const bytes = image && new Uint8Array(await crypto.subtle.digest('SHA-256', image));
   const imageId = bytes && Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
   const stream = await post({type: 'connect', language, namespace, mode, version, clojureVersion, imageId,
@@ -57,29 +74,17 @@ export async function connect(vm, options = {}) {
   async function handle({type, browserId: target, id, source, file, token}) {
     if (target !== browserId || typeof id !== 'string' || !id) throw Error('Invalid browser request.');
     let result;
-    // The development terminal receives flushed output before the evaluator
-    // returns. Keep forwarding it and join it with the unflushed tail.
-    const output = [], original = vm.onOutput;
-    const forward = text => {output.push(text); original?.(text);};
-    try {
-      if (type === 'reload' && typeof token === 'string' && token) {
+    if (type === 'reload' && typeof token === 'string' && token) {
+      try {
         sessionStorage.setItem(key, token);
         try { location.reload(); }
         catch (error) { sessionStorage.removeItem(key); throw error; }
         return;
-      }
-      if (type !== 'evaluate' || typeof source !== 'string' ||
-          (file !== undefined && typeof file !== 'string')) throw Error('Invalid browser command.');
-      vm.onOutput = forward;
-      result = browserResult(await evaluate(source, file, id));
-    } catch (e) {
-      result = {error: e?.message || String(e)};
-      for (const key of ['output', 'diagnostic', 'backtrace', 'warnings', 'namespace', 'trace'])
-        if (e?.[key] !== undefined) result[key] = e[key];
-      try { result = browserResult(result); }
-      catch { result = {error: String(result.error)}; }
-    } finally { if (vm.onOutput === forward) vm.onOutput = original; }
-    if (output.length) result.output = output.join('') + (result.output ?? '');
+      } catch (error) { result = {error: String(error)}; }
+    } else if (type !== 'evaluate' || typeof source !== 'string' ||
+               (file !== undefined && typeof file !== 'string')) {
+      result = {error: 'Invalid browser command.'};
+    } else result = await evaluate(source, file, id);
     const reply = await post({type: 'result', browserId, id, result});
     if (!reply.ok) throw Error('Browser result refused.');
   }

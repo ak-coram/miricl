@@ -25,12 +25,18 @@ try {
     const child = await stat(path.join(directory, 'mirimacs-private-directory/child'));
     assert.equal(child.mode & 0o777, 0o700 & ~process.umask());
   }
-  console.log('Node editor and on-demand native compilation passed. Ready in', Math.round(result.ready), 'ms.');
+  console.log('Node editor and native library initialization passed. Ready in', Math.round(result.ready), 'ms.');
   reportHistory('Node', result.history);
 } finally {await rm(directory, {recursive: true, force: true});}
 
 const {editorImports} = await import(pathToFileURL(path.join(site, 'host.mjs')));
-const vm = await loadMiricl(path.join(site, 'mirimacs-node.wasm'), {imports: editorImports()});
+const sourceReads = new Set();
+const vm = await loadMiricl(path.join(site, 'mirimacs-node.wasm'), {imports: editorImports({
+  source: async name => {
+    sourceReads.add(name);
+    throw Error('Unexpected library source read ' + name);
+  },
+})});
 try {
   for (const mode of ['hir', 'native']) {
     for (const lexical of [false, true]) {
@@ -82,6 +88,7 @@ try {
     const {value} = await vm.evaluateElisp(await read(file), {file, mode: 'hir'});
     assert.equal(value, name + '-ok');
   }
+  assert.deepEqual([...sourceReads], [], 'Guest tests fetched library source');
   console.log('Generated CEDET libraries and Unicode text tables passed after restore.');
 } catch (error) {
   console.error(error.diagnostic?.text ?? error.message);

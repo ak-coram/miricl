@@ -1,5 +1,6 @@
 import {openEditor} from './host.mjs';
 import {linePatch} from './display.mjs';
+import * as loader from './miricl-loader.mjs';
 
 let editor, pending = Promise.resolve(), sent;
 function display(kind, frame, columns, rows) {
@@ -14,10 +15,20 @@ async function dispatch({kind, value, columns, rows, primary}) {
   let frame;
   if (editor) editor.onRedisplay = view => display('redisplay', view, columns, rows);
   if (kind === 'start') {
-    const image = new URL('./mirimacs-browser.wasm', import.meta.url);
+    const url = new URL('./mirimacs-browser.wasm', import.meta.url);
+    // Only the MCP development server provides the Worker bridge. Give the
+    // tab the exact bytes loaded here for the session's image identity.
+    const image = loader.connectWorker ? await loader.readMiriclFile(url) : url;
     editor = await openEditor({target: 'browser', image, columns, rows});
     frame = editor.frame;
     frame.colors = editor.vm.elispFunction('mirimacs--display-colors')();
+    if (loader.connectWorker) postMessage({kind: 'mcp', image}, [image.buffer]);
+  } else if (kind === 'mcp' && loader.evaluateWorker) {
+    await loader.evaluateWorker(editor.vm, value, editor.vm.evaluateElisp);
+    if (value.versionSource !== undefined) return;
+    // Evaluation may have edited the buffer even when it signaled an error.
+    kind = 'resize';
+    frame = await editor.dispatch(kind, '', columns, rows);
   } else if (kind === 'import') {
     const bytes = await value.arrayBuffer();
     let text;
@@ -34,8 +45,10 @@ async function dispatch({kind, value, columns, rows, primary}) {
   }
 }
 
-// Keep input ordered even when startup or a file operation yields.
+// Only an accepted quit bypasses the queue. At a key prompt C-g is
+// ordinary input and must still follow the preceding keys.
 self.onmessage = ({data}) => {
+  if (data.kind === 'key' && data.value === 'C-g' && editor?.interrupt()) return;
   pending = pending.then(() => dispatch(data)).catch(error => {
     postMessage({error: String(error.message ?? error), fatal: !editor});
   });

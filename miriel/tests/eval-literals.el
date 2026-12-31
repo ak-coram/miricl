@@ -1,4 +1,28 @@
 ;;; Exercise eval with both file binding modes and an explicit environment.
+;; Eshell builds forms with an actual closure in operator position.
+(let ((closure (eval '(let ((base 40)) (lambda (delta) (+ base delta))) t)))
+  (unless (and (= 42 (eval (list (symbol-function '1+) 41) lexical-binding))
+               (= 42 (eval (list closure '(+ 1 1)) lexical-binding))
+               (= 42 (eval (list '1+ (list closure 1)) lexical-binding))
+               (condition-case err (progn (eval '(42) lexical-binding) nil)
+                 (invalid-function (eq 42 (cadr err))))
+               (= 43 (eval (list closure 3) lexical-binding)))
+    (error "Evaluating a form with a function object as its operator failed")))
+
+;; Literal calls still consult the live operator and preserve object identity.
+(let* ((call (make-symbol "call"))
+       (fn (eval '(let ((x 41)) (lambda () (1+ x))) t))
+       (form (list call (list 'function fn))))
+  (fset call 'funcall)
+  (unless (= 42 (eval form lexical-binding)) (error "Closure call failed"))
+  (fset call 'identity)
+  (unless (and (eq fn (eval form lexical-binding))
+               (eq fn (eval (list call (list 'quote fn)) lexical-binding))
+               (= 42 (eval '(funcall (function (lambda () x))) '((x . 42))))
+               (condition-case nil (progn (eval '(identity (function 1 2))) nil)
+                 (wrong-number-of-arguments t)))
+    (error "Literal call ignored a new binding, closure environment or invalid operand")))
+
 ;; The first expansion splices a cycle into the parent. Undo it on a
 ;; second visit so a regression reports duplicate expansion without hanging.
 (defvar miriel-test-forms nil)

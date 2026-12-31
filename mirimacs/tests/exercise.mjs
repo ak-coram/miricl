@@ -15,6 +15,15 @@ export async function exercise({base, target, editorSource, nativeSource, charse
       frame = await editor.dispatch(...(typeof key === 'string' ? ['key', key] : ['text', key.text]));
   }
   try {
+    // Record attempts as well as failures. A library may catch a file error.
+    const host = editor.vm.javascript.imports.mirimacs, source = host.source;
+    const unexpected = new Set();
+    let readingSource = false;
+    host.source = async name => {
+      if (readingSource && name === 'language/ethiopic.el') return source(name);
+      unexpected.add(name);
+      throw Error('Unexpected library source read ' + name);
+    };
     if (target === 'browser') {
       const {value} = await editor.vm.evaluateElisp(processUnavailable, {mode: 'native', file: 'process.unavailable.el'});
       check(/Subprocesses/u.test(value), 'Browser process error');
@@ -42,6 +51,14 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     editor.onRedisplay = undefined;
     check(intermediate?.lines[0] === 'λ' && frame.lines[0] === 'λ' && !frame.echo,
       'Explicit redisplay during an interactive function and subsequent frame');
+    const startedQuit = Promise.withResolvers();
+    editor.onRedisplay = view => {if (view.echo === 'Waiting for quit') startedQuit.resolve(true);};
+    const running = send('C-c', 'q');
+    check(await Promise.race([startedQuit.promise, running]) && editor.interrupt() && editor.interrupt(),
+      'Request a quit twice before the command resumes');
+    await running;
+    editor.onRedisplay = undefined;
+    check(frame.echo === 'Caught deferred quit' && !editor.interrupt(), 'Unwind before handling a deferred quit');
     await send('C-c', 'j', 'C-c');
     check(frame.timerDelay === 0, 'Request an idle wakeup after input');
     frame = await editor.dispatch('timer');
@@ -79,6 +96,11 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.lines[0] === 'λ' && frame.row === 0, 'Cancel Unicode insertion');
     await send('C-x', '8', "'", 'e');
     check(frame.lines[0] === 'λé', 'Translate a multi-event ISO prefix in the command loop');
+    await send('DEL');
+    await send('C-q');
+    check(!editor.interrupt(), 'A suspended reader takes C-g as input');
+    await send('C-g');
+    check(frame.lines[0] === 'λ\x07', 'Quote C-g without leaving a pending quit');
     await send('DEL');
     await send('C-q', '1', '0', '1', 'RET', 'C-q', '1', '0', '2', 'x');
     check(frame.lines[0] === 'λABx', 'Quoted character entry, RET and unread terminating key');
@@ -234,13 +256,16 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.top === 22 && frame.row === 1 && !frame.echo, 'Scroll forward with two context lines');
     await send('M-v');
     check(frame.top === 0 && frame.row === 23 && !frame.echo, 'Scroll backward while retaining point');
+    readingSource = true; // languages.el explicitly calls insert-file-contents.
     const languages = await editor.vm.evaluateElisp(languagesSource, {mode: 'native', file: '/tests/languages.el'});
+    readingSource = false;
     check(languages.value === 'languages-ok', 'Multilingual libraries and Emacs character codes');
     const faces = await editor.vm.evaluateElisp(facesSource, {mode: 'native', file: '/tests/faces.el'});
     check(faces.value === 'faces-ok', 'Face attributes');
     const closures = await editor.vm.evaluateElisp(oclosureSource, {mode: 'native', file: '/tests/oclosure.el'});
     check(closures.value === 'oclosure-ok', 'Open closures');
     const {output: history} = await editor.vm.evaluateAsync(historySource, {source: '/tests/history.lisp', eof: true});
+    check(!unexpected.size, 'Unexpected source reads ' + [...unexpected].join(', '));
     return {target, ready, history};
   } catch (error) {
     throw Error((error.output?.slice(-500) ?? '') + (error.diagnostic?.text ?? error.message));

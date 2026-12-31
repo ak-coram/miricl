@@ -32,9 +32,8 @@
      (el-load "/mirimacs/command-line.el")
      (delete-file "/mirimacs/command-line.el")))
   (:browser nil))
-;; GNU loadup registers the names at build time. The Quail libraries
-;; themselves stay in the archive until an input method is activated.
-(let ((*el-evaluation-mode* :hir))
+;; Register input method names now. Quail initializers run on activation.
+(let ((*el-evaluation-mode* :native))
   (editor-preload "leim/leim-list.el" "emacs-lisp/rmc"))
 ;; Publish the package autoloads only after bootstrap. During loadup cl-lib
 ;; uses its own fallback until the build has generated cl-loaddefs.el.
@@ -75,7 +74,7 @@
   (setq *el-documentation-reader* #'editor-documentation-at))
 ;; Resume after GNU's site initialization and DOC scan. Stop when undo
 ;; recording resumes, before the executable and native module dump code.
-(let ((*el-evaluation-mode* :hir) active done)
+(let ((*el-evaluation-mode* :native) active done)
   (block cleanup
     (editor-loadup
      (lambda (form)
@@ -85,5 +84,6 @@
        (when (and active (el-guest-form-p form "buffer-enable-undo")) (setq done t))
        active)))
   (unless done (error "Missing loadup.el cleanup")))
+(setq *el-compiling-library* nil)
 (in-package #:cl-user)
 (values)

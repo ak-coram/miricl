@@ -202,6 +202,38 @@ function tty() {
   return {input, output, signals, writes};
 }
 
+// A busy command cannot finish until C-g reaches it. Once idle, the
+// same key goes to the ordinary command reader, in order with other keys.
+{
+  const {input, output, signals} = tty(), events = [];
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let busy = false;
+  const active = terminal({frame,
+    interrupt() {
+      if (!busy) return false;
+      busy = false;
+      release.resolve();
+      return true;
+    },
+    async dispatch(kind, value) {
+      events.push([kind, value]);
+      if (value === 'x') {
+        busy = true;
+        entered.resolve();
+        await release.promise;
+      }
+      return frame;
+    },
+  }, input, output, signals);
+  input.write('x');
+  await entered.promise;
+  input.write('\x07');
+  assert.ok(!busy, 'The terminal queued C-g behind the command it should quit');
+  input.end('y\x07');
+  await active;
+  assert.deepEqual(events, [['key', 'x'], ['key', 'y'], ['key', 'C-g']]);
+}
+
 // Readline reports SS3 and CSI function and motion keys with normalized modifiers.
 {
   const {input, output, signals} = tty(), events = [];

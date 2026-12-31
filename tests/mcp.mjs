@@ -7,6 +7,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createInterface} from 'node:readline';
 import {pathToFileURL} from 'node:url';
+import {gzipSync} from 'node:zlib';
 import {client, complete, connect} from './mcp-client.mjs';
 
 const kinds = process.argv.slice(2);
@@ -66,17 +67,37 @@ async function protocol({exchange, request, notify, initialize, call}, directory
     assert((await call('image_size', {file: invalid})).error, invalid);
   const {image} = await call('image_size', {file});
   assert.equal(image.rawBytes, empty.length);
+  assert.equal(image.downloadBytes, empty.length);
+  assert.equal(image.gzipBytes, undefined);
   assert.equal(image.sections.reduce((sum, section) => sum + section.bytes, 0), empty.length);
-  assert(image.gzipBytes > 0 && image.brotliBytes > 0);
 
-  // Keep the controller live while replacing its input on disk. A small
-  // custom section distinguishes the replacement without changing its code.
+  // A small custom section distinguishes the replacement without changing its code.
   const replacement = path.join(directory, 'replacement.wasm');
   const extra = Buffer.from([0, 2, 1, 120]);
-  await fs.writeFile(replacement, Buffer.concat([empty, extra]));
+  const bytes = Buffer.concat([empty, extra]);
+  await fs.writeFile(replacement, bytes);
   const {delta} = await call('image_size', {file: replacement, baseline: file});
   assert.equal(delta.rawBytes, extra.length);
+  assert.equal(delta.downloadBytes, extra.length);
+  assert.equal(delta.gzipBytes, undefined);
   assert.equal(delta.sections['custom:x'], extra.length);
+
+  const originalGzip = gzipSync(empty, {level: 0}), replacementGzip = gzipSync(bytes);
+  await fs.writeFile(file + '.gz', originalGzip);
+  await fs.writeFile(replacement + '.gz', replacementGzip);
+  const compressed = await call('image_size', {file: replacement + '.gz', baseline: file + '.gz'});
+  assert.equal(compressed.image.rawBytes, bytes.length);
+  assert.equal(compressed.image.downloadBytes, replacementGzip.length);
+  assert.equal(compressed.image.gzipBytes, replacementGzip.length);
+  assert.equal(compressed.baseline.gzipBytes, originalGzip.length);
+  assert.equal(compressed.delta.gzipBytes, replacementGzip.length - originalGzip.length);
+  assert.equal(compressed.delta.sections['custom:x'], extra.length);
+  const mixed = await call('image_size', {file: replacement, baseline: file + '.gz'});
+  assert.equal(mixed.image.gzipBytes, undefined);
+  assert.equal(mixed.delta.gzipBytes, undefined);
+  assert.equal(mixed.delta.downloadBytes, bytes.length - originalGzip.length);
+
+  // Keep the controller live while replacing its input on disk.
   await fs.appendFile(path.join(directory, 'miricl-interpreter.wasm'), extra);
   const live = (await call('repl_sessions')).server;
   assert.equal(live.version, server.version);

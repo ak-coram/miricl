@@ -5,7 +5,7 @@ export function renderImageSizesPage({rows, sections, metadata, replPage, jsonPa
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Build measurements for miricl's Wasm interpreter and complete browser pages, including gzip and Brotli sizes.">
+  <meta name="description" content="Raw and download sizes for miricl's Wasm interpreter and browser applications.">
   <link rel="icon" href="data:,">
   <title>miricl — Image sizes</title>
   <style>
@@ -56,7 +56,7 @@ export function renderImageSizesPage({rows, sections, metadata, replPage, jsonPa
       main { min-height: calc(100dvh - 12px); }
       .workspace { padding: 18px 12px; }
       th, td { padding: 10px 7px; }
-      #artifact-sizes { min-width: 600px; }
+      #artifact-sizes { min-width: 420px; }
       dl { grid-template-columns: 1fr; gap: 2px; }
       dd { margin-bottom: 8px; }
     }
@@ -69,16 +69,16 @@ export function renderImageSizesPage({rows, sections, metadata, replPage, jsonPa
   </nav></header>
   <div class="workspace">
     <h1>Image sizes</h1>
-    <p>Select an image filename to download it. Linked gzip and Brotli sizes download the corresponding compressed files.</p>
+    <p>Select a filename to download it. When a separate gzip download is available, its link appears below the file size.</p>
     <div class="table-wrap" role="region" aria-label="Artifact sizes" tabindex="0">
-      <table id="artifact-sizes"><caption hidden>Raw, gzip and Brotli sizes of generated artifacts</caption>
-        <thead><tr><th scope="col">Artifact</th><th scope="col">Raw</th><th scope="col">Download</th><th scope="col">Gzip</th><th scope="col">Brotli</th></tr></thead>
+      <table id="artifact-sizes"><caption hidden>Raw and download sizes of generated artifacts</caption>
+        <thead><tr><th scope="col">Artifact</th><th scope="col">Raw</th><th scope="col">Download</th></tr></thead>
         ${rows}
       </table>
     </div>
     <p class="note">The REPL and TODO HTML pages are standalone files, including their interpreter and adapter.
       Game of Life serves separate HTML, small JavaScript loader, runtime image with its adapter, and application FASL files.
-      Its total sums those files, compressing each separately. The Lisp payload row is already included in that total.
+      Its total includes all four files, including the Lisp payload shown on the next row.
       Maxima's total includes its startup assets and optimized Lisp core.
       FriCAS's total includes the complete on-demand algebra library and command help.
       Maxima documentation and test suites are excluded from its distribution.
@@ -96,9 +96,8 @@ export function renderImageSizesPage({rows, sections, metadata, replPage, jsonPa
       Selected math book sources and their dependencies are a separate download, fetched on first access and compiled by the user on demand.
       Each included source file is at most 2,000,000 bytes. Already compressed archives are measured as served files.</p>
     <h2>How these sizes are measured</h2>
-    <p>Raw sizes are uncompressed lengths. Download sizes are the shipped files without additional HTTP compression.
-      Images use the miricl gzip encoder. Other files use gzip level 9. Brotli uses quality 11. Gzipped assets are measured before and after decompression, without compressing them twice.
-      The web server chooses which compression to serve. 1 KiB = 1,024 bytes.</p>
+    <p>Raw sizes count bytes after unpacking any gzip files. Download sizes count the files as shipped, before any HTTP compression.
+      Application totals add up the files each page loads. 1 KiB = 1,024 bytes.</p>
     <h2>Inside the Wasm images</h2>
     <p>Section sizes include their binary headers. Repeated section names are combined;
       each byte is counted once. The file header is listed separately.</p>

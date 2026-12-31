@@ -11,7 +11,7 @@ cursor.className = 'cursor';
 const canvas = canvasDisplay(byId('buffer'));
 const worker = new Worker(new URL('./worker.mjs', import.meta.url), {type: 'module'});
 const buffer = [];
-let columns, rows, cell, view, latest, scheduled, faces, density;
+let columns, rows, cell, view, latest, scheduled, faces, density, control;
 const schedule = displayTimers(send);
 let wheel = 0, pendingWheel;
 
@@ -28,7 +28,7 @@ function send(kind, value = '', width = columns, height = rows, primary) {
     pendingWheel = undefined;
     flushWheel();
   }
-  worker.postMessage({kind, value, columns: width, rows: height, primary});
+  worker.postMessage({kind, value, columns: width, rows: height, primary}, kind === 'mcp' ? [value.port] : []);
 }
 
 function size() {
@@ -97,6 +97,7 @@ function stop(message, state) {
   resize.disconnect();
   canvas?.close();
   density?.removeEventListener('change', size);
+  control?.then(client => client?.close());
   worker.terminate();
 }
 
@@ -104,6 +105,11 @@ worker.onerror = event => stop(event.message || 'Unable to start the editor work
 worker.onmessage = ({data}) => {
   const {frame, error, fatal, kind, columns, rows} = data;
   if (fatal) return stop(error, 'failed');
+  if (kind === 'mcp') {
+    control = import('./miricl-loader.mjs').then(({connectWorker}) =>
+      connectWorker(data.image, 'elisp', request => send('mcp', request))).catch(console.error);
+    return;
+  }
   if (error) {
     if (scheduled !== undefined) {cancelAnimationFrame(scheduled); draw();}
     echo.textContent = error;

@@ -6,9 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL, fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
-import {gzipSync, gunzipSync, brotliCompressSync, brotliDecompressSync, constants} from 'node:zlib';
+import {gzipSync, gunzipSync} from 'node:zlib';
 import {collectImageSizes, renderImageSizes} from '../scripts/build-size-html.mjs';
-import {writeCompressedVariants} from '../scripts/wasm-size.mjs';
 import {gzipImage} from '../scripts/image-gzip.mjs';
 
 // Exercise the encoder independently of the size reports, including
@@ -37,22 +36,17 @@ async function checkGzip() {
 }
 await checkGzip();
 
-function gzipBytes(name, download) {
-  if (name.endsWith('.gz')) return download.length;
-  return (name.endsWith('.wasm') ? gzipImage(download) : gzipSync(download, {level: 9})).length;
-}
-
 function checkMeasurements(report, directory) {
   for (const artifact of report.artifacts) {
     if (artifact.kind === 'application') {
       assert.ok(artifact.files.length, artifact.file + ': application payload must not be empty');
-      const sizes = {rawBytes: 0, gzipBytes: 0, brotliBytes: 0, downloadBytes: 0};
+      const sizes = {rawBytes: 0, downloadBytes: 0};
+      assert.equal(artifact.gzipBytes, undefined, 'A page has no separate gzip total');
       for (const file of artifact.files) {
         const download = fs.readFileSync(path.join(directory, file.file));
         const bytes = file.file.endsWith('.gz') ? gunzipSync(download) : download;
-        const measured = {rawBytes: bytes.length, downloadBytes: download.length,
-          gzipBytes: gzipBytes(file.file, download),
-          brotliBytes: brotliCompressSync(bytes, {params: {[constants.BROTLI_PARAM_QUALITY]: 11}}).length};
+        const measured = {rawBytes: bytes.length, downloadBytes: download.length};
+        assert.equal(file.gzipBytes, file.file.endsWith('.gz') ? download.length : undefined, file.file);
         for (const key of Object.keys(sizes)) {
           assert.equal(file[key], measured[key], file.file);
           sizes[key] += measured[key];
@@ -64,10 +58,13 @@ function checkMeasurements(report, directory) {
     const download = fs.readFileSync(path.join(directory, artifact.file));
     const bytes = artifact.file.endsWith('.gz') ? gunzipSync(download) : download;
     assert.equal(artifact.rawBytes, bytes.length, artifact.file);
-    assert.equal(artifact.gzipBytes, gzipBytes(artifact.file, download), artifact.file);
     assert.equal(artifact.downloadBytes, download.length, artifact.file);
-    assert.equal(artifact.brotliBytes, brotliCompressSync(bytes,
-      {params: {[constants.BROTLI_PARAM_QUALITY]: 11}}).length, artifact.file);
+    if (artifact.file.endsWith('.gz')) assert.equal(artifact.gzipBytes, download.length, artifact.file);
+    else if (artifact.gzipBytes !== undefined) {
+      const gzip = fs.readFileSync(path.join(directory, artifact.file + '.gz'));
+      assert.equal(artifact.gzipBytes, gzip.length);
+      assert.deepEqual(gunzipSync(gzip), bytes);
+    }
     if (artifact.kind === 'wasm') {
       assert.equal(artifact.sections.reduce((sum, section) => sum + section.bytes, 0), artifact.rawBytes);
       assert.equal(new Set(artifact.sections.map(s => s.name)).size, artifact.sections.length,
@@ -87,7 +84,7 @@ function browserChecks(expected) {
       check(rows.length === 1, artifact.file + ': expected one measurement row');
       const row = rows[0];
       check(row?.closest('tbody')?.querySelector('.group'), artifact.file + ': missing report group');
-      for (const key of ['rawBytes', 'gzipBytes', 'brotliBytes']) {
+      for (const key of ['rawBytes', 'downloadBytes']) {
         const cell = row.querySelector(`[data-size="${key}"]`);
         check(cell.querySelector('small').textContent === `${artifact[key].toLocaleString('en-US')} bytes`, `${artifact.file}: incorrect ${key}`);
         check(cell.querySelector('strong').textContent === `${(artifact[key] / 1024).toFixed(2)} KiB`, 'Incorrect KiB conversion');
@@ -320,21 +317,14 @@ try {
   assert.equal(restoredCoalton.artifacts.find(artifact => artifact.file.endsWith('/coalton-image.wasm.gz')).uncompressedBytes,
     repeatedSections.length);
   assert.doesNotThrow(() => renderImageSizes(restoredCoalton));
-  const payloads = new Set(restoredCoalton.artifacts.flatMap(artifact =>
-    (artifact.files ?? [artifact]).map(file => file.file).filter(name => /\.(?:wasm|gz)$/.test(name))));
-  for (const name of payloads) {
-    const file = path.join(directory, name);
-    const input = fs.readFileSync(file);
-    const gzipInput = name.endsWith('.gz');
-    const base = gzipInput ? file.slice(0, -3) : file;
-    writeCompressedVariants(file);
-    assert.deepEqual(fs.readFileSync(file), input);
-    const bytes = gzipInput ? gunzipSync(input) : input;
-    assert.deepEqual(gunzipSync(fs.readFileSync(base + '.gz')), bytes);
-    assert.deepEqual(brotliDecompressSync(fs.readFileSync(base + '.br')), bytes);
-  }
+  const gzipVariant = path.join(directory, 'miricl.wasm.gz');
+  fs.writeFileSync(gzipVariant, gzipImage(repeatedSections));
   const publishedOptions = {publishedPayloads: true, generatedAt: restoredCoalton.generatedAt};
-  assert.deepEqual(collectImageSizes(directory, publishedOptions), restoredCoalton);
+  const publishedReport = collectImageSizes(directory, publishedOptions);
+  checkMeasurements(publishedReport, directory);
+  for (const name of ['build/mirimacs/mirimacs-node.wasm', 'build/mirimacs/site/mirimacs-browser.wasm',
+    'build/mirimacs/site/lisp.tar', 'miricl.html', ...launchers])
+    assert.equal(publishedReport.artifacts.find(row => row.file === name).gzipBytes, undefined, name);
   const downloads = [...editorLibraries, ...launchers, 'build/quil/site/quil.wasm.gz'];
   for (const file of downloads) {
     const missing = path.join(directory, file);
@@ -345,23 +335,20 @@ try {
       assert.equal(partial.artifacts.some(row => row.file === name), name !== file, name);
     fs.renameSync(missing + '.saved', missing);
   }
-  const publishedRuntime = path.join(directory, 'miricl.wasm');
-  const gzipVariant = publishedRuntime + '.gz', brotliVariant = publishedRuntime + '.br';
   const alternateGzip = gzipSync(repeatedSections, {level: 0});
-  const alternateBrotli = brotliCompressSync(repeatedSections, {params: {[constants.BROTLI_PARAM_QUALITY]: 0}});
   assert.notEqual(alternateGzip.length, fs.statSync(gzipVariant).size);
-  assert.notEqual(alternateBrotli.length, fs.statSync(brotliVariant).size);
   fs.writeFileSync(gzipVariant, alternateGzip);
-  fs.writeFileSync(brotliVariant, alternateBrotli);
   const publishedRow = collectImageSizes(directory, publishedOptions).artifacts.find(artifact => artifact.file === 'miricl.wasm');
   assert.equal(publishedRow.gzipBytes, alternateGzip.length);
-  assert.equal(publishedRow.brotliBytes, alternateBrotli.length);
   assert.equal(publishedRow.downloadBytes, repeatedSections.length);
   assert.deepEqual(collectImageSizes(directory, {generatedAt: restoredCoalton.generatedAt}), restoredCoalton);
-  fs.writeFileSync(brotliVariant, brotliCompressSync(Buffer.alloc(repeatedSections.length)));
-  assert.throws(() => collectImageSizes(directory, publishedOptions), /miricl\.wasm\.br.*differs/);
-  fs.rmSync(brotliVariant);
-  assert.throws(() => collectImageSizes(directory, publishedOptions), /miricl\.wasm\.br/);
+  fs.writeFileSync(gzipVariant, gzipSync(Buffer.alloc(repeatedSections.length)));
+  assert.throws(() => collectImageSizes(directory, publishedOptions), /miricl\.wasm\.gz.*differs/);
+  fs.writeFileSync(gzipVariant, Buffer.from('broken'));
+  assert.throws(() => collectImageSizes(directory, publishedOptions), /miricl\.wasm\.gz.*decode/);
+  fs.rmSync(gzipVariant);
+  assert.throws(() => collectImageSizes(directory, publishedOptions), /miricl\.wasm\.gz/);
+  fs.writeFileSync(gzipVariant, alternateGzip);
   fs.rmSync(checkpoint);
   fs.rmSync(coaltonCheckpoint);
   const withoutAcl2 = {...report, artifacts: report.artifacts.filter(a => a.file !== 'acl2/' && !a.file.startsWith('build/acl2/'))};
@@ -400,17 +387,14 @@ try {
   const localHtml = fs.readFileSync(path.join(directory, 'image-sizes.html'), 'utf8');
   assert.match(localHtml, /href="\.\/miricl\.wasm" download/);
   assert.match(localHtml, /href="\.\/build\/miriclj\/site\/miriclj-image\.wasm\.gz" download/);
-  assert.doesNotMatch(localHtml, /href="\.\/miricl\.wasm\.br" download/);
+  assert.doesNotMatch(localHtml, /href="\.\/miricl\.wasm\.gz" download/);
   for (const file of launchers)
     assert.ok(localHtml.includes(`href="./${file}" download`), file);
   // CI assembles a flat site with each application in its own directory.
   const publicDir = path.join(directory, 'public');
   fs.mkdirSync(publicDir);
   fs.cpSync(path.join(directory, 'build/launchers'), path.join(publicDir, 'bin'), {recursive: true});
-  const payloadFiles = new Set(report.artifacts.flatMap(row => (row.files ?? [row]).map(item => item.file)));
-  for (const file of payloadFiles)
-    if (/\.(?:wasm|gz)$/.test(file)) writeCompressedVariants(path.join(directory, file));
-  for (const file of fs.readdirSync(directory).filter(name => /^miricl.*\.wasm(?:\.(?:gz|br))?$/.test(name)))
+  for (const file of fs.readdirSync(directory).filter(name => /^miricl.*\.wasm(?:\.gz)?$/.test(name)))
     fs.copyFileSync(path.join(directory, file), path.join(publicDir, file));
   fs.cpSync(path.join(directory, 'game-of-life/build'), path.join(publicDir, 'game-of-life'), {recursive: true});
   for (const app of fs.readdirSync(path.join(directory, 'build'))) {
@@ -423,29 +407,27 @@ try {
   const siteBuild = spawnSync(process.execPath, [builder, '--published-payloads', '--site-layout', directory, siteReport, 'index.html'], {encoding: 'utf8'});
   assert.equal(siteBuild.status, 0, siteBuild.stderr);
   const siteHtml = fs.readFileSync(siteReport, 'utf8');
-  assert.match(siteHtml, /href="\.\/mirimacs\/mirimacs-browser\.wasm\.br" download/);
+  assert.match(siteHtml, /href="\.\/mirimacs\/mirimacs-browser\.wasm" download/);
   assert.doesNotMatch(siteHtml, /href="[^"]*mirimacs-node\.wasm"/);
   assert.ok(siteHtml.includes('downloads as ' + npmPackage.length + ' bytes'));
   const siteJson = JSON.parse(fs.readFileSync(path.join(publicDir, 'image-sizes.json'), 'utf8'));
   for (const file of editorLibraries) {
     assert.deepEqual(siteJson.artifacts.find(row => row.file === file), report.artifacts.find(row => row.file === file));
     const url = file.replace('build/miriel/site/', 'miriel/');
-    for (const suffix of ['', '.gz', '.br']) assert.ok(siteHtml.includes(`href="./${url}${suffix}" download`), url + suffix);
+    assert.ok(siteHtml.includes(`href="./${url}" download`), url);
   }
   for (const image of ['miriel.wasm', 'miriel-repl.wasm'])
-    for (const suffix of ['', '.gz', '.br'])
-      assert.ok(siteHtml.includes(`href="./miriel/${image}${suffix}" download`), image + suffix);
+    assert.ok(siteHtml.includes(`href="./miriel/${image}" download`), image);
   for (const file of launchers) {
     const link = `href="./bin/${path.basename(file)}" download`;
     assert.ok(siteHtml.split('</tbody>')[0].includes(link), link);
     assert.ok(siteHtml.includes(`${mcp(file).length} bytes for MCP. Run <code>${path.basename(file)} --mcp</code>`));
   }
   for (const [app, bundle] of bundles)
-    for (const file of ['offline.html', bundle, bundle + '.gz', bundle + '.br'])
+    for (const file of ['offline.html', bundle, bundle + '.gz'])
       assert.ok(siteHtml.includes(`href="./${app}/${file}" download`), file);
-  for (const target of ['miricl.wasm', 'miricl.wasm.gz', 'miricl.wasm.br', 'game-of-life/game-of-life.wasm.gz',
-    'miriclj/miriclj-image.wasm.gz', 'miriclj/miriclj-image.wasm.br', 'maxima/maxima.core.gz',
-    'quil/quil.wasm.gz', 'quil/quil.wasm.br'])
+  for (const target of ['miricl.wasm', 'miricl.wasm.gz', 'game-of-life/game-of-life.wasm.gz',
+    'miriclj/miriclj-image.wasm.gz', 'maxima/maxima.core.gz', 'quil/quil.wasm.gz'])
     assert.ok(siteHtml.includes(`href="./${target}" download`), target);
   for (const [, href] of siteHtml.matchAll(/href="([^"]+)" download/g))
     assert.ok(fs.statSync(path.resolve(publicDir, href)).isFile(), href);
@@ -465,7 +447,7 @@ try {
   }
   for (const [index, page] of browserReports.entries()) {
     const file = path.join(directory, `browser-${index}.html`);
-    const expected = page.report.artifacts.map(({file, kind, rawBytes, gzipBytes, brotliBytes}) => ({file, kind, rawBytes, gzipBytes, brotliBytes}));
+    const expected = page.report.artifacts.map(({file, kind, rawBytes, downloadBytes}) => ({file, kind, rawBytes, downloadBytes}));
     fs.writeFileSync(file, page.html.replace('</body>', `<script>(${browserChecks.toString()})(${JSON.stringify(expected)});</script></body>`));
     const browser = spawnSync(process.env.CHROMIUM ?? 'chromium', [
       '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run',

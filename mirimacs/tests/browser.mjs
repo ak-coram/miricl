@@ -5,6 +5,7 @@ import {serve} from '../serve.mjs';
 import {exercise} from './exercise.mjs';
 import {reportHistory} from './history.mjs';
 import {runWorker} from './worker.mjs';
+import {testBrowserMcp} from './mcp-browser.mjs';
 import path from 'node:path';
 import {openBrowser} from '../../tests/editor-browser.mjs';
 
@@ -45,6 +46,7 @@ function observeCanvas() {
 }
 
 const site = path.resolve(process.argv[2] ?? 'build/mirimacs');
+const read = name => readFile(new URL(name, import.meta.url), 'utf8');
 const server = await serve(site);
 const libraryRequests = [];
 server.on('request', request => {
@@ -107,6 +109,14 @@ try {
     return delivered;
   })()`), 'Toolbar intercepted a browser shortcut.');
 
+  // Wait for redisplay from inside the expression. The Worker must
+  // service the key even though this command never reads another event.
+  await key('F2'); await key('F2'); await key(':');
+  await text(await read('quit.el')); await key('Enter');
+  await wait('document.querySelector("#echo").textContent === "Waiting for C-g"');
+  await ctrl('g');
+  await wait('document.querySelector("#echo").textContent === "Quit"');
+  await mode('*scratch*');
   await commandByName('emacs-version');
   await wait('document.querySelector("#echo").textContent.includes("GNU Emacs")');
   await js('document.querySelector("#echo").click()');
@@ -234,9 +244,9 @@ try {
   await ctrl('x'); await ctrl('s');
   await ctrl('x'); await ctrl('c');
   await wait('document.body.dataset.state === "closed"');
+  assert.deepEqual(libraryRequests, [], 'Editor commands fetched Lisp source');
   // Test another instance without the UI. The harness is passed from this
   // process, and the Worker loads the exact public image and adapter.
-  const read = name => readFile(new URL(name, import.meta.url), 'utf8');
   const params = {target: 'browser', editorSource: await read('editor.el'),
     nativeSource: await read('native-entry.lisp') + await read('native.lisp') + await read('preload.lisp'),
     directorySource: await read('directories.el'),
@@ -251,7 +261,7 @@ try {
   assert.equal(result.target, 'browser');
   reportHistory('Browser', result.history);
   assert.ok(libraryRequests.length && libraryRequests.every(range => /^bytes=\d+-\d+$/u.test(range)));
-  console.log('Browser Worker restored native commands and compiled an upstream library on demand.');
+  console.log('Browser Worker initialized native libraries and read an archived source file.');
   await page.reload(); await ready(); await mode('*scratch*');
   await prefix('x'); await prefix('f'); await text('note.txt'); await key('Enter');
   await mode('note.txt'); await line(0, '');
@@ -322,8 +332,9 @@ try {
     return Math.abs(cursor.top - canvas.top - row * cell.height) < 1 &&
       Math.abs(cursor.left - canvas.left - cell.width) < 1;
   })()`), 'Point is directly after the Dunnet prompt');
+  await testBrowserMcp(site, page);
   assert.deepEqual(browser.errors, []);
-  console.log('mirimacs Worker, browser shortcuts, Unicode editing and file round trip passed.',
+  console.log('mirimacs Worker, browser shortcuts, Unicode editing, file round trip and MCP passed.',
     'Ready observed at', Math.round(firstFrame), 'ms from navigation (50 ms polling).');
 } catch (error) {
   if (page) console.error(await page.evaluate(`({state: document.body?.dataset.state, focus: document.activeElement?.id,

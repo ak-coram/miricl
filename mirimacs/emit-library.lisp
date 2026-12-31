@@ -1,0 +1,6 @@
+(in-package #:miriel)
+(let ((name (with-open-file (in "/mirimacs/library") (read-line in))))
+  (delete-file "/mirimacs/library")
+  (editor-compile-library (editor-expand name *editor-root*) "/mirimacs/library.wasm"))
+(in-package #:cl-user)
+(values)

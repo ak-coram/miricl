@@ -1,4 +1,4 @@
-;;; Editor source evaluation in GNU Emacs 31.1 and Mirimacs. -*- lexical-binding: t; -*-
+;;; Editor source evaluation in GNU Emacs 31.1 and mirimacs. -*- lexical-binding: t; -*-
 
 (defun mirimacs-evaluation-check (ok name)
   (if (not ok) (error "Evaluation test failed: %s" name)))

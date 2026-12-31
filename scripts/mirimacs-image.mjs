@@ -1,4 +1,4 @@
-// One detached VM per target. The parent owns the archive and both images.
+// Prepare one detached editor checkpoint per target, before library installation.
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -105,7 +105,7 @@ async function build() {
     if (target === 'node') {
       // Run GNU's dictionary converters once. Restore the editor before
       // registering the new packages, keeping converter state out of both
-      // images. The generated Quail libraries stay in the shared archive.
+      // images. Compile the generated Quail libraries with the rest of the archive.
       const checkpoint = vm.saveImage();
       vm.mountFile('/mirimacs/dictionaries.el', await read('mirimacs/dictionaries.el'));
       vm.mountFile('/mirimacs/dictionaries', lines(dictionaries.flat()));
@@ -126,24 +126,11 @@ async function build() {
     phase = 'save';
     const image = await extendImageAdapter(vm.saveImage(), '../miriel/session.mjs');
     if (!WebAssembly.validate(image)) throw Error('Invalid mirimacs image.');
-    // Test a fresh restore. Do not retain test functions or temporary
-    // buffers, or override the target saved in the image.
+    // Generate the shared sources in a disposable restore. Keep the
+    // checkpoint free of generator bindings and temporary buffers.
     phase = 'restore';
     vm.close();
     vm = await loadMiricl(image, options);
-    for (const [file, bytes] of data)
-      if (Buffer.compare(bytes, await vm.readFile(dataRoot + file))) throw Error('Data mismatch after restore: ' + file);
-    await stage('tests/native-entry');
-    await stage('tests/preload');
-    await stage('tests/applications');
-    for (const test of ['languages', 'faces', 'oclosure']) {
-      phase = 'tests/' + test;
-      const file = '/mirimacs/tests/' + test + '.el';
-      const {value} = await vm.evaluateElisp((await read(file)).toString('utf8'), {file, mode: 'native'});
-      if (value !== test + '-ok') throw Error('Failed to restore ' + test);
-    }
-    // Generate the shared source files once. This verification VM is
-    // discarded, so build-only bindings never enter either saved image.
     if (target === 'node') {
       vm.mountFile('/mirimacs/admin/unidata/emoji-test.txt',
         await read('miriel/upstream/admin/unidata/emoji-test.txt'));

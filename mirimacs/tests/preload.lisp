@@ -32,10 +32,7 @@
                  ("cl-mapcar" "emacs-lisp/cl-lib.el") ("cl-reduce" "emacs-lisp/cl-seq.el")
                  ("cl-loop" "emacs-lisp/cl-macs.el") ("cl-defgeneric" "emacs-lisp/cl-generic.el")
                  ("seq-first" "emacs-lisp/seq.el") ("map-nested-elt" "emacs-lisp/map.el")))
-  (let* ((name (first entry)) (fn (el-indirect (el-intern name))))
-    (unless (equal (getf (el-lambda-info fn) :file) (editor-expand (second entry) *editor-root*))
-      (error "Unexpected source of ~A: ~S" name (getf (el-lambda-info fn) :file)))
-    (test-mirimacs-native name (el-compiled-body fn))))
+  (apply #'test-mirimacs-definition entry))
 (test-mirimacs-native "oclosure--accessor-prototype"
                       (el-compiled-body (editor-variable "oclosure--accessor-prototype")))
 (assert (equal "el" (el-funcall (el-intern "file-name-extension") "/dir/file.el")))

@@ -3,6 +3,26 @@
 (defun mirimacs-check (value name)
   (if (not value) (error "Buffer test failed: %s" name)))
 
+(with-temp-buffer
+  (visual-line-mode 1)
+  (mirimacs-check (and word-wrap (local-variable-p 'fringe-indicator-alist))
+                  'visual-line-mode)
+  (visual-line-mode -1)
+  (mirimacs-check (not (local-variable-p 'fringe-indicator-alist))
+                  'visual-line-restore))
+
+(dolist (text (list "αβγ🌙" (unibyte-string 0 128 240 255)))
+  (with-temp-buffer
+    (set-buffer-multibyte (multibyte-string-p text))
+    (insert text)
+    (let ((hash (buffer-hash)))
+      (goto-char 2)
+      (insert "a")
+      (mirimacs-check (not (equal hash (buffer-hash))) 'changed-hash)
+      (delete-char -1)
+      (narrow-to-region 1 2)
+      (mirimacs-check (equal hash (buffer-hash (buffer-name))) 'whole-buffer-hash))))
+
 (let* ((bytes (make-string 11 ?k))
        (wide (make-string 11 ?k t))
        (new (make-string 11 ?z t))

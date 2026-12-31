@@ -4,8 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
-import {gzipSync, gunzipSync, brotliCompressSync, brotliDecompressSync, constants} from 'node:zlib';
-import {gzipImage} from './image-gzip.mjs';
+import {gunzipSync} from 'node:zlib';
 
 const sectionNames = ['custom', 'type', 'import', 'function', 'table', 'memory',
   'global', 'export', 'start', 'element', 'code', 'data', 'data-count', 'tag'];
@@ -17,48 +16,33 @@ function readPayload(file) {
   return {download, bytes: file.endsWith('.gz') ? gunzipSync(download) : download};
 }
 
-function publishedSize(file, decompress, bytes) {
+export function publishedGzip(file, bytes) {
   const compressed = fs.readFileSync(file);
   let decoded;
   try {
-    decoded = decompress(compressed, {maxOutputLength: Math.max(1, bytes.length)});
+    decoded = gunzipSync(compressed, {maxOutputLength: Math.max(1, bytes.length)});
   } catch (cause) {
     throw new Error(`${file}: could not decode the published payload`, {cause});
   }
   assert.ok(decoded.equals(bytes), `${file}: published payload differs from the measured input`);
-  return compressed.length;
+  return compressed;
 }
 
+// Measure only files that exist. A raw file may also have a separate,
+// explicitly published gzip download. Never compress just to estimate it.
 function measureBytes(file, {bytes, download}, compression) {
-  const gzipInput = file.endsWith('.gz');
-  const base = gzipInput ? file.slice(0, -3) : file;
   const sizes = {file, rawBytes: bytes.length, downloadBytes: download.length};
-  if (compression === 'published') {
-    return {...sizes, gzipBytes: gzipInput ? download.length : publishedSize(base + '.gz', gunzipSync, bytes),
-      brotliBytes: publishedSize(base + '.br', brotliDecompressSync, bytes)};
-  }
-  const gzip = gzipInput ? download :
-    file.endsWith('.wasm') && compression !== 'reference' ? gzipImage(bytes) : gzipSync(bytes, {level: 9});
-  const brotli = brotliCompressSync(bytes, {params: {[constants.BROTLI_PARAM_QUALITY]: 11}});
-  if (compression === 'write') {
-    if (!gzipInput) fs.writeFileSync(base + '.gz', gzip);
-    fs.writeFileSync(base + '.br', brotli);
-  }
-  return {...sizes, gzipBytes: gzip.length, brotliBytes: brotli.length};
-}
-
-// An existing gzip download stays byte-for-byte intact.
-export function writeCompressedVariants(file) {
-  return measureBytes(file, readPayload(file), 'write');
-}
-
-export function copyCompressedVariants(source, destination) {
-  for (const extension of ['.gz', '.br'])
-    fs.copyFileSync(source + extension, destination + extension);
+  if (file.endsWith('.gz')) sizes.gzipBytes = download.length;
+  else if (compression === 'published') sizes.gzipBytes = publishedGzip(file + '.gz', bytes).length;
+  return sizes;
 }
 
 // HTML pages are measured as complete files, including embedded Wasm and JS.
 export function measureFile(file, {compression} = {}) {
+  if (!file.endsWith('.gz') && compression !== 'published') {
+    const {size} = fs.statSync(file);
+    return {file, rawBytes: size, downloadBytes: size};
+  }
   return measureBytes(file, readPayload(file), compression);
 }
 
@@ -114,23 +98,13 @@ export function measureWasmImages(binary) {
   const companion = path.join(path.dirname(binary), 'miricl-repl.wasm');
   if (path.resolve(companion) !== path.resolve(binary) && fs.existsSync(companion)) files.push(companion);
   return files.map(file => {
-    const {sections, ...sizes} = measureWasm(file, {compression: 'reference'});
+    const {sections, ...sizes} = measureWasm(file);
     return sizes;
   });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const files = process.argv.slice(2);
-  if (files[0] === '--write-compressed') {
-    files.shift();
-    if (!files.length) throw new Error('Usage: node wasm-size.mjs --write-compressed FILE ...');
-    for (const file of files) {
-      const {rawBytes, gzipBytes, brotliBytes} = writeCompressedVariants(file);
-      console.log(`${file}: ${rawBytes} raw, ${gzipBytes} gzip, ${brotliBytes} Brotli bytes`);
-    }
-  } else {
-    for (const file of files.length ? files : ['miricl.wasm']) {
-      console.log(JSON.stringify(measureWasm(file), null, 2));
-    }
-  }
+  for (const file of files.length ? files : ['miricl.wasm'])
+    console.log(JSON.stringify(measureWasm(file), null, 2));
 }

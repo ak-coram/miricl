@@ -49,6 +49,16 @@
                      (equal (buffer-string) (unibyte-string 195 169 226 130 172 10)))
           (error "Wrong bytes in unibyte destination"))))))
 
+;; Both XML detectors temporarily prefer UTF-8 when no encoding is given.
+(with-temp-buffer
+  (insert "<?xml version=\"1.0\"?><doc/>")
+  (goto-char (point-min))
+  (let ((priorities (coding-system-priority-list)))
+    (unless (and (eq (sgml-xml-auto-coding-function (buffer-size)) 'utf-8)
+                 (eq (xml-find-file-coding-system '(insert-file-contents)) 'utf-8)
+                 (equal priorities (coding-system-priority-list)))
+      (error "XML coding detection failed or changed the coding priorities"))))
+
 (with-temp-buffer
   (insert "abc")
   (narrow-to-region 2 4)

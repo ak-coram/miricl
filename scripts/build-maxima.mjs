@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {maximaProbeRevision} from './probe-maxima.mjs';
 import {buildWorksheet} from './stage-worksheet.mjs';
-import {copyCompressedVariants} from './wasm-size.mjs';
+import {publishedGzip} from './wasm-size.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const imagePath = path.resolve(process.argv[2] ?? 'miricl.wasm');
@@ -17,14 +17,11 @@ const report = {revision: maximaProbeRevision(),
   imageSha256: createHash('sha256').update(image).digest('hex'),
   coreSha256: createHash('sha256').update(core).digest('hex'), coreBytes: core.length};
 await fs.mkdir(output, {recursive: true});
-const publishCompressed = process.env.MIRICL_PUBLISH_COMPRESSED === 'true';
-if (publishCompressed) {
-  copyCompressedVariants(imagePath, path.join(output, 'miricl.wasm'));
-  copyCompressedVariants(corePath, path.join(output, 'maxima.core'));
-}
+const runtime = process.env.MIRICL_PUBLISH_COMPRESSED === 'true'
+  ? publishedGzip(imagePath + '.gz', image) : gzipImage(image);
 await buildWorksheet('maxima', output, imagePath, {
-  'miricl.wasm.gz': publishCompressed ? path.join(output, 'miricl.wasm.gz') : gzipImage(image),
-  'maxima.core.gz': publishCompressed ? path.join(output, 'maxima.core.gz') : gzipImage(core),
+  'miricl.wasm.gz': runtime,
+  'maxima.core.gz': gzipImage(core),
   'COPYING': path.join(root, 'vendor/maxima/COPYING'),
 }, report);
 for (const name of ['maxima.core', 'files.json', 'files.json.gz', 'filesystem-archive.mjs',

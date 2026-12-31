@@ -239,9 +239,9 @@ and handling for a thread whose buffer is killed.
 [[file:process.lisp][Synchronous processes]] use the [[file:process.mjs][Node adapter]] to run an installed
 executable with separate arguments. For example, evaluate
 =(process-lines "git" "--version")=. =call-process= and =process-file=
-can discard output or send it to an editor buffer in Mirimacs.
+can discard output or send it to an editor buffer in mirimacs.
 =call-process-region= can supply a UTF-8 string as standard input.
-In Mirimacs it can also send the whole buffer or a region and optionally
+In mirimacs it can also send the whole buffer or a region and optionally
 delete the input before launching the program.
 Standalone miriel provides the line-oriented wrappers without requiring
 buffers. The browser and WASI signal an Elisp error. The current service

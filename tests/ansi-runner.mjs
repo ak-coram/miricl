@@ -44,9 +44,13 @@ const report = await runFull({binary, records, sources, timeout: 150, heapLimitM
   onProgress: current => updates.push({...current.progress})});
 assert.equal(report.error, null);
 assert.equal(report.heapLimitMb, 128);
-assert.equal(report.imageSizes[0].file, binary);
-assert.equal(report.imageSizes[0].rawBytes, fs.statSync(binary).size);
-assert.ok(report.imageSizes[0].gzipBytes > 0 && report.imageSizes[0].brotliBytes > 0);
+const image = report.imageSizes[0];
+const download = fs.readFileSync(binary);
+const bytes = await Miricl.decompress(download);
+assert.equal(image.file, binary);
+assert.equal(image.rawBytes, bytes.length);
+assert.equal(image.downloadBytes, download.length);
+assert.equal(image.gzipBytes, binary.endsWith('.gz') ? download.length : undefined);
 assert.ok(report.tests.every(test => Number.isFinite(test.elapsedMs) && test.elapsedMs >= 0));
 assert.deepEqual(report.tests.map(test => test.status), [
   'pass', 'fail', 'fail', 'blocked', 'blocked', 'timeout', 'pass', 'pass', 'pass', 'pass',
@@ -87,7 +91,7 @@ assert.equal(fixtureReport.summary.failed, 0);
 console.log('ANSI runner: filesystem fixtures run under the upstream sandbox defaults.');
 
 const seed = [1, 2, 3, 4];
-const seededVM = await Miricl.instantiate(fs.readFileSync(binary));
+const seededVM = await Miricl.instantiate(bytes);
 seededVM.vm['seed-random'](...seed);
 const expectedRandom = seededVM.evaluate('(loop repeat 20 collect (random 100000))').output.trim();
 const seedReport = await runFull({binary, sources, seed, records: [

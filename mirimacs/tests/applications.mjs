@@ -30,6 +30,11 @@ async function exerciseApps({base, target, directory, historySource, nativeSourc
     times[name] = Math.round(performance.now() - start);
   }
   try {
+    const sources = new Set();
+    app.vm.javascript.imports.mirimacs.source = async name => {
+      sources.add(name);
+      throw Error('Unexpected library source read ' + name);
+    };
     const {output: history} = await app.vm.evaluateAsync(historySource, {source: '/tests/history.lisp', eof: true});
     await app.vm.evaluateAsync(nativeSource, {source: '/tests/native.lisp', eof: true});
     const {value} = await app.vm.evaluateElisp(hostSource, {file: '/tests/host.el', mode: 'native'});
@@ -92,6 +97,7 @@ async function exerciseApps({base, target, directory, historySource, nativeSourc
     await app.dispatch('key', 'C-a');
     frame = await app.dispatch('key', 'C-d');
     check(frame.lines[1] === '* Second' && color(1, 2) === level, 'Refontify an edited Org heading');
+    check(!sources.size, 'Unexpected source reads ' + [...sources].join(', '));
     return {target, history, times};
   } catch (error) {
     throw Error((error.output?.slice(-500) ?? '') + (error.diagnostic?.text ?? error.message));

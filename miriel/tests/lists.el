@@ -97,4 +97,19 @@
   (unless (equal (setf (cadr a) 3) 3)
     (error "List update failed after rejecting a cycle")))
 
+;; Sequence constructors used through apply still follow function identity
+;; and validate their final list before consuming it.
+(let* ((args (list 1 2 3))
+       (copy (apply #'list args))
+       (join (symbol-function 'concat))
+       (cycle (list 1)))
+  (setcdr cycle cycle)
+  (unless (and (not (eq args copy)) (equal args copy)
+               (equal (apply join "a" '("b" "c")) "abc")
+               (equal (apply (list 'vconcat [1] "bc" '(2))) [1 98 99 2])
+               (condition-case nil (apply join '(1 . 2)) (wrong-type-argument t))
+               (condition-case nil (apply join cycle) (circular-list t))
+               (equal (apply 'concat '("ok")) "ok"))
+    (error "Sequence constructors in apply")))
+
 'lists-ok

@@ -8,6 +8,7 @@
   --node-arg FLAG          pass a leading flag to Node.js (also --node-arg=FLAG)
   --help                   display this help and exit
   --version                print the editor and runtime versions
+  --mcp                    serve mirimacs Elisp sessions over stdin and stdout
   --batch                  run without an interactive display
   --chdir DIR              change working directory before actions
   --init-directory DIR     set user-emacs-directory

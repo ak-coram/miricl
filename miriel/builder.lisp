@@ -78,7 +78,11 @@
     (miricl-compiler::hir-refresh-predecessors function)
     function))
 
-(defun el-hir-payload (parameters emitter debug)
+(defvar *el-allow-compilation* t)
+
+(defun el-hir-unit (parameters emitter debug)
+  (unless *el-allow-compilation*
+    (error "Unexpected Elisp compilation while loading ~A" *el-source-file*))
   (let ((miricl-compiler::*hir-unit* (miricl-compiler::make-hir-unit-record))
         (miricl-compiler::*hir-specials* nil)
         (miricl-compiler::*hir-location-budget* miricl-compiler::*hir-location-budget*)
@@ -95,7 +99,10 @@
     (el-hir-function nil 'submission parameters emitter)
     (setf (miricl-compiler::hir-unit-functions miricl-compiler::*hir-unit*)
           (nreverse (miricl-compiler::hir-unit-functions miricl-compiler::*hir-unit*)))
-    (miricl-compiler:emit-hir-code miricl-compiler::*hir-unit*)))
+    miricl-compiler::*hir-unit*))
+
+(defun el-hir-payload (parameters emitter debug)
+  (miricl-compiler:emit-hir-code (el-hir-unit parameters emitter debug)))
 
 (defun el-hir-closure (name parameters emitter &optional guest)
   (let* ((*el-current-function* (or name *el-current-function*))

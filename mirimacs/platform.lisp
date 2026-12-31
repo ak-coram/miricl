@@ -38,6 +38,7 @@
                   "display-hourglass" "display-line-numbers-current-absolute"))
     (el-defvar (el-intern name) t))
   (dolist (name '("word-wrap" "indicate-empty-lines" "indicate-buffer-boundaries"
+                  "fringe-indicator-alist" "fringe-cursor-alist"
                   "scroll-up-aggressively" "scroll-down-aggressively" "line-spacing"
                   "display-line-numbers-width" "display-line-numbers-widen"
                   "display-fill-column-indicator" "display-fill-column-indicator-character"))
@@ -273,27 +274,53 @@
 (def-el "file-name-nondirectory" (name)
   (editor-name-operation name "file-name-nondirectory" #'editor-basename))
 
+(defun editor-locate-base (filename dir expand)
+  ;; GNU openp starts with the name itself for an empty search path.
+  ;; A handler may return a relative name. Try default-directory once
+  ;; and skip the directory if the result is still relative.
+  (when (and dir (not (el-string-p dir))) (el-wrong-type "stringp" dir))
+  (let ((base (if expand (editor-expand-file-name filename dir t) filename)))
+    (when (and base (not (editor-absolute-p base)))
+      (setq base (editor-expand-file-name base (editor-variable "default-directory") t)))
+    (when base
+      (setq base (editor-filename-string base))
+      (when (editor-absolute-p base)
+        ;; Copy the handler's result before running predicates. Drop the
+        ;; quoting prefix used by executable-find for default-directory.
+        (subseq base (if (and (> (length base) 2) (string= base "/:" :end1 2)) 2 0))))))
+
+(defun editor-locate-candidate-p (file predicate)
+  ;; GNU openp uses the file-exists-p handler to decide whether the
+  ;; default readability test needs dispatch. Access masks are local.
+  (let ((mask (and (integerp predicate) (not (minusp predicate)) predicate)))
+    (cond ((and predicate (not (eq predicate t)) (not mask))
+           (let ((result (el-funcall predicate file)))
+             (and result (or (eq result (el-intern "dir-ok"))
+                             (not (el-funcall (el-intern "file-directory-p") file))))))
+          ((and (not mask) (editor-file-handler file (el-intern "file-exists-p")))
+           (el-funcall (el-intern "file-readable-p") file))
+          ;; A suffix or handler may introduce directory components.
+          ;; Use the canonical name for the catalog and local mode table.
+          (t (let ((path (editor-expand file "/" t)))
+               (and path (editor-file-access-p path (or mask 4) t)))))))
+
 (def-el "locate-file-internal" (filename path &optional suffixes predicate)
   (setq filename (editor-filename-string filename))
   (el-list-length path)
   (el-list-length suffixes)
-  (let ((dirs (if (editor-absolute-p filename) (list nil) (copy-list path)))
-        (tails (or (mapcar #'editor-filename-string suffixes) (list "")))
-        (check (or predicate (el-intern "file-readable-p"))))
+  (let ((dirs (if (or (null path) (editor-absolute-p filename)) (list (car path)) (copy-list path)))
+        (tails (or (mapcar #'editor-filename-string suffixes) (list ""))))
     (block found
-      (loop for dir in dirs
-            for root = (and dir (editor-expand dir nil t))
-            for base = (and (or (not dir) root) (editor-expand filename root t))
-            when base do
-          (dolist (suffix tails)
-            (let* ((file (concatenate 'string base suffix))
-                   ;; Access masks bypass file name handlers, unlike a
-                   ;; caller-supplied predicate, which may accept a directory.
-                   (result (if (and (integerp check) (not (minusp check)))
-                               (editor-file-access-p file check)
-                               (el-funcall check file))))
-              (when (and result (or (eq result (el-intern "dir-ok")) (not (editor-directory-p file))))
-                (return-from found file))))))))
+      (dolist (dir dirs)
+        (let ((base (editor-locate-base filename dir path)))
+          (when base
+            (dolist (suffix tails)
+              ;; Check the actual candidate after callbacks that may
+              ;; have changed a suffix, including the mounted volume.
+              (let ((file (editor-guest-name (concatenate 'string base suffix) t)))
+                (when (and file (editor-locate-candidate-p file predicate))
+                  (return-from found file))))))))))
+
 (def-el "file-name-absolute-p" (name)
   (or (editor-absolute-p name) (not (null (editor-home-prefix (editor-slashes name))))))
 (def-el "directory-name-p" (name)
@@ -407,18 +434,43 @@
 (def-el "secure-hash-algorithms" ()
   (cons (el-intern "md5") (when (editor-subtle) (mapcar #'car *editor-digests*))))
 
+(defun editor-buffer-bytes (buffer)
+  ;; Hash the entire text, including inaccessible portions, without moving
+  ;; the gap or decoding a full buffer string. WebCrypto needs one array.
+  (let* ((text (el-buffer-text buffer))
+         (multi (gethash (el-intern "enable-multibyte-characters") (el-buffer-locals buffer)))
+         (n (if multi (el-text-bytes text) (el-text-size text)))
+         (array (js:new (js:global "Uint8Array") n)))
+    (if multi
+        (let ((data (el-text-data text)) (gap (el-text-byte-gap text))
+              (skip (el-space-at-gap text)))
+          (dotimes (i n)
+            (setf (js:property array i) (aref data (if (< i gap) i (+ i skip))))))
+        (let ((byte 0))
+          (dotimes (i n)
+            (multiple-value-bind (code next) (el-scan-code text byte nil)
+              (setf (js:property array i) (logand code 255) byte next)))))
+    array))
+
 (defun editor-web-digest (algorithm content)
   (let ((api (editor-subtle)) (name (cdr (assoc algorithm *editor-digests*))))
     (unless (and api name) (el-error "Unavailable hash algorithm ~A" (print-elisp algorithm)))
-    (let* ((bytes (if (stringp content)
-                      (js:invoke (js:new (js:global "TextEncoder")) "encode" content)
-                      (let ((array (js:new (js:global "Uint8Array") (length content))))
-                        (dotimes (i (length content) array)
-                          (setf (js:property array i) (aref content i))))))
+    (let* ((bytes (cond ((el-buffer-p content) (editor-buffer-bytes content))
+                        ((stringp content)
+                         (js:invoke (js:new (js:global "TextEncoder")) "encode" content))
+                        (t
+                         (let ((array (js:new (js:global "Uint8Array") (length content))))
+                           (dotimes (i (length content) array)
+                             (setf (js:property array i) (aref content i)))))))
            (digest (js:new (js:global "Uint8Array") (js:await-invoke api "digest" name bytes)))
            (count (el-from-js (js:property digest "length")))
            (data (make-array count :element-type '(unsigned-byte 8))))
       (dotimes (i count data) (setf (aref data i) (el-from-js (js:property digest i)))))))
+
+(def-el "buffer-hash" (&optional buffer-or-name)
+  (el-hash-hex
+   (editor-web-digest (el-intern "sha1")
+                      (if buffer-or-name (el-live-buffer buffer-or-name) *el-buffer*))))
 
 (def-el "secure-hash" (algorithm object &optional start end binary)
   (let ((data (cond ((eq algorithm (el-intern "md5"))

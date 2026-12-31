@@ -1,5 +1,5 @@
 ;;;; Check the installed guest functions on the restored target, including
-;;;; a library fetched and compiled on demand and a user-defined command.
+;;;; a library initialized by autoload and a user-defined command.
 (in-package #:miriel)
 (dolist (symbol '(eval-source el-key-binding el-viewport el-edit el-self-insert el-map-charset el-skip
                   el-thread-run el-condition-change editor-dispatch editor-visit editor-save editor-call))
@@ -16,11 +16,6 @@
                  ("font-lock-fontify-keywords-region" "font-lock.el")
                  ("delete-selection-mode" "delsel.el")
                  ("mirimacs-test-command" nil)))
-  (let* ((name (first entry)) (fn (el-indirect (el-intern name)))
-         (file (getf (el-lambda-info fn) :file)))
-    (when (second entry)
-      (unless (equal file (editor-expand (second entry) *editor-root*))
-        (error "Unexpected source of ~A: ~S" name file)))
-    (test-mirimacs-native name (el-compiled-body fn))))
+  (apply #'test-mirimacs-definition entry))
 (in-package #:cl-user)
 (values)

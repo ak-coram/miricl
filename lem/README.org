@@ -413,8 +413,8 @@ ASDF compilation and loading, including native code generation.
 Cache reuse records cached coverage and
 no invented fresh counters. Instrumented durations include counter collection.
 The size report includes the complete image with its embedded adapter and the
-separate loader/application JavaScript, with raw, gzip level 9 and Brotli quality 11 measurements; the compiler
-inside the saved image is not added twice.
+separate loader and application JavaScript. It shows raw and actual download
+sizes and counts the compiler inside the saved image once.
 
 For a focused report from existing matching artifacts, without rebuilding or
 measuring unrelated applications:

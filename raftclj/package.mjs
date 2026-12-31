@@ -2,7 +2,7 @@
 import {createHash} from 'node:crypto';
 import {mkdir, readFile, readdir, writeFile} from 'node:fs/promises';
 import path from 'node:path';
-import {brotliCompressSync, gunzipSync, gzipSync} from 'node:zlib';
+import {gzipSync} from 'node:zlib';
 
 const output = path.resolve(process.argv[2] ?? 'build');
 const site = path.join(output, 'site');
@@ -32,16 +32,13 @@ let offline = page;
 const hash = createHash('sha256').update(page);
 for (const name of ['style.css', 'miricl-loader.mjs', 'miriclj-image.wasm.gz', 'raftclj.wasm']) {
   const bytes = await readFile(name);
-  const wasm = name.endsWith('.wasm') || name.endsWith('.wasm.gz');
-  const file = name.endsWith('.wasm') ? name + '.gz' : name;
-  const download = file === name ? bytes : gzipSync(bytes, {level: 9});
-  if (wasm) {
-    if (file !== name) await write(name, bytes);
-    await write(file.slice(0, -3) + '.br', brotliCompressSync(file === name ? gunzipSync(bytes) : bytes));
-  }
+  const compress = name.endsWith('.wasm');
+  const file = compress ? name + '.gz' : name;
+  const download = compress ? gzipSync(bytes, {level: 9}) : bytes;
+  if (compress) await write(name, bytes);
   await write(file, download);
   hash.update(download);
-  const type = wasm ? 'application/octet-stream' : name.endsWith('.css') ? 'text/css' : 'text/javascript';
+  const type = file.endsWith('.wasm.gz') ? 'application/octet-stream' : name.endsWith('.css') ? 'text/css' : 'text/javascript';
   offline = offline.replace('./' + name, 'data:' + type + ';base64,' + download.toString('base64'));
   page = page.replace('./' + name, './' + file + '?v=@@VERSION@@');
 }

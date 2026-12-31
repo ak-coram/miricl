@@ -13,7 +13,7 @@ import {bundle} from './build-adapter.mjs';
 const libraryLoader = new URL('./launcher-image.lisp', import.meta.url);
 
 export async function writeLauncher(directory, name, files, notice = '') {
-  files = {...files, ...await mcpAssets(name, files.image), libraryLoader: await fs.readFile(libraryLoader),
+  files = {...files, ...await mcpAssets(name, files.image),
     lintClient: await fs.readFile(new URL('./launcher-lint.lisp', import.meta.url)), npm: await npmWorker()};
   // Single quotes delimit this argument in both shells. Backticks inside
   // avoid embedded double quotes in Windows PowerShell native arguments.
@@ -130,7 +130,17 @@ async function mcpAssets(name, image) {
     mcpLoader: await read('../mcp/browser-loader.mjs'),
     mcpLanguage: cl ? 'export const guestOptions = () => ({})' : await read('../' + name + '/browser-mcp.mjs'),
     ...(cl ? {mcpNative: await read('kernel-native.lisp')} : {}),
+    libraryLoader: await fs.readFile(libraryLoader),
   };
+}
+
+// Directory-based launchers already have the image beside their entry point.
+export async function writeMcpAssets(directory, name, image, component) {
+  const bridge = extractComponentCore(component, 'miricl.repl-bridge');
+  const files = {language: name, bridge, ...await mcpAssets(name, image)};
+  await fs.mkdir(directory, {recursive: true});
+  for (const [key, bytes] of Object.entries(files))
+    await fs.writeFile(path.join(directory, key), bytes);
 }
 
 // Load once without a host filesystem. Each terminal restores the definitions
