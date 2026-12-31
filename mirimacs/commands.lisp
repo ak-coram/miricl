@@ -1282,7 +1282,30 @@
   (declare (ignore disable-text-conversion))
   (editor-read-key-sequence t prompt continue-echo dont-downcase-last switch-frame-ok command-loop))
 
-(defun editor-execute-sequence (&optional first)
+(defun editor-report-command-error (condition caller &optional context)
+  (let ((handler (editor-variable "command-error-function")))
+    (if (and handler (typep condition 'elisp-error))
+        (el-funcall handler (el-error-descriptor condition) context caller)
+        (setq *editor-echo* (princ-to-string condition)))))
+
+;; A fresh command loop runs the previous command's post-command-hook
+;; before reading its first key, including after a command error.
+(defun editor-enter-command-loop ()
+  (editor-set "last-prefix-arg" nil)
+  (setq *editor-keys* #() *editor-single-start* 0)
+  (editor-finish-command))
+
+(defun editor-recursive-command-error (condition)
+  (let ((symbol (el-error-symbol condition)))
+    (unless (el-condition-p symbol (el-intern "minibuffer-quit"))
+      (editor-set "executing-kbd-macro" nil))
+    (editor-set "prefix-arg" nil)
+    (editor-set "last-prefix-arg" nil)
+    (editor-report-command-error condition (unless (el-condition-p symbol (el-intern "quit"))
+                                             (editor-variable "this-command")) "")
+    (editor-enter-command-loop)))
+
+(defun editor-execute-sequence (&optional first recursive)
   ;; Both displays hand in the first event. A subsequent prefix key
   ;; uses the command's ordinary resumable reader, as do Lisp commands.
   (dolist (name '("this-command" "this-original-command" "real-this-command"
@@ -1301,8 +1324,27 @@
                        (el-matching-tail (editor-variable "help-event-list")
                                          (lambda (key) (el-eq key last)))))
           (setq command (editor-variable "prefix-help-command") original command))
-        (editor-perform-command command original last)
+        ;; Only the nested command handles its own errors. End of input
+        ;; and interruptions of the display's reader must still unwind.
+        (if recursive
+            (handler-case (editor-perform-command command original last)
+              (elisp-error (c) (editor-recursive-command-error c)))
+            (editor-perform-command command original last))
         t))))
+
+;; Recursive edits share the caller's input stream, including the
+;; current position in a keyboard macro.
+(defun editor-command-loop (&optional recursive)
+  (editor-enter-command-loop)
+  (loop do (el-set-buffer (editor-window-buffer))
+        while (editor-execute-sequence nil recursive)))
+
+(def-el "mirimacs--command-loop" ()
+  ;; Nested reads must resume on the calling command's stack. The outer
+  ;; display's callback prompts would return before reading any input.
+  (let ((*editor-dispatching* nil) (*editor-redisplaying* nil))
+    (editor-set "prefix-arg" nil)
+    (editor-command-loop t)))
 
 (def-el "execute-kbd-macro" (macro &optional count loopfunc)
   (let ((keys (el-indirect macro)) (repeat (editor-prefix-number count)))
@@ -1316,11 +1358,7 @@
              (editor-set "executing-kbd-macro-index" 0)
              (editor-set "prefix-arg" nil)
              (when (and loopfunc (not (el-funcall loopfunc))) (return))
-             (editor-set "last-prefix-arg" nil)
-             (setq *editor-keys* #() *editor-single-start* 0)
-             (editor-finish-command)
-             (loop do (el-set-buffer (editor-window-buffer))
-                   while (editor-execute-sequence))
+             (editor-command-loop)
              (when (or (zerop (decf repeat)) (eq (editor-variable "executing-kbd-macro") t))
                (return))))
       (el-run-hook (el-intern "kbd-macro-termination-hook") nil))))
@@ -1837,10 +1875,7 @@
         ;; A broken user handler must leave the editor usable. Preserve
         ;; the original condition if a second error occurs while reporting.
         (handler-case
-            (let ((handler (editor-variable "command-error-function")))
-              (if (and handler (typep c 'elisp-error))
-                  (el-funcall handler (el-error-descriptor c) nil (editor-variable "this-command"))
-                  (setq *editor-echo* (princ-to-string c))))
+            (editor-report-command-error c (editor-variable "this-command"))
           (error () (setq *editor-echo* (princ-to-string c))))
         (let ((frame (editor-frame nil)))
           (handler-case (editor-wait-frame frame)

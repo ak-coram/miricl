@@ -55,7 +55,7 @@
 </main>
 <noscript>This simulation needs JavaScript and WebAssembly.</noscript>
 <script type="module">
-  import {loadMiricl} from "./miricl-loader.mjs";
+  import {loadMiricl, readMiriclFile} from "./miricl-loader.mjs";
   const report = error => {
     document.getElementById("status").textContent = error.message;
     document.getElementById("status").classList.add("error");
@@ -66,9 +66,13 @@
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     url.port = new URLSearchParams(location.search).get("ws") ?? "4006";
     url.pathname = "/repl"; url.search = ""; url.hash = "";
+    // LOAD checks the header and then opens the FASL. Keep both reads local
+    // so the Lisp thread only needs the relay for editable project files.
+    const asdf = await readMiriclFile("./miricl-asdf.wasm");
     const lisp = globalThis.miriclInterpreter = await loadMiricl("./miricl.wasm", {
       dev: {url: url.href}, onThreadError: report
     });
+    lisp.mountFile("/miricl-asdf.wasm", asdf);
     await lisp.evaluateAsync('(load "/dev.lisp")', {eof: true});
   } catch (error) { report(error); }
 </script>

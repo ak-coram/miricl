@@ -51,8 +51,62 @@
                (= 42 (mirimacs-test-read "42\r" (lambda () (read-number "Recover: "))))
                (eq window (selected-window)) (eq origin (current-buffer))
                (equal keys (this-command-keys-vector)) (zerop (minibuffer-depth))
+               (zerop (recursion-depth))
                (not (active-minibuffer-window)))
     (error "Minibuffer error or quit left the command loop in a bad state")))
+
+;; An explicit recursive edit in a minibuffer doesn't start another
+;; minibuffer. Only the original command loop can exit using RET.
+(let ((map (make-sparse-keymap)) observed)
+  (set-keymap-parent map minibuffer-local-map)
+  (define-key map "!" #'recursive-edit)
+  (define-key map "." #'exit-recursive-edit)
+  (define-key map "?" (lambda () (interactive)
+                        (push (list (recursion-depth) (minibuffer-depth)
+                                    (minibuffer-innermost-command-loop-p)) observed)))
+  (unless (and (equal (mirimacs-test-read
+                       "x?!?.?." (lambda () (read-from-minibuffer "Edit: " nil map)))
+                      "x")
+               (equal observed '((1 1 t) (2 1 nil) (1 1 t)))
+               (zerop (recursion-depth)))
+    (error "Nested minibuffer command loop failed %S" observed)))
+
+(let ((overriding-terminal-local-map (make-sparse-keymap))
+      (unread-command-events nil)
+      observed)
+  (define-key overriding-terminal-local-map "n"
+              (lambda () (interactive)
+                (let ((executing-kbd-macro executing-kbd-macro)) (recursive-edit))))
+  (define-key overriding-terminal-local-map "a" #'abort-recursive-edit)
+  (define-key overriding-terminal-local-map "e" #'exit-recursive-edit)
+  (define-key overriding-terminal-local-map "s"
+              (lambda () (interactive) (throw 'exit "stop")))
+  (define-key overriding-terminal-local-map "f"
+              (lambda () (interactive)
+                (throw 'exit (lambda () (push (recursion-depth) observed)
+                               (exit-recursive-edit)))))
+  (with-temp-buffer
+    (let ((origin (current-buffer)))
+      (unless (and (null (mirimacs-test-read "nf" #'recursive-edit))
+                   (equal observed '(2)) (eq origin (current-buffer))
+                   (condition-case nil (mirimacs-test-read "a" #'recursive-edit) (quit t))
+                   (eq origin (current-buffer))
+                   (condition-case err (mirimacs-test-read "s" #'recursive-edit)
+                     (error (equal err '(error "stop"))))
+                   (eq origin (current-buffer))
+                   (zerop (recursion-depth))
+                   (condition-case nil (exit-recursive-edit) (user-error t))
+                   (condition-case nil (abort-recursive-edit) (user-error t)))
+        (error "Recursive edit failed to restore depth or buffer %S" observed))))
+  ;; C-g quits the current command. The handler sees the stopped macro
+  ;; and can arrange to exit the still active command loop afterwards.
+  (let ((command-error-function
+         (lambda (data _context caller)
+           (setq observed (list data (recursion-depth) executing-kbd-macro caller)
+                 unread-command-events '(?e)))))
+    (execute-kbd-macro "n\C-g")
+    (unless (and (equal observed '((quit) 1 nil nil)) (zerop (recursion-depth)))
+      (error "Recursive command error escaped the loop %S" observed))))
 
 (defcustom mirimacs-test-option nil "An option for interactive argument tests." :type 'boolean)
 (defun mirimacs-test-arguments (&rest args)

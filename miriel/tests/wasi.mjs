@@ -28,14 +28,16 @@ const output = await terminal(input, 0, ['--dir', import.meta.dirname + '::/test
 for (const part of ['(:wasi :wasi t nil)', 'standalone-wasi', 'More than one sexp', '(bound nil)', '...> 42\n',
   'recover here', '(42 30 20)', '("árvíz" "\\\"quoted\\\"" "a\\\\b" "🍓")', '(4 5)', '(nil 7)',
   'matched', 'unavailable', '("Add to N." (1 . 2) 10 "N=4" 8 8)',
-  'ELISP> 55\n', '(slot 9)', 'end-of-file']) {
+  'ELISP> 55\n', '(after-load 42)', '(slot 9)', 'end-of-file']) {
   assert(output.includes(part), `Missing ${part}\n${output}`);
 }
 
 // An unmarked file is lexical when submitted as terminal input.
 const fd = openSync(new URL('scope.el', import.meta.url), 'r');
 try {
-  const redirected = await terminal(fd);
+  // The tests directory contains a different collections.el. It must
+  // never replace the native library during startup.
+  const redirected = await terminal(fd, 0, ['--dir', import.meta.dirname + '::/miriel']);
   assert.match(redirected, /\(11 11\)/u);
   assert.doesNotMatch(redirected, /Eval error/u);
 } finally {

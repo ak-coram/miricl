@@ -10,7 +10,7 @@ test('runtime cache follows compiler and host dependencies independently of appl
   try {
     await fs.cp(new URL('../scripts/', import.meta.url), path.join(workspace, 'scripts'), {recursive: true});
     await fs.mkdir(path.join(workspace, 'repl'));
-    for (const name of ['repl-diagnostics.mjs', 'dev-status.mjs'])
+    for (const name of ['repl-diagnostics.mjs', 'dev-status.mjs', 'project.mjs'])
       await fs.copyFile(new URL('../repl/' + name, import.meta.url), path.join(workspace, 'repl', name));
     const tracked = ['miricl.asd', 'compiler.lisp', 'lem/provider.lisp', 'patches/asdf/series',
       'patches/asdf/0005-images.patch', 'scripts/ports/runtime.lisp',
@@ -73,6 +73,13 @@ test('runtime cache follows compiler and host dependencies independently of appl
     await assert.rejects(verifyRuntimeDistribution(workspace, 'expected'), /inputs or output digests/);
     await fs.writeFile(path.join(workspace, 'miricl.wasm'), wasm);
     await verifyRuntimeDistribution(workspace, 'expected');
+    const budget = 1_474_560;
+    await fs.appendFile(path.join(workspace, 'miricl.wasm'), Buffer.alloc(budget - wasm.length));
+    const limit = await runtimeOutputRows(workspace);
+    assert.equal(limit.find(row => row.file === 'miricl.wasm').bytes, budget);
+    await fs.appendFile(path.join(workspace, 'miricl.wasm'), Buffer.from([0]));
+    await assert.rejects(runtimeOutputRows(workspace), /raw bytes and exceeds/);
+    await fs.writeFile(path.join(workspace, 'miricl.wasm'), wasm);
     await fs.unlink(path.join(workspace, 'miricl-asdf.wasm'));
     await assert.rejects(verifyRuntimeDistribution(workspace, 'expected'), /ENOENT/);
     await fs.writeFile(path.join(workspace, 'miricl-asdf.wasm'), wasm);

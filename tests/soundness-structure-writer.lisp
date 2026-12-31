@@ -122,6 +122,18 @@
     (assert (eql (soundness-write-child-checked object) 42))
     (assert (zerop (soundness-write-child-checked other)))))
 
+;; These positional constructors are installed before the compiler is ready.
+;; Call them from native code with omitted slots and no arguments.
+(let ((check (miricl-compiler:compile-native
+               '(lambda (thread socket)
+                  (let ((item (funcall thread nil "Worker"))
+                        (first (funcall socket))
+                        (second (funcall socket)))
+                    (and (equal "Worker" (miricl-threads:thread-name item))
+                         (miricl-net::socket-p first) (miricl-net::socket-p second)
+                         (not (eq first second))))))))
+  (assert (funcall check #'miricl-threads::%new-thread #'miricl-net::%socket)))
+
 (let ((calls 0))
   (defstruct (soundness-boa-finalization (:constructor soundness-refinalizing-boa (value)))
     (value 0 :type integer)

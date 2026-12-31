@@ -7885,6 +7885,8 @@ try {
       (debug ${savedDebug}))) (values)`);
   }
 
+check(await fs.readFile(new URL('./soundness-evaluation.lisp', import.meta.url), 'utf8'));
+
 // Explicit lambda compilation checks input and can recover without starting
 // the optimized compiler on an otherwise loader-equipped runtime.
 check(`(let ((*compile-evaluations* t) (*compiler-state* :cold)

@@ -19198,17 +19198,25 @@ the named-entry format for hosts that translate individual Wasm workers."
         (publish-native-decision-statistics *native-decision-statistics*))
       (values bytes literals debug))))))
 
-(defun compile-native-hir (payload &key name)
-  "Compile stored HIR directly, without reconstructing or retaining source."
-  (ensure-compiler)
-  (let* ((unit (hir-code-to-unit payload)) (root (first (hir-unit-functions unit))))
-    (when name (setf (hir-function-name root) name))
-    (multiple-value-bind (bytes literals debug) (emit-native-module-checked unit nil t nil nil t)
+(defun compile-native-unit-checked (unit name &optional references single-use)
+  ;; The caller owns a checked, freshly lowered or reconstructed unit.
+  ;; Restrict a one-use promise to emission of this entry.
+  (let ((root (first (hir-unit-functions unit))))
+    (multiple-value-bind (bytes literals debug)
+        (let ((*wasm-single-use-entry* single-use))
+          (emit-native-module-checked unit nil t (when references (cons root references)) nil t))
       (multiple-value-bind (function native) (compiler-primitive 17 bytes literals name)
         (unless native (error "This host cannot instantiate compiled Wasm modules."))
         (let ((arity (native-fixed-arity root)))
           (when arity (setq function (compiler-primitive 30 function arity))))
         (if debug (compiler-primitive 34 function debug 0) function)))))
+
+(defun compile-native-hir (payload &key name)
+  "Compile stored HIR directly, without reconstructing or retaining source."
+  (ensure-compiler)
+  (let ((unit (hir-code-to-unit payload)))
+    (when name (setf (hir-function-name (first (hir-unit-functions unit))) name))
+    (compile-native-unit-checked unit name)))
 
 (defun compile-native (lambda-expression &key name)
   "Compile a lambda to native Wasm using the current host's module loader."
@@ -19221,20 +19229,10 @@ the named-entry format for hosts that translate individual Wasm workers."
    (ensure-compiler)
    (let* ((definition (and named-definition name (symbolp name) (list name)))
           (unit (compile-source-hir lambda-expression name nil definition nil t (car definitions)))
-          (references (cdr definition)))
-    (multiple-value-bind (bytes literals debug)
-        ;; Lowering and emission retain exclusive ownership of this unit.
-        (let ((*wasm-single-use-entry* single-use))
-          (emit-native-module-checked unit nil t
-            (when references (cons (first (hir-unit-functions unit)) references)) nil t))
-      (multiple-value-bind (function native) (compiler-primitive 17 bytes literals name)
-        (unless native (error "This host cannot instantiate compiled Wasm modules."))
-        (let ((arity (native-fixed-arity (first (hir-unit-functions unit)))))
-          (when arity (setq function (compiler-primitive 30 function arity)))
-          (when debug (setq function (compiler-primitive 34 function debug 0)))
-          (if (and definitions definition)
-              (values function (hir-load-template unit))
-              function)))))))
+          (function (compile-native-unit-checked unit name (cdr definition) single-use)))
+     (if (and definitions definition)
+         (values function (hir-load-template unit))
+         function))))
 
 (defun compile-native-module (definitions &key (entry-points nil entriesp) (inline t))
   "Compile a sealed group of DEFUN forms to one Wasm module.

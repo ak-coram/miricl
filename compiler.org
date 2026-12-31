@@ -42,10 +42,12 @@ portable HIR to retain [[*Source locations][source locations]] when native evalu
 Expansion and load-time evaluation use target objects and dynamic bindings.
 
 When native evaluation is enabled, =CL:COMPILE= can compile an explicit
-lambda expression directly once the compiler and host module loader
-are ready. =:interpreted=, NIL, DEBUG 3 and recursive preparation use
-minimal compilation. Existing function objects follow the minimal path,
-which preserves their lexical environments and previously compiled code.
+lambda expression directly with the available compiler and host module
+loader. Nested EVAL and COMPILE observe the same dynamic policy during
+macro expansion and load-time evaluation. =:interpreted=, NIL and DEBUG 3
+select HIR for lambda expressions. Existing function objects follow the
+minimal path, which preserves their lexical environments and previously
+compiled code.
 
 *** Images and self-compilation
 

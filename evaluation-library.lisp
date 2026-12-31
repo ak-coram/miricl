@@ -27,48 +27,47 @@
       (list 'quote (miricl-debugger::%definition-data parameters forms)) doc)))
 
 (defun %compile-evaluation (form name &optional named-definition retained-entry definitions)
-  ;; Interpretation uses the same checked source lowering and compact HIR as
-  ;; minimal COMPILE. The dynamic guard covers preparation, not user execution.
-  ;; A retained entry requested by COMPILE can use an already ready compiler.
-  (let* ((interpreted (or (not miricl-compiler:*compile-evaluations*)
-                          miricl-compiler::*compiling-evaluation*
-                          (eq miricl-compiler:*compile-evaluations* :interpreted)))
+  ;; A macro or LOAD-TIME-VALUE can call EVAL or COMPILE during lowering.
+  ;; Its dynamic evaluation policy still applies to that independent call.
+  (let* ((interpreted (member miricl-compiler:*compile-evaluations* '(nil :interpreted)))
+         (preparing miricl-compiler::*compiling-evaluation*)
          (miricl-compiler::*compiling-evaluation* t)
          (miricl-compiler::*hir-transient-locations* (and (null name) (not retained-entry)))
          (miricl-debugger::*phase* :compile)
          (miricl-debugger::*definition* (or name miricl-debugger::*definition*)))
-    (when (and retained-entry
-               (or interpreted
-                   (not (boundp 'miricl-compiler::*compiler-state*))
-                   (not (eq miricl-compiler::*compiler-state* :ready))
-                   (not (miricl-compiler::compiler-primitive 21 nil))))
-      (return-from %compile-evaluation nil))
     (miricl-compiler::compiler-source-form form)
     (miricl-compiler::compiler-function-name name "function name")
     (if (or interpreted
-            (not (fboundp 'miricl-compiler:compile-native))
             (%debug-form-p form)
             (= (or (%body-debug-level (cddr form) %debug-default-level) 1) 3))
-        (unless retained-entry
-          (let* ((miricl-compiler::*hir-debug-info-enabled* t)
-                 (miricl-compiler::*hir-debug-write-types* t)
-                 ;; Do not start the optimizing compiler for HIR execution.
-                 (loops (and (eq miricl-compiler:*compile-evaluations* :interpreted)
-                             (fboundp 'miricl-compiler::hir-self-tail-loops)
-                             (fboundp 'miricl-compiler::native-tail-forward-p)))
-                 (expanded (miricl-compiler::lower-source-to-hir form name nil nil
-                             (and loops named-definition name (symbolp name) (list name))
-                             nil (and loops :hir))))
-            (values (miricl-compiler::hir-unit-function expanded))))
+        (let* ((miricl-compiler::*hir-debug-info-enabled* t)
+               (miricl-compiler::*hir-debug-write-types* t)
+               ;; Do not start the optimizing compiler for HIR execution.
+               (loops (and (not retained-entry)
+                           (eq miricl-compiler:*compile-evaluations* :interpreted)
+                           (fboundp 'miricl-compiler::hir-self-tail-loops)
+                           (fboundp 'miricl-compiler::native-tail-forward-p)))
+               (expanded (miricl-compiler::lower-source-to-hir form name nil nil
+                           (and loops named-definition name (symbolp name) (list name))
+                           nil (and loops :hir))))
+          (values (miricl-compiler::hir-unit-function expanded)))
         (let ((miricl-compiler::*wasm-single-use-entry* (and (null name) (not retained-entry))))
-          (miricl-compiler::compile-native-source form name named-definition definitions)))))
+          (unless (fboundp 'miricl-compiler::compile-native-source)
+            (error "Native evaluation requires the Wasm compiler."))
+          ;; COMPILE and its nested evaluations can use the current compiler
+          ;; without triggering first-use bootstrap or changing its state.
+          (if (and (or preparing retained-entry) (eq miricl-compiler::*compiler-state* :cold))
+              (let ((miricl-compiler::*wasm-single-use-entry* nil))
+                (miricl-compiler::compile-native-unit-checked
+                  (miricl-compiler::optimize-hir-checked
+                    (miricl-compiler::lower-source-to-hir form name nil nil nil nil :native)) name))
+              (miricl-compiler::compile-native-source form name named-definition definitions))))))
 
 (defun %compiler-evaluate (form &optional definitions path)
   ;; Only the top-level LOAD continuation carries this invocation's table.
   ;; A nested LOAD owns another. COMPILE and EVAL start with none.
-  ;; Keep the validated source route for bootstrap/compiler preparation and
-  ;; when automatic compilation is disabled. Explicit :INTERPRETED and
-  ;; definitions requesting locations still use the checked HIR interpreter.
+  ;; During interpreted bootstrap, preparation can call source helpers whose
+  ;; compilation would recursively invoke those same helpers.
   (let* ((outer (if path miricl-debugger::*origin* (%%debugger 16)))
          (miricl-debugger::*origin*
            (if (and (not path) outer (not (eq form (svref outer 1))))
@@ -76,14 +75,15 @@
                (miricl-debugger::%origin form outer)))
          (miricl-debugger::*phase* nil)
          (miricl-debugger::*definition* nil))
-  (when miricl-compiler::*compiling-evaluation*
+  (when (and miricl-compiler::*compiling-evaluation*
+             (member miricl-compiler:*compile-evaluations* '(nil :interpreted)))
     (when definitions (setf (car definitions) nil))
     (return-from %compiler-evaluate (%%eval form)))
   ;; Preserve EVAL's ordinary-call argument boundary before the compiler's
   ;; source validator. Special operators and macros keep their source errors.
   (when (and (consp form) (symbolp (car form))
              (not (special-operator-p (car form))) (not (macro-function (car form)))
-             (not (and (listp (cdr form)) (%proper-sequence-p (cdr form)))))
+             (minusp (%%compile 40 (cdr form))))
     (error 'type-error :datum (cdr form) :expected-type %proper-list-type))
   (when (not miricl-compiler:*compile-evaluations*)
     (when definitions (setf (car definitions) nil))
@@ -106,8 +106,7 @@
     (miricl-compiler::compiler-source-form form))
   (when (member form path :test #'eq)
     (miricl-compiler::compiler-input-fail "source form" form "circular executable form"))
-  ;; Process top-level effects in order at every policy. NIL disables native
-  ;; compilation; execution still uses HIR, including compiler preparation.
+  ;; Process top-level effects in order at every policy.
   (let ((path (cons form path))
         (operator (and (consp form) (car form))))
     (case operator
@@ -117,6 +116,7 @@
                   (%compiler-evaluate (car (last form)) definitions path)) nil))
       (eval-when
        (unless (cdr form) (error 'program-error))
+       (miricl-compiler::compiler-list-length (second form) "EVAL-WHEN situations")
        (if (intersection (second form) '(:execute eval))
            (%compiler-evaluate (cons 'progn (cddr form)) definitions path) nil))
       (defun
@@ -141,24 +141,34 @@
                       (setf (gethash name (car definitions)) template))
                      ((car definitions) (remhash name (car definitions)))))
              name))))
-      ;; Variable binding and package/declaration operations keep their native
-      ;; evaluator entry points. Defining macros with executable bodies use
-      ;; their ordinary expansions below, compiling methods, macro expanders
-      ;; and class initfunctions in the same lexical context as the definition.
+      ;; Only the initializer is code. Use the same checked operations as the
+      ;; source evaluator without re-evaluating the definition or its value.
       ((defvar defparameter defconstant)
-       (if (and (<= (if (eq operator 'defvar) 2 3) (length form) 4) (symbolp (second form)))
-           (progn
-             (%%check-definition (second form))
-             (unless (eq operator 'defconstant) (proclaim (list 'special (second form))))
-             (miricl-debugger::%record-object
-               (if (and (cddr form) (or (not (eq operator 'defvar)) (not (boundp (second form)))))
-                   (%%eval (list* operator (second form)
-                           (list 'quote (%compiler-evaluate (third form) nil path)) (cdddr form)))
-                   (%%eval form))
-               (when (plusp %debug-default-level) (miricl-debugger::%anchor))))
-           (%%eval form)))
-      ((defpackage in-package declaim proclaim)
-       (%%eval form))
+       (unless (<= (if (eq operator 'defvar) 2 3) (length form) 4)
+         (miricl-compiler::compiler-input-fail "variable definition" form "invalid number of arguments"))
+       (let ((name (second form)) (doc (fourth form)))
+         (unless (symbolp name) (error 'type-error :datum name :expected-type 'symbol))
+         (when (and (cdddr form) (not (stringp doc)))
+           (error 'type-error :datum doc :expected-type 'string))
+         (%%check-definition name)
+         (unless (eq operator 'defconstant) (%%proclaim-variable name))
+         (when (and (cddr form) (or (not (eq operator 'defvar)) (not (boundp name))))
+           (let ((value (%compiler-evaluate (third form) nil path)))
+             (%%check-definition name)
+             (if (eq operator 'defconstant) (%%define-constant name value)
+                 (setf (symbol-value name) value))))
+         (when doc (setf (get name '%variable-documentation) doc))
+         (miricl-debugger::%record-object name
+           (when (plusp %debug-default-level) (miricl-debugger::%anchor)))))
+      (defpackage
+       (unless (cdr form) (error 'program-error))
+       (%%define-package (second form) (cddr form)))
+      (in-package
+       (unless (= (length form) 2) (error 'program-error))
+       (setq *package* (%lock-package-designator (second form))))
+      (declaim (%proclaim-all (cdr form)))
+      ;; PROCLAIM is an ordinary call. Compile its argument in the current
+      ;; dynamic environment, just like other executable forms.
       (otherwise
        (multiple-value-bind (expansion expanded)
            (let ((miricl-compiler::*compiling-evaluation* t)) (macroexpand-1 form))

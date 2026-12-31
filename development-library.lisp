@@ -1499,5 +1499,5 @@
   (let ((name (make-symbol "COMPOUND-CONDITION"))
         (parents (%unique (%condition-parent-names type))))
     (unless parents (error 'program-error))
-    (%%eval (list 'define-condition name parents nil))
+    (%%define-condition (list name parents nil))
     name))

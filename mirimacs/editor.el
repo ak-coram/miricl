@@ -303,6 +303,44 @@
   (interactive "P")
   (mirimacs--read-dired #'dired-other-window "Dired in other window (directory): " prefix))
 
+;; Count only command loops. Search and callback prompts also display
+;; text in the echo area, but have no recursive edit to return from.
+(defvar mirimacs--recursive-edits nil)
+
+(defun recursion-depth ()
+  "Return the current depth of recursive edits, including minibuffer reads."
+  (length mirimacs--recursive-edits))
+
+(defun exit-recursive-edit ()
+  "Exit the innermost recursive edit or minibuffer."
+  (interactive)
+  (unless mirimacs--recursive-edits (user-error "No recursive edit is in progress"))
+  (throw 'exit nil))
+
+(defun abort-recursive-edit ()
+  "Quit the command that requested the innermost recursive edit or minibuffer."
+  (interactive)
+  (unless mirimacs--recursive-edits (user-error "No recursive edit is in progress"))
+  (throw 'exit t))
+
+(defun mirimacs--finish-recursive-edit (exit)
+  ;; The exit catch is gone but the editing level is still active.
+  ;; An exit function can throw again to leave an enclosing level.
+  (cond ((eq exit t) (signal 'quit nil))
+        ((stringp exit) (signal 'error (list exit)))
+        ((functionp exit) (funcall exit)))
+  nil)
+
+(defun recursive-edit ()
+  "Run a nested command loop until a command exits the recursive edit."
+  (interactive)
+  (let ((mirimacs--recursive-edits (cons 'edit mirimacs--recursive-edits))
+        (saved (unless (eq (current-buffer) (window-buffer)) (current-buffer)))
+        (standard-input t) (standard-output t) (inhibit-redisplay nil))
+    (unwind-protect
+        (mirimacs--finish-recursive-edit (catch 'exit (mirimacs--command-loop)))
+      (when (buffer-live-p saved) (set-buffer saved)))))
+
 ;; Read in the minibuffer's actual buffer and run the local command map.
 ;; GNU minibuffer.el supplies completion, history navigation and exit
 ;; commands. Each wait yields to the same display dispatcher as Quail.
@@ -327,7 +365,8 @@
 (defun minibuffer-selected-window () mirimacs--prompt-window)
 (defun minibuffer-prompt () mirimacs--prompt-text)
 (defun innermost-minibuffer-p (&optional buffer) (minibufferp buffer t))
-(defun minibuffer-innermost-command-loop-p (&optional buffer) (minibufferp buffer t))
+(defun minibuffer-innermost-command-loop-p (&optional buffer)
+  (and (eq (car mirimacs--recursive-edits) 'minibuffer) (minibufferp buffer t)))
 (defun minibuffer-prompt-end ()
   (if (and (minibufferp) (get-char-property (point-min) 'field))
       (field-end (point-min)) (point-min)))
@@ -366,7 +405,7 @@
                                ;; the minibuffer window was unselected.
                                (set-window-point mini (point)))))
                        (select-window mini t)))
-               (cmd (key-binding keys)))
+               (cmd (if (zerop (length keys)) (throw 'exit nil) (key-binding keys))))
           (setq num-input-keys (1+ num-input-keys))
           (setq last-command-event (aref keys (1- (length keys))) this-command cmd real-this-command cmd)
           (run-hooks 'pre-command-hook)
@@ -378,6 +417,7 @@
 
 (defun mirimacs--read-in-minibuffer (prompt text pos map default inherit)
   (let ((origin-dir default-directory)
+        (mirimacs--recursive-edits (cons 'minibuffer mirimacs--recursive-edits))
         (windows (window-list nil 'nomini))
         (input-method (and inherit current-input-method))
         (allow-props minibuffer-allow-text-properties)
@@ -406,9 +446,7 @@
                   (progn
                     (run-hooks 'minibuffer-setup-hook)
                     (setq buffer-undo-list nil)
-                    (let ((exit (mirimacs--read-key-loop)))
-                      (cond ((functionp exit) (funcall exit))
-                            (exit (signal 'quit nil))))
+                    (mirimacs--finish-recursive-edit (mirimacs--read-key-loop))
                     (if (or allow-props minibuffer-allow-text-properties)
                         (minibuffer-contents) (minibuffer-contents-no-properties)))
                 (condition-case err (run-hooks 'minibuffer-exit-hook)

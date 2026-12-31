@@ -58,6 +58,9 @@
 ;; Standalone images index packaged libraries by absolute source paths.
 ;; The editor additionally reserves an entire private source directory.
 (defvar *el-native-libraries* nil)
+;; A static image starts with exactly the libraries from its build. User
+;; mounts and load-path overrides take effect after this bootstrap.
+(defvar *el-boot-libraries* nil)
 ;; In a static build, emit the same top-level forms the bootstrap selects,
 ;; in the same macro environment. Interactive loads use the ordinary reader.
 (defvar *el-library-compiler* nil)
@@ -86,7 +89,10 @@
 (defun el-library-candidate (path)
   ;; Return the selected path and its native code together. A mounted
   ;; source can shadow a standalone library even at the same path.
-  (cond ((el-private-library-p path)
+  (cond (*el-boot-libraries*
+         (let ((library (gethash path *el-boot-libraries*)))
+           (when library (values path library))))
+        ((el-private-library-p path)
          (let ((kind (gethash path *el-library-files*)))
            (when kind
              (values path
@@ -202,7 +208,9 @@
 
 (defun el-initialize-library (path library)
   (destructuring-bind (lexical shorthands . entries) library
-    (let ((*el-evaluation-mode* :native) (*el-lexical* lexical)
+    ;; Entries already contain native code. An interactive hook evaluating
+    ;; new forms during PROVIDE still needs the caller's evaluation mode.
+    (let ((*el-lexical* lexical)
           (*el-source-file* path) (*el-current-range* nil)
           (*el-local-specials* nil) (*el-eval-bindings* nil)
           (binding (el-intern "lexical-binding"))
@@ -363,13 +371,13 @@
   (let* ((key (cons file names))
          (library (and (not *el-library-root*) *el-native-libraries*
                        (gethash key *el-native-libraries*))))
-    (if library
-        (el-initialize-library file library)
-        (let ((*el-source-codes* nil))
-          (multiple-value-bind (source codes) (el-read-library file)
-            (unless source (el-error "Missing library ~A" file))
-            (when codes (setq *el-source-codes* (cons source codes)))
-            (el-evaluate-library file source include key))))
+    (cond (library (el-initialize-library file library))
+          (*el-boot-libraries* (el-error "Missing native library section ~A in ~A" names file))
+          (t (let ((*el-source-codes* nil))
+               (multiple-value-bind (source codes) (el-read-library file)
+                 (unless source (el-error "Missing library ~A" file))
+                 (when codes (setq *el-source-codes* (cons source codes)))
+                 (el-evaluate-library file source include key)))))
     library))
 
 (defun el-library-definitions (file names &optional extra-kinds)

@@ -98,9 +98,12 @@
                               (expanded (editor-expand-library-form form t)))
                          (when (consp expanded) (el-list-length expanded))
                          (cond
+                           ;; File loading discards top-level values. Expansion
+                           ;; has already run eval-when-compile, whose result
+                           ;; can refer to functions private to the build VM.
+                           ((el-literal-form-p expanded) nil)
                            ;; GNU defmacro wraps defalias and its property
-                           ;; declarations in prog1. File loading discards
-                           ;; the value, but each sibling must see the macro.
+                           ;; declarations in prog1. Each sibling must see the macro.
                            ((or (el-guest-form-p expanded "progn")
                                 (and (el-guest-form-p expanded "prog1") (cdr expanded))
                                 (el-guest-form-p expanded "with-no-warnings")

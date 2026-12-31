@@ -29,6 +29,9 @@
           (documentation get t) (funcall get) (eval 'n (aref get 2)))))
 (load "/tests/lowering.el")
 (miriel-test-sum 10)
+(setq after-load-alist
+      (list (list 'eieio (lambda () (setq wasi-hook (eval '(let ((x 41)) (1+ x))))))))
 (require 'eieio)
+(list 'after-load wasi-hook)
 (defclass wasi-demo () ((x :initform 9)))
 (list 'slot (oref (wasi-demo) x))

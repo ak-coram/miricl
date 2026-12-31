@@ -236,7 +236,12 @@ try {
   }
   assert.deepEqual(exceptions, []);
   if (development) {
-    assert.ok(requests.some(url => new URL(url).pathname === '/miricl.wasm'));
+    const paths = requests.filter(url => url.startsWith(origin + '/')).map(url => new URL(url).pathname);
+    assert.ok(paths.includes('/miricl.wasm'));
+    assert.ok(paths.includes('/miricl-asdf.wasm'));
+    assert.ok(!paths.includes('/__miricl__/fs/read/miricl-asdf.wasm'),
+      'Loading the mounted ASDF library must not fetch it again through the relay.');
+    assert.ok(paths.includes('/__miricl__/fs/read/dev.lisp'), 'Development Lisp must still load from the live project.');
     assert.equal(await js('miriclInterpreter.dev.state'), 'connected');
     assert.equal(await js('!("compiler-services" in miriclInterpreter.vm)'), true);
     console.log('Game of Life development: precompiled browser image, forwarding relay, source/ASDF loading, immutable generations, UI interaction and mobile layout pass.');

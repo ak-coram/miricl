@@ -3,7 +3,10 @@
 (eval-when-compile
   (setq mirimacs-test-expansions 0)
   (defmacro mirimacs-test-expand ()
-    (setq mirimacs-test-expansions (1+ mirimacs-test-expansions))))
+    (setq mirimacs-test-expansions (1+ mirimacs-test-expansions)))
+  ;; The macro must be available below, but the unused result can
+  ;; contain a function belonging to the detached compiler.
+  (list (symbol-function 'car)))
 
 (defconst mirimacs-test-functions
   (eval-when-compile

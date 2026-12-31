@@ -1954,16 +1954,17 @@
                (push (if (symbolp param) param (car param)) result))))) result))
 (defparameter %empty-slot-init (lambda () nil))
 (defun %simple-boa-plan (class params)
-  ;; Positional lexical parameters may inherit closed slot initfunctions.
-  ;; Leave explicit computations, supplied-p and special bindings to Lisp.
-  (unless (and (not %booting) (not %compiling-effective-function)
-               (boundp 'miricl-compiler::*compiler-state*)
-               (eq miricl-compiler::*compiler-state* :ready)
-               (miricl-compiler::compiler-primitive 21 nil)
-               (not (%get class :representation))
-               (or (not (boundp '%size-default-policy))
-                   (<= (logand %size-default-policy 3)
-                       (logand (ash %size-default-policy -2) 3))))
+  ;; The checked native binder is available before the compiler and on
+  ;; hosts without a module loader. Bootstrap must use it at every policy.
+  (unless (and (not (%get class :representation))
+               (or %booting
+                   (and (not %compiling-effective-function)
+                        (boundp 'miricl-compiler::*compiler-state*)
+                        (eq miricl-compiler::*compiler-state* :ready)
+                        (miricl-compiler::compiler-primitive 21 nil)
+                        (or (not (boundp '%size-default-policy))
+                            (<= (logand %size-default-policy 3)
+                                (logand (ash %size-default-policy -2) 3))))))
     (return-from %simple-boa-plan nil))
   (let ((scan params) (seen nil) (optional nil) (defaults nil)
         (slots (%get class :slots)) (bindings nil))
@@ -1983,18 +1984,20 @@
               (when optional
                 (push (unless (and spec (cdr param)) name) defaults))))))
     (setq params (reverse seen))
-    (let ((scan slots))
-      (%%while scan
-        (let* ((slot (pop scan)) (name (slot-definition-name slot))
-               (position (position name params :test #'eq)))
-          (push (if position position (slot-definition-initfunction slot)) bindings))))
-    ;; Delay slot protocol calls until the whole lambda list qualifies.
-    (let ((scan (reverse defaults)))
-      (setq defaults nil)
-      (%%while scan
-        (let* ((name (pop scan)) (slot (and name (%struct-find-slot class name)))
-               (init (and slot (slot-definition-initfunction slot))))
-          (push (unless (eq init %empty-slot-init) init) defaults))))
+    ;; Capture initfunctions only after the whole lambda list qualifies.
+    ;; NIL in either vector supplies NIL without calling the empty thunk.
+    (flet ((default (slot)
+             (let ((init (and slot (slot-definition-initfunction slot))))
+               (unless (eq init %empty-slot-init) init))))
+      (let ((scan slots))
+        (%%while scan
+          (let* ((slot (pop scan)) (name (slot-definition-name slot)))
+            (push (or (position name params :test #'eq) (default slot)) bindings))))
+      (let ((scan (reverse defaults)))
+        (setq defaults nil)
+        (%%while scan
+          (let ((name (pop scan)))
+            (push (default (and name (%struct-find-slot class name))) defaults)))))
     (let ((count (length params)))
       (vector (if defaults (cons count (coerce (reverse defaults) 'vector)) count)
               slots (coerce (reverse bindings) 'vector)))))
@@ -2004,6 +2007,8 @@
     (when plan
       (return-from %struct-boa-function
         (%%structure-function (lambda (&rest args) (declare (ignore args)) nil) class plan 20))))
+  (when %booting
+    (error "No native BOA constructor for bootstrap structure ~S." (%get class :name)))
   (let* ((scan (%get class :slots)) (variables (%lambda-names params))
          (uninitialized (%boa-uninitialized params)) (slots nil) (arguments nil))
     (%%while scan

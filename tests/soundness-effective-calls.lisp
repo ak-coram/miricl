@@ -166,6 +166,23 @@
   t)
 
 (defun check-held ()
+  ;; Exercise the promoted primaries directly on both sides of a save.
+  ;; A fresh discriminator must see the restored method and symbol identities.
+  (let* ((generic #'conditional-next) (args '(3))
+         (methods (compute-applicable-methods generic args))
+         (combination (miricl-mop:generic-function-method-combination generic))
+         (invalid (list (first methods))))
+    (assert (eq (first methods) (find-method generic nil (list (find-class 'integer)))))
+    (rplacd invalid invalid)
+    (assert (handler-case
+                (progn (miricl-mop:compute-effective-method generic combination invalid) nil)
+              (type-error () t)))
+    (assert (miricl-mop:compute-effective-method generic combination methods))
+    (assert (equal (multiple-value-list
+                     (funcall (miricl-mop:compute-discriminating-function generic) args))
+                   '(3 :base))))
+  ;; Restoring the standard protocol workers preserves user discriminators.
+  (assert (equal (multiple-value-list (dispatch 42)) '(:new (42))))
   (assert (equal (multiple-value-list (conditional-next 2)) '(2 :base)))
   (assert (equal (multiple-value-list (funcall *saved-next*)) '(1 :base)))
   (let ((*events* nil))
