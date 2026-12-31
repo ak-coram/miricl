@@ -370,7 +370,9 @@
   (mapcar #'el-intern '("width" "height" "buffer-list" "minibuffer" "modeline"
                         "unsplittable" "visibility")))
 (defvar *editor-frame-parameters*
-  (list (cons (el-intern "display-type") (el-intern "color"))
+  (list (cons (el-intern "tab-bar-lines") 0)
+        (cons (el-intern "menu-bar-lines") 0)
+        (cons (el-intern "display-type") (el-intern "color"))
         (cons (el-intern "background-mode")
               (el-intern (miricl:target-case (:browser "light") (:node "dark"))))))
 

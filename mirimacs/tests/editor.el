@@ -161,6 +161,12 @@
              (featurep 'rx) (featurep 'regexp-opt))
   (error "Restored regexp functions and macros failed"))
 
+;; Transient destructures EIEIO instances while loading the emoji library.
+(defclass mirimacs-test-pattern () ((key :initform ?k) (description :initform "match")))
+(pcase-let* (((eieio key (description label)) (mirimacs-test-pattern)))
+  (unless (and (eq key ?k) (equal label "match"))
+    (error "Restored EIEIO pattern failed to bind slots")))
+
 ;; Org folding wraps editing commands in advice.  Resolve the interactive
 ;; form on the wrapper each time the command is invoked.
 (defun mirimacs-double (n) (interactive "p") (* n 2))

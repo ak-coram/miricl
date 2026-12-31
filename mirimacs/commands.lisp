@@ -1646,6 +1646,9 @@
          (editor-set "default-directory" (editor-as-directory value))
          (editor-set "user-emacs-directory" (editor-expand "~/.emacs.d/"))
          (el-funcall (el-intern "mirimacs--initialize-paths"))
+         ;; Preload runs dired.el before its generated autoloads exist.
+         ;; Complete its require before commands can query the Dired map.
+         (el-require (el-intern "dired-loaddefs"))
          (when (el-string-equal (el-buffer-name *el-buffer*) "*scratch*")
            (el-funcall (editor-variable "initial-major-mode")))
          (editor-note-display *el-buffer*)

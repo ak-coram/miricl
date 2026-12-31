@@ -54,7 +54,7 @@ const suites = {
     'divide-extreme-sign', 'logb-extreme-fixnum', 'fround-fixnum', 'bignum-to-float',
     'bignum-abs', 'bignum-expt', 'bignum-logb', 'bignum-mod', 'bignum-round',
     'special-round', 'big-round'],
-  'src/print': ['test-dots', 'test-prin1-to-string-overrides'],
+  'src/print': ['test-dots', 'test-prin1-to-string-overrides', 'print-unibyte-symbols'],
   'src/lread': ['lread-empty-int-literal', 'lread-long-hex-integer', 'lread-escaped-lf', 'lread-misc',
     'lread-circle', 'lread-record-1', 'lread-lread--substitute-object-in-subtree',
     'lread-char-modifiers', 'lread-char-escape-eof', 'lread-char-surrogate-1',

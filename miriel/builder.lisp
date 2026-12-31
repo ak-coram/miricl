@@ -65,7 +65,9 @@
     (push function (miricl-compiler::hir-unit-functions miricl-compiler::*hir-unit*))
     (miricl-compiler::hir-emit :check-arguments nil nil
                               (if guest '(0 -1) (list minimum maximum)) :check)
-    (when guest (el-hir-arity-check name minimum maximum))
+    ;; A dynamically scoped lambda passes its guest names. Its HIR
+    ;; parameter list can contain private names for repeated slots.
+    (when guest (el-hir-arity-check name minimum maximum (when (consp guest) guest)))
     (let ((value (funcall emitter)))
       (miricl-compiler::hir-terminate :return (list (miricl-compiler::hir-multiple value)) nil))
     (dolist (block (miricl-compiler::hir-function-blocks function))
@@ -123,10 +125,15 @@
 (defun el-hir-call (name &rest args)
   (el-hir-invoke (miricl-compiler::hir-function-reference name nil) args))
 
-(defun el-arity-error (name args)
-  (el-signal "wrong-number-of-arguments" (list name (length args))))
+(defun el-arity-error (name args &optional dynamic)
+  ;; GNU binds the available parameters before discovering a missing
+  ;; required argument or an excess argument. Watchers see that prefix.
+  (flet ((fail () (el-signal "wrong-number-of-arguments" (list name (length args)))))
+    (if dynamic
+        (el-bind-variables (subseq dynamic 0 (min (length args) (length dynamic))) args #'fail t)
+        (fail))))
 
-(defun el-hir-arity-check (name minimum maximum)
+(defun el-hir-arity-check (name minimum maximum dynamic)
   ;; A Common Lisp argument-count failure would cross condition-case as
   ;; PROGRAM-ERROR. Check guest lambda counts here, including funcall,
   ;; apply and JS callbacks. Materialize the argument list only on error.
@@ -141,9 +148,10 @@
         (when (plusp minimum) (check (1- minimum) t))
         (unless (minusp maximum) (check maximum nil)))
       (let* ((miricl-compiler::*hir-block* fail)
-             (error (el-hir-call 'el-arity-error
-                                 (el-hir-constant (or name (el-intern "lambda")))
-                                 (el-hir-argument 0 t))))
+             (error (apply #'el-hir-call 'el-arity-error
+                           (el-hir-constant (or name (el-intern "lambda")))
+                           (el-hir-argument 0 t)
+                           (when dynamic (list (el-hir-constant dynamic))))))
         (miricl-compiler::hir-terminate :return (list (miricl-compiler::hir-multiple error)) nil)))))
 
 (defun el-hir-branch (test yes no)

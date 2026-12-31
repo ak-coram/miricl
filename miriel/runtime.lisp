@@ -23,6 +23,8 @@
 ;; NIL in a standalone language session. The editor installs the table
 ;; belonging to the current buffer on every switch.
 (defvar *el-locals* nil)
+;; In editor sessions the buffer and its local table change together.
+(defvar *el-buffer* nil)
 ;; Names owned by the selected terminal in an editor session.
 (defvar *el-terminal-locals* nil)
 (defvar *el-loading* nil)
@@ -93,8 +95,9 @@
     (let ((next (gethash sym *el-aliases*)))
       (if next (setq sym next) (return sym)))))
 
-;; HIR unwinds dynamic bindings. When a LET shadows a buffer-local
-;; binding it must follow that buffer, including across nested switches.
+;; A local follows its buffer through nested switches. When the local
+;; is removed, TABLE becomes (original table . saved value). This keeps
+;; top-level writes live without shadowing a newly created local.
 (defstruct el-local-binding table value outer)
 ;; A default is visible in every buffer without a local. Only its origin
 ;; suppresses automatic localization by an ordinary SET.
@@ -198,18 +201,21 @@
       (:fraction (el-check-buffer-fraction value))))
   value)
 
-(defun el-binding-cell (sym value inspect)
+(defun el-binding-cell (sym value hold pending)
+  ;; A watched LET reserves the old value first. Only the proposed
+  ;; value is subject to checks, after the entry callback returns.
+  (unless pending (setq value (el-forwarded-value sym value)))
   (cond ((el-local-p sym)
-         (make-el-local-binding :table *el-locals* :value (el-checked-buffer-value sym value)
+         (make-el-local-binding :table *el-locals*
+                                :value (if pending value (el-checked-buffer-value sym value))
                                 :outer (el-outer-binding sym)))
         ;; A manually localized symbol may become automatic inside LET.
         ((and *el-locals* (or (gethash sym *el-automatic-locals*) (get sym 'el-explicit-local)))
          (make-el-buffer-default-binding nil value (el-outer-binding sym) *el-locals*))
-        (inspect (make-el-local-binding :value value :outer (el-outer-binding sym)))
+        (hold (make-el-local-binding :value value :outer (el-outer-binding sym)))
         (t value)))
 
-(defun el-binding-value (sym value)
-  (setq value (el-forwarded-value sym value))
+(defun el-binding-value (sym value &optional hold pending)
   ;; A compiled caller can be inspected without an enclosing EVAL.
   ;; Only the first binding of a name matters at the call boundary.
   (let* ((frame (car *el-frames*)) (state (car frame)))
@@ -220,7 +226,7 @@
            (let ((live (el-frame-state *el-frames*)))
              (unless (assoc sym (el-live-frame-displaced live))
                (push (cons sym (el-outer-binding sym)) (el-live-frame-displaced live)))))))
-  (el-binding-cell sym value nil))
+  (el-binding-cell sym value hold pending))
 
 (defun el-dynamic-cell (sym &optional (table (when (el-local-p sym) *el-locals*)))
   (loop for cell = (symbol-value sym) then (el-local-binding-outer cell)
@@ -255,14 +261,16 @@
   (let ((x (el-cell sym)))
     (if (eq x *el-void*) (el-signal "void-variable" (list sym)) x)))
 
-(defun el-notify-variable (sym value operation &optional local)
+(defun el-active-watchers (sym)
+  (and *el-watchers* (not (member sym *el-notifying*)) (gethash sym *el-watchers*)))
+
+(defun el-notify-variable (sym value operation &optional where)
   ;; A watcher sees the old value and may modify the watcher list or
-  ;; set the variable itself. Only suppress recursion on that variable.
-  (let ((watchers (and *el-watchers* (gethash sym *el-watchers*))))
-    (when (and watchers (not (member sym *el-notifying*)))
+  ;; set the variable itself. On UNLET its buffer need not be current.
+  (let ((watchers (el-active-watchers sym)))
+    (when watchers
       (el-list-length watchers)
-      (let ((*el-notifying* (cons sym *el-notifying*))
-            (where (when local (el-funcall (el-intern "current-buffer")))))
+      (let ((*el-notifying* (cons sym *el-notifying*)))
         (dolist (fn (copy-list watchers))
           (el-funcall fn sym value (el-intern operation) where))))))
 
@@ -300,13 +308,23 @@
   (setq name (el-writable-symbol name value))
   (unless name (return-from el-set value))
   (let ((sym (el-variable-target name)))
-    (when (and notify *el-watchers* (gethash sym *el-watchers*))
+    (when (and notify (el-active-watchers sym))
       (if (eq value *el-void*) (el-notify-variable sym nil "makunbound")
           (el-notify-variable sym value "set"
                               (and *el-locals*
-                                   (or (el-local-p sym) (gethash sym *el-automatic-locals*)))))
+                                   (or (el-local-p sym) (gethash sym *el-automatic-locals*))
+                                   *el-buffer*)))
       ;; The watcher may detach NAME or redirect any link in its chain.
-      (setq sym (el-variable-target name)))
+      (setq sym (el-variable-target name))
+      ;; SET on an inherited per-buffer field also writes the default
+      ;; when this buffer owns a default LET. The second callback can
+      ;; change the requested alias or switch the current buffer.
+      (when (and *el-locals* (el-buffer-field-p sym) (not (el-local-p sym))
+                 (boundp sym) (el-default-bound-here-p (el-dynamic-cell sym nil)))
+        (let ((table *el-locals*))
+          (el-notify-variable sym value "set")
+          (let ((*el-locals* table))
+            (return-from el-set (el-store-variable (el-variable-target name) value))))))
     (el-store-variable sym value)))
 
 (defun el-localized-variable-p (sym)
@@ -923,10 +941,14 @@
     (if (or external (el-string-p doc)) (el-document-text doc raw) doc)))
 (def-el "make-symbol" (name)
   (unless (el-string-p name) (el-wrong-type "stringp" name))
-  (make-symbol (copy-seq (el-string name))))
+  ;; Preserve the guest representation on the private CL plist. A
+  ;; unibyte name and a Latin-1 name can have identical CL characters.
+  (let ((symbol (make-symbol (copy-seq (el-display-string name)))))
+    (unless (stringp name) (setf (get symbol 'el-symbol-spelling) (copy-seq name)))
+    symbol))
 (def-el "symbol-name" (symbol)
   ;; Aset must never be able to mutate CL's package index.
-  (copy-seq (el-symbol-name (el-check-symbol symbol))))
+  (copy-seq (el-symbol-spelling (el-check-symbol symbol))))
 (def-el "special-variable-p" (symbol) (el-special-p (el-check-symbol symbol)))
 (def-el "macroexpand" (form &optional environment) (el-macroexpand form environment))
 (def-el "macroexpand-1" (form &optional environment) (el-macroexpand-1 form environment))
@@ -936,8 +958,6 @@
     (unless (and (el-symbol-p name) (el-get name (el-intern "error-conditions")))
       (el-error "Invalid error symbol ~A" (print-elisp name)))
     (el-signal error-symbol data)))
-;; Direct writes and removal are observable here. Dynamic binding
-;; entry and unwind are separate operations in the HIR environment.
 (def-el "add-variable-watcher" (symbol watch-function)
   (let ((sym (el-variable-target (el-writable-symbol symbol))))
     (unless *el-watchers* (setq *el-watchers* (make-hash-table :test 'eq)))
@@ -1801,7 +1821,7 @@
 
 (defun el-print-with-overrides (object noescape overrides &optional stream)
   (let ((*el-print-to-unibyte* (and stream *el-unibyte-output* (funcall *el-unibyte-output* stream))))
-    (unless overrides (return-from el-print-with-overrides (print-elisp object noescape)))
+    (unless overrides (return-from el-print-with-overrides (el-printed-string object noescape)))
     (let ((settings (if (eq overrides t) (list t) overrides))
           (values (mapcar #'el-cell *el-print-variables*)))
       (unless (consp settings) (el-wrong-type "consp" overrides))
@@ -1813,7 +1833,7 @@
                    (unless index (el-wrong-type "symbolp" nil))
                    (setf (nth index values) (cdr setting))))))
       (progv *el-print-variables* (mapcar #'el-binding-value *el-print-variables* values)
-        (print-elisp object noescape)))))
+        (el-printed-string object noescape)))))
 (def-el "prin1-to-string" (object &optional noescape overrides)
   (el-print-with-overrides object noescape overrides))
 
@@ -2701,8 +2721,9 @@
 
 (defun el-format-field (op value digits sign sharp zero-width)
   (case op
-    (#\s (if (el-string-p value) value (print-elisp value t)))
-    (#\S (print-elisp value))
+    (#\s (cond ((el-string-p value) value) ((symbolp value) (el-symbol-spelling value))
+               (t (el-printed-string value t))))
+    (#\S (el-printed-string value))
     (#\c (el-character-string value))
     ((#\d #\i #\o #\b #\B #\x #\X #\f #\e #\g)
      (el-format-number op value digits sign sharp zero-width))
@@ -2855,13 +2876,13 @@
            ;; Batch Emacs tracks the last character actually sent to
            ;; stdout. A host stream can be fresh before any such output.
            (unless (and ensure *el-stdout-newline*)
-             (write-string text)
+             (write-string (el-display-string text))
              (when (plusp (length text))
-               (setq *el-stdout-newline* (char= (char text (1- (length text))) #\Newline)))
+               (setq *el-stdout-newline* (= (el-string-code text (1- (length text))) 10)))
              t))
           ((or (symbolp target) (el-function-p target))
            (when ensure (el-error "Unsupported function argument"))
-           (loop for ch across text do (el-funcall target (char-code ch)))
+           (dotimes (i (length text)) (el-funcall target (el-string-code text i)))
            t)
           (*el-output-receiver* (funcall *el-output-receiver* target text ensure))
           (t (el-signal "invalid-function" (list target))))))
@@ -2893,10 +2914,11 @@
 (defun el-print-output (object stream overrides lines)
   (let* ((target (or stream (el-value (el-intern "standard-output")) t))
          (text (el-print-with-overrides object nil overrides target)))
-    (el-output (if lines (format nil "~%~A~%" text) text) target))
+    (el-output (if lines (el-concat-characters (list (string #\Newline) text (string #\Newline))) text)
+               target))
   object)
 (def-el "prin1" (object &optional stream overrides) (el-print-output object stream overrides nil))
-(def-el "princ" (object &optional stream) (el-output (print-elisp object t) stream) object)
+(def-el "princ" (object &optional stream) (el-output (el-printed-string object t) stream) object)
 (def-el "print" (object &optional stream) (el-print-output object stream nil t))
 (def-el "terpri" (&optional stream ensure)
   (el-output (string #\Newline) stream ensure))

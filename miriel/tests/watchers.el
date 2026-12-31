@@ -1,4 +1,4 @@
-;;; Direct symbol writes and watcher recursion.  -*- lexical-binding: t; -*-
+;;; Dynamic bindings, direct writes and watcher recursion.  -*- lexical-binding: t; -*-
 (defvar miriel-watch-events nil)
 (defun miriel-watch-record (name value operation where)
   (setq miriel-watch-events
@@ -36,6 +36,34 @@
     (remove-variable-watcher var fail)
     (set var 'recovered)
     (unless (eq (symbol-value var) 'recovered) (error "Watcher recovery failed"))))
+
+;; Exit checks the live watcher list even for a binding made before
+;; registration. A throw from an initializer unwinds the earlier LET*s.
+(defvar miriel-watch-dynamic 'initial)
+(setq miriel-watch-events nil)
+(unwind-protect
+    (progn
+      (catch 'escape
+        (let ((miriel-watch-dynamic 'outer))
+          (add-variable-watcher 'miriel-watch-dynamic #'miriel-watch-record)
+          (let* ((miriel-watch-dynamic 'inner)
+                 (unused (throw 'escape t)))
+            unused)))
+      (unless (and (eq miriel-watch-dynamic 'initial)
+                   (equal miriel-watch-events '((outer initial unlet nil)
+                                                (inner outer unlet nil)
+                                                (outer inner let nil))))
+        (error "Late watcher missed a binding during unwind"))
+      ;; Calling a dynamic lambda with an argument missing binds and
+      ;; then unwinds the parameters supplied before the error.
+      (setq miriel-watch-events nil)
+      (let ((fn (eval '(lambda (miriel-watch-dynamic more) more) nil)))
+        (unless (and (condition-case nil (funcall fn 'first) (wrong-number-of-arguments t))
+                     (eq miriel-watch-dynamic 'initial)
+                     (equal miriel-watch-events '((first initial unlet nil)
+                                                  (initial first let nil))))
+          (error "Missing parameter binding during an arity error"))))
+  (remove-variable-watcher 'miriel-watch-dynamic #'miriel-watch-record))
 
 ;; A default write through an alias first notifies for the alias, then
 ;; uses SET on the plain variable. Its watcher may veto that final write.

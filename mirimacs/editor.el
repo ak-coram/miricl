@@ -290,11 +290,6 @@
     (let ((completion-ignore-case read-file-name-completion-ignore-case))
       (mirimacs--try-completion input #'completion-file-name-table))))
 
-;; As dired.el is preloaded before its package autoloads are generated,
-;; finish its normal require when the archive is available.
-(defun mirimacs--dired-loaddefs ()
-  (require 'dired-loaddefs))
-
 (defun mirimacs--dired-directory (command label switches)
   (let ((dir default-directory))
     (mirimacs--prompt
@@ -404,6 +399,9 @@
         (prefix-arg nil) (current-prefix-arg nil)
         (mini (minibuffer-window)))
     (catch 'exit
+      ;; Entering the recursive command loop finishes the command that
+      ;; opened the minibuffer, before its first key sequence is read.
+      (run-hooks 'post-command-hook)
       (while t
         (mirimacs--minibuffer-view
          (minibuffer-prompt)

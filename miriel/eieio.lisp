@@ -7,7 +7,6 @@
 (defvar *el-generics* (make-hash-table :test 'eq))
 (defvar *el-structure-classes* (make-hash-table :test 'eq))
 (defvar *el-builtin-classes* (make-hash-table :test 'eq))
-(defvar *el-type-expanders* (make-hash-table :test 'eq))
 (defvar *el-next-method* nil)
 
 ;; One CLOS argument per independent dispatch criterion. Most methods
@@ -571,12 +570,16 @@
 (defun el-typep (object type &optional path)
   ;; Never pass an Elisp type form to CL TYPEP. In particular, predicates in
   ;; SATISFIES go through Elisp's own function cells.
-  (let ((expander (gethash (if (consp type) (car type) type) *el-type-expanders*)))
-    (when expander
-      (when (member type path :test #'el-equal) (el-error "Circular derived type"))
-      (let ((args (and (consp type) (cdr type))))
-        (el-list-length args)
-        (return-from el-typep (el-typep object (apply expander args) (cons type path))))))
+  ;; GNU cl-deftype can precompute a predicate for NAME and (NAME).
+  ;; Other uses expand the type with the supplied, unevaluated arguments.
+  (let* ((name (if (consp type) (car type) type))
+         (args (and (consp type) (cdr type)))
+         (predicate (and (null args) (el-get name (el-intern-literal "cl-deftype-satisfies")))))
+    (when predicate (return-from el-typep (el-funcall predicate object)))
+    (let ((expander (el-get name (el-intern-literal "cl-deftype-handler"))))
+      (when expander
+        (when (member type path :test #'el-equal) (el-error "Circular derived type"))
+        (return-from el-typep (el-typep object (el-apply expander args) (cons type path))))))
   (cond
     ((null type) nil) ((eq t type) t)
     ((consp type)

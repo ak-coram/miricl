@@ -300,7 +300,7 @@
 
 (def-el "miriel--deftype" (name expander)
   (unless (functionp expander) (el-wrong-type "functionp" expander))
-  (setf (gethash (el-writable-symbol name) *el-type-expanders*) expander)
+  (el-put (el-writable-symbol name) (el-intern-literal "cl-deftype-handler") expander)
   name)
 
 (defun el-bootstrap-structures ()

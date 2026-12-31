@@ -430,7 +430,7 @@
    '("cl--defalias" "cl-values" "cl-values-list" "cl-multiple-value-list"
      "cl-multiple-value-apply" "cl-multiple-value-call" "cl-nth-value"
      "cl-incf" "cl-decf" "cl-plusp" "cl-minusp" "cl-evenp" "cl-oddp"
-     "cl-mapcar" "cl-copy-seq" "cl-svref" "cl-first" "cl-second" "cl-rest" "cl-third" "cl-fourth"
+     "cl-copy-seq" "cl-svref" "cl-first" "cl-second" "cl-rest" "cl-third" "cl-fourth"
      "cl-fifth" "cl-sixth" "cl-seventh" "cl-eighth" "cl-ninth" "cl-tenth"
      "cl-caaar" "cl-caadr" "cl-cadar" "cl-caddr" "cl-cdaar" "cl-cdadr" "cl-cddar" "cl-cdddr"
      "cl-caaaar" "cl-caaadr" "cl-caadar" "cl-caaddr" "cl-cadaar" "cl-cadadr" "cl-caddar" "cl-cadddr"
@@ -449,9 +449,11 @@
      "assoc-default" "assoc-delete-all" "assq-delete-all" "rassq-delete-all" "member-ignore-case"
      "define-symbol-prop" "plistp" "process-lines" "process-lines-ignore-status"
      "start-process" "process-live-p" "process-get" "process-put"))
+  ;; WASI compiles cl-mapcar eagerly. Its two-list loop needs push and pop
+  ;; from boot.el before cl-seq uses it to expand generalized places.
   (el-library-definitions
    "/miriel/upstream/lisp/emacs-lisp/cl-lib.el"
-   '("cl-copy-list" "cl-ldiff" "cl--proclaims-deferred" "cl-proclaim" "cl-declaim"))
+   '("cl-mapcar" "cl-copy-list" "cl-ldiff" "cl--proclaims-deferred" "cl-proclaim" "cl-declaim"))
   (el-library-definitions
    "/miriel/upstream/lisp/emacs-lisp/macroexp.el"
    '("macroexpand-all-environment" "macroexp-compiling-p" "macroexp-parse-body" "macroexp--fgrep"

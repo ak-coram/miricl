@@ -167,7 +167,6 @@
   (locals (make-hash-table :test 'eq)) (mark (make-el-marker)) pending-undo)
 
 (defvar *el-buffers* nil)
-(defvar *el-buffer* nil)
 (defvar *el-undo-buffer* nil)
 (defvar *el-undo-point* nil)
 
@@ -328,6 +327,17 @@
                  (push (if (eq value *el-void*) sym (cons sym value)) result)))
              *el-locals*)
     result))
+
+(defun el-removed-local-binding (sym)
+  ;; Only the oldest LET on this table owns its top-level value.
+  (when (boundp sym)
+    (let (saved)
+      (loop for cell = (symbol-value sym) then (el-local-binding-outer cell)
+            while (el-local-binding-p cell)
+            for slot = (el-local-binding-table cell)
+            when (and (consp slot) (eq (car slot) *el-locals*)) do (setq saved slot))
+      saved)))
+
 (def-el "buffer-local-toplevel-value" (symbol &optional buffer)
   (let* ((*el-locals* (el-local-table buffer))
          (sym (el-variable-target symbol)))
@@ -335,7 +345,8 @@
     ;; A LET records the base symbol. A query through an alias has no
     ;; saved value of its own and reads the active buffer-local value.
     (if (el-eq symbol sym)
-        (let ((value (gethash sym *el-locals*)))
+        (let* ((saved (el-removed-local-binding sym))
+               (value (if saved (cdr saved) (gethash sym *el-locals*))))
           (if (eq value *el-void*) (el-signal "void-variable" (list symbol)) value))
         (el-value symbol))))
 
@@ -401,13 +412,16 @@
 
 (def-el "set-buffer-local-toplevel-value" (symbol value &optional buffer)
   (flet ((store ()
-           (let ((sym (el-ensure-local symbol)))
+           (let* ((sym (el-localizable-variable symbol))
+                  (direct (and (el-eq symbol sym) (or (null buffer) (eq buffer *el-buffer*))))
+                  (saved (and direct (el-removed-local-binding sym))))
              ;; Only a LET for this symbol and buffer hides the saved
              ;; table entry. A write through an alias goes through SET.
-             (if (and (el-eq symbol sym) (or (null buffer) (eq buffer *el-buffer*))
-                      (boundp sym) (el-local-binding-p (el-dynamic-cell sym)))
-                 (setf (gethash sym *el-locals*) value)
-                 (el-set symbol value)))))
+             (cond (saved (setf (cdr saved) value))
+                   ((and direct (el-local-p sym) (boundp sym)
+                         (el-local-binding-p (el-dynamic-cell sym)))
+                    (setf (gethash sym *el-locals*) value))
+                   (t (el-ensure-local symbol) (el-set symbol value))))))
     (if buffer (el-with-thread-buffer (buffer) (store)) (store)))
   nil)
 
@@ -418,19 +432,22 @@
       (flet ((notify (value)
                ;; Clearing a forwarded field resets its local flag
                ;; without removing a Lisp binding or notifying a watcher.
-               (when (and *el-watchers* (gethash sym *el-watchers*) (not (el-buffer-field-p sym)))
+               (when (and (el-active-watchers sym) (not (el-buffer-field-p sym)))
                  (el-with-thread-buffer (*el-buffer*)
-                   (el-notify-variable sym value "makunbound" t)))))
+                   (el-notify-variable sym value "makunbound" *el-buffer*)))))
         (notify nil)
         (cond
           ((null keep)
-           ;; A LET shadowing this local must stop matching its buffer
-           ;; once the binding disappears, even before the LET unwinds.
+           ;; Once the local is gone, these LETs no longer shadow it.
+           ;; Preserve the live saved values for a later recreation.
            (when (boundp sym)
-             (loop for cell = (symbol-value sym) then (el-local-binding-outer cell)
-                   while (el-local-binding-p cell)
-                   when (eq table (el-local-binding-table cell))
-                     do (setf (el-local-binding-table cell) *el-void*)))
+             (let (inner)
+               (loop for cell = (symbol-value sym) then (el-local-binding-outer cell)
+                     while (el-local-binding-p cell)
+                     when (eq table (el-local-binding-table cell)) do
+                       (when inner (setf (cdr inner) (el-local-binding-value cell)))
+                       (setf inner (cons table nil) (el-local-binding-table cell) inner))
+               (when inner (setf (cdr inner) (gethash sym table)))))
            (remhash sym table))
           ((eq keep (el-intern "permanent-local-hook"))
            ;; add-hook marks partially permanent lists.  Preserve their

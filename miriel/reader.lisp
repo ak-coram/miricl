@@ -49,6 +49,9 @@
 (defun el-symbol-name (sym)
   (cond ((null sym) "nil") ((eq sym t) "t") (t (symbol-name sym))))
 
+(defun el-symbol-spelling (sym)
+  (or (get sym 'el-symbol-spelling) (el-symbol-name sym)))
+
 ;; Runtime operators keep their identities in the bootstrap package.
 ;; Clearing the initial guest obarray gives future guest lookups an
 ;; empty table, just as replacing its buckets does in lread.c.
@@ -381,6 +384,14 @@
 (defun el-string-p (object)
   (or (stringp object) (el-byte-string-p object) (el-wide-string-p object)))
 
+(defun el-restore-string-codes (text extra)
+  ;; A CL string stream holds Unicode scalars. Keep the exceptional
+  ;; Emacs codes at their output offsets across escapes and delimiters.
+  (if extra
+      (let ((codes (map '(vector (unsigned-byte 32)) #'char-code text)))
+        (dolist (entry extra codes) (setf (aref codes (car entry)) (cdr entry))))
+      text))
+
 (defun el-read-string (s i end)
   ;; A byte escape with bit 7 set gives a byte in a unibyte string
   ;; and an eight-bit character in a multibyte string. Keep the sparse
@@ -403,13 +414,11 @@
                                   (write-char (code-char #xfffd) out))
                            (write-char (code-char code) out))
                        (incf offset)))))))
-    (values (if extra
-                (let ((codes (map '(vector (unsigned-byte 32)) #'char-code value)))
-                  (dolist (entry extra) (setf (aref codes (car entry)) (cdr entry)))
-                  (if multibyte codes
-                      (map '(vector (unsigned-byte 8)) (lambda (c) (logand c 255)) codes)))
-                value)
-            i)))
+    (let ((codes (el-restore-string-codes value extra)))
+      (values (if (and extra (not multibyte))
+                  (map '(vector (unsigned-byte 8)) (lambda (c) (logand c 255)) codes)
+                  codes)
+              i))))
 
 (defun el-read-bool-vector (s i end)
   (let ((from (- i 2)) (size 0))
@@ -633,21 +642,27 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
               (:done (el-invalid-read from "More than one dotted tail"))
               (otherwise (push item (third f))))))))))
 
-(defun el-print-symbol (x out noescape gensyms)
-  (let ((name (el-symbol-name x)))
+(defun el-print-symbol (x out noescape gensyms extra)
+  (let ((name (el-symbol-name x)) (spelling (get x 'el-symbol-spelling)))
     (when (and gensyms (not (el-initial-symbol-p x)))
       (write-string "#:" out)
-      (when (zerop (length name)) (return-from el-print-symbol nil)))
-    (cond (noescape (write-string name out))
+      (when (zerop (length name)) (return-from el-print-symbol extra)))
+    (cond ((and noescape (not spelling)) (write-string name out))
           ((zerop (length name)) (write-string "##" out))
-          (t (when (or (and (char= (char name 0) #\.)
-                            (not (and (> (length name) 1) (< (char-code (char name 1)) 128)
-                                      (alpha-char-p (char name 1)))))
-                       (char= (char name 0) #\?) (el-decimal name))
-               (write-char #\\ out))
-             (loop for ch across name
-                   do (when (or (el-terminator-p ch) (char= ch #\\)) (write-char #\\ out))
-                      (write-char ch out))))))
+          (t (unless noescape
+               (when (or (and (char= (char name 0) #\.)
+                              (not (and (> (length name) 1) (< (char-code (char name 1)) 128)
+                                        (alpha-char-p (char name 1)))))
+                         (char= (char name 0) #\?) (el-decimal name))
+                 (write-char #\\ out)))
+             (loop for ch across name for i from 0
+                   for code = (and spelling (el-multibyte-code spelling i))
+                   do (cond ((and code (el-nonscalar-p code))
+                             (push (cons (file-position out) code) extra))
+                            ((and (not noescape) (or (el-terminator-p ch) (char= ch #\\)))
+                             (write-char #\\ out)))
+                      (write-char ch out))))
+    extra))
 
 (defun el-print-float (number out)
   (let ((bits (miricl:float-bits (float number 1d0))))
@@ -840,9 +855,8 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
           (write-char (or escape (code-char number)) out))
         (format out "~D" number))))
 
-(defun print-elisp (value &optional noescape)
-  "Render an Elisp value without passing guest symbols to the host printer."
-  (with-output-to-string (out)
+(defun el-printed-string (value &optional noescape)
+  (let ((out (make-string-output-stream)) extra)
     (let* ((stack (list (cons :object value))) (active (make-hash-table :test 'eq))
            (gensyms (el-cell (el-intern "print-gensym")))
            (characters (el-cell (el-intern "print-integers-as-characters")))
@@ -890,7 +904,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
             (:object
              (cond
                ((and numbers (el-print-candidate-p x gensyms) (el-print-reference x numbers out)))
-               ((symbolp x) (el-print-symbol x out noescape gensyms))
+               ((symbolp x) (setq extra (el-print-symbol x out noescape gensyms extra)))
                ((integerp x) (if characters (el-print-integer x out noescape) (format out "~D" x)))
                ((floatp x) (el-print-float x out))
                ((el-symbol-with-pos-p x)
@@ -940,7 +954,12 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                     (when items (queue :fields items))
                     (queue :text " data ("))
                   (queue :fields header)))
-               (t (el-print-unreadable x out noescape))))))))))
+               (t (el-print-unreadable x out noescape))))))))
+    (el-restore-string-codes (get-output-stream-string out) extra)))
+
+(defun print-elisp (value &optional noescape)
+  "Render an Elisp value for a host that accepts Unicode text."
+  (el-display-string (el-printed-string value noescape)))
 
 (defun el-condition-message (symbol)
   (let ((message (el-get symbol (el-intern "error-message")))
@@ -968,7 +987,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
       (el-matching-tail
        data (lambda (item)
               (push separator parts)
-              (push (if (and noescape (el-string-p item)) item (print-elisp item noescape)) parts)
+              (push (if (and noescape (el-string-p item)) item (el-printed-string item noescape)) parts)
               (setq separator ", ")
               nil)
        t)

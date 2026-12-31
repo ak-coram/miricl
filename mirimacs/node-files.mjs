@@ -301,21 +301,23 @@ class EditorFilesystem extends HostFilesystem {
     } finally {await source.close();}
   }
 
-  save = async (name, text, previous, modes, sync, append) => {
-    const replace = typeof previous === 'string';
+  save = async (name, contents, previous, modes, sync, append) => {
+    const replace = typeof previous === 'string' || previous instanceof Uint8Array;
+    if (replace) previous = Buffer.from(previous);
     const file = await this.writablePath(name, replace);
     if (append && replace) {
       // write-region with APPEND writes through existing links. Check
       // and append on the same descriptor, preserving ownership and mode.
-      if (!text.startsWith(previous)) throw Error('Invalid append.');
+      const bytes = Buffer.from(contents);
+      if (!bytes.subarray(0, previous.length).equals(previous)) throw Error('Invalid append.');
       if (!(await fs.stat(file)).isFile()) throw Error('Not a regular file.');
       const {O_RDWR, O_APPEND, O_NOFOLLOW = 0} = fs.constants;
       const out = await fs.open(file, O_RDWR | O_APPEND | O_NOFOLLOW);
       try {
         if (!(await out.stat()).isFile()) throw Error('Not a regular file.');
-        if (!(await out.readFile()).equals(Buffer.from(previous, 'utf8')))
+        if (!(await out.readFile()).equals(previous))
           throw Error('File changed on disk. Save to a different file.');
-        await out.appendFile(text.slice(previous.length), 'utf8');
+        await out.appendFile(bytes.subarray(previous.length));
         if (sync) await out.sync();
       } finally {
         this.refresh();
@@ -327,7 +329,7 @@ class EditorFilesystem extends HostFilesystem {
     const out = await fs.open(temporary, 'wx', replace ? 0o600 : modes & 0o666);
     try {
       try {
-        await out.writeFile(text, 'utf8');
+        await out.writeFile(contents);
         if (replace) {
           const info = await fs.stat(file);
           if (!info.isFile()) throw Error('Not a regular file.');
@@ -340,7 +342,7 @@ class EditorFilesystem extends HostFilesystem {
       }
       if (replace) {
         // mtime alone can miss multiple writes in the same second.
-        if (!(await fs.readFile(file)).equals(Buffer.from(previous, 'utf8')))
+        if (!(await fs.readFile(file)).equals(previous))
           throw Error('File changed on disk. Save to a different file.');
         await fs.rename(temporary, file);
         temporary = undefined;

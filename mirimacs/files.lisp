@@ -697,6 +697,13 @@
   (editor-file-service %%open-file (editor-file-key path) (editor-file-service %%make-source-path (el-string path))
                        1 1 0 '(unsigned-byte 8) 1 nil))
 
+(defun editor-file-bytes (contents)
+  (if (stringp contents) (miricl-utf8:encode contents) contents))
+
+(defun editor-file-text (path bytes)
+  (handler-case (miricl-utf8:decode bytes)
+    (error (c) (editor-file-error path (princ-to-string c)))))
+
 (miricl:target-case
   (:node nil)
   (:browser
@@ -720,9 +727,7 @@
           (when (plusp from) (file-position in from))
           (unless (= (read-sequence bytes in) (length bytes))
             (editor-file-error path "Incomplete file read"))
-          (if octets bytes
-              (handler-case (miricl-utf8:decode bytes)
-                (error (c) (editor-file-error path (princ-to-string c)))))))
+          (if octets bytes (editor-file-text path bytes))))
     (file-error ()
       (when (editor-file-access-p path 0) (editor-require-file-access path 4))
       (editor-file-error path "Cannot read file"))))
@@ -1169,19 +1174,25 @@
 
 (miricl:target-case
   (:node
-   (js:define-import editor-host-save ("mirimacs" "save") (:string :string :value :i32 :i32 :i32) :promise)
-   (defun editor-write-file (path text previous &optional append)
+   (js:define-import editor-host-save ("mirimacs" "save") (:string :value :value :i32 :i32 :i32) :promise)
+   (defun editor-host-file-value (contents)
+     (if (or (null contents) (stringp contents)) (js:to-js contents)
+         (let ((bytes (js:new (js:global "Uint8Array") (length contents))))
+           (dotimes (i (length contents) bytes)
+             (setf (js:property bytes i) (aref contents i))))))
+   (defun editor-write-file (path contents previous &optional append)
      (unless (js:can-await-p) (editor-file-error path "Saving requires an asynchronous callback"))
-     (handler-case (js:await (editor-host-save path text (js:to-js previous) (editor-file-modes)
+     (handler-case (js:await (editor-host-save path (editor-host-file-value contents)
+                                               (editor-host-file-value previous) (editor-file-modes)
                                                (if (editor-variable "write-region-inhibit-fsync") 0 1)
                                                (if append 1 0)))
        (js:javascript-error (c) (editor-node-file-error c :save path)))))
   (:browser
-   (defun editor-write-file (path text previous &optional append)
+   (defun editor-write-file (path contents previous &optional append)
      (declare (ignore append))
      (handler-case
-         (let ((bytes (miricl-utf8:encode text)))
-           (when (and previous (not (equal previous (editor-read-file path))))
+         (let ((bytes (editor-file-bytes contents)))
+           (when (and previous (not (equalp (editor-file-bytes previous) (editor-read-file path nil nil t))))
              (editor-file-error path "File changed since visited"))
            (editor-require-output path previous)
            (with-open-stream (out (editor-open-output path previous))

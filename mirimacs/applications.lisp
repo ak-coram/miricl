@@ -17,8 +17,6 @@
       (dolist (name '("dired" "dired-other-window"))
         (setf (gethash (el-function (el-intern name)) *editor-display-commands*)
               (el-function (el-intern (concatenate 'string "mirimacs--" name)))))
-      (el-funcall (el-intern "add-hook") (el-intern "dired-before-readin-hook")
-                  (el-intern "mirimacs--dired-loaddefs"))
       ;; The text frame skips the graphical startup in loadup.el. Some
       ;; Eshell modules load libraries which need the image search path.
       (unless (el-default-boundp (el-intern "image-load-path"))

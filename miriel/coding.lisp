@@ -297,7 +297,7 @@
   ;; descriptors. No editor tables are required for plain string conversion.
   (loop for (label group) in '(("utf-8" "utf-8") ("utf-8-emacs" "utf-8")
                                ("utf-8-with-signature" "utf-8-sig") ("utf-8-auto" "utf-8-auto")
-                               ("undecided" "undecided")
+                               ("undecided" "undecided") ("prefer-utf-8" "undecided")
                                ("raw-text" "raw-text") ("no-conversion" "raw-text")
                                ("no-conversion-multibyte" "raw-text")
                                ("iso-latin-1" "charset") ("iso-latin-5" "charset")
@@ -308,8 +308,11 @@
         for name = (el-intern label)
         for category = (el-intern (concatenate 'string "coding-category-" group))
         for attrs = (list (el-intern ":name") name (el-intern ":category") category)
-        do (when (member group '("utf-8" "charset" "raw-text" "undecided") :test #'equal)
-             (setq attrs (list* (el-intern ":ascii-compatible-p") t attrs)))
+        do (cond ((equal label "prefer-utf-8")
+                  (setq attrs (list* (el-intern ":coding-type") (el-intern "undecided")
+                                     (el-intern ":prefer-utf-8") t attrs)))
+                 ((member group '("utf-8" "charset" "raw-text" "undecided") :test #'equal)
+                  (setq attrs (list* (el-intern ":ascii-compatible-p") t attrs))))
            (when (search "utf-16" label)
              (setq attrs
                    (list* (el-intern ":coding-type") (el-intern "utf-16")
@@ -643,7 +646,7 @@
     (if encode (values (el-encode-charset-string string spec convert eol) coding)
         (el-decode-charset-string string coding convert eol))))
 
-(defun el-detect-byte-codings (bytes)
+(defun el-detect-byte-codings (bytes &optional prefer-utf-8)
   ;; Only nominate decoders available in this runtime. In particular,
   ;; high bytes in the C1 range are not evidence of Latin-1 text.
   (cond ((and (not (el-value (el-intern "inhibit-null-byte-detection"))) (find 0 bytes))
@@ -652,7 +655,10 @@
         (t
          (let* ((text (el-decode-emacs-utf8 bytes 0 (length bytes)))
                 (utf8 (or (stringp text) (not (some (lambda (c) (>= c #x3fff80)) text))))
-                (latin (not (some (lambda (c) (<= 128 c 159)) bytes)))
+                ;; A preference keeps the user's order among UTF-8
+                ;; variants, including how to interpret a signature.
+                (latin (and (not (and utf8 prefer-utf-8))
+                            (not (some (lambda (c) (<= 128 c 159)) bytes))))
                 (candidates
                   (loop for category in *el-category-order*
                         for base = (gethash category *el-category-codings*)
@@ -678,7 +684,7 @@
 
 (el-primitives ("detect-coding-string" (string &optional highest) el-detect-coding-string))
 
-(defun el-auto-decoder (bytes base ending)
+(defun el-auto-decoder (bytes base ending prefer-utf-8)
   ;; Unlike detect-coding-string, explicit decoding recognizes a UTF-16
   ;; signature before treating embedded zero bytes as binary data.
   (el-coding-ending
@@ -690,7 +696,9 @@
           (el-intern "utf-16le-with-signature"))
          ((and (>= (length bytes) 2) (= 254 (aref bytes 0)) (= 255 (aref bytes 1)))
           (el-intern "utf-16be-with-signature"))
-         (t (first (el-detect-byte-codings bytes))))
+         (t (let ((choice (first (el-detect-byte-codings bytes prefer-utf-8))))
+              ;; With only ASCII, retain the original undecided system.
+              (if (eq choice (el-intern "undecided")) base choice))))
    ending))
 
 (defun el-convert-string (string coding encode &optional region nocopy)
@@ -700,7 +708,8 @@
          (type (el-plist-get attrs (el-intern ":coding-type")))
          (base (el-coding-base spec))
          (auto (eq base (el-intern "utf-8-auto")))
-         (undecided (eq base (el-intern "undecided")))
+         (undecided (eq (el-coding-category spec) (el-intern "coding-category-undecided")))
+         (prefer-utf-8 (and undecided (el-plist-get attrs (el-intern ":prefer-utf-8"))))
          (raw (eq base (el-intern "raw-text")))
          (signature (or auto (eq base (el-intern "utf-8-with-signature"))))
          ;; Detection still reports line endings when conversion is inhibited.
@@ -722,12 +731,12 @@
                   (return-from el-convert-string (el-convert-charset-string string coding spec encode eol)))
                  ((and (not encode) (or undecided auto))
                   (let* ((bytes (if (el-byte-string-p string) string (el-utf8-encode string t)))
-                         (choice (el-auto-decoder bytes base eol)))
+                         (choice (el-auto-decoder bytes base eol prefer-utf-8)))
                     (unless (eq (el-coding-base (el-coding choice)) base)
                       (return-from el-convert-string (el-convert-string bytes choice nil region)))
                     ;; Pure ASCII can leave the coding system undecided.
                     (when (vectorp eol)
-                      (setq eol (and (or region (find 13 bytes)) (el-byte-eol bytes))
+                      (setq eol (and (or region prefer-utf-8 (find 13 bytes)) (el-byte-eol bytes))
                             used (el-coding-ending base eol)))
                     (el-to-multibyte (el-convert-eol (el-string bytes) eol nil))))
                  ((eq type (el-intern "utf-16"))

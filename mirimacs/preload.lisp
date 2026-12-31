@@ -66,8 +66,9 @@
         (lambda (form)
           (and (el-guest-form-p form "cl-defgeneric") (member (second form) hooks)))))
     (el-library-definitions (editor-expand "emacs-lisp/eieio.el" *editor-root*)
-                            '("with-slots" "object-assoc-list"
-                              "object-assoc-list-safe" "object-add-to-list" "object-remove-from-list"))
+                            '("with-slots" "eieio" "object-assoc-list"
+                              "object-assoc-list-safe" "object-add-to-list" "object-remove-from-list")
+                            '("pcase-defmacro"))
     (el-finish-definitions)
     (editor-preload "minibuffer" "case-table")
     (el-finish-definitions)

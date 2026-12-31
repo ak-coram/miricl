@@ -165,14 +165,163 @@
           (values success (funcall body))))
     (if handler (funcall handler value) value)))
 
-(defun el-frame-binding (name value special)
-  (when special (setq value (el-forwarded-value name value)))
+(defun el-frame-binding (name value special &optional pending)
   ;; A lambda reached via FUNCALL or as a callback already has a frame
   ;; from its entry wrapper. Allocate inspection state only as needed.
   (let* ((state (el-frame-state *el-frames*))
-         (binding (cons name (if special (el-binding-cell name value t) value))))
+         (binding (cons name (if special (el-binding-cell name value t pending) value))))
     (when state (push binding (el-live-frame-bindings state)))
     (if special (cdr binding) binding)))
+
+(defun el-expose-binding (sym table value)
+  ;; The old binding has already been popped. Its last value remains
+  ;; visible until the watcher permits restoration, including if it
+  ;; exits nonlocally. Do not validate this value a second time.
+  (let ((outer (and (boundp sym) (el-dynamic-cell sym table))))
+    (cond ((el-local-binding-p outer) (setf (el-local-binding-value outer) value))
+          (table (setf (gethash sym table) value))
+          ((eq value *el-void*) (remhash sym *el-globals*))
+          (t (setf (gethash sym *el-globals*) value)))))
+
+(defun el-check-saved-binding (sym table saved cell)
+  ;; A valid, unwatched restore should never publish a thread's private
+  ;; binding to another thread. Only a failed check leaves it in place.
+  (handler-bind
+      ((elisp-error
+         (lambda (condition)
+           (declare (ignore condition))
+           (el-expose-binding sym table (el-local-binding-value cell)))))
+    (let ((value (el-forwarded-value sym saved)))
+      (when table (el-checked-buffer-value sym value))
+      (unless (eq value saved) (el-expose-binding sym table value)))))
+
+(defun el-unlet (sym cell buffer)
+  ;; Removal or buffer death cancels a local restoration. A recreated
+  ;; local still gets the original saved value, as in GNU do_one_unbind.
+  (let* ((slot (el-local-binding-table cell))
+         (removed (consp slot))
+         (table (if removed (car slot) slot))
+         (where (and table buffer))
+         (saved (and removed (cdr slot))))
+    (when (and table
+               (or (not (nth-value 1 (gethash sym table)))
+                   (not (or (eq where *el-buffer*) (el-funcall (el-intern "buffer-live-p") where)))))
+      (return-from el-unlet nil))
+    (unless removed
+      ;; A toplevel setter or debugger could have updated this value.
+      (setq saved (let ((*el-locals* table)) (el-cell sym)))
+      (unless (el-active-watchers sym)
+        (return-from el-unlet (el-check-saved-binding sym table saved cell)))
+      (el-expose-binding sym table (el-local-binding-value cell)))
+    (let ((default (and (not table) (or (get sym 'el-forwarded) (el-localized-variable-p sym))))
+          (value (unless (eq saved *el-void*) saved)))
+      ;; A forwarded global restores via SET-DEFAULT and then UNLET.
+      ;; Each operation uses the watchers still installed at that time.
+      (when default (el-notify-variable sym value "set"))
+      (unless (and default (el-localized-variable-p (el-variable-target sym)))
+        (el-notify-variable (el-variable-target sym) value "unlet" where))
+      (let* ((target (el-variable-target sym))
+             (*el-locals* (unless default (or table *el-locals*))))
+        (unless (el-local-p target) (setq *el-locals* nil))
+        (if (and (eq saved *el-void*) (null *el-locals*) (not (el-default-let-p target)))
+            (remhash target *el-globals*)
+            (el-store-variable target saved))))))
+
+(defun el-pop-frame-binding (cell)
+  ;; A parallel LET drops its lexical environment first. LET* keeps all
+  ;; lexical pairs until the first lexical binding is unwound.
+  (let* ((state (caar *el-frames*))
+         (all (and state (el-live-frame-bindings state)))
+         (tail (member cell all :key #'cdr)))
+    (when tail
+      (setf (el-live-frame-bindings state)
+            (if (or (eq tail all)
+                    (loop for binding in (cdr tail)
+                          always (el-local-binding-p (cdr binding))))
+                (cdr tail)
+                (delete cell all :key #'cdr :count 1))))))
+
+(defun el-checked-local-p (sym)
+  (let ((kind (gethash sym *el-automatic-locals*)))
+    (and (keywordp kind) (not (eq kind :any)))))
+
+(defun el-restore-bindings (names cells inspect buffer)
+  ;; PROGV has already popped the complete group. No guest callbacks run
+  ;; for ordinary unobserved values. Only an observable restore needs the
+  ;; preceding bindings back, with their original mutable cells. Protect
+  ;; that prefix too, since even an UNLET watcher may throw or signal.
+  (loop while names for sym = (pop names) for cell = (pop cells)
+        for table = (el-local-binding-table cell) do
+    (when inspect (el-pop-frame-binding cell))
+    (when (or (el-active-watchers sym)
+              (member (get sym 'el-forwarded) '(:boolean :integer))
+              (and table (or (consp table) (el-checked-local-p sym))))
+      (if names
+          (return (unwind-protect
+                      (progv names cells (el-unlet sym cell buffer))
+                    (el-restore-bindings names cells inspect buffer)))
+          (el-unlet sym cell buffer)))))
+
+(defun el-binding-pending-p (sym)
+  ;; Reserve the outgoing value before any callback or field check.
+  ;; Even a type error can install a watcher through a signal handler.
+  (or (el-active-watchers sym)
+      (eq (get sym 'el-forwarded) :integer)
+      (and (el-local-p sym) (el-checked-local-p sym))))
+
+(defun el-enter-binding (sym value table buffer)
+  ;; An inherited field uses SET-DEFAULT. Otherwise the watcher may
+  ;; switch buffers before the store, without moving the saved binding.
+  (let ((field (and (not table) (el-buffer-field-p sym))))
+    (el-notify-variable sym value (if field "set" "let")
+                        (and (not field) (or table (gethash sym *el-automatic-locals*)) buffer))
+    (let ((*el-locals* (and (not field) (el-local-p sym) *el-locals*)))
+      (el-store-variable sym value))))
+
+(defun el-bind-variables (names values body inspect)
+  ;; A singleton list requests just a positioned lexical name check.
+  (loop while (consp (car names)) do (el-check-symbol (car (pop names))))
+  (unless names (return-from el-bind-variables (funcall body)))
+  (let* ((sym (el-writable-symbol (el-variable-target (pop names))))
+         (value (pop values))
+         (pending (el-binding-pending-p sym))
+         (initial (if pending (el-cell sym) value))
+         (cell (if inspect (el-frame-binding sym initial t pending)
+                   (el-binding-value sym initial t pending)))
+         (buffer (when *el-locals* *el-buffer*))
+         (targets (list sym)) (cells (list cell)))
+    ;; One PROGV and one cleanup for a run of independent, unchecked
+    ;; bindings. Keep the lists in unwind order. Stop before a name
+    ;; which can signal, observe, alias or shadow an earlier binding.
+    (unless pending
+      (loop while names for next = (car names)
+            while (and (symbolp next) (not (gethash next *el-aliases*))
+                       (not (member next *el-constants*)) (not (member next targets))
+                       (not (el-binding-pending-p next))) do
+        (push (pop names) targets)
+        (push (if inspect (el-frame-binding next (pop values) t)
+                  (el-binding-value next (pop values) t))
+              cells)))
+    (unwind-protect
+         (progv targets cells
+           (when pending (el-enter-binding sym value (el-local-binding-table cell) buffer))
+           (if names (el-bind-variables names values body inspect) (funcall body)))
+      (el-restore-bindings targets cells inspect buffer))))
+
+(defun el-bind-inspected-let (names values body)
+  ;; GNU publishes a parallel LET's lexical environment only after
+  ;; all the dynamic bindings, including their watchers, have run.
+  (let* ((state (el-frame-state *el-frames*))
+         (lexical (and state (el-live-frame-bindings state))))
+    (if lexical
+        (progn
+          (setf (el-live-frame-bindings state) nil)
+          (el-bind-variables names values
+            (lambda ()
+              (setf (el-live-frame-bindings state)
+                    (nconc lexical (el-live-frame-bindings state)))
+              (funcall body)) t))
+        (el-bind-variables names values body t))))
 
 (defun el-hir-frame-environment (environment)
   ;; Share the same list tail between nested calls. Each lexical binding
@@ -192,37 +341,53 @@
         (el-hir-call 'el-check-symbol (el-hir-constant name))
         (el-bare-symbol name))))
 
-(defun el-hir-bind (name value environment &optional kind)
-  (when (not (symbolp name)) (setq name (el-writable-symbol (el-hir-name name))))
+(defun el-dynamic-name-p (name kind)
   ;; GNU funcall_lambda binds every parameter of a lexical closure
   ;; lexically. Special declarations still govern LETs in the body.
-  (let* ((open (eq kind :open))
-         (special (or (not *el-lexical*)
-                      (and (not (eq kind :parameter))
-                           (or (member name *el-local-specials*) (el-special-p name)))))
-         (target (if special (el-variable-target name) name))
-         (stored (cond (*el-inspect-source*
-                        (el-hir-call 'el-frame-binding (el-hir-constant target) value
-                                     (el-hir-constant (not (null special)))))
-                       (special (el-hir-call 'el-binding-value (el-hir-constant target) value))
+  (or (not *el-lexical*)
+      (and (not (eq kind :parameter))
+           (or (member name *el-local-specials*) (el-special-p name)))))
+
+(defun el-hir-bind-lexical (name value environment &optional open)
+  (let* ((stored (cond (*el-inspect-source*
+                        (el-hir-call 'el-frame-binding (el-hir-constant name) value
+                                     (el-hir-constant nil)))
                        (open (el-hir-call 'cons (el-hir-constant name) value))
                        (t value)))
-         (local (miricl-compiler::hir-bind-value
-                 (el-writable-symbol target) stored environment (when special (list target)))))
-    (when (and (or open *el-inspect-source*) (not special))
+         (local (miricl-compiler::hir-bind-value name stored environment nil)))
+    (when (or open *el-inspect-source*)
       (push (car local) *el-open-bindings*)
       (when *el-inspect-source*
         (setq local
               (miricl-compiler::hir-bind-value
                '%el-frame-environment
                (el-hir-call 'cons stored (el-hir-frame-environment environment)) local nil))))
-    ;; A local (defvar x) affects subsequent bindings but does not hide an
-    ;; existing lexical variable.  symbol-value still sees the dynamic one.
-    (if (and special
-             (or (assoc name *el-eval-bindings*)
-                 (let ((outer (assoc name environment)))
-                   (and outer (not (miricl-compiler::hir-binding-special-p (cdr outer)))))))
-        environment local)))
+    local))
+
+(defun el-hir-bind-variables (pairs environment emit &optional kind)
+  ;; Initializers and arguments belong to the parent HIR function.
+  ;; Only a dynamic extent needs a body closure. Local DEFVAR leaves
+  ;; an existing lexical binding visible to direct reads.
+  (let (names values)
+    (dolist (pair pairs)
+      ;; Earlier dynamic bindings may change symbols-with-pos-enabled.
+      ;; Validate later occurrences at their own binding step.
+      (let* ((raw (car pair))
+             (later (and names (el-symbol-with-pos-p raw)))
+             (name (el-writable-symbol (if later (el-bare-symbol raw) (el-hir-name raw)))))
+        (if (el-dynamic-name-p name kind)
+            (progn (push (if later raw name) names) (push (cdr pair) values))
+            (progn
+              (when later (push (list raw) names))
+              (setq environment (el-hir-bind-lexical name (cdr pair) environment (eq kind :open)))))))
+    (if names
+        (let ((targets (el-hir-constant (nreverse names)))
+              (inputs (miricl-compiler::hir-emit :list (nreverse values) :single nil :allocation))
+              (body (el-hir-closure nil nil (lambda () (funcall emit environment)))))
+          (if (and *el-inspect-source* (not (member kind '(:parameter :sequential))))
+              (el-hir-call 'el-bind-inspected-let targets inputs body)
+              (el-hir-call 'el-bind-variables targets inputs body (el-hir-constant *el-inspect-source*))))
+        (funcall emit environment))))
 
 (defun el-read-eval-cell (cell)
   (if (functionp cell) (funcall cell) (cdr cell)))
@@ -268,25 +433,29 @@
       (return-from el-lower-let
         (el-hir-call 'el-wrong-type (el-hir-constant "listp") (el-hir-constant bindings))))
     (el-list-length bindings)
-    (el-hir-with-bindings
-     (lambda ()
-       ;; The upstream oclosure--lambda macro marks the slot LET with
-       ;; oclosure--fix-type. Only these bindings need Lisp-visible pairs.
-       (let* ((kind (when (and *el-lexical* (not sequential)
-                               (el-guest-form-p (third form) "oclosure--fix-type"))
-                      :open))
-              (*el-open-bindings* *el-open-bindings*)
-              (local environment) (pending nil))
-         (dolist (binding (copy-list bindings))
-           (when (consp binding) (el-arity binding 0 1))
-           (let* ((name (if (consp binding) (car binding) binding))
-                  (value (el-lower (and (consp binding) (second binding)) local)))
-             (if sequential
-                 (setq local (el-hir-bind name value local))
-                 (push (cons name value) pending))))
-         (dolist (pair (nreverse pending))
-           (setq local (el-hir-bind (car pair) (cdr pair) local kind)))
-         (el-body (cddr form) local))))))
+    (let ((remaining (copy-list bindings)) (*el-open-bindings* *el-open-bindings*))
+      (labels ((initializer (local)
+                 (let ((binding (pop remaining)))
+                   (when (consp binding) (el-arity binding 0 1))
+                   (cons (if (consp binding) (car binding) binding)
+                         (el-lower (and (consp binding) (second binding)) local))))
+               (body (local) (el-body (cddr form) local))
+               (extend (local)
+                 ;; Each LET* initializer sees all earlier bindings.
+                 (loop while remaining do
+                   (let* ((pair (initializer local))
+                          (name (el-writable-symbol (el-hir-name (car pair)))))
+                     (when (el-dynamic-name-p name nil)
+                       (return-from extend
+                         (el-hir-bind-variables (list (cons name (cdr pair))) local #'extend :sequential)))
+                     (setq local (el-hir-bind-lexical name (cdr pair) local))))
+                 (body local)))
+        (if sequential (extend environment)
+            ;; oclosure--lambda marks the slot LET with oclosure--fix-type.
+            (el-hir-bind-variables
+             (loop while remaining collect (initializer environment)) environment #'body
+             (when (and *el-lexical* (el-guest-form-p (third form) "oclosure--fix-type"))
+               :open)))))))
 
 (defun el-lower-cond (clauses environment)
   (if (null clauses)
@@ -344,14 +513,16 @@
    name (loop for tail on parameters for arg = (car tail)
               collect (if (member arg (cdr tail)) (make-symbol (symbol-name arg)) arg))
    (lambda ()
-     (let ((index 0) (rest nil) (local environment)
+     (let ((index 0) (rest nil) (pairs nil)
            (*el-open-bindings* *el-open-bindings*))
        (dolist (parameter parameters)
          (cond ((eq parameter '&rest) (setq rest t))
                ((not (eq parameter '&optional))
-                (setq local (el-hir-bind parameter (el-hir-argument index rest) local :parameter))
+                (push (cons parameter (el-hir-argument index rest)) pairs)
                 (incf index))))
-       (el-body (copy-list body) local))) t))
+       (el-hir-bind-variables (nreverse pairs) environment
+                              (lambda (local) (el-body (copy-list body) local)) :parameter)))
+   (or *el-lexical* (remove '&rest (remove '&optional parameters)) t)))
 
 (defun el-load-code (wire)
   (let ((miricl-compiler::*hir-transient-locations* t))
@@ -452,7 +623,7 @@
         (dolist (binding (el-live-frame-bindings state))
           (let ((cell (cdr binding)))
             (if (el-local-binding-p cell)
-                (unless (eq (el-local-binding-table cell) *el-void*)
+                (unless (consp (el-local-binding-table cell))
                   (push (cons (car binding) (el-local-binding-value cell)) locals))
                 (progn
                   (setq after locals)
@@ -933,9 +1104,9 @@
                (el-hir-closure nil (list (or var (gensym)))
                  (lambda ()
                    (let ((*el-open-bindings* *el-open-bindings*))
-                     (el-body (copy-list (cdr clause))
-                              (if var (el-hir-bind var (el-hir-argument 0) environment)
-                                  environment)))))))
+                     (el-hir-bind-variables
+                      (when var (list (cons var (el-hir-argument 0)))) environment
+                      (lambda (local) (el-body (copy-list (cdr clause)) local)) :parameter))))))
         (when (el-symbol-with-pos-p condition)
           (el-hir-call 'el-check-positioned-handler (el-hir-constant condition))
           (setq condition (el-bare-symbol condition)))
@@ -1213,17 +1384,21 @@
         when (and (consp binding) (eq (car binding) name)) return (cdr binding)
         finally (return (el-value name))))
 
-(defun el-constructor-let (names environment slots body)
-  ;; Follow current aliases on entry, including when a callback has
-  ;; changed the target since the command was constructed.
-  (let (targets cells)
-    (dolist (name names)
-      (if (and environment (not (el-special-p name)))
-          (push (el-frame-binding name nil nil) environment)
-          (let ((target (el-writable-symbol (el-variable-target name))))
-            (push target targets)
-            (push (el-frame-binding target nil t) cells))))
-    (progv (nreverse targets) (nreverse cells) (funcall body environment slots))))
+(defun el-constructor-let (names environment slots body sequential)
+  (let (dynamic)
+    (loop while names for name = (pop names) do
+      (cond ((and environment (not (el-special-p name)))
+             (push (el-frame-binding name nil nil) environment))
+            ((and sequential environment)
+             ;; Later lexical bindings in an inspected LET* do not
+             ;; exist yet while a dynamic entry watcher is running.
+             (return-from el-constructor-let
+               (el-bind-variables (list name) nil
+                 (lambda () (el-constructor-let names environment slots body t)) t)))
+            (t (push name dynamic))))
+    (if dynamic
+        (el-bind-inspected-let (nreverse dynamic) nil (lambda () (funcall body environment slots)))
+        (funcall body environment slots))))
 
 (defun el-hir-constructor-spread (child items environment and-p previous)
   ;; A trailing empty splice leaves the preceding value intact.
@@ -1282,7 +1457,8 @@
                    (el-hir-call 'el-constructor-let (slot 1 slots) environment slots
                                 (el-hir-closure nil (list (gensym) (gensym))
                                   (lambda () (body (cdr children) 2 (el-hir-argument 0)
-                                                   (el-hir-argument 1))))))
+                                                   (el-hir-argument 1))))
+                                (el-hir-constant (eq op :let*))))
                   (otherwise
                    (apply #'el-hir-call 'el-invoke-in-frame
                           (el-hir-call 'el-function (el-hir-constant (first pattern)))
@@ -1561,7 +1737,7 @@
     (lambda (&rest args)
       (let ((n (length args)))
         (unless (and (>= n minimum) (or rest (<= n count)))
-          (el-arity-error (el-intern "lambda") args)))
+          (el-arity-error (el-intern "lambda") args (unless lexical names))))
       (let ((inputs (make-array count)))
         (dotimes (index count)
           (setf (svref inputs index) (if (eql index rest) (copy-list args) (pop args))))
@@ -1570,12 +1746,8 @@
               (loop for name in names for value across inputs do
                 (push (el-frame-binding name value nil) environment))
               (funcall invoke (or captures inputs) environment))
-            ;; Dynamic parameters are visible inside the callee too.
-            (let ((targets (loop for name in names
-                                 collect (el-writable-symbol (el-variable-target name)))))
-              (progv targets (loop for target in targets for value across inputs
-                                   collect (el-frame-binding target value t))
-                (funcall invoke (or captures inputs) nil))))))))
+            (el-bind-variables names (coerce inputs 'list)
+                               (lambda () (funcall invoke (or captures inputs) nil)) t))))))
 
 (defun el-native-call-entry (form parameters)
   ;; A closed lambda can pass literals, its own arguments and live variable
