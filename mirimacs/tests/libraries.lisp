@@ -71,6 +71,38 @@
   (unless (and (plusp files) (plusp initializers)) (error "Empty library inventory"))
   (format t "Restored ~D native initializers for ~D libraries~%" initializers files))
 
+;; GNU advice starts with a saved open closure and copies it again when
+;; inserting or removing an inner function. Exercise the real copiers and
+;; the lookup of a redefined callback with compilation disabled.
+(let ((*el-allow-compilation* nil) (*el-evaluation-mode* :native)
+      (target (make-symbol "advised")) (filter (make-symbol "filter"))
+      (how (el-intern ":filter-return")) (inner (el-intern "1-")))
+  (flet ((check (fn)
+           (assert (test-mirimacs-callable-p fn))
+           (let* ((env (el-closure-ref fn 2))
+                  (factory (car (gethash (last env) *el-open-factories*))))
+             (test-mirimacs-native 'open-factory factory))))
+    (dolist (entry (editor-variable "advice--how-alist")) (check (second entry)))
+    (unwind-protect
+         (progn
+           (el-store-function target (el-intern "+"))
+           (el-store-function filter (el-intern "1+"))
+           (el-funcall (el-intern "advice-add") target how filter)
+           (check (el-function target))
+           (assert (= 42 (el-funcall target 40 1)))
+           (el-funcall (el-intern "advice-add") target how inner (list (cons (el-intern "depth") 1)))
+           (check (el-function target))
+           (assert (= 41 (el-funcall target 40 1)))
+           (el-funcall (el-intern "advice-remove") target inner)
+           (check (el-function target))
+           (el-store-function filter inner)
+           (assert (= 40 (el-funcall target 40 1)))
+           (el-funcall (el-intern "advice-remove") target filter)
+           (assert (= 41 (el-funcall target 40 1))))
+      (dolist (name (list filter target))
+        (remhash name *el-functions*)
+        (remhash name *el-plists*)))))
+
 ;; No compilation during first use, including callbacks, branches that
 ;; remove a mapping and the command's dynamic interactive argument form.
 (let* ((*el-allow-compilation* nil)
@@ -118,8 +150,8 @@
     (assert (and (not (el-feature-p labels)) (eq labels (el-require labels))
                  (hash-table-p (editor-variable "emoji--names"))))))
 
-;; Nested native loads share parsed syntax across binding modes. Neither
-;; the caller's mutable string nor a failed parse may become a cache key.
+;; Nested native loads share parsed syntax across binding modes. The
+;; load's keys must survive edits to the caller's pattern.
 (let* ((*el-allow-compilation* nil)
        (*el-library-root* "/regexp-test/")
        (*el-library-files* (make-hash-table :test 'equal))
@@ -159,7 +191,12 @@
     (assert (and (null *el-load-regexp-programs*) (not (nth-value 1 (gethash pattern cache)))))
     (setf (char pattern 0) #\x)
     (assert (el-load outer))
-    (assert (and (eq cache after) (null *el-load-regexp-programs*)))))
+    (assert (and (eq cache after) (null *el-load-regexp-programs*)))
+    ;; Reuse the same object outside the load, then edit it again. A new
+    ;; load must see the latest contents even when the object is still live.
+    (assert (eql 0 (el-funcall match pattern "z y")))
+    (setf (char pattern 0) #\x)
+    (assert (el-load outer))))
 
 (in-package #:cl-user)
 (values)

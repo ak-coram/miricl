@@ -18,6 +18,8 @@ for (const [target, dispatch, loaded] of [
 ]) {
   const guest = await loadMiricl(image, {target});
   try {
+    if (target === 'browser')
+      await guest.evaluateAsync(await fixture('native.lisp'), {source: '/tests/native.lisp', eof: true});
     for (const mode of ['hir', 'native']) {
       const run = async source => (await guest.evaluateElisp(source, {mode})).value;
       await run('(setq target-requests 0)');

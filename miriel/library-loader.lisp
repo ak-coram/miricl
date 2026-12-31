@@ -55,9 +55,12 @@
 (defvar *el-library-root* nil)
 (defvar *el-library-files* nil)
 (defvar *el-library-reader* nil)
-;; NIL during bootstrap and in a stand-alone REPL. Once installed, the
-;; native catalog is authoritative for every packaged Lisp library.
+;; Standalone images index packaged libraries by absolute source paths.
+;; The editor additionally reserves an entire private source directory.
 (defvar *el-native-libraries* nil)
+;; In a static build, emit the same top-level forms the bootstrap selects,
+;; in the same macro environment. Interactive loads use the ordinary reader.
+(defvar *el-library-compiler* nil)
 ;; Share parsed patterns with nested loads and after-load hooks. Drop
 ;; them when the outer native load returns or unwinds.
 (defvar *el-load-regexp-programs* nil)
@@ -80,6 +83,30 @@
 
 (def-el "get-load-suffixes" () (el-file-suffixes nil t))
 
+(defun el-library-candidate (path)
+  ;; Return the selected path and its native code together. A mounted
+  ;; source can shadow a standalone library even at the same path.
+  (cond ((el-private-library-p path)
+         (let ((kind (gethash path *el-library-files*)))
+           (when kind
+             (values path
+                     (when (and *el-native-libraries* (eq kind :external))
+                       (or (gethash path *el-native-libraries*)
+                           (el-error "Missing native library ~A" path)))))))
+        ((probe-file path) path)
+        ((and (not *el-library-root*) *el-native-libraries*)
+         ;; PROBE-FILE has checked wildcards and traversal above the
+         ;; mount root. Resolve the same aliases for a source-free entry.
+         (let ((file (translate-logical-pathname (merge-pathnames path))) (dirs nil))
+           (dolist (part (cdr (pathname-directory file)))
+             (cond ((equal part "."))
+                   ((or (eq part :up) (equal part "..")) (pop dirs))
+                   (t (push part dirs))))
+           (let* ((name (namestring (make-pathname :defaults file
+                                                   :directory (cons :absolute (nreverse dirs)))))
+                  (library (gethash name *el-native-libraries*)))
+             (when library (values name library)))))))
+
 (defun el-locate-library (file nosuffix must-suffix)
   (unless (el-string-p file) (el-wrong-type "stringp" file))
   (setq file (el-string file))
@@ -94,11 +121,10 @@
       (let ((path (if (or (not dir) (equal dir ".")) file
                       (concatenate 'string (string-right-trim "/" dir) "/" file))))
         (dolist (suffix suffixes)
-          (let ((candidate (concatenate 'string path (el-string suffix))))
-            (when (if (el-private-library-p candidate)
-                      (gethash candidate *el-library-files*)
-                      (probe-file candidate))
-              (return-from el-locate-library candidate))))))))
+          (multiple-value-bind (candidate library)
+              (el-library-candidate (concatenate 'string path (el-string suffix)))
+            (when candidate
+              (return-from el-locate-library (values candidate library)))))))))
 
 (defun el-read-library (path)
   ;; The optional second value preserves Emacs codes outside Unicode.
@@ -185,49 +211,50 @@
           (list (el-binding-value names shorthands) (el-binding-value binding lexical))
         (mapc #'funcall entries)))))
 
+(defun el-evaluate-library (file source &optional include (key file))
+  (if *el-library-compiler*
+      (funcall *el-library-compiler* key file source include)
+      (eval-source source :file file :mode *el-evaluation-mode* :include include)))
+
 (defun el-load (file &optional missing-ok nomessage nosuffix must-suffix)
   (declare (ignore nomessage))
-  (let* ((path (el-locate-library file nosuffix must-suffix))
-         (library (when (and path *el-native-libraries*
-                             (eq (gethash path *el-library-files*) :external))
-                    (or (gethash path *el-native-libraries*)
-                        (el-error "Missing native library ~A" path))))
-         (*el-load-regexp-programs*
-           (or *el-load-regexp-programs* (and library (make-hash-table :test 'equal))))
-         (*el-source-codes* nil)
-         (source (unless library
-                   (multiple-value-bind (text codes) (el-read-library path)
-                     (when codes (setq *el-source-codes* (cons text codes)))
-                     text))))
-    (unless (or library source)
-      (if missing-ok (return-from el-load nil) (el-signal "file-missing" (list "Cannot open load file" file))))
-    (when (> (count path *el-loading* :test #'equal) 3)
-      (el-error "Recursive load of ~A" path))
-    (let ((*el-loading* (cons path *el-loading*))
-          (unescaped (el-intern "lread--unescaped-character-literals")))
-      (progv (list (el-intern "load-file-name") (el-intern "load-in-progress")
-                   (el-intern "current-load-list") unescaped)
-             (list path t (list path) (el-binding-value unescaped nil))
-        ;; Like lread.c, report deprecated literals once per file even
-        ;; if loading aborts. The formatter is defined by byte-run.el.
-        (unwind-protect
-             (if library
-                 (el-initialize-library path library)
-                 (el-call-with-file-shorthands source
-                   (lambda () (eval-source source :file path :mode *el-evaluation-mode*))))
-          (when (el-cell unescaped)
-            (let* ((fn (el-intern "byte-run--unescaped-character-literals-warning"))
-                   (warning (and (el-symbol-function fn) (el-funcall fn))))
-              (when warning (el-funcall (el-intern "message") "Loading `%s': %s" file warning)))))
-        (let ((history (el-intern "load-history")))
-          (el-list-length (el-value history))
-          (el-list-length (el-value (el-intern "current-load-list")))
-          (el-set history
-                  (cons (reverse (el-value (el-intern "current-load-list")))
-                        (remove path (el-value history) :key #'car :test #'equal))))))
-    (when (el-symbol-function (el-intern "do-after-load-evaluation"))
-      (el-funcall (el-intern "do-after-load-evaluation") path))
-    t))
+  (multiple-value-bind (path library) (el-locate-library file nosuffix must-suffix)
+    (let* ((*el-load-regexp-programs*
+             (or *el-load-regexp-programs* (and library (make-hash-table :test 'equal))))
+           (*el-source-codes* nil)
+           (source (unless library
+                     (multiple-value-bind (text codes) (el-read-library path)
+                       (when codes (setq *el-source-codes* (cons text codes)))
+                       text))))
+      (unless (or library source)
+        (if missing-ok (return-from el-load nil) (el-signal "file-missing" (list "Cannot open load file" file))))
+      (when (> (count path *el-loading* :test #'equal) 3)
+        (el-error "Recursive load of ~A" path))
+      (let ((*el-loading* (cons path *el-loading*))
+            (unescaped (el-intern "lread--unescaped-character-literals")))
+        (progv (list (el-intern "load-file-name") (el-intern "load-in-progress")
+                     (el-intern "current-load-list") unescaped)
+               (list path t (list path) (el-binding-value unescaped nil))
+          ;; Like lread.c, report deprecated literals once per file even
+          ;; if loading aborts. The formatter is defined by byte-run.el.
+          (unwind-protect
+               (if library
+                   (el-initialize-library path library)
+                   (el-call-with-file-shorthands source
+                     (lambda () (el-evaluate-library path source))))
+            (when (el-cell unescaped)
+              (let* ((fn (el-intern "byte-run--unescaped-character-literals-warning"))
+                     (warning (and (el-symbol-function fn) (el-funcall fn))))
+                (when warning (el-funcall (el-intern "message") "Loading `%s': %s" file warning)))))
+          (let ((history (el-intern "load-history")))
+            (el-list-length (el-value history))
+            (el-list-length (el-value (el-intern "current-load-list")))
+            (el-set history
+                    (cons (reverse (el-value (el-intern "current-load-list")))
+                          (remove path (el-value history) :key #'car :test #'equal))))))
+      (when (el-symbol-function (el-intern "do-after-load-evaluation"))
+        (el-funcall (el-intern "do-after-load-evaluation") path))
+      t)))
 
 (defun el-transactional-load (file verify &optional missing-ok must-suffix)
   ;; A completed nested require keeps its own definitions, including
@@ -330,26 +357,36 @@
  ("featurep" (feature &optional subfeature) el-feature-p)
  ("autoloadp" (object) el-autoload-p))
 
+(defun el-library-section (file names include)
+  ;; Different bootstrap phases can select different definitions from
+  ;; one file. Keep these separate from whole libraries found by LOAD.
+  (let* ((key (cons file names))
+         (library (and (not *el-library-root*) *el-native-libraries*
+                       (gethash key *el-native-libraries*))))
+    (if library
+        (el-initialize-library file library)
+        (let ((*el-source-codes* nil))
+          (multiple-value-bind (source codes) (el-read-library file)
+            (unless source (el-error "Missing library ~A" file))
+            (when codes (setq *el-source-codes* (cons source codes)))
+            (el-evaluate-library file source include key))))
+    library))
+
 (defun el-library-definitions (file names &optional extra-kinds)
   ;; Select complete forms from mixed editor/language files by definition
   ;; name. Preserve source positions, docstrings, order and the file dialect.
-  (let* ((*el-source-codes* nil)
-         (text (multiple-value-bind (text codes) (el-read-library file)
-                 (when codes (setq *el-source-codes* (cons text codes)))
-                 (or text (el-error "Missing library ~A" file))))
-         (remaining (mapcar #'el-intern names))
-         (kinds (mapcar #'el-intern (append extra-kinds
-                                             '("defun" "defvar" "defconst" "defsubst" "defmacro"
-                                               "defalias" "cl--defalias" "define-error")))))
-    (eval-source text :file file :lexical (source-lexical-p text) :mode *el-evaluation-mode*
-                 :include
-                 (lambda (form)
-                   (unless remaining (return-from el-library-definitions nil))
-                   (when (and (consp form) (member (car form) kinds))
-                     (let ((sym (if (consp (second form)) (second (second form)) (second form))))
-                       (when (member sym remaining)
-                         (setf remaining (remove sym remaining)) t)))))
-    (when remaining (el-error "Missing definitions in ~A: ~A" file (print-elisp remaining)))))
+  (let ((remaining (mapcar #'el-intern names))
+        (kinds (mapcar #'el-intern (append extra-kinds
+                                           '("defun" "defvar" "defconst" "defsubst" "defmacro"
+                                             "defalias" "cl--defalias" "define-error")))))
+    (flet ((include (form)
+             (unless remaining (return-from el-library-definitions nil))
+             (when (and (consp form) (member (car form) kinds))
+               (let ((sym (if (consp (second form)) (second (second form)) (second form))))
+                 (when (member sym remaining)
+                   (setf remaining (remove sym remaining)) t)))))
+      (unless (or (el-library-section file names #'include) (not remaining))
+        (el-error "Missing definitions in ~A: ~A" file (print-elisp remaining))))))
 
 (defun el-bootstrap-libraries ()
   (el-library-definitions
@@ -423,29 +460,26 @@
   (el-defconst (el-intern "pcase--subtype-bitsets") (make-hash-table))
   ;; WASI has no weak references. Its terminal scopes this cache to a
   ;; submission so the table never keeps old source forms alive.
-  (unless (js:available-p)
+  (when (miricl:target-case (:wasi t) (t nil))
     (el-defconst (el-intern "pcase--memoize") (make-hash-table :test 'eq)))
   (let* ((file "/miriel/upstream/lisp/emacs-lisp/pcase.el")
-         (text (el-source-text file))
          (omit (mapcar #'el-intern '("pcase--edebug-match-pat-args" "pcase--make-docstring"
                                       "pcase--find-macro-def-regexp" "pcase--subtype-bitsets")))
          (forms (mapcar #'el-intern '("defconst" "defvar" "defmacro" "defun" "defsubst"
                                        "pcase-defmacro" "provide"))))
-    (unless (js:available-p) (push (el-intern "pcase--memoize") omit))
-    (eval-source text :file file :lexical (source-lexical-p text)
-                 :include (lambda (form)
-                            (and (member (first form) forms) (not (member (second form) omit))))))
+    (when (miricl:target-case (:wasi t) (t nil)) (push (el-intern "pcase--memoize") omit))
+    (el-library-section file nil
+      (lambda (form)
+        (and (member (first form) forms) (not (member (second form) omit))))))
   (el-require (el-intern "seq"))
-  (let* ((file "/miriel/upstream/lisp/emacs-lisp/map.el")
-         (text (el-source-text file)))
-    ;; Leave out the obsolete alias and the Emacs-only head specializer.
-    ;; Its cons-dispatch equivalent lives in collections.el.
-    (eval-source text :file file :lexical (source-lexical-p text)
-                 :include (lambda (form)
-                            (not (or (el-guest-form-p form "define-obsolete-function-alias")
-                                     (and (el-guest-form-p form "cl-defmethod")
-                                          (eq (second form) (el-intern "map-into"))
-                                          (el-guest-form-p (second (second (third form))) "head")))))))
+  ;; Leave out the obsolete alias and the Emacs-only head specializer.
+  ;; Its cons-dispatch equivalent lives in collections.el.
+  (el-library-section "/miriel/upstream/lisp/emacs-lisp/map.el" nil
+    (lambda (form)
+      (not (or (el-guest-form-p form "define-obsolete-function-alias")
+               (and (el-guest-form-p form "cl-defmethod")
+                    (eq (second form) (el-intern "map-into"))
+                    (el-guest-form-p (second (second (third form))) "head"))))))
   (el-load "/miriel/collections.el"))
 
 (defun install-host-queries ()

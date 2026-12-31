@@ -3,6 +3,8 @@
 ;;;; neither initialize a package nor transplant the compiler's live state.
 (in-package #:miriel)
 
+(setq *editor-library-callbacks* (editor-preloaded-callbacks))
+
 ;; The clean dump deliberately precedes user and filesystem initialization.
 ;; Macros can load libraries such as Gnus which read delayed options. Use
 ;; the editor's normal defaults in this isolated build environment.

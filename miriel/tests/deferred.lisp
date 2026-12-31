@@ -1,6 +1,14 @@
 ;;;; Deferred definitions compiled by the image builder.
 (in-package #:miriel)
 
+;; Check the restored frontend before defining any new functions. A
+;; native Elisp result alone cannot show whether its compiler is native.
+(dolist (name '(submit eval-source el-lower-call el-value el-function el-string-match))
+  (let ((fn (symbol-function name)))
+    (unless (and (miricl-compiler::compiler-primitive 26 fn)
+                 (null (miricl-compiler::compiler-primitive 44 fn)))
+      (error "Expected native Wasm code without retained HIR for ~A" name))))
+
 ;; The build queue is LIFO. Expanding one body calls an earlier prepared
 ;; wrapper, pushes a new definition via eval, then reaches a malformed macro
 ;; after another successful expansion. Retry must not replay that expansion.
@@ -106,6 +114,42 @@
    :mode :native :file "lexical-command.el" :lexical t)
   (el-finish-definitions))
 
+;; An edited body supplied to make-interpreted-closure is new input.
+;; Even a structurally equal replacement for a quoted object must retain
+;; its own identity. The unedited site still accepts new slot pairs.
+(let* ((*el-evaluation-mode* :native)
+       (fn (let ((*el-compiling-library* t))
+             (eval-source
+              "(let ((shared 1))
+                 (let ((slot 2))
+                   (lambda (n) (:documentation 'prototype)
+                     (list (setq slot (+ slot n)) (setq shared (1+ shared)) '(value)))))"
+              :mode :native :lexical t)))
+       (args (el-closure-ref fn 0)) (body (el-closure-ref fn 1)) (env (el-closure-ref fn 2))
+       (cells (acons (caar env) 40 (cdr env)))
+       (quote-form (fourth (first body))) (old (second quote-form)) (new (copy-list old)))
+  (flet ((make-copy (env)
+           (el-funcall (el-intern "make-interpreted-closure") args body env)))
+    (unwind-protect
+         (progn
+           (setf (second quote-form) new)
+           (assert (eq new (third (el-funcall (make-copy cells) 0)))))
+      (setf (second quote-form) old))
+    (let ((*el-allow-compilation* nil))
+      (assert (handler-case (progn (make-copy (cons 0 (cdr cells))) nil)
+                (elisp-error (c) (eq (el-error-symbol c) (el-intern "wrong-type-argument")))))
+      (let ((cycle (list (car cells))))
+        (setf (cdr cycle) cycle)
+        (assert (handler-case (progn (make-copy cycle) nil)
+                  (elisp-error (c) (eq (el-error-symbol c) (el-intern "circular-list"))))))
+      (let ((copy (make-copy cells)))
+        (assert (equal (list 42 3 old) (el-funcall copy 2)))
+        (assert (equal (list 4 4 old) (el-funcall fn 2)))
+        (assert (= 42 (cdar cells)))
+        (assert (handler-case (progn (el-funcall copy) nil)
+                  (elisp-error (c) (eq (el-error-symbol c) (el-intern "wrong-number-of-arguments")))))
+        (assert (eq old (third (el-funcall copy 0))))))))
+
 ;; Reject a retained form made circular after it was read, then retry.
 (let* ((*el-evaluation-mode* :native)
        (*el-deferred-functions* (list nil))
@@ -129,6 +173,7 @@
 (let* ((*el-evaluation-mode* :native)
        (*el-deferred-functions* (list nil))
        (*el-library-root* "/deferred/")
+       (*el-native-libraries* nil)
        (*el-library-files* (make-hash-table :test 'equal))
        (*el-library-reader*
          (lambda (path)

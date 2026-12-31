@@ -13,7 +13,6 @@
   (mapc #'delete-file files)
   (values))
 
-;; Keep the debugger's DEBUG 3 submission interface out of the native block.
 (build-editor-unit
  (mapcar (lambda (path) (concatenate 'string "/" path ".lisp"))
          '("compatibility/utf8" "miriel/packages" "miriel/reader" "miriel/runtime" "miriel/numbers"
@@ -22,6 +21,5 @@
            "miriel/case-table" "miriel/category" "miriel/syntax" "miriel/regexp"
            "miriel/completion" "miriel/threads"
            "miriel/process" "miriel/pipe"
-           "miriel/interop" "miriel/time")))
-(build-editor-unit '("/miriel/session.lisp"))
+           "miriel/interop" "miriel/time" "miriel/session")))
 (values)

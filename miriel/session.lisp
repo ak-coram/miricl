@@ -61,7 +61,8 @@
   (values))
 
 (defun submit (mode dialect revision start line column step terminal eof load)
-  (declare (optimize (debug 3)))
+  ;; EL-HIR-UNIT sets DEBUG 3 on the user's form when stepping. Applying
+  ;; it here would keep the entire frontend compilation block in HIR.
   (let* ((source (take-source))
          (file (source-file))
          (lexical (case dialect (:file (source-lexical-p source))

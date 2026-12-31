@@ -1,7 +1,7 @@
 ;;;; Check the installed guest functions on the restored target, including
 ;;;; a library initialized by autoload and a user-defined command.
 (in-package #:miriel)
-(dolist (symbol '(eval-source el-key-binding el-viewport el-edit el-self-insert el-map-charset el-skip
+(dolist (symbol '(submit eval-source el-key-binding el-viewport el-edit el-self-insert el-map-charset el-skip
                   el-thread-run el-condition-change editor-dispatch editor-visit editor-save editor-call))
   (test-mirimacs-native symbol (symbol-function symbol)))
 (dolist (entry '(("backquote" "emacs-lisp/backquote.el") ("key-parse" "keymap.el")

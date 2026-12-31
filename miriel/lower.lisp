@@ -13,6 +13,7 @@
 (defvar *el-eval-bindings* nil)
 (defvar *el-open-bindings* nil)
 (defvar *el-outer-accessors* nil)
+(defvar *el-open-factories* nil)
 (defvar *el-lowering-path* nil)
 (defvar *el-definitions* (make-hash-table :test 'equal))
 (defvar *el-catch-targets* nil)
@@ -179,6 +180,9 @@
 (defun el-read-eval-cell (cell)
   (if (functionp cell) (funcall cell) (cdr cell)))
 
+(defun el-eval-cell (entry)
+  (or (and *el-outer-accessors* (gethash entry *el-outer-accessors*)) entry))
+
 (defun el-write-eval-cell (cell value)
   (if (functionp cell) (funcall cell value) (rplacd cell value))
   value)
@@ -336,7 +340,7 @@
     (multiple-value-bind (args present) (gethash fn *el-native-parameters*)
       (when present (return-from el-function-parameters args))))
   ;; The same exported HIR used by DISASSEMBLE includes parameter slots.
-  ;; WASI runs HIR and never needs a weak table.
+  ;; Native WASI closures retain their signatures on the callable.
   (let ((code (miricl-compiler::compiler-primitive 44 fn)))
     (unless code (el-error "Closure argument list unavailable"))
     (svref (svref (svref (car code) 1) (cdr code)) 8)))
@@ -394,8 +398,14 @@
 (defun el-note-lambda (function info)
   (el-install-lambda (list* :entry function (copy-list info))))
 
-(defun el-note-open-lambda (function doc env body info)
+(defun el-note-open-lambda (function doc env body info &optional (iform nil copy))
   (let ((metadata (copy-list info)))
+    (when copy
+      (setf (getf metadata :name) nil (getf metadata :interactive) iform))
+    ;; A native command factory returns its entry and argument reader together.
+    (when (consp function)
+      (setf (getf metadata :interactive-entry) (cdr function))
+      (setq function (car function)))
     (setf (getf metadata :doc) doc)
     (el-install-lambda (list* :entry function :env env :source-body body metadata))))
 
@@ -454,6 +464,10 @@
   ;; before the command's parameters are bound and shares its outer cells.
   (el-hir-closure nil nil (lambda () (el-body (list spec) environment))))
 
+(defun el-emit-command (name parameters body environment spec)
+  (let ((entry (el-emit-lambda name parameters body environment)))
+    (if spec (el-hir-call 'cons entry (el-hir-interactive spec environment)) entry)))
+
 (defun el-hir-lambda-info (info environment)
   (let ((spec (getf info :interactive-spec)))
     (if spec
@@ -493,11 +507,8 @@
                          (el-hir-payload
                           nil
                           (lambda ()
-                            (let ((entry (el-emit-lambda (getf info :name)
-                                                         (el-lambda-parameters (getf info :args))
-                                                         body nil)))
-                              (if spec (el-hir-call 'cons entry (el-hir-interactive spec nil))
-                                  entry)))
+                            (el-emit-command (getf info :name) (el-lambda-parameters (getf info :args))
+                                             body nil spec))
                           nil))))
                (if loader
                    (let ((entry (funcall (funcall loader wire))))
@@ -582,6 +593,87 @@
                                (el-signal "invalid-function" (list fn)))
                              info))))
 
+(defun el-bind-eval-cells ()
+  ;; Both eval and the native open-closure factory receive live lexical
+  ;; cells. Private HIR names keep guest parameters free to shadow them.
+  (let (environment)
+    (loop for (nil . key) in *el-eval-bindings* for index from 0 do
+      (setq environment (miricl-compiler::hir-bind-value key (el-hir-argument index) environment nil)))
+    environment))
+
+(defun el-open-syntax (args body interactive)
+  ;; Save the edges of the original graph before expansion. An in-place
+  ;; edit can leave the root EQ, and EQUAL can hide a new quoted object.
+  (let ((work (list args body interactive)) (seen (make-hash-table :test 'eq)) (saved nil))
+    (loop while work for object = (pop work)
+          when (and (or (consp object) (vectorp object)) (not (gethash object seen))) do
+      (setf (gethash object seen) t)
+      (cond ((consp object)
+             (push (list* object (car object) (cdr object)) saved)
+             (push (car object) work)
+             (push (cdr object) work))
+            (t
+             (push (cons object (copy-seq object)) saved)
+             (unless (or (el-string-p object) (bit-vector-p object))
+               (loop for item across object do (push item work))))))
+    saved))
+
+(defun el-open-syntax-current-p (saved)
+  (loop for (object . old) in saved
+        always (if (consp object)
+                   (and (el-eq (car object) (car old)) (el-eq (cdr object) (cdr old)))
+                   (and (= (length object) (length old))
+                        (every (if (el-vector-p object) #'el-eq #'eql) object old)))))
+
+(defun el-call-open-factory (factory env)
+  ;; The final T marks lexical binding. Slot pairs pass through unchanged,
+  ;; while a reflected outer pair resolves to its original read/write cell.
+  (apply factory (loop for (pair . more) on env while more collect (el-eval-cell pair))))
+
+(defun el-register-open-lambda (factory doc env description)
+  ;; Each instance owns a fresh (T) tail. GNU's copier shares that tail
+  ;; even when it replaces every slot, including on a copy of a copy.
+  (unless *el-open-factories*
+    (setq *el-open-factories* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
+  (setf (gethash (last env) *el-open-factories*) (cons factory description))
+  (el-note-open-lambda (el-call-open-factory factory env)
+                       doc env (second description) (first description)))
+
+(defun el-copy-open-lambda (args body env doc iform)
+  (when (and *el-open-factories* (consp env))
+    (let* ((size (el-list-length env)) (tail (last env))
+           (site (and (eq (car tail) t) (gethash tail *el-open-factories*))))
+      (when site
+        (destructuring-bind (factory info source names saved) site
+          (let ((interactive (getf info :interactive)))
+            (when (and (eq source body) (eq args (getf info :args))
+                       (= size (1+ (length names)))
+                       (loop for name in names for pair in env
+                             always (and (consp pair) (eq name (el-writable-symbol (car pair)))))
+                       (el-open-syntax-current-p saved)
+                       ;; The copier constructs a fresh (interactive SPEC).
+                       (or (eq interactive iform)
+                           (and (el-guest-form-p iform "interactive") interactive
+                                (eq (second interactive) (second iform))
+                                (eq (cddr interactive) (cddr iform)))))
+              (el-note-open-lambda (el-call-open-factory factory env)
+                                   doc env body info iform))))))))
+
+(defun el-hir-open-factory (name parameters body environment doc info)
+  (multiple-value-bind (names cells) (el-hir-lexical-cells environment)
+    ;; EL-OPEN-ENVIRONMENT pushes each incoming cell onto its result.
+    (let* ((ordered (reverse names))
+           (source (or body (list nil)))
+           (saved (el-open-syntax (getf info :args) source (getf info :interactive)))
+           (*el-eval-bindings* (loop for variable in ordered collect (cons variable (gensym))))
+           (factory (el-hir-closure nil (mapcar #'cdr *el-eval-bindings*)
+                      (lambda ()
+                        (el-emit-command name parameters body (el-bind-eval-cells)
+                                         (getf info :interactive-spec))))))
+      (el-hir-call 'el-register-open-lambda factory doc
+                   (apply #'el-hir-call 'el-open-environment (el-hir-constant names) cells)
+                   (el-hir-constant (list info source ordered saved))))))
+
 (defun el-lower-lambda (name arguments body environment)
   (let* ((parameters (el-lambda-parameters arguments :invalid))
          (computed (when (el-guest-form-p (car body) ":documentation")
@@ -606,6 +698,7 @@
            (argument-form (and (consp (cdr interactive)) (not (el-string-p (second interactive)))
                                (second interactive)))
            (info (when (or doc computed defer (eq parameters :invalid)
+                           (miricl:target-case (:wasi (eq *el-evaluation-mode* :native)) (t nil))
                            (and *el-compiling-library* interactive)
                            (and *el-lambda-metadata* (or closed interactive)))
                    (list :name name :args arguments :doc doc :interactive interactive
@@ -620,9 +713,13 @@
       (cond ((eq parameters :invalid)
              (el-hir-call 'el-invalid-lambda (el-hir-lambda-info info environment)))
             ((or computed (and *el-lexical* argument-form info (or environment *el-eval-bindings*)))
-             (el-hir-call 'el-note-open-lambda (el-emit-lambda name parameters body environment)
-                          (or computed (el-hir-constant doc)) (el-hir-open-environment environment)
-                          (el-hir-constant (or body '(nil))) (el-hir-lambda-info info environment)))
+             (let ((doc (or computed (el-hir-constant doc))))
+               (if (and *el-lexical* *el-compiling-library* (eq *el-evaluation-mode* :native)
+                        (miricl:target-case (:wasi nil) (t t)))
+                   (el-hir-open-factory name parameters body environment doc info)
+                   (el-hir-call 'el-note-open-lambda (el-emit-lambda name parameters body environment)
+                                doc (el-hir-open-environment environment)
+                                (el-hir-constant (or body '(nil))) (el-hir-lambda-info info environment)))))
             (defer
              (el-hir-call 'el-defer-definition
                           (el-hir-constant (list* :body body :specials *el-local-specials* info))))
@@ -759,7 +856,7 @@
            (el-hir-constant (list nil form names *el-evaluation-mode* *el-lexical* *el-local-specials*))
            cells)))
 
-(defun el-lower-call (form environment)
+(defun el-lower-call (form environment candidate)
   ;; Resolve the operator before evaluating arguments. An argument can
   ;; redefine it, but only a later call will observe that change.
   ;; A file compiler resolves macros in the build environment. A remaining
@@ -767,16 +864,27 @@
   ;; later. Only interactive code can wait for an unknown macro definition.
   (when (and (not *el-compiling-library*)
              (symbolp (car form)) (not (eq (car form) *el-current-function*))
-             (not (el-indirect (car form)))
+             (not candidate)
              (miricl-compiler::hir-function-parent miricl-compiler::*hir-function*))
     (return-from el-lower-call (el-lower-late-call form environment)))
+  ;; The build-time binding only selects a resolver. It looks up the
+  ;; actual callable in the target image at each invocation. No primitive
+  ;; object or assumption about a future definition escapes into the HIR.
   (let* ((operator (car form))
+         (args (cdr form))
          (function
-           (cond ((symbolp operator) (el-hir-call 'el-function (el-hir-constant operator)))
+           (cond ((symbolp operator)
+                  (el-hir-call
+                   (cond ((and args (null (cdr args)) (gethash candidate *el-unary-entries*))
+                          'el-unary-function)
+                         ((and (cdr args) (null (cddr args)) (gethash candidate *el-binary-entries*))
+                          'el-binary-function)
+                         (t 'el-function))
+                   (el-hir-constant operator)))
                  ((functionp operator) (el-hir-constant operator))
                  ((el-guest-form-p operator "lambda") (el-lower operator environment))
                  (t (el-signal "invalid-function" (list operator))))))
-    (el-hir-invoke function (loop for arg in (cdr form) collect (el-lower arg environment)))))
+    (el-hir-invoke function (loop for arg in args collect (el-lower arg environment)))))
 
 (defun el-self-evaluating-p (form)
   (if (symbolp form)
@@ -792,8 +900,8 @@
      ;; A child macro can destructively change the parent after validation.
      ;; Snapshot just the list we traverse. Keep original operands for
      ;; source locations, cycle checks, quoted data and deferred definitions.
-     (let* ((op (el-operator (car form)))
-            (form (case op
+     (let* (op candidate
+            (form (case (multiple-value-setq (op candidate) (el-operator (car form)))
                     ((:quote :function :lambda :defun :defsubst :defmacro) form)
                     (otherwise (copy-list form))))
             (args (cdr form)))
@@ -856,7 +964,7 @@
                   (el-hir-closure nil nil (lambda () (el-body (rest args) environment))))
             :multiple '(3) :call)))
          ((:condition-case :condition-case-unless-debug) (el-lower-condition-case form environment))
-         (otherwise (el-lower-call form environment)))))))
+         (otherwise (el-lower-call form environment candidate)))))))
 
 (defun el-form-range (form)
   (or (and *el-source-ranges* (gethash form *el-source-ranges*)) *el-current-range*))
@@ -876,11 +984,7 @@
   (el-hir-payload
    (mapcar #'cdr *el-eval-bindings*)
    (lambda ()
-     ;; Pass eval's lexical pairs at invocation, never as embedded literals.
-     ;; A closure keeps the pair, so SETQ also updates the caller's alist.
-     (let ((environment nil))
-       (loop for (nil . key) in *el-eval-bindings* for index from 0 do
-         (setq environment (miricl-compiler::hir-bind-value key (el-hir-argument index) environment nil)))
+     (let ((environment (el-bind-eval-cells)))
        (el-hir-at-source expanded environment
                          (lambda () (el-lower-expanded expanded environment)))))
    debug))
@@ -945,15 +1049,11 @@ A cons specifies the lexical environment."
             (progn
               (unless (consp entry) (el-wrong-type "consp" entry))
               (push (cons (el-writable-symbol (car entry)) (gensym)) *el-eval-bindings*)
-              (push (or (and *el-outer-accessors* (gethash entry *el-outer-accessors*)) entry)
-                    cells)))))
+              (push (el-eval-cell entry) cells)))))
     (setq *el-eval-bindings* (nreverse *el-eval-bindings*))
     (el-run-form form (nreverse cells) nil)))
 
-(def-el "make-interpreted-closure" (args body env &optional doc iform)
-  (unless (consp body) (el-wrong-type "consp" body))
-  (el-list-length body)
-  (el-list-length iform)
+(defun el-eval-open-lambda (args body env doc iform)
   ;; PROGN keeps a leading string or list in BODY executable. The caller
   ;; already separated documentation and the interactive declaration.
   (let* ((*el-deferred-functions* nil)
@@ -969,6 +1069,13 @@ A cons specifies the lexical environment."
           (setf (getf info :interactive-spec) (getf original :interactive-spec)
                 (getf info :interactive-entry) (getf original :interactive-entry)))))
     (el-note-open-lambda (el-compiled-body fn) doc env body info)))
+
+(def-el "make-interpreted-closure" (args body env &optional doc iform)
+  (unless (consp body) (el-wrong-type "consp" body))
+  (el-list-length body)
+  (el-list-length iform)
+  (or (el-copy-open-lambda args body env doc iform)
+      (el-eval-open-lambda args body env doc iform)))
 
 (defun eval-source (source &key (mode :hir) (file "<repl>")
                              (lexical (and (stringp source) (source-lexical-p source (equal file "<repl>"))))

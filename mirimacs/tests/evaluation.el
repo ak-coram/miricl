@@ -118,6 +118,38 @@
      (and (equal (reverse out) '(10 50 10 10 54 10))
           (equal (list (car values) (cadr values)) '(6 2))) 'stream)))
 
+(defun mirimacs-eval-reader (input)
+  (unless (and (eq input standard-input) (eq input (car eval-buffer-list))
+               (memq (char-after) '(?4 ?2)))
+    (error "Reader called on the wrong input or between forms"))
+  `(push (list ,(read) (point) (point-max) lexical-binding) mirimacs-eval-result))
+
+(with-temp-buffer
+  (setq-local lexical-binding t)
+  (insert "ignored\n")
+  (let ((start (point)) (load-read-function #'read) (mirimacs-eval-result nil))
+    (insert "(setq load-read-function #'mirimacs-eval-reader)\n; skip\n40 2 ; end")
+    (narrow-to-region start (point))
+    (goto-char start)
+    (eval-buffer)
+    (mirimacs-evaluation-check
+     (and (= (point) start) (equal (mapcar #'car mirimacs-eval-result) '(2 40))
+          (nth 3 (car mirimacs-eval-result))) 'reader-change)))
+
+(with-temp-buffer
+  (setq-local lexical-binding nil)
+  (insert "; skip\n40 2 ; end\n")
+  (let ((end (point)) (mirimacs-eval-result nil)
+        (load-read-function (lambda (_) (error "Reader failed"))))
+    (insert ")")
+    (goto-char 2)
+    (mirimacs-evaluation-check
+     (and (condition-case nil (eval-region 1 end) (error t))
+          (= (point) 2) (> (point-max) end)
+          (not (eval-region 1 end nil #'mirimacs-eval-reader))
+          (equal mirimacs-eval-result `((2 2 ,(point-max) nil) (40 2 ,(point-max) nil))))
+     'reader-recovery)))
+
 (with-temp-buffer
   (insert ";; -*- lexical-binding: nil; -*-\n"
           "(setq mirimacs-eval-result (current-buffer))")

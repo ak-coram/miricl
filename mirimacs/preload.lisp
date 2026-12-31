@@ -55,18 +55,5 @@
   (el-funcall (el-intern "remove-hook") (el-intern "find-file-hook") (el-intern "vc-refresh-state"))
   (editor-set "line-move-visual" nil)
   (editor-set "line-move-ignore-invisible" nil))
-;; Keep private parses of built-in patterns used on every file visit or
-;; redisplay. The handler list and its operation filters stay live.
-(setq *el-regexp-programs*
-      (let ((*el-regexp-programs* nil)
-            (*el-load-regexp-programs* (make-hash-table :test 'equal)))
-        (progv (list (el-intern "search-spaces-regexp")) (list nil)
-          (dolist (name '("lisp-el-font-lock-keywords-2" "file-name-handler-alist"))
-            (let ((entries (editor-variable name)))
-              (el-list-length entries)
-              (dolist (spec entries)
-                (when (and (consp spec) (stringp (car spec)))
-                  (el-regexp-parse (car spec)))))))
-        *el-load-regexp-programs*))
 (in-package #:cl-user)
 (values)

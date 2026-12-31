@@ -85,5 +85,8 @@
        active)))
   (unless done (error "Missing loadup.el cleanup")))
 (setq *el-compiling-library* nil)
+;; Start with an empty cache in both editor images. Reuse a pattern's
+;; parse only while the editor still holds the string that requested it.
+(setq *el-regexp-programs* (miricl-js:make-weak-hash-table :test 'eq :weakness :key))
 (in-package #:cl-user)
 (values)

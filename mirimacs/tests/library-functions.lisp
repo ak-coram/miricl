@@ -4,9 +4,32 @@
       (output "/mirimacs/tests/library-functions.wasm")
       (entries (make-array 1 :adjustable t :fill-pointer 0)))
   (editor-compile-library path output)
-  (let ((*el-allow-compilation* nil))
+  (let* ((*el-allow-compilation* nil)
+         (name (el-intern "cl--generic-t-generalizer"))
+         (original (gethash name *el-globals*))
+         (callback (el-funcall (el-intern "cl--generic-generalizer-specializers-function") original)))
+    ;; Refuse an incompatible checkpoint, then retry with the right one.
+    (unwind-protect
+         (progn
+           (setf (gethash name *el-globals*) (editor-variable "cl--generic-eql-generalizer"))
+           (progv '(*editor-library-entries*) (list (make-array 1 :adjustable t :fill-pointer 0))
+             (assert (handler-case (progn (load output) nil)
+                       (error (c) (search "Missing native library callback" (princ-to-string c)))))))
+      (setf (gethash name *el-globals*) original))
     (progv '(*editor-library-entries*) (list entries) (load output))
     (el-initialize-library path (append (cdr (aref entries 0)) (coerce (subseq entries 1) 'list)))
+    (let* ((pair (editor-variable "mirimacs-test-dispatch"))
+           (invoke (aref pair 1)))
+      (assert (eq callback (aref pair 0)))
+      (loop for fn across pair do
+        (test-mirimacs-native 'callback fn)
+        (test-mirimacs-native 'body (el-compiled-body fn)))
+      (unwind-protect
+           (progn
+             (remhash name *el-globals*)
+             (let ((result (el-funcall invoke nil)))
+               (assert (and (eq (car result) callback) (equal (cdr result) '(t))))))
+        (setf (gethash name *el-globals*) original)))
     (let* ((box (editor-variable "mirimacs-test-functions"))
            (command (aref box 0)) (dynamic (aref box 1)))
       (loop for fn across box do

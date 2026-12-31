@@ -97,6 +97,15 @@
   (unless (equal (setf (cadr a) 3) 3)
     (error "List update failed after rejecting a cycle")))
 
+(let ((left (cons 1 2)) (right (cons 3 (cons 4 5))) (shared (list 'a 'b)))
+  (unless (and (condition-case nil (nconc shared shared 'end) (circular-list t))
+               (condition-case err (nconc 3 nil)
+                 (wrong-type-argument (eq (cadr err) 'consp)))
+               (eq (nconc left nil right 'end) left)
+               (eq (cdr left) right)
+               (equal left '(1 3 4 . end)))
+    (error "nconc lost a dotted spine or followed a newly linked cycle")))
+
 ;; Sequence constructors used through apply still follow function identity
 ;; and validate their final list before consuming it.
 (let* ((args (list 1 2 3))

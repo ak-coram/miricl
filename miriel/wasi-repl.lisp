@@ -9,10 +9,24 @@
   (write-string (if *wasi-pending* "  ...> " "ELISP> "))
   (values))
 
+(defun wasi-register-library-entry (key lexical shorthands entry)
+  ;; The static linker can resolve a function only while loading its unit.
+  ;; Save the callable itself, including for a library first used later.
+  (unless *el-native-libraries*
+    (setq *el-native-libraries* (make-hash-table :test 'equal)))
+  (let ((library (or (gethash key *el-native-libraries*)
+                     (setf (gethash key *el-native-libraries*) (list lexical shorthands)))))
+    (push entry (cddr library))))
+
 (defun wasi-repl-start ()
   (miricl:select-build-target :wasi)
   (setq miricl-compiler:*compile-evaluations* nil)
-  (el-bootstrap-runtime)
+  (maphash (lambda (key library)
+             (declare (ignore key))
+             (setf (cddr library) (nreverse (cddr library))))
+           *el-native-libraries*)
+  (let ((*el-evaluation-mode* :native) (*el-allow-compilation* nil))
+    (el-bootstrap-runtime))
   (reset-terminal-history)
   (setq *wasi-pending* nil *wasi-line* 1 *wasi-start* 0)
   (wasi-prompt))

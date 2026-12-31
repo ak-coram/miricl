@@ -1,5 +1,31 @@
 ;;;; Reinspect the installed bodies and invoke the saved aliases and closures.
 (in-package #:miriel)
+;; Inspect the actual registered targets, including the CL builtins that
+;; live in the runtime instead of a separately compiled native module.
+(let ((*el-allow-compilation* nil))
+  (flet ((native-p (fn)
+           (and (not (miricl-compiler::compiler-primitive 44 fn))
+                (or (miricl-compiler::compiler-primitive 26 fn)
+                    (multiple-value-bind (source closure name) (function-lambda-expression fn)
+                      (declare (ignore closure))
+                      (and (not source) (miricl-compiler::standard-function-name-p name)
+                           (eq fn (fdefinition name))))))))
+    (assert (native-p #'el-real-arithmetic))
+    (dolist (table (list *el-unary-entries* *el-binary-entries*))
+      (maphash (lambda (wrapper entry)
+                 (unless (and (el-subr-name wrapper) (native-p wrapper) (native-p entry))
+                   (error "Missing native primitive entry for ~A" (el-subr-name wrapper))))
+               table)))
+  (let* ((symbol (el-intern "car"))
+         (unary (el-unary-function symbol))
+         (binary (el-binary-function (el-intern "+"))))
+    (assert (and (not (eq unary (el-function symbol)))
+                 (not (eq binary (el-function (el-intern "+"))))))
+    (assert (handler-case (progn (funcall unary 23) nil)
+              (elisp-error (c) (eq (el-error-symbol c) (el-intern "wrong-type-argument")))))
+    (assert (= 42 (funcall binary (funcall unary '(40)) 2)))
+    (assert (= 42.5d0 (funcall binary 40.5d0 2)))
+    (assert (= most-positive-fixnum (funcall binary (1+ most-positive-fixnum) -1)))))
 (dolist (name '("deferred-test-frozen" "deferred-test-live" "deferred-test-caller"
                 "deferred-test-pair" "deferred-test-dynamic" "deferred-test-read-arg"
                 "deferred-test-dynamic-command" "deferred-test-lexical-command"))
@@ -28,16 +54,30 @@
 ;; A command's argument reader shares lexical cells with its body and
 ;; looks up dynamic bindings at invocation time.
 (let ((*el-allow-compilation* nil))
-  (flet ((invoke (name)
-           (let* ((command (el-function (el-intern name)))
-                  (reader (getf (el-lambda-info command) :interactive-entry)))
-             (assert (and reader (miricl-compiler::compiler-primitive 26 reader)
-                          (not (miricl-compiler::compiler-primitive 44 reader))))
+  (flet ((invoke (command)
+           (let ((reader (getf (el-lambda-info command) :interactive-entry)))
+             (dolist (fn (list command (el-compiled-body command) reader))
+               (assert (and fn (miricl-compiler::compiler-primitive 26 fn)
+                            (not (miricl-compiler::compiler-primitive 44 fn)))))
              (apply command (funcall reader)))))
     (progv (list (el-intern "deferred-test-arg")) '(18)
-      (assert (= 19 (invoke "deferred-test-dynamic-command")))
-      (assert (equal '(11 11) (invoke "deferred-test-lexical-command")))
-      (assert (equal '(12 12) (invoke "deferred-test-lexical-command"))))))
+      (assert (= 19 (invoke (el-function (el-intern "deferred-test-dynamic-command")))))
+      ;; The first copy occurs after restoration. Replace just the slot
+      ;; and reconstruct the interactive declaration, as GNU oclosure does.
+      (let* ((command (el-function (el-intern "deferred-test-lexical-command")))
+             (env (el-closure-ref command 2))
+             (factory (car (gethash (last env) *el-open-factories*)))
+             (cells (acons (caar env) 40 (cdr env)))
+             (copy (el-funcall (el-intern "make-interpreted-closure")
+                               (el-closure-ref command 0) (el-closure-ref command 1) cells "Copy"
+                               (list (el-intern "interactive") (el-closure-ref command 5)))))
+        (assert (and factory (miricl-compiler::compiler-primitive 26 factory)
+                     (not (miricl-compiler::compiler-primitive 44 factory))))
+        (assert (and (eq cells (el-closure-ref copy 2)) (equal "Copy" (el-closure-ref copy 4))))
+        (assert (equal '(11 11) (invoke command)))
+        (assert (equal '(41 41) (invoke copy)))
+        (assert (equal '(12 12) (invoke command)))
+        (assert (equal '(42 42) (invoke copy)))))))
 ;; Direct special-form objects survive in function cells as well as in
 ;; the registry. A restored macro can still return one as its operator.
 (assert (eval-source

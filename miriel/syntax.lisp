@@ -52,13 +52,13 @@
 (el-defvar (el-intern "parse-sexp-lookup-properties") nil)
 
 (defun el-syntax-table-p (table)
-  (and (el-char-table-p table) (eq (el-char-table-purpose table) (el-search-symbol "syntax-table"))))
+  (and (el-char-table-p table) (eq (el-char-table-purpose table) (el-intern-literal "syntax-table"))))
 
 (defun el-check-syntax-table (table)
   (if (el-syntax-table-p table) table (el-wrong-type "syntax-table-p" table)))
 
 (defun el-syntax-table ()
-  (el-check-syntax-table (el-value (el-search-symbol "miriel--syntax-table"))))
+  (el-check-syntax-table (el-value (el-intern-literal "miriel--syntax-table"))))
 
 (el-primitives
  ("syntax-table-p" (object) el-syntax-table-p)

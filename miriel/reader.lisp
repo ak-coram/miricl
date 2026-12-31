@@ -9,16 +9,18 @@
         ((equal name "t") t)
         (t (values (intern name *el-standard-obarray*)))))
 
-(defmacro el-search-symbol (name)
-  ;; Give each hot search lookup one private slot. Intern on first use
-  ;; and refresh after UNINTERN clears the symbol's home package. Only
-  ;; the symbol is reusable, never its dynamic or buffer-local value.
+(defun el-cached-symbol (name slot)
+  ;; Intern on first use and refresh after UNINTERN or package replacement.
+  ;; Function cells and dynamic and buffer-local bindings stay live.
+  (let ((symbol (car slot)))
+    (if (and symbol (eq (symbol-package symbol) *el-standard-obarray*))
+        symbol
+        (setf (car slot) (el-intern name)))))
+
+(defmacro el-intern-literal (name)
+  ;; Give each lookup its own mutable slot, even across saved images.
   (unless (stringp name) (error "Expected a literal symbol name, got ~S" name))
-  `(let* ((slot (load-time-value (list nil)))
-          (symbol (car slot)))
-     (if (and symbol (eq (symbol-package symbol) *el-standard-obarray*))
-         symbol
-         (setf (car slot) (el-intern ,name)))))
+  (list 'el-cached-symbol name (list 'load-time-value '(list nil))))
 
 ;; Only the guest read functions honor rebinding of obarray.  Internal
 ;; compiler names and reader operators always use the standard obarray.
@@ -55,8 +57,10 @@
            (eq symbol (gethash (symbol-name symbol) *el-cleared-obarray*)))))
 
 (defun el-keyword-p (x)
-  (and (symbolp x) (el-initial-symbol-p x)
-       (plusp (length (symbol-name x))) (char= (char (symbol-name x) 0) #\:)))
+  (and (symbolp x)
+       (let ((name (symbol-name x)))
+         (and (plusp (length name)) (eql (char name 0) #\:)
+              (el-initial-symbol-p x)))))
 
 (define-condition elisp-error (error)
   ((descriptor :initarg :descriptor :reader el-error-descriptor))

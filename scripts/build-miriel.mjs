@@ -21,19 +21,21 @@ git('diff', '--quiet', 'HEAD', '--', ...inputs, 'COPYING');
 const vm = await loadMiricl(base, {target: wasi ? 'wasi' : 'portable'});
 try {
   if (vm.evaluateClojure || vm.evaluateElisp) throw Error('Build miriel from a plain miricl image.');
-  const platform = wasi ? ['wasi-repl.lisp'] : ['interop.lisp', 'session.lisp',
-    'target.el', 'boot.el', 'interop.el', 'cl-generic.el', 'struct.el', 'collections.el', 'eieio.el',
-    ...inputs.map(name => 'upstream/' + name)];
+  const platform = wasi ? ['wasi-repl.lisp'] : ['interop.lisp', 'session.lisp', 'interop.el'];
   vm.mountFile('/compatibility/utf8.lisp', await readFile(path.join(root, 'compatibility/utf8.lisp')));
   for (const file of ['packages.lisp', 'reader.lisp', 'runtime.lisp', 'numbers.lisp', 'builder.lisp', 'lower.lisp',
     'library-loader.lisp', 'eieio.lisp', 'struct.lisp', 'terminal.lisp',
     'coding.lisp', 'char-table.lisp', 'case-table.lisp', 'category.lisp', 'syntax.lisp', 'regexp.lisp',
-    'completion.lisp', 'threads.lisp', 'process.lisp', 'pipe.lisp', 'time.lisp', ...platform])
+    'completion.lisp', 'threads.lisp', 'process.lisp', 'pipe.lisp', 'time.lisp', ...platform,
+    'target.el', 'boot.el', 'cl-generic.el', 'struct.el', 'collections.el', 'eieio.el',
+    ...inputs.map(name => 'upstream/' + name)])
     vm.mountFile('/miriel/' + file, await readFile(path.join(app, file)));
   const driver = await readFile(path.join(app, 'build.lisp'), 'utf8');
   await vm.evaluateAsync(driver, {source: '/miriel/build.lisp', eof: true});
   await mkdir(site, {recursive: true});
   if (wasi) {
+    const libraries = await readFile(path.join(app, 'compile-wasi.lisp'), 'utf8');
+    await vm.evaluateAsync(libraries, {source: '/miriel/compile-wasi.lisp', eof: true});
     const output = path.join(site, '../frontend-wasi.wasm');
     await writeFile(output, await vm.readFile('/miriel/frontend.wasm'));
     console.log('Built', output);

@@ -28,3 +28,11 @@
       box)))
 
 (defconst mirimacs-test-again (eval-when-compile mirimacs-test-saved))
+
+;; Like GNU's prefilled dispatchers, quote a callback from a record
+;; created before the detached compiler started.
+(defconst mirimacs-test-dispatch
+  (eval-when-compile
+    (let ((fn (cl--generic-generalizer-specializers-function
+               cl--generic-t-generalizer)))
+      (vector fn (eval `(lambda (tag) (cons ',fn (funcall ',fn tag))) t)))))

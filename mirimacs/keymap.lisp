@@ -7,6 +7,12 @@
 (el-defvar (el-intern "help-event-list") nil)
 (el-defvar (el-intern "help-form") nil)
 
+(defun el-keymap-marker ()
+  (el-intern-literal "keymap"))
+
+(defun el-keymap-list-p (object)
+  (and (consp object) (eq (car object) (el-keymap-marker))))
+
 (defun el-keymap (object &optional required access)
   ;; A keymap autoload is a prefix for keymapp and command reading.
   ;; Do not fetch it for display or scanning. Resolve it only when a
@@ -14,22 +20,22 @@
   (let ((map (el-indirect object)))
     (when (and access (symbolp object) (el-autoload-p map))
       (el-list-length map)
-      (when (eq (fifth map) (el-intern "keymap"))
+      (when (eq (fifth map) (el-keymap-marker))
         (when (eq access :test) (return-from el-keymap object))
         (el-load-autoload object map)
         (setq map (el-indirect object))))
-    (cond ((el-guest-form-p map "keymap") (el-list-length map) map)
+    (cond ((el-keymap-list-p map) (el-list-length map) map)
           (required (el-wrong-type "keymapp" object)))))
 
 (defun el-keymapp (object)
   (not (null (el-keymap object nil :test))))
 
 (defun el-map-child-p (object)
-  (or (el-guest-form-p object "keymap") (and object (symbolp object) (el-keymapp object))))
+  (or (el-keymap-list-p object) (and object (symbolp object) (el-keymapp object))))
 
 (defun el-make-map (&optional prompt full)
   ;; GNU retains any non-nil argument.  Only strings act as menu prompts.
-  (append (list (el-intern "keymap")) (when full (list (el-make-char-table (el-intern "keymap"))))
+  (append (list (el-keymap-marker)) (when full (list (el-make-char-table (el-keymap-marker))))
           (when prompt (list prompt))))
 
 (el-defvar (el-intern "input-decode-map") (el-make-map))
@@ -49,7 +55,7 @@
 
 (defun el-map-parent-cell (map)
   (loop for tail on map
-        when (or (null (cdr tail)) (eq (cadr tail) (el-intern "keymap")))
+        when (or (null (cdr tail)) (eq (cadr tail) (el-keymap-marker)))
           return tail))
 
 (defun el-map-parent (map)
@@ -128,13 +134,13 @@
       (when (member value seen :test #'eq) (el-signal "circular-list" (list value)))
       (push value seen)
       (cond ((el-string-p (car value)) (setq value (cdr value)))
-            ((and (eq (car value) (el-intern "menu-item")) (consp (cdr value)))
+            ((and (eq (car value) (el-intern-literal "menu-item")) (consp (cdr value)))
              (let ((definition (cddr value)))
                (setq value
                      (cond ((atom definition) definition)
                            ((not autoload) (car definition))
                            (t (handler-case
-                                  (el-funcall (el-intern "keymap--menu-item-binding") value)
+                                  (el-funcall (el-intern-literal "keymap--menu-item-binding") value)
                                 (elisp-error () nil)))))))
             (t (return)))))
   value)
@@ -143,7 +149,7 @@
 
 (defun el-map-entry (map event &optional local)
   (loop for entry in (cdr map) do
-    (cond ((eq entry (el-intern "keymap")) (when local (return)))
+    (cond ((eq entry (el-keymap-marker)) (when local (return)))
           ((and (el-char-table-p entry) (el-character-key-p event))
            (multiple-value-bind (value found) (el-char-ref entry event)
              (when found (return (values (unless (eq value t) (el-key-element value t)) t)))))
@@ -159,7 +165,7 @@
   (let ((tail map) (lo (car range)) (hi (cdr range)) table)
     (when (> lo hi) (return-from el-map-bind-range value))
     (loop for entry = (cadr tail)
-          while (and (cdr tail) (not (eq entry (el-intern "keymap")))) do
+          while (and (cdr tail) (not (eq entry (el-keymap-marker)))) do
       (if (and (consp entry) (integerp (car entry)) (<= lo (car entry) hi))
           (setf (cdr tail) (cddr tail))
           (progn
@@ -167,7 +173,7 @@
             (setq tail (cdr tail)))))
     (cond (remove (when table (el-clear-char-range table lo hi)))
           (t (unless table
-               (setq table (el-make-char-table (el-intern "keymap")))
+               (setq table (el-make-char-table (el-keymap-marker)))
                (push table (cdr map)))
              (el-set-char-range table range (or value t)))))
   value)
@@ -175,7 +181,7 @@
 (defun el-map-bind (map event value remove)
   (when (consp event) (return-from el-map-bind (el-map-bind-range map event value remove)))
   (loop with insert = map for tail on map for entry = (cadr tail) do
-    (cond ((or (null (cdr tail)) (eq entry (el-intern "keymap")))
+    (cond ((or (null (cdr tail)) (eq entry (el-keymap-marker)))
            (unless remove (push (cons event value) (cdr insert)))
            (return))
           ((el-char-table-p entry)
@@ -193,10 +199,10 @@
 (defun el-walk-keymap (map local visit)
   ;; Visit elements of composed and inherited maps in lookup order.
   ;; A binding whose value is a prefix map is still just one element.
-  (let ((tail (cdr map)) (marker (el-intern "keymap")) pending)
+  (let ((tail (cdr map)) (marker (el-keymap-marker)) pending)
     (loop while (or tail pending) for item = (car tail)
           for child = (and item (not (eq item marker))
-                           (or (symbolp item) (el-guest-form-p item "keymap"))
+                           (or (symbolp item) (el-keymap-list-p item))
                            (el-keymap item)) do
       (cond ((null tail)
              (let ((frame (pop pending)))
@@ -259,7 +265,7 @@
 (defun el-event-parts (event)
   ;; subr.el reads both properties. Function key aliases and read-char
   ;; use the numeric mask, event-basic-type uses the symbolic list.
-  (let* ((key (el-intern "event-symbol-element-mask")) (parts (el-get event key)))
+  (let* ((key (el-intern-literal "event-symbol-element-mask")) (parts (el-get event key)))
     (if (and (consp parts) (symbolp (car parts)) (consp (cdr parts))
              (typep (second parts) '(integer 0 #x0fffffff)))
         parts
@@ -277,7 +283,7 @@
                       (and (> (length tail) 6) (string= "wheel-" tail :end2 6)
                            (not (logtest bits (logior 16 32)))))
               (setq bits (logior bits 8)))
-            (el-put event (el-intern "event-symbol-elements")
+            (el-put event (el-intern-literal "event-symbol-elements")
                     (cons base
                           (loop for bit downfrom 27 to 0
                                 when (logbitp bit bits)
@@ -326,7 +332,7 @@
       (t (el-error "Invalid base event")))))
 
 (defun el-meta-prefix ()
-  (let ((prefix (el-value (el-intern "meta-prefix-char"))))
+  (let ((prefix (el-value (el-intern-literal "meta-prefix-char"))))
     (if (typep prefix '(integer 0 #x07ffffff)) prefix 27)))
 
 (defun el-describe-character (event)
@@ -438,14 +444,14 @@
       (setq map (or (el-keymap prefix nil :load) (el-error "Key sequence starts with a non-prefix key"))))))
 
 (defun el-lookup-maps (object &optional access)
-  (cond ((or (null object) (and (consp object) (not (el-guest-form-p object "keymap"))))
+  (cond ((or (null object) (and (consp object) (not (el-keymap-list-p object))))
          (el-list-length object)
          ;; A list of maps can also contain ordinary keymap entries.
          ;; In particular, help.el probes the cdr of a sparse keymap.
          (let (maps entries)
            (flet ((flush ()
                     (when entries
-                      (push (cons (el-intern "keymap") (nreverse entries)) maps)
+                      (push (cons (el-keymap-marker) (nreverse entries)) maps)
                       (setq entries nil))))
              (dolist (item object)
                (let ((map (el-keymap item nil access)))
@@ -470,7 +476,7 @@
              (loop while (el-map-child-p (car tail))
                    do (push (el-keymap (pop tail) t :load) children))
              (when tail
-               (push (if (el-guest-form-p tail "keymap") tail (cons (el-intern "keymap") tail)) maps))
+               (push (if (el-keymap-list-p tail) tail (cons (el-keymap-marker) tail)) maps))
              (setq maps (nreconc children maps)))))
         (t
          (multiple-value-bind (value found) (el-map-entry map event)
@@ -480,7 +486,7 @@
                    (prefixes (return))
                    (t (return-from el-lookup-event value))))))))
     (if (cdr prefixes)
-        (cons (el-intern "keymap") (nreverse prefixes))
+        (cons (el-keymap-marker) (nreverse prefixes))
         (car prefixes))))
 
 (defun el-lookup-events (map events &optional defaults)
