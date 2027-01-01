@@ -663,6 +663,17 @@
       (collect-maps (el-value (el-intern "minor-mode-map-alist")) overrides))
     (nreverse maps)))
 
+(def-el "minor-mode-key-binding" (key &optional accept-default)
+  "Return the visible minor mode bindings of KEY as (MODE . BINDING) pairs."
+  ;; A leading command shadows every later map. Once a prefix has
+  ;; matched, collect all prefix maps, even across intervening commands.
+  (let (prefixes)
+    (dolist (entry (el-minor-mode-maps t) (nreverse prefixes))
+      (let ((binding (el-lookup-key (cdr entry) key accept-default)))
+        (when (and binding (not (typep binding 'fixnum)))
+          (cond ((el-keymapp binding) (push (cons (car entry) binding) prefixes))
+                ((null prefixes) (return (list (cons (car entry) binding))))))))))
+
 ;; Like intervals.c (get_local_map), try the character under the
 ;; cursor before testing what would be inherited on insertion.
 (defun el-property-map (pos prop)
@@ -859,8 +870,12 @@
   (el-set-map-parent local (el-value (el-intern "function-key-map")))
   (el-defvar (el-intern "local-function-key-map") local))
 (el-defvar (el-intern "special-event-map") (el-make-map))
-(el-define-key (el-value (el-intern "special-event-map"))
-               (vector (el-intern "thread-event")) (el-intern "thread-handle-event"))
+(dolist (entry '(("thread-event" "thread-handle-event")
+                 ("file-notify" "file-notify-handle-event")
+                 ("sleep-event" "ignore")
+                 ("config-changed-event" "ignore")))
+  (el-define-key (el-value (el-intern "special-event-map"))
+                 (vector (el-intern (first entry))) (el-intern (second entry))))
 
 (el-defvar (el-intern "describe-bindings-check-shadowing-in-ranges") nil)
 

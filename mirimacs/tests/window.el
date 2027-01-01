@@ -14,6 +14,74 @@
       (eq (previous-window (minibuffer-window) t) (selected-window)))
  'window-order)
 
+;; Lisp callers use GNU's movement functions, even when interactive
+;; keyboard commands have separate bindings for the text display.
+(save-window-excursion
+  (with-temp-buffer
+    (set-window-buffer nil (current-buffer))
+    (insert "one\ntwo\nthree")
+    (goto-char 1)
+    (let ((noninteractive nil) (goal-column nil) (temporary-goal-column nil)
+          (line-move-visual t) (truncate-lines t))
+      (mirimacs-window-check
+       (and (not (long-line-optimizations-p))
+            (not (display--line-is-continued-p))
+            (progn (line-move 1 t) (= (point) 5)))
+       'visual-line-move)
+      (let ((truncate-lines nil) (auto-window-vscroll t) (scroll-conservatively 0)
+            (defining-kbd-macro nil) (executing-kbd-macro nil))
+        (next-line 1 t)
+        (mirimacs-window-check (= (point) 9) 'automatic-vscroll))
+      (let ((visual-order-cursor-movement t))
+        (right-char 1)
+        (mirimacs-window-check
+         (and (= (point) 10) (= (move-point-visually 0) 9)
+              (condition-case err (move-point-visually nil)
+                (wrong-type-argument (eq (cadr err) 'fixnump)))
+              (progn (goto-char (point-max))
+                     (condition-case nil (move-point-visually 1) (end-of-buffer t))))
+         'visual-character)))
+    (let ((noninteractive t))
+      (mirimacs-window-check
+       (and (not (window-line-height)) (not (window-largest-empty-rectangle))
+            (condition-case nil (window-line-height nil t) (wrong-type-argument t))
+            (condition-case nil (window-lines-pixel-dimensions t) (wrong-type-argument t)))
+       'batch-lines))))
+
+(save-window-excursion
+  (let ((main (selected-window)) (other-window-scroll-buffer nil)
+        (other-window-scroll-default nil))
+    (mirimacs-window-check
+     (condition-case nil (progn (other-window-for-scrolling) nil) (error t))
+     'no-other-window)
+    (with-temp-buffer
+      (insert "first\nsecond\nthird")
+      (goto-char 1)
+      (let* ((other-window-scroll-buffer (current-buffer))
+             (other-window-scroll-default #'ignore)
+             (side (other-window-for-scrolling)))
+        (mirimacs-window-check
+         (and (eq (window-buffer side) (current-buffer)) (not (eq side main))
+              (eq side (other-window-for-scrolling)))
+         'pop-up-scroll-buffer)
+        (let ((other-window-scroll-buffer nil))
+          (mirimacs-window-check
+           (and (condition-case nil (other-window-for-scrolling) (wrong-type-argument t))
+                (let ((other-window-scroll-default (lambda () side)))
+                  (eq side (other-window-for-scrolling))))
+           'scroll-default))
+        (select-window main)
+        (let ((time (window-use-time main)))
+          (mirimacs-window-check
+           (and (not (window-bump-use-time)) (= time (window-bump-use-time side))
+                (< (window-use-time side) (window-use-time main))
+                (with-selected-window side (not (window-bump-use-time main))))
+           'bump-window))
+        (scroll-other-window 1)
+        (mirimacs-window-check
+         (and (eq (selected-window) main) (= (window-start side) 7))
+         'scroll-other)))))
+
 (let* ((win (selected-window)) (prior (window-buffer win))
        (text (generate-new-buffer "mirimacs-text-size")))
   (unwind-protect

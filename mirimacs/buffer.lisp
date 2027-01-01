@@ -269,6 +269,7 @@
 (pushnew (el-intern "enable-multibyte-characters") *el-constants*)
 (dolist (name '("last-command-event" "last-command" "inhibit-read-only" "inhibit-field-text-motion"
                 "inhibit-modification-hooks" "before-change-functions" "after-change-functions"
+                "combine-after-change-calls"
                 "post-self-insert-hook" "kill-ring" "undo-in-progress" "undo-inhibit-record-point"))
   (el-defvar (el-intern name) nil))
 (dolist (name '("beginning-of-buffer" "end-of-buffer" "buffer-read-only"))
@@ -1435,12 +1436,18 @@
   (unless (el-buffer-modified *el-buffer*)
     (el-change-file *el-buffer*)))
 
+;; GNU's combine-after-change-calls binds a special variable around
+;; the edits and calls combine-after-change-execute on unwind.  Keep
+;; the enclosing span in current coordinates, plus its net growth.
+(defstruct el-change buffer start end delta)
+(defvar *el-pending-change* nil)
+
 (defun el-need-change-probe-p ()
   ;; Substitutions and property edits can be no-ops. In that case
   ;; avoid notifying hooks or scheduling a new undo boundary.
   (or (not (eq (el-undo-list) t))
       (and (not (el-value (el-intern-literal "inhibit-modification-hooks")))
-           (or (el-first-change-file)
+           (or *el-pending-change* (el-first-change-file)
                (el-value (el-intern-literal "before-change-functions"))
                (el-text-overlay-markers (el-current-text))))))
 
@@ -1468,9 +1475,12 @@
       (editor-lock-file file)))
   (let* ((inhibit (el-intern-literal "inhibit-modification-hooks"))
          (sym (el-intern-literal "before-change-functions")) (normal (el-value sym))
-         (size (- end start)) hooks)
+         (size (- end start)) hooks flush)
     (when (and (not (el-value inhibit))
-               (or normal (setq hooks (el-overlay-change-hooks start end))))
+               (or (setq flush (and *el-pending-change*
+                                    (or (not (eq *el-buffer* (el-change-buffer *el-pending-change*)))
+                                        (not (el-combine-after-change-p)))))
+                   normal (setq hooks (el-overlay-change-hooks start end))))
       ;; Check before calling user code, then check the live text at commit.
       (el-check-text-change start end)
       ;; Like signal_before_change in insdel.c, keep the caller's
@@ -1478,18 +1488,26 @@
       ;; A nested deletion can put all three markers in the undo list.
       (let ((buffer *el-buffer*) anchor left right)
         (unwind-protect
-             (progv (list inhibit) (list (el-binding-value inhibit t))
+             (progn
                (when preserve (setq anchor (el-copy-marker start)))
-               (when normal
-                 (setq left (el-copy-marker start) right (el-copy-marker end))
-                 (el-run-change-hook sym start end)
+               (when (or flush normal)
+                 (setq left (el-copy-marker start) right (el-copy-marker end)))
+               ;; An overlay can make a later edit non-deferrable. Deliver
+               ;; the previous span while its coordinates are still valid.
+               (when flush
+                 (el-flush-after-change)
                  (unless (el-buffer-name buffer) (el-error "Change hook killed its buffer"))
-                 (unless (eq buffer *el-buffer*) (el-set-buffer buffer))
-                 ;; A normal hook can change both the region and the
-                 ;; overlays covering it before overlay hooks run.
-                 (setq start (el-position left) end (el-position right)
-                       hooks (el-overlay-change-hooks start end)))
-               (when hooks (el-run-overlay-change-hooks hooks start end))
+                 (setq start (el-position left) end (el-position right) normal (el-value sym)))
+               (progv (list inhibit) (list (el-binding-value inhibit t))
+                 (when normal
+                   (el-run-change-hook sym start end)
+                   (unless (el-buffer-name buffer) (el-error "Change hook killed its buffer"))
+                   (unless (eq buffer *el-buffer*) (el-set-buffer buffer)))
+                 ;; Either callback can change the region or its overlays.
+                 (when left
+                   (setq start (el-position left) end (el-position right)
+                         hooks (el-overlay-change-hooks start end)))
+                 (when hooks (el-run-overlay-change-hooks hooks start end)))
                (unless (el-buffer-name buffer) (el-error "Change hook killed its buffer"))
                (when anchor (setq start (el-position anchor))))
           (when right (el-set-marker right nil))
@@ -1500,7 +1518,7 @@
     ;; in other buffers cannot replace its after-change callbacks.
     (values hooks start (min (el-point-max) (+ start size)))))
 
-(defun el-after-change (hooks start end old)
+(defun el-notify-after-change (hooks start end old)
   (let ((inhibit (el-intern-literal "inhibit-modification-hooks"))
         (sym (el-intern-literal "after-change-functions")) (buffer *el-buffer*))
     (when (and (or hooks (el-value sym)) (not (el-value inhibit)))
@@ -1513,6 +1531,52 @@
                (el-run-overlay-change-hooks hooks start end old))
              (unless (el-buffer-name buffer) (el-error "Change hook killed its buffer")))
         (when (el-buffer-name buffer) (el-set-buffer buffer))))))
+
+(defun el-defer-after-change (start end old)
+  (let ((change *el-pending-change*) (delta (- end start old)))
+    (if change
+        ;; The old right edge shifts by DELTA for edits to its left.
+        ;; An edit touching or beyond it supplies the new right edge.
+        (miricl-threads:without-interrupts
+          (setf (el-change-start change) (min start (el-change-start change))
+                (el-change-end change) (max end (+ (el-change-end change) delta)))
+          (incf (el-change-delta change) delta))
+        (setq *el-pending-change*
+              (make-el-change :buffer *el-buffer* :start start :end end :delta delta)))))
+
+(defun el-flush-after-change ()
+  (let* ((change *el-pending-change*) (buffer (el-change-buffer change)))
+    ;; Detach the batch before calling Lisp, even if a hook throws.
+    (setq *el-pending-change* nil)
+    (when (el-buffer-name buffer)
+      (el-with-thread-buffer (buffer)
+        (let ((start (el-change-start change)) (end (el-change-end change)))
+          (el-notify-after-change nil start end (- end start (el-change-delta change))))))))
+
+(def-el "combine-after-change-execute" ()
+  ;; In a nested call, the outer dynamic binding is still in effect.
+  (when (and *el-pending-change* (not (el-value (el-intern-literal "combine-after-change-calls"))))
+    (el-flush-after-change))
+  nil)
+
+(defun el-combine-after-change-p ()
+  (and (el-value (el-intern-literal "combine-after-change-calls"))
+       (not (find *el-buffer* (el-text-overlay-markers (el-current-text)) :key #'el-marker-buffer))
+       ;; Like insdel.c, allow the local syntax cache invalidator when
+       ;; it is the only before-change hook.
+       (let* ((sym (el-intern-literal "before-change-functions")) (before (el-value sym)))
+         (or (null before)
+             (and (consp before) (eq t (car before)) (consp (cdr before))
+                  (eq (cadr before) (el-intern-literal "syntax-ppss-flush-cache"))
+                  (null (cddr before)) (null (let ((*el-locals* nil)) (el-value sym))))))))
+
+(defun el-after-change (hooks start end old)
+  (when (and (or hooks (el-value (el-intern-literal "after-change-functions")))
+             (not (el-value (el-intern-literal "inhibit-modification-hooks"))))
+    (cond ((and (not hooks) (el-combine-after-change-p))
+           (el-defer-after-change start end old))
+          (t (when *el-pending-change* (el-flush-after-change))
+             (el-notify-after-change hooks start end old)))))
 
 (defun el-relocated-position (pos start end added advance)
   (cond ((< pos start) pos)
@@ -1791,6 +1855,14 @@
   (let ((code (el-check-char-code character)) (n (or count 1)))
     (unless (typep n 'fixnum) (el-wrong-type "fixnump" n))
     (when (plusp n) (el-insert (el-repeated-character n code) nil inherit))))
+
+(def-el "insert-byte" (byte count &optional inherit)
+  (unless (typep byte 'fixnum) (el-wrong-type "fixnump" byte))
+  (unless (<= 0 byte 255) (el-signal "args-out-of-range" (list byte 0 255)))
+  ;; In multibyte buffers high bytes belong to the eight-bit charset.
+  (el-insert-char (if (and (>= byte 128) (el-value (el-intern-literal "enable-multibyte-characters")))
+                      (+ #x3fff00 byte) byte)
+                  count inherit))
 
 (defun el-overwrite-span (code count mode)
   ;; Return how many characters to replace and how many columns of

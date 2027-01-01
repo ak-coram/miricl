@@ -11,7 +11,6 @@
 (defvar *el-children* nil)
 (defvar *el-last-thread-error* nil)
 (defvar *el-thread-event-handler* nil)
-(defvar *el-thread-events* nil)
 (el-defvar (el-intern "main-thread") *el-main-thread*)
 (setf (gethash 'el-thread *el-struct-types*) (el-intern "thread"))
 (let ((killed (el-intern "thread-buffer-killed")))
@@ -144,16 +143,6 @@
            (setf (el-thread-pending thread) nil)
            (el-signal pending)))))))
 
-(defun el-thread-events-p ()
-  (and *el-thread-events* (eq *el-thread* *el-main-thread*)))
-
-(defun el-dispatch-thread-events ()
-  ;; A child can post another event while the previous handler runs.
-  ;; Leave subsequent events queued if the handler exits nonlocally.
-  (loop while (el-thread-events-p)
-        do (funcall *el-thread-event-handler*
-                    (miricl-threads:without-interrupts (pop *el-thread-events*)))))
-
 (def-el "thread-signal" (thread error-symbol data)
   (el-check-thread thread)
   (el-check-symbol error-symbol)
@@ -161,9 +150,7 @@
   (cond ((eq thread *el-thread*) (el-funcall (el-intern "signal") error-symbol data))
         ((eq thread *el-main-thread*)
          (if *el-thread-event-handler*
-             (let ((event (list (el-intern "thread-event") *el-thread* error-symbol data)))
-               (miricl-threads:without-interrupts
-                 (setq *el-thread-events* (nconc *el-thread-events* (list event)))))
+             (funcall *el-thread-event-handler* (list (el-intern "thread-event") *el-thread* error-symbol data))
              ;; Standalone miriel has no editor event loop.
              (el-funcall (el-intern "message") "Error %s: %S" *el-thread* (list error-symbol data))))
         (t (miricl-threads:without-interrupts

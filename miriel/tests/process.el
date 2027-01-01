@@ -107,6 +107,30 @@
           (error "The final reply or EOF was lost")))
     (dolist (p (list client peer listener))
       (when (process-live-p p) (delete-process p)))))
+;; A failed nonblocking connection stays registered until deleted.  Closing
+;; it inside its sentinel must deliver "deleted" to the replacement sentinel.
+(dolist (automatic '(t nil))
+  (let* ((delete-exited-processes automatic)
+         events
+         (client (make-network-process
+                  :name "refused" :remote [127 0 0 1 0] :nowait t :noquery t
+                  :sentinel
+                  (lambda (p _msg)
+                    (push (list (process-status p) (eq (get-process (process-name p)) p)) events)
+                    (set-process-sentinel
+                     p (lambda (q msg)
+                         (push (list (process-status q) (eq (get-process (process-name q)) q)
+                                     msg) events)))
+                    (delete-process p)))))
+    (unwind-protect
+        (progn
+          (accept-process-output client)
+          (unless (and (equal events (list (list 'closed (not automatic) "deleted\n") '(failed t)))
+                       (eq (process-status client) 'closed)
+                       (zerop (process-exit-status client))
+                       (not (get-process (process-name client))))
+            (error "Failed connection not deleted correctly: %S" events)))
+      (delete-process client))))
 (let ((address [0 254 65535 0 0 0 0 0 2000]))
   (unless (and (equal (format-network-address address) "[0:fe:ffff:0:0:0:0:0]:2000")
                (equal (format-network-address address t) "0:fe:ffff:0:0:0:0:0")

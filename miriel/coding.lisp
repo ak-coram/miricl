@@ -607,13 +607,14 @@
   (let ((variants (el-coding-eol (el-coding name))))
     (if (and (integerp ending) (vectorp variants)) (aref variants ending) name)))
 
-(defun el-encode-charset-string (string spec convert eol finish)
+(defun el-encode-charset-string (string spec convert eol finish prefer)
   ;; consume_chars recognizes valid internal sequences even in a
   ;; unibyte source. Other high bytes pass through verbatim.
   (when (el-byte-string-p string)
     (setq string (el-decode-emacs-utf8 string 0 (length string) :encode)))
   (let* ((default (or (el-plist-get (el-coding-plist spec) (el-intern ":default-char")) 32))
          (fallback (logand 255 (el-check-char-code default)))
+         (runs (and prefer (reverse (el-string-runs string))))
          (bytes (make-array (length string) :element-type '(unsigned-byte 8)
                             :adjustable t :fill-pointer 0)))
     (flet ((emit (c)
@@ -624,6 +625,10 @@
                (loop for i downfrom (1- (or width 1)) to 0
                      do (vector-push-extend (ldb (byte 8 (* i 8)) (or code fallback)) bytes)))))
       (dotimes (i (length string))
+        ;; A decoded character can belong to several encodable charsets.
+        ;; Pass the original charset to encoders that honor this preference.
+        (when (and runs (= (caar runs) i))
+          (funcall prefer (el-plist-get (cdr (pop runs)) (el-intern "charset"))))
         (let ((c (el-string-code string i)))
           ;; Only a newline character is subject to EOL conversion.
           (when (= c 10) (case eol (1 (emit 13)) (2 (setq c 13))))
@@ -654,13 +659,13 @@
           (when (and (null runs) (plusp out)) (push (list 0) runs))
           (push (list out (el-intern "charset") charset) runs)
           (setq last charset))
-        (if c
-            (progn (setf (aref units out) c) (incf out))
-            ;; Preserve every byte of a complete but unmapped sequence.
-            ;; Its trailing bytes cannot begin another character.
-            (loop for j from i below (+ i width) do
-              (setf (aref units out) (el-multibyte-code string j))
-              (incf out)))
+        (cond ((eq c :designation)) ; changes decoder state without producing text
+              (c (setf (aref units out) c) (incf out))
+              ;; Preserve every byte of a complete but unmapped sequence.
+              ;; Its trailing bytes cannot begin another character.
+              (t (loop for j from i below (+ i width) do
+                   (setf (aref units out) (el-multibyte-code string j))
+                   (incf out))))
         (incf i width)))
     (when (< out size) (setq units (subseq units 0 out)))
     (when (vectorp eol)
@@ -677,8 +682,8 @@
     (values units coding (- (length units) extra))))
 
 (defun el-convert-charset-string (string coding spec encode eol unibyte)
-  (multiple-value-bind (convert finish) (funcall *el-charset-codec* spec encode)
-    (if encode (values (el-encode-charset-string string spec convert eol finish) coding)
+  (multiple-value-bind (convert finish prefer) (funcall *el-charset-codec* spec encode)
+    (if encode (values (el-encode-charset-string string spec convert eol finish prefer) coding)
         (el-decode-charset-string string coding convert eol unibyte))))
 
 (defun el-detect-byte-codings (bytes &optional prefer-utf-8)
@@ -761,6 +766,7 @@
          (result
            (cond ((or (eq (el-coding-category spec) (el-intern "coding-category-charset"))
                       (eq (el-coding-category spec) (el-intern "coding-category-emacs-mule"))
+                      (eq (el-coding-category spec) (el-intern "coding-category-iso-7"))
                       (eq (el-coding-category spec) (el-intern "coding-category-iso-8-2")))
                   (return-from el-convert-octets
                     (el-convert-charset-string string coding spec encode eol (eq region :unibyte))))

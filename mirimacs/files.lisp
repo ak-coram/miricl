@@ -459,6 +459,14 @@
 
 (setq *el-coding-receiver* #'editor-coding-receiver)
 
+(defun editor-coding-input (start end output-coding)
+  ;; G0 designations can distinguish two spellings of the same
+  ;; character. Retain the charset property for this encoder.
+  (if (and output-coding
+           (eq (el-coding-category (el-coding output-coding)) (el-intern "coding-category-iso-7")))
+      (el-copy-buffer-substring start end)
+      (el-buffer-value start end)))
+
 (defun editor-convert-in-place (from to coding encode)
   ;; Read after the before-change hook, since it can relocate the region.
   (multiple-value-bind (hooks start end) (el-before-change from to t)
@@ -466,7 +474,8 @@
       (el-region-bounds start end)
       (el-check-text-change start end)
       (multiple-value-bind (result used count post)
-          (editor-convert-for-buffer *el-buffer* (el-buffer-value start end) coding encode)
+          (editor-convert-for-buffer *el-buffer* (editor-coding-input start end (and encode coding))
+                                     coding encode)
         (let ((new (el-insertion-text (editor-coded-text result))))
           (miricl-threads:without-interrupts
             (unless (and (eq text (el-current-text)) (= tick (el-text-tick text)))
@@ -497,8 +506,9 @@
     (multiple-value-bind (answer used)
         (cond ((or (null destination) (eq destination *el-buffer*))
                (editor-convert-in-place a b coding encode))
-              ((eq destination t) (el-convert-string (el-buffer-value a b) coding encode t))
-              (t (editor-coding-receiver destination (el-buffer-value a b) coding encode)))
+              (t (let ((input (editor-coding-input a b (and encode coding))))
+                   (if (eq destination t) (el-convert-string input coding encode t)
+                       (editor-coding-receiver destination input coding encode)))))
       (editor-set "last-coding-system-used" used)
       answer)))
 
@@ -2042,8 +2052,8 @@
       (handler-case (miricl-utf8:decode (el-utf8-encode value t))
         (error () (el-error "Cannot write non-UTF-8 data to a text file")))))
 
-(defun editor-output-region (start end annotations)
-  (if (null annotations) (el-buffer-value start end)
+(defun editor-output-region (start end annotations coding)
+  (if (null annotations) (editor-coding-input start end coding)
       ;; An annotation is inserted before its position. One at END
       ;; follows the last character written. Keep raw characters intact
       ;; until the coding system has been selected.
@@ -2051,10 +2061,10 @@
         (dolist (entry annotations)
           (let ((pos (car entry)))
             (when (<= at pos end)
-              (push (el-buffer-value at pos) parts)
+              (push (editor-coding-input at pos coding) parts)
               (push (cdr entry) parts)
               (setq at pos))))
-        (push (el-buffer-value at end) parts)
+        (push (editor-coding-input at end coding) parts)
         (el-concat-characters (nreverse parts)))))
 
 (defun editor-write-formats (auto-save)
@@ -2132,6 +2142,7 @@
     ;; Mule resolves undecided encodings using the coding cookie and
     ;; the text being written, and checks charset representability.
     (when (and (or (eq category (el-intern "coding-category-undecided"))
+                   (eq category (el-intern "coding-category-iso-7"))
                    (eq category (el-intern "coding-category-charset")))
                select (el-fboundp select))
       (setq coding (or (el-funcall select start end coding nil file) coding)))
@@ -2152,7 +2163,10 @@
             ;; An automatically selected UTF-8 coding still writes a
             ;; unibyte string's original octets, including raw bytes.
             (and (el-byte-string-p text) (not (editor-variable "coding-system-for-write"))))
-        (el-convert-string text coding t t)
+        ;; A failed file encoding must leave the original bytes intact.
+        ;; ISO 2022 uses its substitution character only for explicit
+        ;; string and region conversions.
+        (el-convert-string text coding (if (eq category (el-intern "coding-category-iso-7")) :file t) t)
         (editor-encode-text (editor-output-string text) coding))))
 
 (defvar *editor-auto-saving* nil)
@@ -2193,7 +2207,7 @@
                      (setq coding (if (and auto-save (not visiting)) (el-intern "utf-8-emacs-unix")
                                       (editor-write-coding from to file append visit lockname)))
                      (editor-set "last-coding-system-used" coding)
-                     (let* ((text (if (el-string-p from) from (editor-output-region from to annotations)))
+                     (let* ((text (if (el-string-p from) from (editor-output-region from to annotations coding)))
                             (encoded (editor-encode-output text coding)))
                        (setq contents (editor-write-at file previous encoded append))
                        (editor-write-file file contents previous

@@ -6,6 +6,7 @@
 (defvar *editor-display-commands* nil)
 (defvar *editor-dispatching* nil)
 (defvar *editor-keys* #())
+(defvar *editor-special-keys* nil)
 (defvar *editor-single-start* 0)
 (defvar *editor-raw-keys* #())
 (defvar *editor-key-names* (make-hash-table :test 'equal))
@@ -68,6 +69,8 @@
 ;; and the keystrokes that end the definition never enter the macro.
 (defvar *editor-macro-events* nil)
 (defvar *editor-macro-committed* nil)
+(defvar *editor-special-events* nil)
+(defvar *editor-special-tail* nil)
 
 (defun editor-store-macro-event (event)
   (when (editor-variable "defining-kbd-macro")
@@ -81,6 +84,8 @@
 
 (defun editor-discard-input ()
   (when (editor-variable "defining-kbd-macro") (editor-end-recording))
+  (miricl-threads:without-interrupts
+    (setq *editor-special-events* nil *editor-special-tail* nil))
   (editor-set "unread-command-events" nil))
 
 (el-defvar (el-intern "num-input-keys") 0)
@@ -250,7 +255,7 @@
                    (,(read-elisp "(set-frame-property--interactive \"Frame height: \" (frame-height))")
                     "set-frame-height")
                    ("" "undo" "newline" "yank" "beginning-of-buffer" "end-of-buffer" "eval-buffer"
-                    "widen" "do-auto-save")
+                    "widen" "do-auto-save" "redraw-display")
                    ("r" "kill-region" "kill-ring-save" "copy-region-as-kill" "delete-region" "eval-region"
                     "narrow-to-region" "base64-encode-region" "base64url-encode-region" "base64-decode-region")
                    ("MSearch: " "search-forward")
@@ -485,7 +490,8 @@
     (labels ((invoke (args)
                (el-list-length args)
                (when record (editor-record-command command args (nreverse kinds)))
-               (let ((*editor-keys* (or keys *editor-keys*)))
+               ;; Special events supply interactive `e' without becoming command keys.
+               (let ((*editor-keys* (if (and keys (not (eq keys *editor-special-keys*))) keys *editor-keys*)))
                  ;; callint.c passes the designator through argument
                  ;; reading. Keep the alias in the backtrace and honor a
                  ;; definition installed by the interactive form.
@@ -780,9 +786,85 @@
 (defun editor-pending-queue ()
   (find-if #'el-value *editor-queues*))
 
+(el-defvar (el-intern "input-pending-p-filter-events") t)
+(el-defvar (el-intern "while-no-input-ignore-events")
+           (mapcar #'el-intern '("sleep-event" "thread-event" "file-notify" "select-window"
+                                 "help-echo" "move-frame" "iconify-frame" "make-frame-visible"
+                                 "focus-in" "focus-out" "config-changed-event" "selection-request"
+                                 "monitors-changed" "toolkit-theme-changed")))
+
+(defun editor-ignore-event-p (kind)
+  ;; keyboard.c only maps some event kinds to an ignore-list symbol.
+  (el-search-list (and (member kind (mapcar #'el-intern '("file-notify" "sleep-event" "focus-in" "focus-out"
+                                                          "iconify-frame" "make-frame-visible")))
+                       kind)
+                  (editor-variable "while-no-input-ignore-events") :eq nil))
+
+(defun editor-pending-input ()
+  (or (editor-pending-queue)
+      (and (eq *el-thread* *el-main-thread*)
+           (loop for (kind) in *editor-special-events*
+                 thereis (not (if (editor-variable "input-pending-p-filter-events")
+                                  (editor-ignore-event-p kind)
+                                  (or (eq kind (el-intern "focus-in")) (eq kind (el-intern "focus-out")))))))))
+
 (def-el "input-pending-p" (&optional check-timers)
-  (not (null (or (editor-pending-queue)
-                 (and check-timers (el-wait-with-timers 0 #'editor-pending-queue))))))
+  (not (null (or (editor-pending-input)
+                 (and check-timers (el-wait-with-timers 0 #'editor-pending-input))))))
+
+;; Only input reads dispatch these events. A timer or a process filter
+;; can post one during sleep-for without reentering the user's callback.
+(defun editor-queue-special-event (event)
+  (let ((cell (list event)))
+    (when (miricl-threads:without-interrupts
+            (prog1 (null *editor-special-events*)
+              (if *editor-special-tail* (setf (cdr *editor-special-tail*) cell)
+                  (setq *editor-special-events* cell))
+              (setq *editor-special-tail* cell)))
+      (el-process-wake)
+      (el-host-process-ready)))
+  (let ((tag (editor-variable "throw-on-input")))
+    (when (and tag (not (editor-ignore-event-p (car event))))
+      (editor-set "quit-flag" tag)))
+  nil)
+(setq *el-thread-event-handler* #'editor-queue-special-event)
+
+(defun editor-special-handler (kind)
+  (el-lookup-key (editor-variable "special-event-map") (vector kind)))
+
+(def-el "insert-special-event" (event)
+  (unless (consp event) (el-wrong-type "consp" event))
+  ;; As in make_lispy_event, preserve the payload but capture the kind
+  ;; now. Inserted events have no originating frame.
+  (let ((kind (car event)))
+    (flet ((invalid () (el-signal "error" (list "Invalid special event kind" kind))))
+      (unless (and (symbolp kind) (editor-special-handler kind)) (invalid))
+      (editor-queue-special-event
+       (cond ((member kind (mapcar #'el-intern '("file-notify" "thread-event" "sleep-event")))
+              (cons kind (cdr event)))
+             ((eq kind (el-intern "config-changed-event")) (list kind (cdr event) nil))
+             ((eq kind (el-intern "save-session")) (list kind (cdr event)))
+             ((or (eq kind (el-intern "focus-in")) (eq kind (el-intern "focus-out"))) (list kind nil))
+             ((member kind (mapcar #'el-intern '("iconify-frame" "make-frame-visible" "delete-frame" "move-frame")))
+              (list kind (list nil)))
+             (t (invalid)))))))
+
+(defun editor-read-ready ()
+  ;; An earlier command may rebind the map or add unread input. Pop
+  ;; only the current event in case its handler exits nonlocally.
+  (loop for queue = (editor-pending-queue)
+        for event = (when (and (not queue) (eq *el-thread* *el-main-thread*))
+                      (miricl-threads:without-interrupts
+                        (prog1 (pop *editor-special-events*)
+                          (unless *editor-special-events* (setq *editor-special-tail* nil)))))
+        when queue return queue
+        while event
+        do (let ((handler (editor-special-handler (car event))))
+             (if handler
+                 (let ((*editor-special-keys* (vector event)))
+                   (editor-set "last-input-event" event)
+                   (el-funcall (el-intern "command-execute") handler nil *editor-special-keys* t))
+                 (editor-set "unread-command-events" (list (cons t event)))))))
 
 (el-primitives ("store-kbd-macro-event" (event) editor-store-macro-event))
 
@@ -894,7 +976,9 @@
 
 (defun editor-read-deadline ()
   (let ((wait (and *editor-composing* (editor-input-waiting *editor-composing*))))
-    (and (integerp wait) wait)))
+    (typecase wait
+      (integer wait)
+      (cons (cdr wait)))))
 
 (defun editor-more-input (seconds sequence)
   (let ((state *editor-reading-input*)
@@ -904,7 +988,12 @@
       ;; A deferred quit must not unwind between publishing WAITING
       ;; and notifying the dispatcher, or while the display owns input.
       (miricl-threads:without-interrupts
-        (setf (editor-input-waiting state) (or deadline (if sequence :sequence t)))
+        ;; The display thread cannot see the caller's dynamic bindings.
+        ;; Publish tracking along with the deadline on each input wait.
+        (setf (editor-input-waiting state)
+              (if (editor-variable "track-mouse")
+                  (cons :tracking deadline)
+                  (or deadline (if sequence :sequence t))))
         (miricl-threads:signal-semaphore (editor-input-ready state))
         (el-thread-wait (lambda () (miricl-threads:wait-on-semaphore (editor-input-resume state)))))
       (let ((key (editor-input-key state)))
@@ -918,7 +1007,7 @@
               ;; read-event. Run it on the suspended command's stack.
               ((eq key *editor-timer-event*)
                (let ((*el-idle-start* *editor-idle-start*)) (el-wait-with-timers 0))
-               (when (editor-pending-queue) (return key))
+               (when (editor-read-ready) (return key))
                (when (and deadline (>= (get-internal-real-time) deadline)) (return nil)))
               ;; Pasted newlines are literal text, never commands.
               ((and *editor-prompt* (stringp key))
@@ -995,20 +1084,14 @@
             (if (and (el-string-p macro) (<= 128 key 255)) (logior #x8000000 (- key 128))
                 key)))))))
 
-(defun editor-handle-thread-event (event)
-  (let ((handler (el-lookup-key (editor-variable "special-event-map") (vector (car event)))))
-    (when handler
-      (editor-set "last-input-event" event)
-      (editor-call handler nil (vector event)))))
-(setq *el-thread-event-handler* #'editor-handle-thread-event)
-
 (defun editor-read-event (inherit &optional single wait seconds sequence)
   (loop
-    (el-dispatch-thread-events)
     (let* ((queue (or (editor-pending-queue)
-                      (and wait (not (or *editor-switch-frame* (editor-variable "executing-kbd-macro")))
-                           (el-wait-with-timers (if (and seconds (not *editor-reading-input*)) seconds 0)
-                                                #'editor-pending-queue))))
+                      (unless (or *editor-switch-frame* (editor-variable "executing-kbd-macro"))
+                        (if wait
+                            (el-wait-with-timers (if (and seconds (not *editor-reading-input*)) seconds 0)
+                                                 (if (eql seconds 0) #'editor-pending-queue #'editor-read-ready))
+                            (editor-read-ready)))))
            (post (eq queue (first *editor-queues*))) (record (not post))
            (event (cond (queue
                          (let ((events (el-value queue)))
@@ -1460,9 +1543,29 @@
 
 (defvar *editor-mouse-events* '("down-mouse-1" "point" "mouse-2" "mouse-3" "mouse-movement" "drag-mouse-1"))
 
-(defun editor-reading-keys-p ()
-  (and *editor-composing* (not *editor-prompt*)
-       (eq (editor-input-waiting *editor-composing*) :sequence)))
+(def-el "internal--track-mouse" (bodyfun)
+  "Call BODYFUN with mouse movement events enabled."
+  (let ((track (el-intern "track-mouse")))
+    (progv (list track) (list (el-binding-value track t))
+      (el-funcall bodyfun))))
+
+;; Neither text display can query the pointer between events. Supply
+;; the selected frame and unknown coordinates, as on a GNU terminal.
+;; A terminal package can provide a position through the normal hook.
+(el-defvar (el-intern "mouse-position-function") nil)
+(defun editor-query-mouse ()
+  (let ((hook (editor-variable "mouse-position-function"))
+        (position (list *editor-frame* nil)))
+    (if hook (el-funcall hook position) position)))
+
+(def-el "mouse-position" () (editor-query-mouse))
+(def-el "mouse-pixel-position" () (editor-query-mouse))
+
+(defun editor-mouse-reader ()
+  (when (and *editor-composing* (not *editor-prompt*))
+    (let ((wait (editor-input-waiting *editor-composing*)))
+      (cond ((consp wait) (car wait))
+            ((eq wait :sequence) :sequence)))))
 
 (defun editor-drain-events (&optional kind)
   (when *editor-composing*
@@ -1475,7 +1578,7 @@
                (not (and *editor-prompt*
                          (member kind '("text" "point" "mouse-2" "mouse-3" "mouse-movement" "drag-mouse-1" "echo-area")
                                  :test #'equal)))
-               (not (and (editor-reading-keys-p)
+               (not (and (editor-mouse-reader)
                          (member kind *editor-mouse-events* :test #'equal)))
                (not (member kind '("key" "resize" "down-mouse-1" "echo-keys" "timer" "export" "wheel"
                                    "window-width" "window-height" "window-click") :test #'equal)))
@@ -1610,7 +1713,7 @@
         (when (eq area (el-intern "mode-line"))
           (setf (fifth pos) (editor-mode-hit win index)))
         (let ((event (editor-mouse-event button pos)))
-          (cond ((editor-reading-keys-p) (editor-send-input event))
+          (cond ((editor-mouse-reader) (editor-send-input event))
                 ((not *editor-composing*)
                  (editor-cancel)
                  (setq *editor-echo* "")
@@ -1643,6 +1746,7 @@
          (start (editor-mouse-position (subseq coordinates 0 split)))
          (end (when split (editor-mouse-position (subseq coordinates (1+ split)))))
          (win (car start))
+         (reader (editor-mouse-reader))
          (press (equal kind "down-mouse-1"))
          (button (if (equal kind "point") "mouse-1" kind)))
     (unless (if (member kind '("mouse-movement" "drag-mouse-1") :test #'equal)
@@ -1650,10 +1754,13 @@
       (el-error "Invalid mouse gesture"))
     ;; A pending key sequence owns its button events. An unbound
     ;; press is dropped by the reader, preserving the prefix until
-    ;; the release. Motion reports are display previews only.
-    (when (editor-reading-keys-p)
-      (unless (equal kind "mouse-movement")
-        (editor-send-input (editor-mouse-event button start end)))
+    ;; the release. Only a tracking reader receives motion reports,
+    ;; which carry the current position, not the drag's anchor.
+    (when reader
+      (cond ((not (equal kind "mouse-movement"))
+             (editor-send-input (editor-mouse-event button start end)))
+            ((eq reader :tracking)
+             (editor-send-input (list (el-intern kind) end))))
       (return-from editor-mouse nil))
     (when press
       ;; The displays track drags. Let mouse.el see the button press
@@ -1737,7 +1844,7 @@
            (editor-post-command)
            (editor-set "last-command" (el-intern "yank"))))
         ((member kind *editor-mouse-events* :test #'equal)
-         (when (or (not *editor-composing*) (editor-reading-keys-p))
+         (when (or (not *editor-composing*) (editor-mouse-reader))
            ;; The resumable key reader runs on another thread. Share the
            ;; selection only during this dispatch, outside recorded events.
            (if (and (equal kind "mouse-2") (plusp (length name)))
@@ -2001,6 +2108,21 @@
                   (editor-window-frame win nil nil prepare))
         (setf (el-buffer-point buffer) point (el-buffer-goal buffer) goal)))))
 
+;; There is one live frame. Discard its retained rows and tell the
+;; display to repaint even rows whose text and faces haven't changed.
+(defvar *editor-redraw* nil)
+
+(defun editor-request-redraw ()
+  (el-reset-viewport)
+  (setq *editor-redraw* t)
+  nil)
+
+(def-el "redraw-frame" (&optional frame)
+  (editor-frame-for frame)
+  (editor-request-redraw))
+
+(def-el "redraw-display" () (editor-request-redraw))
+
 (defun editor-frame (export &optional prepare)
   (el-set-buffer (editor-window-buffer))
   ;; Named faces can also be inherited by arbitrary inline face runs.
@@ -2018,6 +2140,9 @@
       (when (editor-variable "mirimacs--canvas")
         (js:define-data-property frame "colors" (el-funcall (el-intern "mirimacs--display-colors"))))
       (setq *editor-faces-changed* nil))
+    (when *editor-redraw*
+      (js:define-data-property frame "redraw" (el-to-js t))
+      (setq *editor-redraw* nil))
     frame))
 
 (el-defvar (el-intern "inhibit-redisplay") nil)

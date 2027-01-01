@@ -46,7 +46,7 @@
 ;; displays without toolkit scroll bars.
 (el-defvar (el-intern "x-toolkit-scroll-bars") nil)
 (dolist (name '("default-frame-alist" "default-frame-scroll-bars" "default-minibuffer-frame"
-                "other-window-scroll-buffer" "track-mouse"
+                "other-window-scroll-buffer" "other-window-scroll-default" "track-mouse"
                 "window-combination-resize" "window-resize-pixelwise"
                 "window-point-insertion-type" "window-scroll-functions"
                 "window-configuration-change-hook" "buffer-list-update-hook"))
@@ -811,6 +811,14 @@
 (def-el "window-frame" (&optional window) (editor-valid-window window) *editor-frame*)
 (def-el "window-parent" (&optional window) (el-window-parent (editor-valid-window window)))
 (def-el "window-use-time" (&optional window) (el-window-use-time (editor-window window)))
+(def-el "window-bump-use-time" (&optional window)
+  ;; A selection with NORECORD need not own the latest timestamp.
+  (let ((win (editor-window window)) (selected (editor-window)))
+    (when (and (not (eq win selected))
+               (= (el-window-use-time selected) (el-frame-clock *editor-frame*)))
+      (setf (el-window-use-time win) (el-window-use-time selected)
+            (el-window-use-time selected) (incf (el-frame-clock *editor-frame*)))
+      (el-window-use-time win))))
 (def-el "window-left-child" (&optional window)
   (let ((win (editor-valid-window window)))
     (and (el-window-horizontal win) (first (el-window-children win)))))
@@ -836,6 +844,20 @@
   (declare (ignore all-frames))
   (find (el-get-buffer (or buffer-or-name *el-buffer*))
         (editor-windows nil nil) :key #'editor-window-buffer))
+(def-el "other-window-for-scrolling" ()
+  (let* ((mini (and (editor-mini-p) (editor-variable "minibuffer-scroll-window")))
+         (buffer (editor-variable "other-window-scroll-buffer"))
+         (default (editor-variable "other-window-scroll-default"))
+         (win (cond (mini)
+                    ((and (el-buffer-p buffer) (el-buffer-name buffer))
+                     (or (el-funcall (el-intern "get-buffer-window") buffer)
+                         (el-funcall (el-intern "display-buffer") buffer t)))
+                    ((el-function-p default) (el-funcall default))
+                    (t (el-funcall (el-intern "next-window") nil (el-intern "lambda"))))))
+    ;; In particular, a callback returning nil did not supply a window.
+    (unless (editor-live-window-p win) (el-wrong-type "window-live-p" win))
+    (when (eq win (editor-window)) (el-error "There is no other window"))
+    win))
 (def-el "minibuffer-window" (&optional frame) (el-frame-minibuffer (editor-frame-for frame)))
 (def-el "active-minibuffer-window" () (and *editor-prompt* (el-frame-minibuffer *editor-frame*)))
 (def-el "minibuffer-window-active-p" (window)
@@ -979,7 +1001,77 @@
 (defun editor-body-height (win)
   (max 1 (1- (el-window-height win))))
 
+;; Redisplay retains only the selected window's text grid. As with an
+;; outdated GNU glyph matrix, return nil when that grid isn't current.
+(defun editor-displayed-view (win)
+  (and *el-view* (not (editor-variable "noninteractive"))
+       (eq win (editor-window))
+       (eq (editor-window-buffer win) (el-view-buffer *el-view*))
+       (eq (el-current-text) (el-view-text *el-view*))
+       (not (el-view-first-dirty *el-view*))
+       (= (editor-window-top win) (el-view-top *el-view*))
+       (= (el-window-left win) (el-view-left *el-view*))
+       (eql (editor-body-width win) (el-view-columns *el-view*))
+       *el-view*))
+
+(def-el "window-line-height" (&optional line window)
+  (let ((win (editor-window window)))
+    (el-with-thread-buffer ((editor-window-buffer win))
+      (let ((view (editor-displayed-view win)) (height (editor-body-height win)))
+        (when view
+          (cond ((eq line (el-intern "mode-line"))
+                 (when (> (el-window-height win) height) (list 1 0 height 0)))
+                ((or (eq line (el-intern "header-line")) (eq line (el-intern "tab-line"))) nil)
+                (t (let ((row (cond ((null line) (- (el-current-line) (el-view-top view)))
+                                    ((not (typep line 'fixnum)) (el-wrong-type "fixnump" line))
+                                    ((minusp line) (+ height line))
+                                    (t line))))
+                     (when (<= 0 row (1- height)) (list 1 row row 0))))))))))
+
+(def-el "window-lines-pixel-dimensions" (&optional window first last body inverse left)
+  (let ((win (editor-window window)))
+    (el-with-thread-buffer ((editor-window-buffer win))
+      (let ((view (editor-displayed-view win)) (height (el-window-height win)))
+        (when view
+          (dolist (n (list first last))
+            (when n
+              (unless (integerp n) (el-wrong-type "integerp" n))
+              (unless (<= 0 n height) (el-signal "args-out-of-range" (list n 0 height)))))
+          ;; The grid starts at the left margin and clips at the right
+          ;; edge. As in window.c, stop before a row whose lower edge
+          ;; reaches the bottom of the requested area.
+          (let* ((columns (el-view-columns view))
+                 (origin (if body 0 (editor-display-margins win)))
+                 (width (if body columns (el-window-width win)))
+                 (bottom (if body (editor-body-height win) height))
+                 (from-right (if left (not inverse) inverse)))
+            (loop for i from (or first 0) to (or last height)
+                  for line = (+ i (el-view-top view))
+                  while (< (1+ i) bottom)
+                  collect
+                  (let ((edge origin))
+                    (when (and (not left) (< i (el-view-count view)))
+                      (let* ((scroll (editor-line-hscroll win line))
+                             (end (el-scan-column (el-line-bound line t) (+ scroll columns) line)))
+                        (incf edge (min columns (max 0 (- end scroll))))))
+                    (cons (if from-right (- width edge) edge) (1+ i))))))))))
+
 (el-defvar (el-intern "truncate-partial-width-windows") 50)
+
+;; Both displays clip lines without continuation rows or GNU's
+;; long-line redisplay and fontification restrictions.
+(def-el "long-line-optimizations-p" () nil)
+(def-el "display--line-is-continued-p" () nil)
+
+(def-el "move-point-visually" (direction)
+  (unless (typep direction 'fixnum) (el-wrong-type "fixnump" direction))
+  ;; The text grid has no per-glyph bidi levels. Use the same paragraph
+  ;; direction as right-char and left-char for a single visual step.
+  (let ((step (if (plusp direction) 1 -1)))
+    (el-move-char (if (eq (el-funcall (el-intern "current-bidi-paragraph-direction"))
+                          (el-intern "right-to-left"))
+                      (- step) step))
+    (el-point)))
 
 (defun editor-screen-motion (count win &optional column)
   ;; Both text displays currently clip long lines. A displayed row

@@ -90,6 +90,55 @@
     (el-set-buffer home)
     (el-kill-buffer buffer)))
 
+;; Row queries can use the retained grid until the next edit. Dimensions
+;; are in cells relative to the window or its body, independently of point.
+(let* ((config (el-funcall (el-intern "current-window-configuration")))
+       (buffer (el-create-buffer (el-unique-buffer-name " *viewport-rows*")))
+       (win (editor-window)))
+  (unwind-protect
+       (progv (mapcar #'el-intern '("noninteractive" "tab-width")) (list nil 4)
+         (el-set-buffer buffer)
+         (el-buffer-reset (format nil "a~Cb~%xy~%z" #\Tab))
+         (editor-set-window-buffer win buffer)
+         (editor-set-margins win 2 1)
+         (el-goto 5)
+         (let ((width (editor-body-width win)) (height (editor-body-height win)))
+           (el-viewport height width nil 0 nil (editor-start-marker win))
+           (assert (equal (el-funcall (el-intern "window-line-height")) '(1 1 1 0)))
+           (assert (equal (el-funcall (el-intern "window-line-height") -1)
+                          (list 1 (1- height) (1- height) 0)))
+           (assert (equal (el-funcall (el-intern "window-lines-pixel-dimensions") win 0 1 t)
+                          '((5 . 1) (2 . 2))))
+           (assert (equal (el-funcall (el-intern "window-lines-pixel-dimensions") nil 1 1)
+                          '((4 . 2))))
+           (assert (equal (el-funcall (el-intern "window-lines-pixel-dimensions") win 1 1 t t)
+                          (list (cons (- width 2) 2))))
+           (assert (equal (el-funcall (el-intern "window-lines-pixel-dimensions") nil 0 0 nil t t)
+                          '((2 . 1))))
+           (assert (el-funcall (el-intern "window-largest-empty-rectangle")))
+           (editor-set-hscroll win 1)
+           (assert (null (el-funcall (el-intern "window-lines-pixel-dimensions"))))
+           (el-viewport height width nil 1 nil (editor-start-marker win))
+           (assert (equal (el-funcall (el-intern "window-lines-pixel-dimensions") win 0 1 t)
+                          '((4 . 1) (1 . 2))))
+           (assert (= 5 (el-point)))
+           (el-insert "!")
+           (assert (null (el-funcall (el-intern "window-line-height"))))
+           (assert (null (el-funcall (el-intern "window-lines-pixel-dimensions"))))))
+    (el-funcall (el-intern "set-window-configuration") config)
+    (el-kill-buffer buffer)
+    (el-reset-viewport)))
+
+;; Both entry points force the next display to repaint every retained row.
+(dolist (command '("redraw-frame" "redraw-display"))
+  (editor-frame nil)
+  (assert (null (el-funcall (el-intern command))))
+  (let ((frame (editor-frame nil)) (next (editor-frame nil)))
+    (assert (eq t (el-from-js (js:property frame "redraw"))))
+    (assert (= (el-from-js (js:property frame "count"))
+               (el-from-js (js:property (js:property frame "lines") "length"))))
+    (assert (js:strict-equal (js:property next "redraw") js:+undefined+))))
+
 ;; A mark belonging to an indirect buffer can point into its base.
 ;; After reset, setting it again should move it just once per edit.
 (let* ((home *el-buffer*) (buffer (el-create-buffer (el-unique-buffer-name " *reset*")))
@@ -159,4 +208,21 @@
     (el-funcall (el-intern "set-window-configuration") config)
     (el-kill-buffer buffer)
     (el-reset-viewport)))
+
+;; The display delivers a drag as two positions. A command tracking
+;; motion through read-event receives just the current position.
+(let (motion)
+  (unwind-protect
+       (progn
+         (editor-send-input
+          nil (lambda ()
+                (setq motion (el-funcall (el-intern "internal--track-mouse")
+                                         (lambda () (el-funcall (el-intern "read-event")))))))
+         (editor-drain-events "mouse-movement")
+         (editor-accept "mouse-movement" "0,0,0;0,2,0" "" "")
+         (assert (el-funcall (el-intern "mouse-movement-p") motion))
+         (assert (equal (el-funcall (el-intern "posn-x-y")
+                                    (el-funcall (el-intern "event-start") motion))
+                        '(2 . 0))))
+    (when *editor-composing* (editor-send-input nil))))
 t

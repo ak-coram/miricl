@@ -412,6 +412,19 @@ try {
   assert.ok(libraryRequests.length && libraryRequests.every(range => /^bytes=\d+-\d+$/u.test(range)));
   console.log('Browser Worker initialized native libraries and read an archived source file.');
   await page.reload(); await ready(); await mode('*scratch*');
+  // The display must deliver the language server's reply without
+  // another keystroke, including when completion crosses buffers.
+  for (const [file, input, completed] of [
+    ['first.el', '(buffer-substring-no-prop', '(buffer-substring-no-properties'],
+    ['second.el', '(remove-list-of-text-prope', '(remove-list-of-text-properties'],
+  ]) {
+    await prefix('x'); await prefix('f'); await text(file); await key('Enter');
+    await mode(file);
+    await text(input); await key('F2'); await key('F2'); await key('Tab');
+    // The canvas includes the left fringe reserved by Flymake.
+    await wait('paint.rows[0]?.text.endsWith(' + JSON.stringify(completed) + ')');
+    await mode('L1 C' + completed.length + ' ');
+  }
   await prefix('x'); await prefix('f'); await text('note.txt'); await key('Enter');
   await mode('note.txt'); await line(0, '');
   const height = await js('paint.rows.length');

@@ -325,8 +325,69 @@
             (incf pos)))
         (editor-decoded-character cs (el-decode-charset cs code) (- pos index) tables)))))
 
-(defun editor-euc-encoder (registers sets tables flags default)
+(defun editor-iso-96-p (cs)
+  ;; ISO designations distinguish 94 and 96 positions by the width of
+  ;; the first code-space interval. ASCII uses the 94-character form.
+  (let ((space (el-charset-space cs)))
+    (= 96 (1+ (- (aref space 1) (aref space 0))))))
+
+(defun editor-iso-7-designation (source index)
+  ;; G0: ESC ( F or ESC , F, preceded by $ for two-byte charsets.
+  ;; Finals @, A and B also have the short form ESC $ F.
+  (let ((pos (1+ index)))
+    (flet ((next ()
+             (when (= pos (length source)) (return-from editor-iso-7-designation :incomplete))
+             (prog1 (or (el-data-octet source pos) (return-from editor-iso-7-designation nil))
+               (incf pos))))
+      (let ((prefix (next)))
+        ;; A revision identifies the following designation.
+        (loop while (= prefix #x26) do
+          (unless (and (<= #x40 (next) #x7e) (= (next) #x1b))
+            (return-from editor-iso-7-designation nil))
+          (setq prefix (next)))
+        (when (member prefix '(#x30 #x32 #x33 #x34))
+          (el-error "Unsupported ISO 2022 composition sequence"))
+        (let* ((dim (if (= prefix #x24) 2 1))
+               (kind (if (= dim 2) (next) prefix))
+               (final (cond ((member kind '(#x28 #x2c)) (next))
+                            ((and (= dim 2) (<= #x40 kind #x42)) kind))))
+          (when final
+            ;; As in charset.c, the last definition owns a designation
+            ;; even when the user changes the priority for encoding.
+            (values (find-if (lambda (cs)
+                               (and (eql (el-charset-final cs) final)
+                                    (= (el-charset-dimension cs) dim)
+                                    (eq (editor-iso-96-p cs) (= kind #x2c))))
+                             *el-charsets-by-id* :from-end t)
+                    (- pos index))))))))
+
+(defun editor-iso-7-decoder (ascii tables)
+  (let ((g0 ascii))
+    (lambda (byte source index)
+      ;; An invalid byte resets G0 and is copied literally. Retry from
+      ;; the next byte so a broken sequence cannot consume a new escape.
+      (flet ((invalid () (setq g0 ascii) nil))
+        (cond ((= byte #x1b)
+               (multiple-value-bind (cs width) (editor-iso-7-designation source index)
+                 (cond ((eq cs :incomplete) cs)
+                       (cs (setq g0 cs) (values :designation width))
+                       (t (invalid)))))
+              ((or (>= byte 128) (member byte '(14 15 25))) (invalid))
+              ((or (< byte 32) (and (member byte '(32 127)) (not (editor-iso-96-p g0))))
+               (editor-decoded-character ascii byte 1 tables))
+              ((= (el-charset-dimension g0) 1)
+               (editor-decoded-character g0 (el-decode-charset g0 byte) 1 tables))
+              ((= (1+ index) (length source)) :incomplete)
+              (t (let ((next (el-data-octet source (1+ index))))
+                   (if (and next (<= 32 next 127))
+                       (editor-decoded-character g0 (el-decode-charset g0 (+ (ash byte 8) next)) 2 tables)
+                       (invalid)))))))))
+
+(defun editor-iso-encoder (registers sets tables flags default)
   (let ((ascii (aref registers 0)) (g0 (aref registers 0))
+        (seven (member (el-intern "7-bit") flags))
+        (long-form (member (el-intern "long-form") flags))
+        (preferred sets)
         (reset-eol (member (el-intern "ascii-at-eol") flags))
         (reset-control (member (el-intern "ascii-at-cntl") flags)))
     ;; An extra charset in :charset-list without a register assignment
@@ -334,32 +395,62 @@
     (flet ((designate (cs code width)
              (unless (eq cs g0)
                (setq g0 cs)
-               ;; Prefix the position code with ESC ( F for one byte,
-               ;; ESC $ F or ESC $ ( F for two bytes (F is the final).
+               ;; Designate G0 before the position code, using the
+               ;; intermediate byte for the charset's graphic range.
                (let* ((final (el-charset-final cs))
-                      (start (cond ((= (el-charset-dimension cs) 1) #x1b28)
-                                   ((<= #x40 final #x42) #x1b24)
+                      (wide (editor-iso-96-p cs))
+                      (start (cond ((= (el-charset-dimension cs) 1) (if wide #x1b2c #x1b28))
+                                   (wide #x1b242c)
+                                   ((and (not long-form) (<= #x40 final #x42)) #x1b24)
                                    (t #x1b2428))))
                  (incf code (ash (+ (ash start 8) final) (* width 8)))
-                 (incf width (if (= start #x1b2428) 4 3))))
+                 (incf width (if (> start #xffff) 4 3))))
              (values code width)))
       (values
        (lambda (c)
-         (multiple-value-bind (code width cs) (el-encodable-code-p c tables sets t)
+         (multiple-value-bind (code width cs) (el-encodable-code-p c tables preferred t)
            (unless code
+             (unless default (el-error "Cannot encode character ~D in ISO 2022" c))
              (multiple-value-setq (code width cs) (el-encodable-code-p default nil sets)))
            (let ((reg (and cs (position cs registers))))
              (cond ((null code) nil)
                    ((null cs)
-                    (if (and (or (< code 32) (= code 127))
-                             (if (= code 10) reset-eol reset-control))
+                    (if (cond ((= code 10) reset-eol)
+                              ((or (< code 32) (= code 127)) reset-control)
+                              (t seven))
                         (designate ascii code 1) code))
                    ((or (null reg) (zerop reg)) (designate cs code width))
                    (t
                     (let ((high (logior code (if (= width 1) #x80 #x8080))))
                       (if (= reg 1) (values high width)
                           (values (+ high (ash (if (= reg 2) #x8e #x8f) (* width 8))) (1+ width)))))))))
-       (when reset-eol (lambda () (designate ascii 0 0)))))))
+       (when reset-eol (lambda () (designate ascii 0 0)))
+       (when seven
+         (lambda (name)
+           (let ((cs (and (gethash name *el-charset-ids*) (el-charset name))))
+             (setq preferred (if (member cs sets) (cons cs sets) sets)))))))))
+
+(defun editor-iso-7-codec (attrs sets tables encode)
+  (let* ((names (el-plist-get attrs (el-intern ":designation")))
+         (flags (el-plist-get attrs (el-intern ":flags")))
+         (ascii (el-charset (el-intern "ascii"))))
+    (el-list-length flags)
+    ;; Variable G0, initially ASCII, with no shifts or other registers.
+    (unless (and (eq (el-plist-get attrs (el-intern ":charset-list")) (el-intern "iso-2022"))
+                 (vectorp names) (= (length names) 4)
+                 (not (or (aref names 1) (aref names 2) (aref names 3)))
+                 (let ((g0 (aref names 0)))
+                   (and (consp g0) (= (el-list-length g0) 2)
+                        (eq (car g0) (el-intern "ascii")) (eq (second g0) t)))
+                 (member (el-intern "7-bit") flags) (member (el-intern "designation") flags)
+                 (subsetp flags (mapcar #'el-intern '("short" "long-form" "ascii-at-eol" "ascii-at-cntl"
+                                                      "7-bit" "designation" "composition")))
+                 (every (lambda (cs) (<= (el-charset-dimension cs) 2)) sets))
+      (el-error "Unsupported ISO 2022 coding parameters"))
+    (if encode
+        (editor-iso-encoder (vector ascii) sets tables flags
+                            (unless (eq encode :file) (or (el-plist-get attrs (el-intern ":default-char")) 32)))
+        (editor-iso-7-decoder ascii tables))))
 
 (defun editor-euc-codec (attrs sets tables encode)
   (let ((names (el-plist-get attrs (el-intern ":designation")))
@@ -376,7 +467,7 @@
     (let ((registers (map 'vector (lambda (name) (and name (el-charset name))) names)))
       (unless (every (lambda (cs) (or (null cs) (member cs sets))) registers)
         (el-error "Unlisted EUC charset in :designation"))
-      (if encode (editor-euc-encoder registers sets tables flags
+      (if encode (editor-iso-encoder registers sets tables flags
                                      (or (el-plist-get attrs (el-intern ":default-char")) 32))
           (lambda (byte source index)
             (editor-decode-euc byte source index registers tables))))))
@@ -427,7 +518,9 @@
          (tables (el-encoding-tables attrs (not encode))))
     (unless sets
       (el-error "Unsupported string coding system: ~A" (el-symbol-name (el-coding-base spec))))
-    (cond ((eq (el-coding-category spec) (el-intern "coding-category-iso-8-2"))
+    (cond ((eq (el-coding-category spec) (el-intern "coding-category-iso-7"))
+           (editor-iso-7-codec attrs sets tables encode))
+          ((eq (el-coding-category spec) (el-intern "coding-category-iso-8-2"))
            (editor-euc-codec attrs sets tables encode))
           ((eq (el-coding-category spec) (el-intern "coding-category-emacs-mule"))
            (if encode

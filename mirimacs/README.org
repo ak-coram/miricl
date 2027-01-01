@@ -455,12 +455,34 @@ for unavailable subprocesses, network processes and system process
 queries count as expected failures. The browser runner also recognizes
 specific errors and failed assertions when GNU tests try to reinvoke
 the editor, use external commands or catch a missing network API.
+It also recognizes the missing host load average and system C headers.
+The Custom dependency scan accepts the missing shell for Org's C#
+backend only when all other dependencies load.
 The four weak hash table removal tests also count a retained dead key
 or value as an expected browser failure. The browser report retains
-the original condition. Node keeps process and collection failures visible.
+the original condition. On Node, tests that require a pseudoterminal
+or the GNU =emacsclient= executable can report an expected failure for
+the missing terminal or executable. The batch backtrace test expects
+GNU's =normal-top-level= frame. Node accepts its absence only when
+the trace shows the failing function followed by =mirimacs--startup=.
+For WDired, the runner checks that =ls --dired= counted a file type
+indicator as part of a name before cleanup prompted to discard changes.
+The Rust Eglot tests check for rustup's missing =rust-analyzer= diagnostic.
+The runner also recognizes specific ERC dialogue deadlines and cold
+startup failures in the ERC, CPerl and asynchronous shell tests. It
+stops a late ERC proxy before the next test can connect to it. Unexpected
+child output and unrelated assertions still fail the run.
+
+Both runners execute tests tagged =:unstable= and record their passes
+and expected failures. They also recognize the January diary recurrence
+discrepancy and the Custom type mismatch for the local context menu hook.
+The GNU module tests require a compiled C fixture before registering
+their first test. Both runners record its absence separately as an
+expected load failure. Other load errors and file timeouts still fail CI.
 
 Both runners recognize specific failures that require GNU bytecode,
-byte compiler diagnostics or =.elc= and =.eln= files. The tests still run.
+byte compiler diagnostics, GNU native compiler passes or =.elc= and
+=.eln= files. The tests still run.
 In-memory compilation uses Wasm for both =byte-compile= and =native-compile=.
 =native-comp-function-p= checks the installed code even when a closure
 retains its source. Tests of ordinary Lisp operations and compiler
@@ -479,8 +501,11 @@ Both targets run every test file in native mode. The shared
 [[file:tests/ert-suite.mjs][shard selector]] distributes known slow files first, then deals the
 remaining files round-robin in decreasing order of source size. Each
 of the 16 jobs per target runs up to one file per available CPU in CI.
-Workers take the next file as they finish. Each file still has its own
-process, fixtures and timeout. Local runs remain serial.
+Workers take the next file as they finish. Each file has its own process
+and fixtures. In GitHub Actions the Unicode normalization and Custom
+dependency scans use the job timeout because each can exceed the
+one-hour file limit. Other files retain that limit. Local runs remain
+serial and honor =EMACS_TEST_TIMEOUT= for every file.
 
 The Node launcher can access host files and run external programs.
 Run the whole Node suite only on disposable runners. The local

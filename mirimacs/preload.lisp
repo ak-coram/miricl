@@ -111,8 +111,12 @@
     (let ((fn (el-function (car entry))) (adapter (cdr entry)))
       (unless (eq fn adapter)
         (setf (gethash fn *editor-display-commands*) adapter))))
-  ;; The host owns the file visit and this display uses logical lines.
-  (el-funcall (el-intern "remove-hook") (el-intern "find-file-hook") (el-intern "vc-refresh-state"))
+  ;; Keep GNU's VC setup on file visits where backends can run subprocesses.
+  (miricl:target-case
+    (:node nil)
+    (:browser
+     (el-funcall (el-intern "remove-hook") (el-intern "find-file-hook") (el-intern "vc-refresh-state"))))
+  ;; The display uses logical lines.
   (editor-set "line-move-visual" nil)
   (editor-set "line-move-ignore-invisible" nil))
 

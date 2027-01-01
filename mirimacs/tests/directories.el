@@ -308,6 +308,30 @@
 (defun mirimacs-test-written (file)
   (with-temp-buffer (insert-file-contents file) (buffer-string)))
 
+;; Exercise VC discovery without a repository or a backend executable.
+(let ((vc-handled-backends '(Mirimacs))
+      (vc-display-status nil)
+      (vc-make-backup-files nil)
+      (file (make-temp-file (expand-file-name "vc-visit-"))))
+  (unwind-protect
+      (dolist (tracked '(t nil))
+        (let (checked buffer)
+          (unwind-protect
+              (cl-letf (((symbol-function 'vc-call-backend)
+                         (lambda (_backend operation &optional path)
+                           (when (eq operation 'registered)
+                             (setq checked path)
+                             tracked))))
+                (with-current-buffer (setq buffer (find-file-noselect file))
+                  (unless (miriel-target-case
+                           (:node (and (equal file checked)
+                                       (eq (vc-deduce-backend) (and tracked 'Mirimacs))
+                                       (or (not tracked) backup-inhibited)))
+                           (:browser (not (or checked vc-mode))))
+                    (error "Incorrect VC state visiting %s (tracked %S)" file tracked))))
+            (when (buffer-live-p buffer) (kill-buffer buffer)))))
+    (delete-file file)))
+
 ;; Binary visits preserve even valid UTF-8 byte pairs and CRLF. Explicit
 ;; UTF-8 and ordinary text still use the editor's strict decoder.
 (let* ((file (make-temp-file (expand-file-name "visit-") nil ".txt"))

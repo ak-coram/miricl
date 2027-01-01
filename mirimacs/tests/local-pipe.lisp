@@ -40,5 +40,29 @@
       (funcall stream data)
       (el-delete-process pipe)
       (assert (and (= disposals 1) (null events) (not (el-process-live-p pipe)))))))
+;; A process filter can queue work for an immediate timer, as jsonrpc.el
+;; does for each complete message. An integer JUST-THIS-ONE defers it.
+(let* ((*el-process-available* nil)
+       (pipe (el-local-pipe "timer-output" #'identity))
+       (silent (el-local-pipe "timer-silent" #'identity)))
+  (unwind-protect
+       (dolist (wait (list nil t 1 silent))
+         (let (state)
+           (el-funcall (el-intern "set-process-filter") pipe
+                       (lambda (process text)
+                         (declare (ignore process text))
+                         (setq state :read)
+                         (el-funcall (el-intern "run-at-time") 0 nil (lambda () (setq state :timer)))))
+           (el-process-send-string pipe "x")
+           ;; Reading another process runs its filter and timer without
+           ;; satisfying a targeted wait for the silent pipe.
+           (if (eq wait silent)
+               (assert (not (el-accept-process-output silent 0)))
+               (assert (el-accept-process-output (and wait pipe) 0 nil wait)))
+           (assert (eq state (if (integerp wait) :read :timer)))
+           (el-accept-process-output nil 0)
+           (assert (eq state :timer))))
+    (el-delete-process silent)
+    (el-delete-process pipe)))
 (in-package #:cl-user)
 (values)

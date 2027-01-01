@@ -185,6 +185,50 @@
       (mirimacs-check (equal seen '((4 6) 4 4 2)) 'delete-hooks))))
 
 (with-temp-buffer
+  (insert "abcd")
+  (let* ((owner (current-buffer)) changes
+         (before-change-functions nil)
+         (after-change-functions
+          (list (lambda (beg end old)
+                  (push (list (eq owner (current-buffer)) beg end old) changes)))))
+    (mirimacs-check (eq (combine-after-change-calls 'done) 'done) 'combine-no-change)
+    (with-temp-buffer
+      (let ((here (current-buffer)))
+        (catch 'done
+          (combine-after-change-calls
+            (with-current-buffer owner
+              (goto-char 4)
+              (combine-after-change-calls (insert "λ"))
+              (delete-region 2 3)
+              (mirimacs-check (null changes) 'deferred-hooks)
+              (throw 'done nil))))
+        (mirimacs-check (eq here (current-buffer)) 'restored-current-buffer)))
+    (mirimacs-check (and (equal (buffer-string) "acλd") (equal changes '((t 2 4 2))))
+                    'combined-change-on-unwind)
+    (setq changes nil)
+    (let ((before-change-functions '(ignore)))
+      (combine-after-change-calls
+        (goto-char 1)
+        (insert "a")
+        (insert "b")
+        (mirimacs-check (equal changes '((t 2 3 0) (t 1 2 0))) 'immediate-hooks)))))
+
+;; Adding an overlay ends the batch.  The pending insertion must not
+;; report the old end of the buffer after the deletion has shortened it.
+(with-temp-buffer
+  (let* (bounds
+         (before-change-functions nil)
+         (after-change-functions
+          (list (lambda (beg end _old)
+                  (push (<= (point-min) beg end (point-max)) bounds)))))
+    (combine-after-change-calls
+      (insert "abcd")
+      (make-overlay 1 4)
+      (delete-region 1 4))
+    (mirimacs-check (and (equal bounds '(t t)) (equal (buffer-string) "d"))
+                    'combined-change-bounds)))
+
+(with-temp-buffer
   (insert "x\n")
   (mirimacs-check (= (forward-line (1- most-negative-fixnum)) most-negative-fixnum)
                    'backward-bignum)

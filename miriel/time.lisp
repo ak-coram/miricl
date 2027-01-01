@@ -126,7 +126,6 @@
 
 (defun el-timer-delay ()
   ;; Return the exact number of seconds until the next deadline.
-  (when (el-thread-events-p) (return-from el-timer-delay 0))
   (multiple-value-bind (regular idle) (el-timer-queues)
     (multiple-value-bind (timer at) (el-next-timer regular idle)
       (when timer (max 0 (/ (- at (el-timer-now)) 1000000000000))))))
@@ -156,7 +155,6 @@
                 (miricl-threads:make-semaphore))))
     (unwind-protect
          (loop
-           (el-dispatch-thread-events)
            (unless inhibit-timers (el-check-timers))
            (when gate
              (miricl-threads:without-interrupts (pushnew gate *el-process-waiters*)))

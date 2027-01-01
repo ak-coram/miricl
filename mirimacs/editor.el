@@ -136,6 +136,39 @@
 
 (miriel-target-case
  (:node
+  ;; Desktop compares the executable name with the editor launcher.
+  ;; Node hosts the editor, so their names can differ. A file handler
+  ;; can resolve the same PID on another host.
+  (defun mirimacs--desktop-own-pid-p (pid)
+    (and (eq pid (emacs-pid))
+         (not (find-file-name-handler default-directory 'process-attributes))))
+
+  (with-eval-after-load 'desktop
+    (advice-add 'desktop--emacs-pid-running-p :before-until #'mirimacs--desktop-own-pid-p))
+
+  ;; The first prompt runs tty echo setup before installing completion,
+  ;; Pdb and FFAP helpers. Querying terminal attributes aborts that whole
+  ;; request on a pipe. Readline's interactive Tab probe also needs a tty.
+  (defun mirimacs--python-pipe-p ()
+    (let ((process (get-buffer-process (current-buffer))))
+      (and process (derived-mode-p 'inferior-python-mode)
+           (not (or (process-tty-name process 'stdin)
+                    (process-get process 'remote-tty)
+                    (file-remote-p default-directory))))))
+
+  (defvar python-shell-setup-code)
+  (defun mirimacs--python-prompt (filter output)
+    (if (or python-shell--first-prompt-received (not (mirimacs--python-pipe-p)))
+        (funcall filter output)
+      (let ((python-shell-setup-code ""))
+        (funcall filter output))))
+
+  (with-eval-after-load 'python
+    (advice-add 'python-shell-comint-watch-for-first-prompt-output-filter
+                :around #'mirimacs--python-prompt)
+    (advice-add 'python-shell-completion-native-interpreter-disabled-p
+                :before-until #'mirimacs--python-pipe-p))
+
   ;; A mounted editor may not contain the host's PATH directories.
   ;; Let Node resolve missing names for standalone foreground commands.
   ;; Eshell must own the process handles for subjobs and pipelines.

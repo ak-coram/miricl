@@ -310,9 +310,13 @@
          (failed (and network (not delete) (eq (el-process-status process) (el-intern "connect"))))
          errors)
     (when (miricl-threads:without-interrupts
-            (when (or delete (el-value (el-intern "delete-exited-processes")))
+            ;; A failed nonblocking connect remains registered.  Its
+            ;; sentinel can explicitly close it, resetting the exit code
+            ;; and delivering "deleted" to the then-current sentinel.
+            (when (and (not failed) (el-value (el-intern "delete-exited-processes")))
               (setq *el-processes* (delete process *el-processes*)))
-            (when (el-process-live-p process)
+            (when (or (el-process-live-p process)
+                      (and delete network (eq (el-process-status process) (el-intern "failed"))))
               (when (and (or delete network) (el-process-handle process))
                 (el-process-control process (if (and pipe (not (el-local-process-p process)))
                                                 "discardStderr" "dispose"))
@@ -335,9 +339,14 @@
 
 (defun el-delete-process (&optional object)
   (let ((process (el-resolve-process object)))
-    (if (or (el-process-pipe process) (el-process-network-p process))
-        (el-finish-process process 0 nil t)
-        (el-finish-process process 9 "SIGKILL" t)))
+    (unwind-protect
+         (if (or (el-process-pipe process) (el-process-network-p process))
+             (el-finish-process process 0 nil t)
+             (el-finish-process process 9 "SIGKILL" t))
+      ;; With automatic deletion disabled the sentinel still sees the
+      ;; process by name.  Explicit deletion always removes it on return.
+      (miricl-threads:without-interrupts
+        (setq *el-processes* (delete process *el-processes*)))))
   nil)
 
 (defun el-process-owner (process)
@@ -629,11 +638,12 @@
 (defun el-dispatch-process-output (&optional target only)
   ;; Older endpoints include any separately registered stderr pipe.
   ;; A filter may itself wait or delete a process. Only output from
-  ;; TARGET satisfies a targeted wait.
-  (let (output)
-    (dolist (process (if only (list target) (reverse *el-processes*)) output)
-      (when (and (el-read-process-output process) (or (not target) (eq target process)))
-        (setq output t)))))
+  ;; TARGET satisfies a targeted wait, but any filter can queue timers.
+  (let (output any)
+    (dolist (process (if only (list target) (reverse *el-processes*)) (values output any))
+      (when (el-read-process-output process)
+        (setq any t)
+        (when (or (not target) (eq target process)) (setq output t))))))
 
 (defun el-accept-process-output (&optional process seconds millisec just-this-one)
   (when process (el-check-process process))
@@ -655,8 +665,10 @@
                            (el-error "Process ~A is locked to another thread" (el-process-name process))))
                        (unless (el-process-waiter process)
                          (setf (el-process-waiter process) *el-thread* acquired t))))
-                   (or (el-dispatch-process-output process only)
-                       (and process (not (el-process-live-p process)) :closed)))
+                   (multiple-value-bind (output any) (el-dispatch-process-output process only)
+                     ;; GNU polls again after a read, even at timeout zero.
+                     (when (and any (not (integerp only))) (el-check-timers))
+                     (or output (and process (not (el-process-live-p process)) :closed))))
                  (integerp only)))
       (when acquired
         (setf (el-process-waiter process) nil)

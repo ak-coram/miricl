@@ -19,7 +19,7 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
   const highlight = document.createElement('span');
   highlight.className = 'mouse-face';
   const canvas = canvasDisplay(byId('buffer'));
-  let columns, rows, cell, view, latest, scheduled, density, revision, hostError, stopped;
+  let columns, rows, cell, view, latest, scheduled, density, revision, hostError, stopped, redraw;
   const schedule = displayTimers(send);
   let wheel = 0, pendingWheel;
 
@@ -64,7 +64,8 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
   function draw() {
     scheduled = undefined;
     const {frame, columns: width, rows: height} = latest;
-    const previous = view?.screen.length === height + 2 ? view : undefined;
+    const previous = !redraw && view?.screen.length === height + 2 ? view : undefined;
+    redraw = false;
     revision = latest.revision;
     view = layout(frame, width, height, previous);
     const {screen, row, column} = view;
@@ -154,8 +155,10 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
         if (color) style.setProperty('--' + face, color);
         else style.removeProperty('--' + face);
       }
-      canvas.redraw();
     }
+    // Keep the displayed view for mouse events until the coalesced paint.
+    if (frame.redraw) redraw = true;
+    if (frame.colors || frame.redraw) canvas.redraw();
     if (frame.bell) mode.animate([{filter: 'invert(1)'}, {filter: 'none'}], 160);
     // Paint once per refresh, even during a burst of repeated keys.
     // Startup and resize establish new geometry.

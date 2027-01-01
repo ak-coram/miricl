@@ -524,8 +524,17 @@ In an explicit nonempty ENV, return t for a name with no value."
                                            (el-intern "utf-8-unix"))))
                   (spec (and coding (el-coding coding)))
                   (result (if wake
-                              (el-host-start-process directory command arguments environment paths
-                                                     suffixes (js:callback wake) separate)
+                              (let ((request (el-host-start-process directory command arguments environment paths
+                                                                    suffixes (js:callback wake) separate)))
+                                ;; Finish connecting a shared output stream before
+                                ;; spawning. A quit while waiting cannot strand a child.
+                                (if (equal (js:typeof (js:property request "launch")) "function")
+                                    (unwind-protect
+                                         (progn
+                                           (when (js:can-await-p) (js:await-invoke request "connect"))
+                                           (js:invoke request "launch"))
+                                      (js:invoke request "dispose"))
+                                    request))
                               (el-host-process directory command arguments capture merge
                                                environment paths suffixes input background
                                                (if files
@@ -567,8 +576,12 @@ In an explicit nonempty ENV, return t for a name with no value."
 (defun el-call-process (program input destination args &optional infile)
   (let ((merge t) (marker (el-intern ":file")) outfile errfile files)
     (when (and (consp destination) (not (eq (car destination) marker)))
-      (unless (= 2 (el-list-length destination)) (el-error "Expected (stdout stderr)"))
-      (setq merge (second destination) destination (first destination))
+      ;; Like callproc.c, only a second element selects stderr.  A dotted
+      ;; pair such as (BUFFER . t) keeps the default merged output.
+      (when (consp (cdr destination))
+        (el-list-length destination)
+        (setq merge (second destination)))
+      (setq destination (first destination))
       (unless (or (null merge) (eq merge t))
         (setq errfile (el-process-filename merge) merge nil)))
     (when (and (consp destination) (eq (car destination) marker))

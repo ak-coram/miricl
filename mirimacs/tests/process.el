@@ -1,4 +1,49 @@
 ;;; Editor destinations and upstream process-file dispatch.
+(require 'desktop)
+(let* ((default-directory "/virtual/")
+       (command-line-args '("/bin/mirimacs"))
+       (file-name-handler-alist
+        (list (cons "\\`/virtual/"
+                    (lambda (op pid)
+                      (when (eq op 'process-attributes)
+                        (list (cons 'comm (if (eq pid (emacs-pid)) "other" "mirimacs")))))))))
+  (unless (and (not (desktop--emacs-pid-running-p (emacs-pid)))
+               (desktop--emacs-pid-running-p (1+ (emacs-pid))))
+    (error "Desktop ignored process identities from the file handler")))
+
+;; Give the original Comint filter a pipe and simulated replies.
+;; Prompt detection is off, so this never invokes an interpreter.
+(require 'python)
+(defvar python-shell--interpreter)
+(defvar python-shell--interpreter-args)
+(let ((python-shell-prompt-detect-enabled nil)
+      (python-shell-font-lock-enable nil)
+      (python-shell-completion-native-disabled-interpreters nil)
+      (python-shell-setup-codes '("user setup")))
+  (dolist (tty '(nil "/dev/pts/1"))
+    (with-temp-buffer
+      (let ((proc (make-pipe-process :name "shell-setup" :buffer (current-buffer) :noquery t))
+            sent)
+        (unwind-protect
+            (progn
+              (process-put proc 'remote-tty tty)
+              (let (python-shell--interpreter python-shell--interpreter-args)
+                (inferior-python-mode))
+              (cl-letf (((symbol-function 'python-shell-send-string-no-output) (lambda (&rest _) " ,"))
+                        ((symbol-function 'python-shell-send-string)
+                         (lambda (text &rest _) (push text sent)))
+                        ((symbol-function 'python-shell-accept-process-output) #'ignore)
+                        ((symbol-function 'python-shell-completion-native-setup) (lambda () t)))
+                (comint-output-filter proc (copy-sequence ">>> "))
+                (python-shell-completion-native-turn-on))
+              (let ((setup (mapconcat #'identity sent)))
+                (unless (and (eq (not tty) (not (string-search python-shell-setup-code setup)))
+                             (eq (not tty) (not python-shell-completion-native-enable))
+                             (string-search python-shell-completion-setup-code setup)
+                             (string-search (car python-shell-setup-codes) setup))
+                  (error "Wrong shell setup for remote-tty %S" tty))))
+          (delete-process proc))))))
+
 ;; Split "node" so only the dynamically bound default suffixes find it.
 (let ((exec-suffixes (mapcar (lambda (suffix) (concat "e" suffix)) exec-suffixes)))
   (with-temp-buffer
@@ -24,6 +69,15 @@
                          (let (file-name-handler-alist) (apply op args))))))))
     (unless (zerop (call-process "node" nil nil nil "child.mjs" "0" "local"))
       (error "Process ignored the local directory supplied by a file handler"))))
+(with-temp-buffer
+  (let ((cycle (list t)))
+    (setcdr cycle cycle)
+    (unless (condition-case nil (progn (call-process "node" nil cycle nil "--version") nil)
+              (circular-list t))
+      (error "Accepted a circular process destination")))
+  (unless (and (zerop (call-process "node" nil (cons (current-buffer) t) nil "child.mjs" "0"))
+               (equal (buffer-string) "out\nerr\n"))
+    (error "Dotted buffer destination lost merged process output")))
 (with-temp-buffer
   (unless (equal default-directory "/work/") (error "Expected the visited directory"))
   (insert "[]")

@@ -2,7 +2,8 @@
 (in-package #:miriel)
 
 (defun el-editor-thread-runner (function)
-  (let* ((*el-buffer* (el-thread-context *el-thread*))
+  (let* ((*el-pending-change* nil)
+         (*el-buffer* (el-thread-context *el-thread*))
          (*el-locals* (el-buffer-locals *el-buffer*)))
     (el-thread-invoke function)))
 (setq *el-thread-runner* #'el-editor-thread-runner)

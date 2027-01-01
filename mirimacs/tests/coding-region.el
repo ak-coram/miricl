@@ -7,6 +7,30 @@
                  (and (equal bytes encoded) (not (multibyte-string-p encoded)))))
     (error "ASCII text in the initial ISO 2022 designation lost its line endings")))
 
+;; One character has two representations. The charset selected on input
+;; must survive both string and region conversions. The final Latin-1
+;; designation uses a 96-character set, including positions 32 and 127.
+(let ((bytes (string-as-unibyte "x\e$A%F%9\e$B%F\e(By\r\n\e,A \177\e(B")))
+  (dolist (input (list bytes (string-to-multibyte bytes)))
+    (let ((text (decode-coding-string input 'iso-2022-7bit)))
+      (unless (and (eq last-coding-system-used 'iso-2022-7bit-dos)
+                   (equal text "xテステy\n\u00a0ÿ")
+                   (eq (get-text-property 1 'charset text) 'chinese-gb2312)
+                   (eq (get-text-property 3 'charset text) 'japanese-jisx0208)
+                   (eq (get-text-property 6 'charset text) 'latin-iso8859-1)
+                   (equal bytes (encode-coding-string text 'iso-2022-7bit-dos))
+                   (with-temp-buffer
+                     (insert text)
+                     (equal bytes (encode-coding-region (point-min) (point-max)
+                                                       'iso-2022-7bit-dos t))))
+        (error "ISO 2022 lost a designation or line ending: %S" text)))))
+
+;; A broken sequence restores ASCII. Keep an incomplete tail verbatim.
+(let ((bytes (string-as-unibyte "\e$(A%F%\n%H\e$XAB\e,Ai\e(B\e$")))
+  (unless (and (equal (decode-coding-string bytes 'iso-2022-7bit) "テ%\n%H\e$XABé\e$")
+               (equal (decode-coding-string "\e$A%" 'iso-2022-7bit) "%"))
+    (error "Malformed ISO 2022 discarded data or changed later characters")))
+
 ;; The pre-write function in utf-7.el switches to another work buffer.
 ;; Region conversion must consume that buffer and preserve the source.
 (with-temp-buffer

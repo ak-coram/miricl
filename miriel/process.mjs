@@ -202,9 +202,69 @@ function notifier(requests, handle, ready, wake) {
 export function startProcess(directory, requests, ready, name, program, args, environment, paths, suffixes, wake, separate) {
   const command = prepare(directory, name, program, environment, paths, suffixes);
   if (!command.builtin) return command;
-  const child = spawn(command, args, 'pipe');
-  if (!child.pid) return child;
-  const {stdin, stdout, stderr, pid} = child;
+  function launch(reader, writer) {
+    const child = spawn(command, args, writer ? ['pipe', writer, writer] : 'pipe');
+    return child.pid ? watchChild(command, child, requests, ready, wake, separate, reader) : child;
+  }
+  if (separate || globalThis.process.platform === 'win32') return launch();
+
+  // Node's 'pipe' entries create independent descriptors. For mixed
+  // output, give spawn one writable socket twice so writes stay ordered
+  // without passing the command, arguments or environment through a shell.
+  const {builtin, fs, path} = command;
+  const net = builtin('node:net'), {once} = builtin('node:events');
+  let reader, writer;
+  const request = {
+    pending() {return 0;},
+    async connect() {
+      requests.add(request);
+      const server = net.createServer();
+      let temp, input, output;
+      try {
+        temp = fs.mkdtempDisposableSync(path.join(builtin('node:os').tmpdir(), 'miriel-'));
+        const file = path.join(temp.path, 'out');
+        server.listen({path: file, exclusive: true});
+        await once(server, 'listening');
+        if (!requests.has(request) || !fs.lstatSync(file).isSocket()) return;
+        output = net.createConnection(file);
+        await Promise.all([once(server, 'connection').then(([socket]) => {input = socket;}),
+          once(output, 'connect')]);
+        // Closing the VM or unwinding a wait can discard this request
+        // before the sockets connect. Never hand off a cancelled pair.
+        if (requests.has(request)) {
+          reader = input;
+          writer = output;
+          input = output = undefined;
+        }
+      } catch (error) {
+        // A sandbox or an unsuitable temporary directory can prevent
+        // local IPC. Keep the two-pipe fallback used by sync callbacks.
+        if (!['EPERM', 'EACCES', 'ERR_ACCESS_DENIED', 'ENOENT', 'ENOTDIR', 'EROFS', 'EAFNOSUPPORT',
+              'ENOTSUP', 'ENAMETOOLONG', 'EINVAL'].includes(error.code)) throw error;
+      } finally {
+        input?.destroy();
+        output?.destroy();
+        server.close();
+        temp?.remove();
+      }
+    },
+    launch() {
+      const result = launch(reader, writer);
+      if (result.pid) reader = undefined; // The child handle owns it now.
+      return result;
+    },
+    dispose() {
+      requests.delete(request);
+      reader?.destroy();
+      writer?.destroy();
+    },
+  };
+  return request;
+}
+
+function watchChild(command, child, requests, ready, wake, separate, merged) {
+  const {stdin, stderr, pid} = child;
+  const stdout = merged ?? child.stdout;
   let events = [], disposed = false, exited = false, finished = false, stderrClosed = false;
   function enqueue(event, stream) {
     if (disposed || finished) return;
@@ -235,20 +295,22 @@ export function startProcess(directory, requests, ready, name, program, args, en
     closeStderr();
     // Empty chunks flush incomplete characters before the sentinel.
     enqueue({output: ''});
-    if (!separate) enqueue({output: '', fromError: true});
+    if (!separate && stderr) enqueue({output: '', fromError: true});
     const signal = child.signalCode;
     const status = child.exitCode ?? command.builtin('node:os').constants.signals[signal];
     enqueue({status, signal});
     finished = true;
     stdout.destroy();
-    stderr.destroy();
+    stderr?.destroy();
   }
-  child.on('close', finish);
+  // ChildProcess doesn't track inherited descriptors. Its close event
+  // can precede the last read on the shared socket.
+  if (!merged) child.on('close', finish);
   child.on('exit', () => {
     if (disposed) return;
     exited = true;
     stdout.resume();
-    stderr.resume();
+    stderr?.resume();
     // A descendant can inherit the descriptors indefinitely. Drain
     // pending data through the next I/O poll, then stop at child exit.
     setImmediate(() => setImmediate(finish));
@@ -275,7 +337,9 @@ export function startProcess(directory, requests, ready, name, program, args, en
     disposed = true;
     requests.delete(handle);
     events.length = 0;
-    for (const stream of child.stdio) stream.destroy();
+    stdin.destroy();
+    stdout.destroy();
+    stderr?.destroy();
   }
   const handle = {
     pid, writable, kill, dispose,
@@ -318,7 +382,7 @@ export function startProcess(directory, requests, ready, name, program, args, en
   requests.add(handle);
   const notify = notifier(requests, handle, ready, wake);
   listen(stdout, false);
-  listen(stderr, separate);
+  if (stderr) listen(stderr, separate);
   stdin.on('drain', notify).on('error', notify).on('close', notify);
   return handle;
 }

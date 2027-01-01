@@ -140,7 +140,7 @@ export async function terminal(editor, input = process.stdin, output = process.s
   const raw = !!input.isRaw;
   const {promise, resolve, reject} = Promise.withResolvers();
   let pending = Promise.resolve(), stopped = false, previous, latest, scheduled, draining = false;
-  let dispatching = false;
+  let dispatching = false, redraw = false;
   const stop = error => {
     stopped = true;
     if (error) reject(error);
@@ -161,8 +161,9 @@ export async function terminal(editor, input = process.stdin, output = process.s
       return;
     }
     draining = false;
-    try {previous = draw(output, latest.frame, previous, latest.columns, latest.rows);}
+    try {previous = draw(output, latest.frame, redraw ? undefined : previous, latest.columns, latest.rows);}
     catch (error) {stop(error);}
+    redraw = false;
   };
   const send = (kind, value) => {
     const {columns, rows} = geometry(output);
@@ -170,6 +171,7 @@ export async function terminal(editor, input = process.stdin, output = process.s
       if (stopped) return;
       editor.onRedisplay = frame => {
         latest = {frame, columns, rows};
+        if (frame.redraw) redraw = true;
         clearImmediate(scheduled);
         if (!draining) flush();
       };
@@ -180,6 +182,7 @@ export async function terminal(editor, input = process.stdin, output = process.s
       if (frame.quit) return stop();
       schedule(frame);
       latest = {frame, columns, rows};
+      if (frame.redraw) redraw = true;
       if (kind === 'resize') previous = undefined;
       if (!draining) scheduled ??= setImmediate(flush);
     }).catch(stop);

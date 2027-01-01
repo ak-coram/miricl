@@ -44,8 +44,10 @@ export async function runFile(vm, file, report) {
   const run = vm.elispFunction('mirimacs-ert-runner')();
   let loaded = false;
   try {
-    if (await load('/' + file) !== true) throw Error('GNU test file did not load');
-    loaded = true;
+    const result = await load('/' + file);
+    if (typeof result === 'string') report({event: 'expected-failure', file, phase: 'load', details: result});
+    else if (result === true) loaded = true;
+    else throw Error('GNU test file did not load');
   } catch (error) {
     report({event: 'failure', file, phase: 'load', details: diagnostic(error)});
   }

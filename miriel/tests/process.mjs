@@ -13,7 +13,7 @@ export async function testProcessStreams() {
     gate.resolve();
     gate = Promise.withResolvers();
   }
-  const child = startProcess(import.meta.dirname, requests, fn => fn(), '/', process.execPath,
+  let child = startProcess(import.meta.dirname, requests, fn => fn(), '/', process.execPath,
     ['process.child.mjs', 'stream'], null, null, null, wake, true);
   assert(child.pid, child.programError ?? child.directoryError);
   async function next(stderr = false) {
@@ -23,6 +23,18 @@ export async function testProcessStreams() {
       await gate.promise;
     }
     return event;
+  }
+  async function drain() {
+    let output = '', errors = '';
+    for (;;) {
+      const event = await next();
+      if (event.output === undefined) {
+        assert.deepEqual(event, {status: 0, signal: null});
+        return {output, errors};
+      }
+      if (event.fromError) errors += event.output;
+      else output += event.output;
+    }
   }
   try {
     // The child waits for input before completing a split UTF-8 character.
@@ -37,14 +49,7 @@ export async function testProcessStreams() {
     assert.equal(child.end(), true);
     assert.equal(child.end(), true);
     assert.equal(child.write('closed'), null);
-    for (;;) {
-      const event = await next();
-      if (event.output === undefined) {
-        assert.deepEqual(event, {status: 0, signal: null});
-        break;
-      }
-      output += event.output;
-    }
+    output += (await drain()).output;
     assert(output === split.toString('latin1') + text);
     // A targeted wait for the main child can leave stderr unread.
     // The host has reaped the child but its handle is still attached.
@@ -60,6 +65,32 @@ export async function testProcessStreams() {
     assert.equal(requests.size, 0);
     assert.equal(child.end(), false);
   } finally {child.dispose();}
+
+  if (process.platform === 'win32') return;
+  for (const connect of [true, false]) {
+    // Two stdout writes with a diagnostic between them. The diagnostic
+    // must not move past the second write when reads are coalesced.
+    const literal = 'λ😀 ; * "$HOME" $(echo hello)';
+    const request = startProcess(import.meta.dirname, requests, fn => fn(), '/', process.execPath,
+      ['process.child.mjs', '0', literal], null, null, null, wake, false);
+    try {
+      if (connect) await request.connect();
+      child = request.launch();
+    } finally {request.dispose();}
+    assert(child.pid, child.programError ?? child.directoryError);
+    try {
+      const {output, errors} = await drain();
+      // Sync callbacks and hosts without local IPC retain independent
+      // descriptors. Check each stream's complete bytes in that case.
+      if (!connect || errors) {
+        assert.equal(errors, 'err\n');
+        assert.equal(output, Buffer.from('out\n' + literal).toString('latin1'));
+      } else {
+        assert.equal(output, Buffer.from('out\nerr\n' + literal).toString('latin1'));
+      }
+      assert.equal(requests.size, 0);
+    } finally {child.dispose();}
+  }
 }
 
 export async function testProcessMount(open, ...extra) {

@@ -44,6 +44,24 @@
     (insert-and-inherit "d"))
   (unless (null (get-text-property 6 'tag)) (error "Default nonstickiness ignored")))
 
+(dolist (multi '(nil t))
+  (with-temp-buffer
+    (set-buffer-multibyte multi)
+    (insert (propertize "a" 'tag 'value))
+    (let ((before (point-marker)) (after (copy-marker (point) t)))
+      (unless (and (condition-case err (insert-byte 256 0)
+                     (args-out-of-range (equal (cdr err) '(256 0 255))))
+                   (condition-case nil (insert-byte 0 'bad) (wrong-type-argument t))
+                   (null (insert-byte 255 2 t))
+                   (null (insert-byte 128 1))
+                   (equal (string-to-unibyte (buffer-string)) (unibyte-string ?a 255 255 128))
+                   (= (char-before) (if multi (unibyte-char-to-multibyte 128) 128))
+                   (= (marker-position before) 2)
+                   (= (marker-position after) (point) 5)
+                   (eq (get-text-property 3 'tag) 'value)
+                   (null (get-text-property 4 'tag)))
+        (error "Byte insertion lost raw bytes, markers or inheritance")))))
+
 (with-temp-buffer
   (let ((tab-width 4) (indent-tabs-mode t))
     (insert (propertize "a\nb" 'tag 'value))

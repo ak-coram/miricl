@@ -4,6 +4,7 @@ export async function exercise({base, target, editorSource, nativeSource, charse
   eglotSource, lspSource, inferiorLispSource, sessionsSource,
   directory, processUnavailable, expressions}) {
   const {openEditor} = await import(new URL('host.mjs', base));
+  const {displayTimers} = await import(new URL('display.mjs', base));
   const image = new URL('mirimacs-' + target + '.wasm', base);
   const started = performance.now();
   const editor = await openEditor({target, image, directory, rows: 24, columns: 80});
@@ -274,7 +275,23 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     }
     await send('C-x', 'C-f', {text: 'sample.el'}, 'RET');
     check(frame.mode.includes('sample.el') && frame.mode.includes('Elisp'), 'Automatic Emacs Lisp mode');
-    await send({text: '(buffer-substring-no-prop'}, 'M-TAB');
+    const typed = '(buffer-substring-no-prop';
+    await send({text: typed}, 'M-TAB');
+    // The bare editor has no display to wake it for Eglot's pipe reply
+    // and the timer that delivers the JSON-RPC continuation.
+    while (frame.lines[0] === typed && !frame.echo && !frame.bell && frame.timerDelay != null) {
+      const {promise, resolve} = Promise.withResolvers();
+      const schedule = displayTimers(resolve);
+      editor.vm.onProcessReady = resolve;
+      try {
+        schedule(frame);
+        await promise;
+      } finally {
+        schedule();
+        editor.vm.onProcessReady = undefined;
+      }
+      frame = await editor.dispatch('timer');
+    }
     check(frame.lines[0] === '(buffer-substring-no-properties', 'Complete an Elisp function at point');
     await send('C-a', 'C-k');
     const form = '(defun f (x) (if x 123 "string")) ;; hello';

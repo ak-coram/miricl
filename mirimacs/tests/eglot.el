@@ -1,11 +1,15 @@
 ;;; Check Eglot with two unsaved files and no source tree.  -*- lexical-binding: t; -*-
 
 (defvar eglot-sync-connect)
+(defvar eglot--capf-session)
 (defvar eglot-lsp-context)
 (defvar eglot-server-programs)
 (defvar project-current-directory-override)
 (defvar project-find-functions)
 (let ((eglot-sync-connect t)
+      ;; These direct table queries bypass the completion session's
+      ;; exit hook.  Don't reuse their candidates in another buffer.
+      (eglot--capf-session :none)
       (create-lockfiles nil)
       (first (generate-new-buffer "mirimacs-definition.el"))
       (second (generate-new-buffer "mirimacs-caller.el"))

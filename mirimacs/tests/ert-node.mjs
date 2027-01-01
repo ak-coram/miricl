@@ -7,7 +7,7 @@ import {closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, symlinkSync} 
 import {rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
-import {inventory, runShard, shardFiles} from './ert-suite.mjs';
+import {fileTimeout, inventory, runShard, shardFiles} from './ert-suite.mjs';
 import {pinnedLispFiles} from './history.mjs';
 
 const [site, index, total] = process.argv.slice(2);
@@ -50,11 +50,12 @@ await runShard(shard, async file => {
     const fd = openSync(log, 'w');
     try {
       const child = spawn(process.execPath, [launcher, '-Q', '--batch',
-        '-l', setup, '-l', join(directory, file), '-f', 'ert-run-tests-batch-and-exit'], {
+        '-l', setup, '-f', 'mirimacs-ert-batch-load', join(directory, file),
+        '-f', 'ert-run-tests-batch-and-exit'], {
         cwd: join(directory, 'test'),
         env: {PATH: process.env.PATH, HOME: '/nonexistent', TMPDIR: directory, LANG: 'C'},
         stdio: ['ignore', fd, fd],
-        timeout: Number(process.env.EMACS_TEST_TIMEOUT ?? 0) * 1000, killSignal: 'SIGKILL',
+        timeout: fileTimeout(file), killSignal: 'SIGKILL',
       });
       const [code, signal] = await once(child, 'close');
       if (code !== 0) {

@@ -449,7 +449,7 @@ for (const [quit, key] of [['\x07', 'C-g'], ['\x1d', 'C-]']]) {
   const active = terminal({frame: {...styled, region: {fromRow: 0, from: 2, toRow: 0, to: 3}},
     async dispatch(kind, key) {
       if (key === 'p') return {...text, faces: [[], styled.faces[1]]};
-      return {...styled, column: key === 'm' ? 1 : 0};
+      return {...styled, column: key === 'm' ? 1 : 0, redraw: key === 'd'};
     }}, input, output, signals);
   const paint = async key => {input.write(key); await setImmediate(); await setImmediate();};
   const initial = writes.at(-1);
@@ -460,6 +460,9 @@ for (const [quit, key] of [['\x07', 'C-g'], ['\x1d', 'C-]']]) {
   assert.doesNotMatch(writes.at(-1), /\x1b\[2J|still/u);
   await paint('m');
   assert.doesNotMatch(writes.at(-1), /aa|still/u);
+  // A later cursor move can coalesce with a requested full repaint.
+  await paint('dm');
+  assert.match(writes.at(-1), /\x1b\[2J.*still/u);
   await paint('p');
   assert.ok(writes.at(-1).includes('aa😀bb^[\\x9b'));
   assert.doesNotMatch(writes.at(-1), /still/u);
