@@ -81,11 +81,23 @@ export async function exercise({base, target, editorSource, nativeSource, charse
       'Retain the key prefix and redraw after removing overlays');
     await send('M-x', {text: 'emacs-twø/one--v'}, 'left', 'M-DEL', 'M-DEL');
     check(frame.echo === 'M-x emacs-v' && frame.column === 'M-x emacs-'.length && frame.lines[0] === 'λ',
-      'Kill words before point in a callback prompt');
+      'Kill words before point in the M-x minibuffer');
     await send('C-e', {text: 'ers'}, 'TAB');
     check(frame.echo === 'M-x emacs-version', 'Complete an installed command');
     await send('RET');
-    check(frame.echo.includes('GNU Emacs 31.1') && frame.echo.includes(target), 'Version command');
+    const revision = editor.vm.elispFunction('mirimacs--runtime-version')();
+    check(frame.echo.includes('GNU Emacs 31.1') && frame.echo.includes(target) &&
+      frame.echo.includes(revision), 'Show the running build revision');
+    await send('M-x', {text: 'draft'}, 'M-p');
+    check(frame.echo === 'M-x emacs-version', 'Recall the completed command name');
+    await send('M-n');
+    check(frame.echo === 'M-x draft', 'Restore the pending command after browsing history');
+    await send('C-g', 'M-x', 'up');
+    check(frame.echo === 'M-x emacs-version', 'Do not record an aborted command');
+    await send('down');
+    check(frame.echo === 'M-x ', 'Return to the empty M-x input');
+    await send('C-g', 'M-x', {text: 'version'}, 'RET');
+    check(frame.echo.includes(revision), 'Show the same build revision via M-x version');
     const [sum, hideCursor, showCursor, thread] = expressions.trimEnd().split(/\r?\n/u);
     await send('M-:', {text: sum}, 'RET');
     check(frame.echo === '42', 'Live evaluation');

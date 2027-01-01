@@ -274,12 +274,6 @@
             (:browser "Saved %s for this session. Use Download to keep a copy."))
            (buffer-file-name)))
 
-(defun mirimacs--command (name)
-  (let ((cmd (intern name)))
-    (unless (commandp cmd) (error "No such command: %s" name))
-    (setq this-command cmd)
-    (command-execute cmd)))
-
 ;; A prompt is resumed by the display on each keystroke.  Complete its
 ;; text up to point without entering a recursive minibuffer read.
 (defvar mirimacs--completion-window nil)
@@ -723,11 +717,12 @@
          (if default-input-method (activate-input-method method)
            (set-input-method method t)))))))
 
-(defun execute-extended-command (&optional prefixarg)
+(defun mirimacs--emacs-version (&optional here)
   (interactive "P")
-  (setq prefix-arg prefixarg)
-  (mirimacs--prompt "M-x " #'mirimacs--command
-                    (lambda (input) (mirimacs--try-completion input obarray #'commandp))))
+  ;; Put the image revision before the target so it fits in the echo area.
+  (let ((system-configuration (format "mirimacs %s, %s"
+                                      (mirimacs--runtime-version) system-configuration)))
+    (funcall-interactively #'emacs-version here)))
 
 (defun eval-expression (expression &optional insert-value)
   (interactive "xEval: ")

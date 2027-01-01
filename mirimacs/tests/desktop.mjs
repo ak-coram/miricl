@@ -210,7 +210,7 @@ async function exerciseWindow(url, result, timeout, root) {
     const end = Date.now() + timeout;
     while (!await ready()) {
       if (Date.now() > end || document.body.dataset.state === 'failed' ||
-          /Page Eglot connection failed|Missing page REPL|Active REPL after page reload/u.test(echo()))
+          /Page Eglot connection failed|Missing page REPL|Active REPL after page reload|Unexpected Clojure page prompts/u.test(echo()))
         throw Error('Waiting for ' + label + ' in ' + mode() + ' / ' + echo());
       await new Promise(resolve => setTimeout(resolve, 30));
     }

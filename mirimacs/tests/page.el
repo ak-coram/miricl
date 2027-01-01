@@ -36,7 +36,7 @@
         (let ((process (get-buffer-process (current-buffer))))
           (unless (process-live-p process) (error "Missing page REPL for %S" (car entry)))
           (process-send-string process text)
-          (push (current-buffer) mirimacs-test-page-repls)
+          (push (cons (current-buffer) (nth 2 entry)) mirimacs-test-page-repls)
           (mirimacs-test-page-eglot (current-buffer) (nth 2 entry))))))
   (message "Page ports %d %d %d"
            (mirimacs-web-start-server "nrepl")
@@ -45,10 +45,16 @@
 
 (defun mirimacs-test-page-disconnected ()
   (interactive)
-  (dolist (repl mirimacs-test-page-repls)
+  (pcase-dolist (`(,repl . ,mode) mirimacs-test-page-repls)
     (with-current-buffer repl
       (when (or mirimacs--page-token (process-live-p (get-buffer-process repl)))
-        (error "Active REPL after page reload in %s" repl)))
+        (error "Active REPL after page reload in %s" repl))
+      (when (eq mode 'clojure-mode)
+        (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+          (unless (and (string-prefix-p "user=> " text)
+                       (string-match-p "\nuser=> " text)
+                       (not (string-match-p "clojure> " text)))
+            (error "Unexpected Clojure page prompts in %S" text)))))
     (kill-buffer repl))
   (setq mirimacs-test-page-repls nil)
   (message "Page REPLs disconnected"))

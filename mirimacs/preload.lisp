@@ -5,7 +5,7 @@
        ;; Save the resumable prompts and display commands for the
        ;; display. Keep the upstream definitions in their function cells.
        (display
-         (loop for name in '("execute-extended-command" "eval-expression" "eval-last-sexp"
+         (loop for name in '("eval-expression" "eval-last-sexp"
                              "save-buffers-kill-terminal"
                              "keyboard-quit" "next-line" "previous-line" "undo" "write-file"
                              "save-buffer" "find-file" "kill-line" "delete-backward-char"
@@ -104,8 +104,8 @@
   (el-funcall (el-intern "tty-register-default-colors"))
   (editor-enable-file-visits)
   (setq *editor-display-commands* (make-hash-table :test 'eq))
-  ;; These prompts use Mule's input methods.
-  (dolist (name '("set-input-method" "toggle-input-method"))
+  ;; These display commands call the installed GNU definitions.
+  (dolist (name '("set-input-method" "toggle-input-method" "emacs-version"))
     (push (cons (el-intern name)
                 (el-function (el-intern (concatenate 'string "mirimacs--" name))))
           display))

@@ -220,7 +220,10 @@
                                     emacs-lisp-mode-syntax-table
                                   lisp-data-mode-syntax-table))
               (setq-local lexical-binding t))
-            (setq-local comint-ptyp nil comint-prompt-regexp (concat "^" language "> "))
+            (setq-local comint-ptyp nil
+                        comint-prompt-regexp (if (eq system 'mirimacs-clojure)
+                                                 "^\\(?:[^ \t\n]+=>\\|\\.\\.\\.\\) "
+                                               (concat "^" language "> ")))
             (setq process (mirimacs--page-process endpoint nil))
             (set-process-buffer process repl)
             (set-process-filter process #'comint-output-filter)

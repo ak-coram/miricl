@@ -75,9 +75,12 @@ export function attach(port, initial) {
         vm.elispFunction('mirimacs--page-lsp')()(language, output));
       return text => peer(text === false ? JSON.stringify({jsonrpc: '2.0', method: 'exit'}) : text);
     }
+    // Miriclj prints its current namespace or continuation prompt itself.
+    const clojure = language === 'clojure';
     const prompt = language + '> ';
-    let source = '', first = true;
-    output(prompt);
+    const start = async () => clojure ? (await vm.terminal.start()).output : prompt;
+    let source = '', first = !clojure;
+    output(await start());
     return async text => {
       if (!text) return;
       source += text;
@@ -88,10 +91,10 @@ export function attach(port, initial) {
           vm.terminal.readLine(source.replace(/\r?\n$/u, ''), first));
         first = false;
         if (!cl || !result.incomplete) source = '';
-        output(result.output + (result.incomplete ? '...> ' : prompt));
+        output(clojure ? result.output : result.output + (result.incomplete ? '...> ' : prompt));
       } catch (error) {
         source = '';
-        output(diagnostic(error) + '\n' + prompt);
+        output(diagnostic(error) + '\n' + await start());
       }
     };
   }

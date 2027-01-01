@@ -88,9 +88,15 @@ creates a new buffer. Otherwise a web buffer can be reused.
 | =C-c C-w= | Copy the current URL |
 | =M-x mirimacs-web-open-external= | Open in your external browser |
 
-On the desktop each web buffer owns a live Chromium webview. A normal
-link opens in the same buffer. Middle-click a link to open a new buffer
-in the background. Type into forms and scroll with the mouse wheel.
+Each desktop web buffer owns one live Chromium page. If two windows
+show the same web buffer, =C-x o= moves the live page to the selected
+window without reloading it. The other window shows the URL. To use
+two pages side by side, run =M-x mirimacs-web-clone=. It loads the
+current URL in a new web buffer with its own browsing history.
+
+A normal link opens in the same buffer. Middle-click a link to open a
+new buffer in the background. Type into forms and scroll with the
+mouse wheel.
 Emacs bindings take precedence. Ordinary typing and unbound keys go
 to the page. Use =C-q= to send the next key directly, or
 =M-x mirimacs-web-direct-input-mode= to send keys directly until
@@ -100,8 +106,7 @@ Use =M-x mirimacs-web-devtools= to inspect the current page in a
 separate Chromium DevTools window. Closing that window leaves the page
 running. Switching buffers keeps the page alive. Killing its buffer or
 changing major mode closes the guest and its tools. If a guest exits,
-=C-c C-r= creates a new one. Use =M-x mirimacs-web-clone= for a second
-independent view of a page.
+=C-c C-r= creates a new one.
 
 Desktop guests share a persistent partition in the selected profile.
 They run without Node.js access. Mirimacs blocks popups, permission
