@@ -6,7 +6,7 @@ import {pipeline} from 'node:stream/promises';
 import path from 'node:path';
 
 const mime = {'.mjs': 'text/javascript', '.css': 'text/css', '.html': 'text/html',
-  '.tar': 'application/x-tar', '.txt': 'text/plain', '.wasm': 'application/wasm'};
+  '.tar': 'application/x-tar', '.txt': 'text/plain', '.wasm': 'application/wasm', '.gz': 'application/gzip'};
 
 export async function serve(directory, port = 0) {
   const root = await realpath(directory);

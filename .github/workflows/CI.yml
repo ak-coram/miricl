@@ -139,7 +139,7 @@ jobs:
           if-no-files-found: warn
 
   runtime-distribution:
-    name: Compress the browser runtime
+    name: Compress the runtime and ASDF downloads
     needs: runtime
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -150,7 +150,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: miricl-images
-      - run: node scripts/compress-images.mjs miricl.wasm
+      - run: node scripts/compress-images.mjs miricl.wasm miricl-{interpreter,cold,asdf}.wasm
       - uses: actions/upload-artifact@v7
         with:
           name: miricl-runtime
@@ -162,7 +162,7 @@ jobs:
             miricl-cold.wasm
             miricl-repl.wasm
             miricl-asdf.wasm
-            miricl.wasm.gz
+            miricl*.wasm.gz
           if-no-files-found: error
 
   clysm:
@@ -422,7 +422,8 @@ jobs:
         with:
           native-tools: ${{ (matrix.app == 'maxima' || matrix.app == 'fricas' || matrix.app == 'lem' || matrix.app == 'ironclad') && 'true' || 'false' }}
           just: 'true'
-      - uses: actions/download-artifact@v8
+      - &runtime-downloads
+        uses: actions/download-artifact@v8
         with:
           name: miricl-runtime
       - uses: actions/download-artifact@v8
@@ -1000,7 +1001,7 @@ jobs:
 
   common-lisp-editors:
     name: Optional Swank, Slynk and Common Lisp LSP libraries
-    needs: runtime
+    needs: runtime-distribution
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -1011,7 +1012,7 @@ jobs:
         with:
           native-tools: 'true'
           just: 'true'
-      - *runtime-images
+      - *runtime-downloads
       - name: Identify the pinned revisions
         id: clients
         run: |
@@ -1041,6 +1042,7 @@ jobs:
           just split-miricl-editors
           just build-launcher
           just build-html
+          node scripts/compress-images.mjs miricl-swank.wasm miricl-slynk.wasm
       - uses: actions/upload-artifact@v7
         with:
           name: worksheet-input
@@ -1054,10 +1056,14 @@ jobs:
             miricl-swank.wasm
             miricl-slynk.wasm
             miricl-lsp.wasm
+            miricl-swank.wasm.gz
+            miricl-slynk.wasm.gz
+            miricl-lsp.wasm.gz
             editor-images/miricl/
             editor-NOTICE.txt
             miricl.html
             build/launchers/miricl
+            build/launchers/miricl.wasm.gz
           if-no-files-found: error
 
   editor-protocols:
@@ -1077,7 +1083,7 @@ jobs:
         with:
           cli: 'true'
           just: 'true'
-      - *runtime-images
+      - *runtime-downloads
       - *common-lisp-tools
       - name: Check packets, loopback transports and browser relays
         env:
@@ -1102,7 +1108,7 @@ jobs:
       - uses: ./.github/actions/setup-miricl
         with:
           just: 'true'
-      - *runtime-images
+      - *runtime-downloads
       - *common-lisp-tools
       - *worksheet-bundle
       - run: chmod +x build/launchers/miricl
@@ -1156,6 +1162,7 @@ jobs:
         run: |
           just split-miriclj-editors
           just build-miriclj-launcher
+          node scripts/compress-images.mjs miriclj-nrepl.wasm miriclj-lsp.wasm
       - run: cp editor/lsp/kondo/NOTICE miriclj-lsp-NOTICE.txt
       - uses: actions/upload-artifact@v7
         with:
@@ -1163,9 +1170,12 @@ jobs:
           path: |
             miriclj-nrepl.wasm
             miriclj-lsp.wasm
+            miriclj-nrepl.wasm.gz
+            miriclj-lsp.wasm.gz
             miriclj-lsp-NOTICE.txt
             editor-images/miriclj/
             build/launchers/miriclj
+            build/launchers/miriclj.wasm.gz
           if-no-files-found: error
 
   miriel:
@@ -1236,6 +1246,7 @@ jobs:
           path: |
             build/miriel/site/index.html
             build/miriel/site/build.json
+            build/miriel/site/miriel-lsp.wasm.gz
             repl/build/miriel.html
           if-no-files-found: error
 
@@ -1389,6 +1400,7 @@ jobs:
             !build/mirimacs/canvas.mjs
             !build/mirimacs/worker.mjs
             !build/mirimacs/mirimacs-browser.wasm
+            !build/mirimacs/mirimacs-browser.wasm.gz
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
@@ -1630,7 +1642,7 @@ jobs:
           just: 'true'
       - *common-lisp-tools
       - *clojure-tools
-      - *runtime-images
+      - *runtime-downloads
       - *clojure-images
       - name: Check both editors and restore the React counters offline
         run: node tests/js-counter.mjs
@@ -1700,9 +1712,7 @@ jobs:
         with:
           node-version: '26'
           check-latest: true
-      - uses: actions/download-artifact@v8
-        with:
-          name: miricl-runtime
+      - *runtime-downloads
       - uses: actions/download-artifact@v8
         with:
           name: runtime-pages
@@ -1719,10 +1729,11 @@ jobs:
         with:
           name: npm-launchers
           path: build/npm
-      - name: Measure the terminal editor from the tested npm package
+      - name: Package the terminal editor image from the tested npm package
         run: |
           mkdir -p build/mirimacs
           tar -xzf build/npm/mirimacs-*.tgz -C build/mirimacs --strip-components=1 package/mirimacs-node.wasm
+          node scripts/compress-images.mjs build/mirimacs/mirimacs-node.wasm
       - uses: actions/download-artifact@v8
         with:
           name: acl2-math-books
@@ -1741,9 +1752,10 @@ jobs:
           node scripts/stage-worksheet.mjs build/worksheet-dist/support
           tar -czf public/support/worksheet.tar.gz -C build/worksheet-dist support
           cp build/launchers/miricl build/launchers/miriclj build/launchers/miriel public/bin/
+          cp build/launchers/{miricl,miriclj}.wasm.gz build/mirimacs/mirimacs-node.wasm.gz public/bin/
           cp -R build/miriel/site public/miriel
           cp repl/build/miriel.html public/miriel/offline.html
-          cp editor-NOTICE.txt miriclj-lsp-NOTICE.txt miricl.js miricl-loader.mjs miricl*.wasm miricl.wasm.gz public/
+          cp editor-NOTICE.txt miriclj-lsp-NOTICE.txt miricl.js miricl-loader.mjs miricl*.wasm miricl*.wasm.gz public/
           cp miricl.html public/index.html
           cp todo.html public/todo.html
           mv build/applications/application-game-of-life game-of-life/build

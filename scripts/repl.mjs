@@ -2,7 +2,7 @@
 import fs from 'node:fs/promises';
 import readline from 'node:readline';
 import path from 'node:path';
-import {entriesKey, loadMiricl} from './miricl-loader.mjs';
+import {entriesKey, loadMiricl, readMiriclFile} from './miricl-loader.mjs';
 import {prepareClojureProject, runPreparation, projectPreparation, readPreparedJs} from './js-project.mjs';
 import {launchMcp, launcherServices} from './launcher-services.mjs';
 import {HostLoopback, checkPorts} from './host-loopback.mjs';
@@ -575,10 +575,15 @@ export async function runMiricl(asset) {
           await filesystem.publishFile(options.native ? '/native.wasm' : '/portable.wasm', options.output);
           console.log(options.output);
         }
-        if (options.output && process.env.MIRICL_COMPILER_STATISTICS_DIRECTORY)
+        if (options.output && process.env.MIRICL_COMPILER_STATISTICS_DIRECTORY) {
+          // Compiler statistics describe raw code size, even for a gzip download.
+          const output = filesystem.resolve(options.output);
+          const outputBytes = /\.wasm\.gz$/iu.test(output)
+            ? (await readMiriclFile(output)).length : (await fs.stat(output)).size;
           await writeCompilationStatistics({workload, workloadScope, phase: 'application output',
             compilationMode: options.native ? 'native' : 'portable', status: 'complete', recordType: 'measurement', counters: [],
-            runtimeBytes: compilerImage?.length ?? (await fs.stat(selectedImage)).size, outputBytes: (await fs.stat(filesystem.resolve(options.output))).size});
+            runtimeBytes: compilerImage?.length ?? (await fs.stat(selectedImage)).size, outputBytes});
+        }
       } catch (error) { report(error); process.exitCode = 1; }
       finally { filesystem.close(); interpreter.close(); }
     } else if (interpreter.terminal) {

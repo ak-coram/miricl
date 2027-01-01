@@ -72,7 +72,7 @@
         await vm.evaluateClojure(await source.text(), {file: '/' + file});
       }
     } else {
-      vm.mountFile('/raftclj.wasm', await readMiriclFile('./raftclj.wasm'));
+      vm.mountFile('/raftclj.wasm', await readMiriclFile('./raftclj.wasm.gz'));
       await vm.evaluateClojure('(miriclj/load-library "/raftclj.wasm")');
     }
     await vm.clojureFunction('raftclj.app/mount!')();

@@ -69,7 +69,8 @@ export function renderImageSizesPage({rows, sections, metadata, replPage, jsonPa
   </nav></header>
   <div class="workspace">
     <h1>Image sizes</h1>
-    <p>Select a filename to download it. When a separate gzip download is available, its link appears below the file size.</p>
+    <p>Select a filename to download it. For gzip files, the Raw column links to the uncompressed image when available.
+      WASI components are ready to run with Wasmtime.</p>
     <div class="table-wrap" role="region" aria-label="Artifact sizes" tabindex="0">
       <table id="artifact-sizes"><caption hidden>Raw and download sizes of generated artifacts</caption>
         <thead><tr><th scope="col">Artifact</th><th scope="col">Raw</th><th scope="col">Download</th></tr></thead>
@@ -96,8 +97,8 @@ export function renderImageSizesPage({rows, sections, metadata, replPage, jsonPa
       Selected math book sources and their dependencies are a separate download, fetched on first access and compiled by the user on demand.
       Each included source file is at most 2,000,000 bytes. Already compressed archives are measured as served files.</p>
     <h2>How these sizes are measured</h2>
-    <p>Raw sizes count bytes after unpacking any gzip files. Download sizes count the files as shipped, before any HTTP compression.
-      Application totals add up the files each page loads. 1 KiB = 1,024 bytes.</p>
+    <p>Raw sizes count bytes after unpacking any gzip files. Download sizes count the files as shipped, before any additional HTTP compression.
+      Application totals count each file once. 1 KiB = 1,024 bytes.</p>
     <h2>Inside the Wasm images</h2>
     <p>Section sizes include their binary headers. Repeated section names are combined;
       each byte is counted once. The file header is listed separately.</p>

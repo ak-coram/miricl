@@ -37,6 +37,12 @@ calls the editor directly. The hosted page uses the browser image in
 a Worker. Both graphical displays use the same canvas text grid and
 Emacs window splits. Currently each invocation has one top-level frame.
 
+To embed the editor in JavaScript, use [[https://ak-coram.github.io/miricl/mirimacs/mirimacs-browser.wasm.gz][mirimacs-browser.wasm.gz]] with the
+host files from the browser site or [[https://ak-coram.github.io/miricl/bin/mirimacs-node.wasm.gz][mirimacs-node.wasm.gz]] with those
+from the matching npm package. Pass the compressed file's URL as =image=
+to [[file:host.mjs][openEditor]] with =target= set to ="browser"= or ="node"= respectively.
+The host supplies the editor imports and decodes the image.
+
 Use =C-s= and =C-r= for GNU incremental search in text buffers,
 including the hosted web reader. The
 =isearch= face marks the current match. Other visible matches use
@@ -252,9 +258,12 @@ just mirimacs
 
 Run =just serve-mirimacs= and visit [[http://127.0.0.1:8080/][the local editor]] for the browser.
 Set =PORT= to change the port. A static HTTP server can serve
-=build/mirimacs/= with JavaScript and Wasm MIME types. The editor images
-include the installed files from GNU Emacs's =etc/= tree and the generated
-charset maps. The browser opens =*scratch*= without fetching Lisp sources.
+=build/mirimacs/= with JavaScript, Wasm and gzip MIME types. The browser
+loads =mirimacs-browser.wasm.gz=. The MCP development server uses the
+uncompressed =mirimacs-browser.wasm= so local image changes take effect
+on reload. The browser and Node images include the installed files from
+GNU Emacs's =etc/= tree and the generated charset maps. The browser opens
+=*scratch*= without fetching Lisp sources.
 
 The build uses miriel to expand [[file:unicode.el][Lisp macros]] and generate Unicode libraries
 from the pinned GNU data. Both images include GNU help strings extracted
@@ -337,8 +346,9 @@ also use Mule's coding rules for Elisp files. An ASCII =.el= file keeps
 its preference for UTF-8 until a coding tag or non-ASCII text selects
 a specific encoding.
 
-The browser filesystem has no links. It tracks owner permissions for
-the session. These checks do not isolate Lisp or JavaScript code.
+The browser editor tracks hard links, symbolic links and owner permissions
+within the tab's session. Symbolic links cannot enter the reserved library
+directory. These checks do not isolate Lisp or JavaScript code.
 
 In the browser, use *Open* or drop UTF-8 files onto the editor to
 import them into the tab's private session. =C-x C-s=

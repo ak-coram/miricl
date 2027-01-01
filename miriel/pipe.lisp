@@ -717,10 +717,12 @@
     (let ((handle (el-process-handle (el-resolve-process object))))
       (when (and (el-local-stream-p handle) (el-local-stream-interrupt handle))
         (funcall (el-local-stream-interrupt handle))
-        (return-from el-send-process-signal object))))
-  (unless (el-process-control (el-active-child object) "kill" signal)
-    (el-error "Cannot send signal ~A to ~A" signal (print-elisp object)))
-  object)
+        (return-from el-send-process-signal (values object 0)))))
+  ;; Only signal-process reports the delivery status. A child can exit
+  ;; before the next wait drains its output and runs its sentinel.
+  (let ((state (el-process-control (el-active-child object) "kill" signal)))
+    (unless state (el-error "Cannot send signal ~A to ~A" signal (print-elisp object)))
+    (values object (if (eq state :closed) -1 0))))
 
 (el-defvar (el-intern "interrupt-process-functions")
            (list (el-intern "internal-default-interrupt-process")))
@@ -745,8 +747,7 @@
   (unless (integerp signal)
     (let ((name (string-upcase (el-symbol-name (el-check-symbol signal)))))
       (setq signal (if (eql 0 (search "SIG" name)) name (concatenate 'string "SIG" name)))))
-  (el-send-process-signal process signal)
-  0)
+  (nth-value 1 (el-send-process-signal process signal)))
 (def-el "kill-process" (&optional process current-group)
   (declare (ignore current-group))
   (el-send-process-signal process "SIGKILL"))

@@ -13,8 +13,8 @@
   import {loadMiricl, readMiriclFile} from './miricl-loader.mjs';
 
   const [vm, bundle] = await Promise.all([
-    loadMiricl('./miricl.wasm'),
-    readMiriclFile('./study.wasm'),
+    loadMiricl('./miricl.wasm.gz'),
+    readMiriclFile('./study.wasm.gz'),
   ]);
   vm.mountFile('/study.wasm', bundle);
   await vm.evaluateAsync('(load "/study.wasm") (gocl:mount)', {eof: true});

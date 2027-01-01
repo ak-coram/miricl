@@ -11,9 +11,10 @@ miricl --swank-port 4010 --slynk-port 4011
 miriclj --nrepl-port 7888
 #+end_src
 
-For separate files, download the library and language image from the same build. Each library
-runs inside the application and sees the definitions used by its terminal
-and web page. Servers on distinct ports can run side by side.
+For separate files, download the library and [[file:README.org::*Download Wasm images][language image]] from
+the same build. Each library runs inside the application and sees the
+definitions used by its terminal and web page. Servers on distinct
+ports can run side by side.
 
 Use Node for a standalone editor server. The WASI interpreter cannot
 load native editor libraries. For a browser session, Node or Wasmtime
@@ -21,16 +22,40 @@ can run the relay while the browser loads the libraries.
 
 | Download | Editor |
 |----------+--------|
-| [[https://ak-coram.github.io/miricl/miricl-swank.wasm][miricl-swank.wasm]] | SLIME |
-| [[https://ak-coram.github.io/miricl/miricl-slynk.wasm][miricl-slynk.wasm]] | SLY |
-| [[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm][miriclj-nrepl.wasm]] | Clojure nREPL clients |
-| [[https://ak-coram.github.io/miricl/miricl-lsp.wasm][miricl-lsp.wasm]] | LSP for Common Lisp |
-| [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]] | LSP for Clojure |
+| [[https://ak-coram.github.io/miricl/miricl-swank.wasm.gz][miricl-swank.wasm.gz]] | SLIME |
+| [[https://ak-coram.github.io/miricl/miricl-slynk.wasm.gz][miricl-slynk.wasm.gz]] | SLY |
+| [[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm.gz][miriclj-nrepl.wasm.gz]] | Clojure nREPL clients |
+| [[https://ak-coram.github.io/miricl/miricl-lsp.wasm.gz][miricl-lsp.wasm.gz]] | LSP for Common Lisp |
+| [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm.gz][miriclj-lsp.wasm.gz]] | LSP for Clojure |
+| [[https://ak-coram.github.io/miricl/miriel/miriel-lsp.wasm.gz][miriel-lsp.wasm.gz]] | LSP for Emacs Lisp |
+
+Keep the language image compressed. Browser pages also use the
+compressed libraries directly, as shown in [[*Browser connections][Browser connections]].
 
 Treat every enabled port as local code execution. The servers bind to
 IPv4 loopback. A repeatable =--editor-port= authorizes a port. The
 guest opens it when you start the server. A plain terminal or page
 starts without editor listeners.
+
+** Unpack libraries for a Node terminal
+:PROPERTIES:
+:CUSTOM_ID: unpack-libraries
+:END:
+
+When using separate downloads in a Node terminal, unpack each library
+to its =.wasm= filename before loading it in Lisp. Run this command in
+sh or PowerShell, replacing the filenames on the last line as needed.
+
+#+begin_src sh
+node -e "
+const fs = require('node:fs');
+const {gunzipSync} = require('node:zlib');
+for (const file of process.argv.slice(1)) {
+  if (file.endsWith('.wasm.gz') === false) throw new Error(file);
+  fs.writeFileSync(file.slice(0, -3), gunzipSync(fs.readFileSync(file)));
+}
+" miricl-swank.wasm.gz miricl-slynk.wasm.gz
+#+end_src
 
 ** Language Server Protocol
 
@@ -335,9 +360,19 @@ uses =/src/a.clj= in the guest. Pass the language's file extensions
 as the third argument. A fourth argument can list virtual source files
 to expose, even without the development server.
 
-For an external editor connecting to a browser guest, authorize the port on the relay with =--editor-port=
-and make the matching library available in the guest filesystem. Enter
-the forms separately. These examples start and then stop a listener.
+For an external editor connecting to a browser guest, authorize the
+port on the relay with =--editor-port=. Put the matching =.wasm.gz=
+library beside =index.html=. Import =readMiriclFile= alongside =loadMiricl=
+from [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]]. After loading the language image, mount the
+decoded library under the name used by the guest. For Common Lisp,
+add this line to the [[file:README.org::*Create index.html and start the bridge][page's module script]] inside the =if (dev)= block.
+
+#+begin_src js
+lisp.mountFile("/miricl-lsp.wasm", await readMiriclFile("./miricl-lsp.wasm.gz"));
+#+end_src
+
+For Clojure, use [[file:miriclj/README.org::*Connect a language server][the miriclj mount example]]. Enter the forms for your
+language separately. These examples start and then stop a listener.
 
 #+begin_src lisp
 (load "/miricl-lsp.wasm")
@@ -359,11 +394,12 @@ before saving an image.
 
 ** Common Lisp
 
-For a standalone terminal, put the chosen download beside [[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]]
-and [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]]. Run the following command and omit any port you don't need.
+For a standalone terminal, [[#unpack-libraries][unpack the chosen libraries]] beside
+[[https://ak-coram.github.io/miricl/miricl.wasm.gz][miricl.wasm.gz]] and [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]]. Run the following command and omit
+any port you don't need.
 
 #+begin_src sh
-node miricl.js miricl-repl.wasm --directory . --editor-port 4010 --editor-port 4011
+node miricl.js miricl.wasm.gz --directory . --editor-port 4010 --editor-port 4011
 #+end_src
 
 In the connected terminal, enter the forms for your editor separately
@@ -504,27 +540,25 @@ page and =:up= to return to the parent. Type =:help= for commands or
 
 *** Start Swank and Slynk on page load
 
-For the [[file:README.org][browser example]], put =miricl-swank.wasm= and
-=miricl-slynk.wasm= beside =index.html=. Save the =load= and
+For the [[file:README.org::*Create index.html and start the bridge][browser example]], put =miricl-swank.wasm.gz= and
+=miricl-slynk.wasm.gz= beside =index.html=. Save the =load= and
 =create-server= forms above in =editor.lisp= in the same directory.
 
-Use this module script in =index.html=.
+Add this code at the end of the module script in =index.html=.
 
-#+begin_src html
-<script type="module">
-  import {loadMiricl} from "./miricl-loader.mjs";
-
-  const dev = ["localhost", "127.0.0.1"].includes(location.hostname) &&
-              new URLSearchParams(location.search).has("dev");
-  const lisp = await loadMiricl("./miricl.wasm", {dev});
-  if (dev) await lisp.evaluateAsync('(load "/editor.lisp")', {eof: true});
-</script>
+#+begin_src js
+if (dev) {
+  lisp.mountFile("/miricl-swank.wasm", await readMiriclFile("./miricl-swank.wasm.gz"));
+  lisp.mountFile("/miricl-slynk.wasm", await readMiriclFile("./miricl-slynk.wasm.gz"));
+  await lisp.evaluateAsync('(load "/editor.lisp")', {eof: true});
+}
 #+end_src
 
 Start the bridge from the project directory with either command below.
-For just one editor, omit the other server's two forms and its
-=--editor-port= option. Add =--repl-bridge= for an inferior Lisp
-connection on port 4005.
+For just one editor, omit the other server's =mountFile= call, two
+Lisp forms and =--editor-port= option. The Wasmtime command uses
+[[https://ak-coram.github.io/miricl/miricl-repl.wasm][miricl-repl.wasm]]. Add =--repl-bridge= for an inferior Lisp connection
+on port 4005.
 
 #+begin_src sh
 miricl --dev-server --editor-port 4010 --editor-port 4011
@@ -546,10 +580,11 @@ namespace to look up the port again. Use =miriclj --nrepl-port 7888=
 for a fixed port.
 
 The [[file:miriclj/README.org][miriclj development page]] starts nREPL on =?dev= with either
-relay. With separate downloads, start the Node terminal as follows.
+relay. For a standalone terminal, [[#unpack-libraries][unpack]] =miriclj-nrepl.wasm.gz=
+beside [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]] and [[https://ak-coram.github.io/miricl/miricl.js][miricl.js]]. Then start the Node terminal.
 
 #+begin_src sh
-node miricl.js miriclj-repl.wasm --directory . --editor-port 7888
+node miricl.js miriclj-image.wasm.gz --directory . --editor-port 7888
 #+end_src
 
 Enter the following forms in that terminal. Connect a bencode nREPL
@@ -976,13 +1011,14 @@ Return to the source buffer, select =(greet "Emacs")= and run
 
 ** Run a standalone REPL in Emacs
 
-To work without a browser or TCP server, put the terminal files in your
-source buffer's working directory. Use the same Emacs expression above
-with the =pop-to-buffer= line replaced by one of these calls.
+To work without a browser or TCP server, put [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]] and
+[[https://ak-coram.github.io/miricl/miricl.js][miricl.js]] for Node.js or [[https://ak-coram.github.io/miricl/miriclj/miriclj-repl.wasm][miriclj-repl.wasm]] for Wasmtime in your source
+buffer's working directory. Use the same Emacs expression above with
+the =pop-to-buffer= line replaced by one of these calls.
 
 #+begin_src emacs-lisp
 ;; Node.js
-(pop-to-buffer (make-comint "miriclj" "node" nil "miricl.js" "miriclj-repl.wasm"))
+(pop-to-buffer (make-comint "miriclj" "node" nil "miricl.js" "miriclj-image.wasm.gz"))
 
 ;; Wasmtime
 (pop-to-buffer (make-comint "miriclj" "wasmtime" nil "run" "-W" "stack-switching=y"

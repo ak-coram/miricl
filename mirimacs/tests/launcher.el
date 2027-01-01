@@ -51,6 +51,15 @@
   (let ((process-environment '("HOME=conf"))
         (default-directory "/"))
     (mirimacs-test-launch-check (expand-file-name "~/") user-emacs-directory))
+  ;; launcher.mjs starts with HOME set to a temporary directory.
+  ;; A named login still expands to the POSIX account's home.
+  (when (equal path-separator ":")
+    (let* ((os (js-invoke (js-global "process") "getBuiltinModule" "node:os"))
+           (user (condition-case nil (js-invoke os "userInfo") (js-error nil)))
+           (home (and user (js-get user "homedir"))))
+      (when (and home (string-prefix-p "/" home))
+        (mirimacs-test-launch-check (expand-file-name (concat "~" (user-real-login-name)))
+                                    (directory-file-name (expand-file-name home))))))
   ;; locate-user-emacs-file abbreviates paths under the user's home,
   ;; including the Windows runner's temporary directory.
   (mirimacs-test-launch-check (expand-file-name package-user-dir) (expand-file-name "conf/elpa"))

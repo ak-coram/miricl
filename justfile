@@ -98,7 +98,8 @@ build-miriel-launcher: _js-tools
     {{ quote(node) }} scripts/build-miriel-launcher.mjs {{ quote(build_dir) }} {{ quote(elisp_site) }}
 
 build-miriel-html:
-    cp {{ quote(elisp_site) }}/{miricl-loader.mjs,miriel.wasm,miriel-lsp.wasm} repl/
+    {{ quote(node) }} scripts/compress-images.mjs {{ quote(elisp_site) }}/{miriel,miriel-lsp}.wasm
+    cp {{ quote(elisp_site) }}/{miricl-loader.mjs,miriel.wasm.gz,miriel-lsp.wasm.gz} repl/
     cp {{ quote(elisp_site) }}/DEPENDENCY-LICENSES.txt repl/miriel-DEPENDENCY-LICENSES.txt
     {{quote(just_executable())}} _worksheet miriel-repl
     cp repl/build/miriel/{index.html,build.json} {{ quote(elisp_site) }}/
@@ -294,7 +295,10 @@ test-editor-libraries:
 test-editor-rpc runtime='node' mode='local':
     {{ editor_node }} tests/editor-rpc.mjs {{ quote(build_dir) }} {{ quote(build_dir) }} {{ quote(runtime) }} {{ quote(mode) }}
     if [[ {{ quote(mode) }} == browser ]]; then {{ editor_node }} tests/editor-reload.mjs {{ quote(build_dir) }} {{ quote(build_dir) }} {{ quote(runtime) }} browser; fi
-    if [[ {{ quote(mode) }} == browser ]]; then {{ editor_node }} tests/editor-examples.mjs miricl {{ quote(build_dir) }} {{ quote(runtime) }}; fi
+    if [[ {{ quote(mode) }} == browser ]]; then \
+      {{ quote(node) }} scripts/compress-images.mjs {{ quote(build_dir) }}/{miricl,miricl-asdf,miricl-swank,miricl-slynk}.wasm; \
+      {{ editor_node }} tests/editor-examples.mjs miricl {{ quote(build_dir) }} {{ quote(runtime) }}; \
+    fi
 
 # Run the pinned clients in clean Emacs sessions.
 test-editor-clients runtime='node' mode='local' servers='both':
@@ -308,6 +312,7 @@ test-nrepl:
     {{ quote(node) }} miriclj/tests/nrepl/library.mjs {{ quote(clojure_dir / 'site/miriclj-image.wasm.gz') }} {{ quote(nrepl) }} {{ quote(asdf_image) }}
     {{ editor_node }} miriclj/tests/nrepl/application.mjs {{ quote(clojure_dir / 'site/miriclj-repl.wasm') }} {{ quote(nrepl) }}
     {{ editor_node }} miriclj/browser-test.mjs {{ quote(clojure_dir / 'site') }} {{ quote(nrepl) }}
+    {{ quote(node) }} scripts/compress-images.mjs {{ quote(nrepl) }}
     for runtime in node wasmtime; do {{ editor_node }} tests/editor-examples.mjs miriclj {{ quote(build_dir) }} "$runtime" {{ quote(clojure_dir / 'site') }}; done
 
 # Inventory migrated CL kernels and remaining runtime WAT source definitions.
@@ -323,20 +328,23 @@ build-worksheet-input: (_worksheet 'worksheet')
 
 # Use existing, matching runtime and LSP images for both worksheets.
 build-html:
-    cp {{ quote(build_dir) }}/{miricl-loader.mjs,miricl.wasm,miricl-lsp.wasm} repl/
+    {{ quote(node) }} scripts/compress-images.mjs {{ quote(build_dir) }}/{miricl,miricl-lsp}.wasm
+    cp {{ quote(build_dir) }}/{miricl-loader.mjs,miricl.wasm.gz,miricl-lsp.wasm.gz} repl/
     cp editor/NOTICE repl/editor-NOTICE.txt
     {{quote(just_executable())}} _worksheet miricl-repl
     cp repl/build/miricl.html {{ quote(build_dir) }}/miricl.html
 
 build-miriclj-html:
-    cp {{ quote(build_dir) }}/miriclj-lsp.wasm {{ quote(clojure_dir) }}/site/{miricl-loader.mjs,miriclj-image.wasm.gz,DEPENDENCY-LICENSES.txt} repl/
+    {{ quote(node) }} scripts/compress-images.mjs {{ quote(build_dir / 'miriclj-lsp.wasm') }}
+    cp {{ quote(build_dir) }}/miriclj-lsp.wasm.gz {{ quote(clojure_dir) }}/site/{miricl-loader.mjs,miriclj-image.wasm.gz,DEPENDENCY-LICENSES.txt} repl/
     cp editor/lsp/kondo/NOTICE repl/editor-NOTICE.txt
     {{quote(just_executable())}} _worksheet miriclj-repl
     cp repl/build/miriclj/{index.html,build.json} {{ quote(clojure_dir) }}/site/
 
 # Build the standalone CLOS TODO application (todo.html).
 build-todo:
-    cp {{ quote(interpreter_only) }} {{ quote(build_dir / 'miricl-loader.mjs') }} todo/
+    {{ quote(node) }} scripts/compress-images.mjs {{ quote(interpreter_only) }}
+    cp {{ quote(interpreter_only + '.gz') }} {{ quote(build_dir / 'miricl-loader.mjs') }} todo/
     cd todo && PATH="$PWD/../build/launchers:$PATH" NODE={{ quote(node) }} miricl --script build.lisp
     cp todo/build/todo.html {{ quote(build_dir / 'todo.html') }}
 
@@ -371,14 +379,16 @@ test-clysm:
 
 # Stage the distribution and install the app's local Quicklisp dependencies.
 setup-game-of-life:
-    cp --remove-destination {{ quote(build_dir) }}/{miricl.wasm,miricl-asdf.wasm,miricl-repl.wasm,miricl-loader.mjs} game-of-life/
+    {{ quote(node) }} scripts/compress-images.mjs {{ quote(precompiled) }} {{ quote(asdf_image) }}
+    cp --remove-destination {{ quote(build_dir) }}/{miricl.wasm.gz,miricl-asdf.wasm.gz,miricl-repl.wasm,miricl-loader.mjs} game-of-life/
     cd game-of-life && PATH="$PWD/../build/launchers:$PATH" NODE={{ quote(node) }} miricl --script prepare.lisp
 
 # Prepare each app with its own local npm project and matching launcher.
 setup-gocl:
     @if [[ ! -s build/launchers/miricl ]]; then {{quote(just_executable())}} build-asdf build-swank build-slynk build-lsp build-launcher; fi
     cd gocl && NODE={{ quote(node) }} ../build/launchers/miricl --prepare-deps gocl
-    cp {{ quote(precompiled) }} {{ quote(asdf_image) }} {{ quote(build_dir) }}/miricl-loader.mjs gocl/
+    {{ quote(node) }} scripts/compress-images.mjs {{ quote(precompiled) }} {{ quote(asdf_image) }}
+    cp {{ quote(build_dir) }}/{miricl.wasm.gz,miricl-asdf.wasm.gz,miricl-loader.mjs} gocl/
 
 _setup-miriclj-app app:
     @if [[ ! -s build/launchers/miriclj ]]; then {{quote(just_executable())}} build-miriclj-image build-nrepl build-miriclj-lsp build-miriclj-launcher; fi
@@ -402,15 +412,15 @@ dev-raftclj:
     NODE={{ quote(node) }} build/launchers/miriclj --directory raftclj --dev-server
 
 build-gocl: setup-gocl
-    cd gocl && NODE={{ quote(node) }} ../build/launchers/miricl --bundle gocl --output study.wasm
+    cd gocl && NODE={{ quote(node) }} ../build/launchers/miricl --bundle gocl --output study.wasm.gz
     cd gocl && {{ quote(node) }} package.mjs ../build/gocl
 
 build-goclj: setup-goclj
-    cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle src/goclj/app.clj --native --output study.wasm
+    cd goclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle src/goclj/app.clj --native --output study.wasm.gz
     cd goclj && {{ quote(node) }} package.mjs ../build/goclj
 
 build-raftclj: setup-raftclj
-    cd raftclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle raft.clj cluster.clj view.clj app.clj --native --output raftclj.wasm
+    cd raftclj && NODE={{ quote(node) }} ../build/launchers/miriclj --bundle raft.clj cluster.clj view.clj app.clj --native --output raftclj.wasm.gz
     cd raftclj && {{ quote(node) }} package.mjs ../build/raftclj
 
 test-gocl: build-gocl

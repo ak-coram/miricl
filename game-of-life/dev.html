@@ -68,8 +68,8 @@
     url.pathname = "/repl"; url.search = ""; url.hash = "";
     // LOAD checks the header and then opens the FASL. Keep both reads local
     // so the Lisp thread only needs the relay for editable project files.
-    const asdf = await readMiriclFile("./miricl-asdf.wasm");
-    const lisp = globalThis.miriclInterpreter = await loadMiricl("./miricl.wasm", {
+    const asdf = await readMiriclFile("./miricl-asdf.wasm.gz");
+    const lisp = globalThis.miriclInterpreter = await loadMiricl("./miricl.wasm.gz", {
       dev: {url: url.href}, onThreadError: report
     });
     lisp.mountFile("/miricl-asdf.wasm", asdf);

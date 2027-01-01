@@ -40,12 +40,12 @@ game. Reload the page to start over.
 * Build for production
 
 #+begin_src sh
-miriclj --bundle src/goclj/app.clj --native --output study.wasm
+miriclj --bundle src/goclj/app.clj --native --output study.wasm.gz
 node package.mjs
 #+end_src
 
 The launcher bundles the prepared JavaScript, the game and
-=clojure.data.zip= in =study.wasm=. [[file:package.mjs][The packager]] writes two versions
+=clojure.data.zip= in =study.wasm.gz=. [[file:package.mjs][The packager]] writes two versions
 of the game. Both include the license and a link to the pinned source.
 Open =build/index.html= directly to play offline. For static hosting,
 publish =build/site/= including =LICENSES.txt=. Serve the gzip files as

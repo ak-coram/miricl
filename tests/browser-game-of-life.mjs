@@ -237,8 +237,8 @@ try {
   assert.deepEqual(exceptions, []);
   if (development) {
     const paths = requests.filter(url => url.startsWith(origin + '/')).map(url => new URL(url).pathname);
-    assert.ok(paths.includes('/miricl.wasm'));
-    assert.ok(paths.includes('/miricl-asdf.wasm'));
+    assert.ok(paths.includes('/miricl.wasm.gz'));
+    assert.ok(paths.includes('/miricl-asdf.wasm.gz'));
     assert.ok(!paths.includes('/__miricl__/fs/read/miricl-asdf.wasm'),
       'Loading the mounted ASDF library must not fetch it again through the relay.');
     assert.ok(paths.includes('/__miricl__/fs/read/dev.lisp'), 'Development Lisp must still load from the live project.');

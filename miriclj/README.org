@@ -6,8 +6,9 @@ Install Node.js 26. For a published npm build, use
 =npm install --global miriclj= in sh or PowerShell. For a project-local
 installation, use =npm install --save-dev --save-exact miriclj= and
 run =npx miriclj=. Both include a Clojure image with nREPL preloaded.
+You can download the image separately as [[https://ak-coram.github.io/miricl/bin/miriclj.wasm.gz][miriclj.wasm.gz]].
 
-You can also download the [[https://ak-coram.github.io/miricl/bin/miriclj][single-file miriclj launcher]] and save it in a
+To install without npm, save the [[https://ak-coram.github.io/miricl/bin/miriclj][single-file miriclj launcher]] in a
 directory on your =PATH=. The same file works in sh and PowerShell.
 
 - On Unix, keep the filename =miriclj= and make it executable with
@@ -68,13 +69,16 @@ Use =(miriclj/quit)= at the prompt to close both.
 To save the current definitions and data, start =miriclj= without an
 editor server and evaluate =(miriclj/save-image "session.wasm.gz")=.
 Run =miriclj session.wasm.gz= to resume or load the same file in a
-browser with =loadMiricl("./session.wasm.gz")=. A new process gets its
-own command-line arguments. Use =session.wasm= for an uncompressed
-image.
+browser with =loadMiricl("./session.wasm.gz")=. Both read compressed
+images directly. Use =session.wasm= to save an uncompressed image.
+A new process gets its own command-line arguments.
 
-For ASDF builds with =miriclj --bundle= or
-=miriclj --optimize=, put the matching [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] in the project
-directory.
+For ASDF systems, =miriclj --bundle SYSTEM= and
+=miriclj --optimize SYSTEM --entry PACKAGE:FUNCTION= load
+=miricl-asdf.wasm= from the project directory. Download the matching
+[[https://ak-coram.github.io/miricl/miricl-asdf.wasm.gz][miricl-asdf.wasm.gz]] there. Run the [[file:../editor.org::#unpack-libraries][library extraction command]] in sh or
+PowerShell with =miricl-asdf.wasm.gz= as the only filename. Skip this
+step when bundling Clojure source files.
 
 * Connect a language server
 
@@ -99,10 +103,15 @@ Omit =--nrepl-port 7888= if you only need LSP. The Node.js launcher
 includes the server.
 
 To share a browser app's live Vars with an external editor, start LSP
-in the same browser guest as the app and nREPL. Put [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]]
-in the served directory and add =--editor-port 4012= to the [[file:../editor.org][editor relay]]
-command. Evaluate these forms separately in the guest, then connect
-the editor to =127.0.0.1:4012=.
+in the same browser guest as the app and nREPL. Put [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm.gz][miriclj-lsp.wasm.gz]]
+beside the [[*Develop your own browser app][development page]] and add this line inside its =if (dev)= block.
+
+#+begin_src js
+app.mountFile("/miriclj-lsp.wasm", await readMiriclFile("./miriclj-lsp.wasm.gz"));
+#+end_src
+
+Add =--editor-port 4012= to the [[file:../editor.org][editor relay]] command. Evaluate these forms
+separately in the guest, then connect the editor to =127.0.0.1:4012=.
 
 #+begin_src clojure
 (miriclj/load-library "/miriclj-lsp.wasm")
@@ -186,7 +195,9 @@ The browser worksheet ends the session. Choose *Restart* to start fresh.
 * Develop your own browser app
 
 Save this as =index.html= beside [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]], [[https://ak-coram.github.io/miricl/miriclj/miricl-loader.mjs][miricl-loader.mjs]] and
-[[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm][miriclj-nrepl.wasm]]. In development mode this page starts nREPL.
+[[https://ak-coram.github.io/miricl/miriclj-nrepl.wasm.gz][miriclj-nrepl.wasm.gz]] from the same build. In development mode the page
+uses =readMiriclFile= to decode the library and mounts it as
+=/miriclj-nrepl.wasm= before starting nREPL.
 To add LSP to the same guest, see [[*Connect a language server][Connect a language server]].
 
 #+begin_src html
@@ -206,13 +217,16 @@ To add LSP to the same guest, see [[*Connect a language server][Connect a langua
   (def editor (nrepl.server/start-server :port 7888))
 </script>
 <script type="module">
-  import {loadMiricl} from "./miricl-loader.mjs";
+  import {loadMiricl, readMiriclFile} from "./miricl-loader.mjs";
 
   const dev = ["localhost", "127.0.0.1"].includes(location.hostname) &&
               location.search === "?dev";
   const app = await loadMiricl("./miriclj-image.wasm.gz", {dev});
   await app.evaluateClojure(document.querySelector("#app").textContent);
-  if (dev) await app.evaluateClojure(document.querySelector("#nrepl").textContent);
+  if (dev) {
+    app.mountFile("/miriclj-nrepl.wasm", await readMiriclFile("./miriclj-nrepl.wasm.gz"));
+    await app.evaluateClojure(document.querySelector("#nrepl").textContent);
+  }
   window.clj = app.clojureFunction;
   document.querySelector("button").disabled = false;
 </script>

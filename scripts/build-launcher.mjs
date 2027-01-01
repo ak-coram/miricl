@@ -12,7 +12,8 @@ import {bundle} from './build-adapter.mjs';
 
 const libraryLoader = new URL('./launcher-image.lisp', import.meta.url);
 
-export async function writeLauncher(directory, name, files, notice = '') {
+export async function writeLauncher(directory, name, files, notice = '',
+    imageFile = path.join(directory, name + '.wasm.gz')) {
   files = {...files, ...await mcpAssets(name, files.image),
     lintClient: await fs.readFile(new URL('./launcher-lint.lisp', import.meta.url)), npm: await npmWorker()};
   // Single quotes delimit this argument in both shells. Backticks inside
@@ -27,8 +28,10 @@ export async function writeLauncher(directory, name, files, notice = '') {
     'import(`data:text/javascript;base64,${asset(`main`).toString(`base64`)}`)',
     '.then(m => m.runMiricl(asset)).catch(e => { console.error(e.message); process.exitCode = 1; });',
   ].join(' ');
+  // The standalone download and npm package use the exact launcher snapshot.
+  const image = gzipImage(files.image);
   const payload = Object.entries(files).map(([key, bytes]) =>
-    `#@${key} ${gzipImage(bytes).toString('base64')}\n`).join('');
+    `#@${key} ${(key === 'image' ? image : gzipImage(bytes)).toString('base64')}\n`).join('');
   const header = notice.trim().split(/\r?\n/).map(line => '# ' + line + '\n').join('');
   // sh runs a comment inside backticks. PowerShell escapes the first #,
   // then ignores the sh command inside a block comment. See
@@ -100,6 +103,7 @@ exit $LASTEXITCODE
 `;
   await fs.mkdir(directory, {recursive: true});
   await fs.writeFile(path.join(directory, name), wrapper + payload, {mode: 0o755});
+  await fs.writeFile(imageFile, image);
 }
 
 // Load the controller only on --mcp. It reuses the terminal image and the

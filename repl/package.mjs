@@ -9,7 +9,6 @@ import {gzipSync} from 'node:zlib';
 
 const root = import.meta.dirname;
 const read = (file, encoding = 'utf8') => fs.readFile(path.join(root, file), encoding);
-const data = bytes => gzipSync(bytes, {level: 9}).toString('base64');
 const inline = source => source.replace(/<\/script/giu, '<\\/script');
 
 export async function build(system, language) {
@@ -72,9 +71,8 @@ async function packageWorksheet(system, language) {
   const client = await bundle(local('client.mjs'));
   const worker = await bundle(path.join(root, 'worker.mjs'), 'iife');
   const chess = elisp ? null : await bundle('chess.js');
-  const image = clj ? 'miriclj-image.wasm.gz' : language + '.wasm';
+  const image = clj ? 'miriclj-image.wasm.gz' : language + '.wasm.gz';
   const bytes = await read(image, null);
-  const library = await read(language + '-lsp.wasm', null);
   const {examples} = await import(pathToFileURL(local('examples.mjs')));
   const sources = {};
   for (const {file} of examples) sources[file] = await read(language + '/' + file);
@@ -90,7 +88,8 @@ async function packageWorksheet(system, language) {
     INSPECTOR: language === 'miricl' ? await read('miricl/inspector.html') : '',
     WORKER: inline(worker), CLIENT: inline(client),
     EXAMPLES: JSON.stringify(sources).replaceAll('<', '\\u003c'),
-    LSP: data(library), CHESS: chess ? data(chess) : '',
+    LSP: await read(language + '-lsp.wasm.gz', 'base64'),
+    CHESS: chess ? gzipSync(chess, {level: 9}).toString('base64') : '',
     CONNECT: await read('connect.lisp'),
     NOTICES: licenses.join('\n\n').replaceAll('--', '- -'),
   };
@@ -102,7 +101,7 @@ async function packageWorksheet(system, language) {
       return values[key];
     });
   }
-  await fs.writeFile(path.join(out, language + '.html'), render(clj ? bytes.toString('base64') : data(bytes)));
+  await fs.writeFile(path.join(out, language + '.html'), render(bytes.toString('base64')));
   if (clj || elisp) {
     // Serve a separately cacheable runtime for the hosted worksheet.
     const dest = path.join(out, language);

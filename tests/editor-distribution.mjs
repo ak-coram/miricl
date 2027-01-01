@@ -12,6 +12,15 @@ const {extractComponentCore, loadMiricl} = await import(pathToFileURL(file('miri
 const notice = await readFile(file('editor-NOTICE.txt'), 'utf8');
 assert.equal(notice, await readFile(new URL('../editor/NOTICE', import.meta.url), 'utf8'));
 
+// Compare the compressed records themselves. The miriel worksheet and
+// launcher share an image, while the other launchers preload libraries.
+for (const name of ['miricl', 'miriclj', 'miriel']) {
+  const command = 'bin/' + name;
+  const image = (name === 'miriel' ? 'miriel/miriel' : command) + '.wasm.gz';
+  const record = (await readFile(file(command), 'ascii')).match(/^#@image (.+)$/mu);
+  assert.ok(record?.[1] === await readFile(file(image), 'base64'), image + ' differs from the image in ' + command);
+}
+
 // Exercise the actual Pages tree, including the relative URLs used by
 // the worker to load Lisp libraries after the initial image restore.
 const editor = name => pathToFileURL(file('mirimacs/' + name));
@@ -19,7 +28,7 @@ for (const name of ['index.html', 'style.css', 'browser.mjs', 'worker.mjs', 'can
   'lisp.tar',
   'LICENSE', 'DEPENDENCY-LICENSES.txt']) assert.ok((await stat(editor(name))).size, name);
 const {openEditor} = await import(editor('host.mjs'));
-const app = await openEditor({target: 'browser', image: editor('mirimacs-browser.wasm')});
+const app = await openEditor({target: 'browser', image: editor('mirimacs-browser.wasm.gz')});
 try {
   assert.ok(app.frame.mode.includes('*scratch*'));
   const test = name => readFile(new URL('../mirimacs/tests/' + name, import.meta.url), 'utf8');
@@ -31,8 +40,15 @@ try {
   }
 } finally {app.close();}
 
+async function download(name) {
+  const raw = await readFile(file(name));
+  const bytes = gunzipSync(await readFile(file(name + '.gz')), {maxOutputLength: raw.length});
+  assert.ok(bytes.equals(raw), name + '.gz differs from ' + name);
+  return bytes;
+}
+
 for (const name of ['miricl-swank', 'miricl-slynk', 'miriclj-nrepl']) {
-  const {sections, ...sizes} = measureWasm(file(name + '.wasm'));
+  const {sections, ...sizes} = measureWasm(file(name + '.wasm.gz'));
   console.log(sizes);
 }
 for (const [image, command, libraries] of [
@@ -41,12 +57,12 @@ for (const [image, command, libraries] of [
 ]) {
   const component = await readFile(file(command));
   const core = extractComponentCore(component, 'miricl.node-compiler', command);
-  const bytes = await readFile(file(image));
-  assert.ok((image.endsWith('.gz') ? gunzipSync(bytes) : bytes).equals(core), command + ' embeds a different compiler image');
+  const bytes = image.endsWith('.gz') ? gunzipSync(await readFile(file(image))) : await download(image);
+  assert.ok(bytes.equals(core), command + ' embeds a different compiler image');
   assert.ok(WebAssembly.validate(extractComponentCore(component, 'miricl.repl-bridge', command)));
   const guest = await loadMiricl(component);
   try {
-    for (const library of libraries) guest.mountFile('/' + library, await readFile(file(library)));
+    for (const library of libraries) guest.mountFile('/' + library, await download(library));
     if (image.endsWith('.gz')) {
       assert.equal((await guest.evaluateClojure("(resolve 'nrepl.server/start-server)")).value, 'nil');
       assert.equal((await guest.evaluateClojure('(miriclj/load-library "/miriclj-nrepl.wasm")')).value, 'true');

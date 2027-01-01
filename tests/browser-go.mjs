@@ -12,6 +12,7 @@ import {checkPosition, fork, navigation, rules} from './go-study.mjs';
 const app = process.argv[2];
 assert.ok(['gocl', 'goclj'].includes(app), 'Expected gocl or goclj');
 const clojure = app === 'goclj';
+const image = clojure ? 'miriclj-image.wasm.gz' : 'miricl.wasm.gz';
 const output = path.join('build', app);
 const inPage = (page, fn, ...args) => page.evaluate('(' + fn + ')(...' + JSON.stringify(args) + ')');
 
@@ -272,6 +273,8 @@ async function checkComponents(page, host) {
 
 async function development(browser) {
   const launcher = path.join('build/launchers', clojure ? 'miriclj' : 'miricl');
+  const downloads = page => inPage(page, () => performance.getEntriesByType('resource')
+    .filter(entry => entry.name.startsWith(location.origin + '/')).map(entry => new URL(entry.name).pathname));
   const host = process.env.MIRICL_TEST_REPL
     ? await startHost('node', process.env.MIRICL_TEST_REPL, 'dev-server', app)
     : await startHost('launcher', launcher, 'dev-server', app);
@@ -281,12 +284,21 @@ async function development(browser) {
     const local = await browser.open('about:blank');
     try {
       await start(local, base + '/index.html', false, 'local bundle');
+      const paths = await downloads(local);
+      assert.ok(paths.includes('/' + image));
+      assert.ok(paths.includes('/study.wasm.gz'));
       for (const step of fork) await act(local, step);
     } finally {await local.close();}
     const page = await browser.open('about:blank');
     try {
       const dev = base + '/dev.html' + (testPorts.websocket === 4006 ? '' : '?ws=' + testPorts.websocket);
       await start(page, dev, false, 'terminal');
+      const paths = await downloads(page);
+      assert.ok(paths.includes('/' + image));
+      if (!clojure) {
+        assert.ok(paths.includes('/miricl-asdf.wasm.gz'));
+        assert.ok(!paths.includes('/__miricl__/fs/read/miricl-asdf.wasm'));
+      }
       for (const step of fork) await act(page, step);
       await edit(page, host);
       for (const step of navigation) {
@@ -565,7 +577,7 @@ async function production(browser, url, touch) {
 const browser = await openBrowser();
 try {
   await development(browser);
-  await checkBundle(app, ['go.css', 'study.wasm.gz', clojure ? 'miriclj-image.wasm.gz' : 'miricl.wasm.gz'],
+  await checkBundle(app, ['go.css', 'study.wasm.gz', image],
     (url, offline) => production(browser, url, offline));
   assert.deepEqual(browser.errors, []);
   console.log(app, 'terminal redraw, desktop, offline touch, SGF, variations and restoration passed.');

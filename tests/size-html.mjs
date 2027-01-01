@@ -57,14 +57,10 @@ function checkMeasurements(report, directory) {
     }
     const download = fs.readFileSync(path.join(directory, artifact.file));
     const bytes = artifact.file.endsWith('.gz') ? gunzipSync(download) : download;
+    if (artifact.rawFile) assert.deepEqual(fs.readFileSync(path.join(directory, artifact.rawFile)), bytes);
     assert.equal(artifact.rawBytes, bytes.length, artifact.file);
     assert.equal(artifact.downloadBytes, download.length, artifact.file);
-    if (artifact.file.endsWith('.gz')) assert.equal(artifact.gzipBytes, download.length, artifact.file);
-    else if (artifact.gzipBytes !== undefined) {
-      const gzip = fs.readFileSync(path.join(directory, artifact.file + '.gz'));
-      assert.equal(artifact.gzipBytes, gzip.length);
-      assert.deepEqual(gunzipSync(gzip), bytes);
-    }
+    assert.equal(artifact.gzipBytes, artifact.file.endsWith('.gz') ? download.length : undefined, artifact.file);
     if (artifact.kind === 'wasm') {
       assert.equal(artifact.sections.reduce((sum, section) => sum + section.bytes, 0), artifact.rawBytes);
       assert.equal(new Set(artifact.sections.map(s => s.name)).size, artifact.sections.length,
@@ -196,7 +192,7 @@ try {
   const wasiCommand = path.join(directory, wasiArtifact);
   fs.writeFileSync(wasiCommand, Buffer.from([0, 97, 115, 109, 13, 0, 1, 0]));
   const manifest = path.join(miricljSite, 'build.json');
-  for (const invalid of ['examples/../worker.mjs', 'examples/nested/worker.mjs', 'examples/app.js']) {
+  for (const invalid of ['examples/../worker.mjs', 'examples/nested/worker.mjs', 'examples/app.js', 'miriclj-lsp.wasm.gz']) {
     fs.writeFileSync(manifest, JSON.stringify({assets: [...languageAssets, invalid]}));
     assert.throws(() => collectImageSizes(directory), /Invalid miriclj site asset list/);
   }
@@ -205,13 +201,22 @@ try {
   fs.mkdirSync(mirielSite, {recursive: true});
   fs.writeFileSync(path.join(mirielSite, 'index.html'), '<p>miriel</p>');
   fs.writeFileSync(path.join(mirielSite, 'miriel.wasm'), repeatedSections);
+  fs.writeFileSync(path.join(mirielSite, 'miriel.wasm.gz'), gzipImage(repeatedSections));
   fs.copyFileSync(wasiCommand, path.join(mirielSite, 'miriel-repl.wasm'));
-  fs.writeFileSync(path.join(mirielSite, 'build.json'), JSON.stringify({assets: ['index.html', 'miriel.wasm']}));
+  const worksheetManifest = path.join(mirielSite, 'build.json');
+  fs.writeFileSync(worksheetManifest, JSON.stringify({assets: ['index.html', 'miriel.wasm.gz', 'miriel.wasm']}));
+  assert.throws(() => collectImageSizes(directory), /Invalid miriel site asset list/);
+  fs.writeFileSync(worksheetManifest, JSON.stringify({assets: ['index.html', 'miriel.wasm.gz']}));
   const editorSite = path.join(directory, 'build/mirimacs/site');
   fs.mkdirSync(editorSite, {recursive: true});
   for (const asset of ['index.html', 'style.css', 'browser.mjs', 'worker.mjs', 'canvas.mjs', 'display.mjs',
-    'host.mjs', 'miricl-loader.mjs', 'lisp.tar']) fs.writeFileSync(path.join(editorSite, asset), asset);
+    'surface.mjs', 'graphical.mjs', 'web-reader.mjs', 'host.mjs', 'miricl-loader.mjs', 'lisp.tar'])
+    fs.writeFileSync(path.join(editorSite, asset), asset);
   fs.writeFileSync(path.join(editorSite, 'mirimacs-browser.wasm'), repeatedSections);
+  const browserGzip = path.join(editorSite, 'mirimacs-browser.wasm.gz');
+  fs.writeFileSync(browserGzip, gzipSync(header));
+  assert.throws(() => collectImageSizes(directory), /mirimacs-browser\.wasm\.gz.*differs/);
+  fs.writeFileSync(browserGzip, gzipImage(repeatedSections));
   fs.writeFileSync(path.join(editorSite, '../mirimacs-node.wasm'), repeatedSections);
   fs.mkdirSync(path.join(directory, 'build/npm'), {recursive: true});
   const npmPackage = gzipSync(Buffer.from('test package'));
@@ -230,12 +235,21 @@ try {
   }
   const base = collectImageSizes(directory);
   assert.doesNotThrow(() => renderImageSizes(base));
-  const launchers = ['build/launchers/miricl', 'build/launchers/miriclj', 'build/launchers/miriel'];
+  const launcherImages = new Map([
+    ['build/launchers/miricl', 'build/launchers/miricl.wasm.gz'],
+    ['build/launchers/miriclj', 'build/launchers/miriclj.wasm.gz'],
+    ['build/launchers/miriel', 'build/miriel/site/miriel.wasm.gz'],
+  ]);
+  const launchers = [...launcherImages.keys()];
   fs.mkdirSync(path.join(directory, 'build/launchers'));
   const record = key => `#@${key} ${gzipSync(key).toString('base64')}\n`;
   const mcp = file => record('mcp') + record('mcpProtocol') + (file.endsWith('miricl') ? record('mcpInspect') : '');
-  for (const file of launchers)
-    fs.writeFileSync(path.join(directory, file), '#!/bin/sh\n# ' + file + '\n' + record('image') + mcp(file));
+  for (const [file, image] of launcherImages) {
+    const download = path.join(directory, image);
+    if (!file.endsWith('miriel')) fs.writeFileSync(download, gzipImage(file.endsWith('miricl') ? header : repeatedSections));
+    const embedded = '#@image ' + fs.readFileSync(download).toString('base64') + '\n';
+    fs.writeFileSync(path.join(directory, file), '#!/bin/sh\n# ' + file + '\n' + embedded + mcp(file));
+  }
   const editorLibraries = ['miricl-swank.wasm', 'miricl-slynk.wasm', 'miricl-lsp.wasm',
     'miriclj-nrepl.wasm', 'miriclj-lsp.wasm', 'build/miriel/site/miriel-lsp.wasm'];
   for (const file of editorLibraries)
@@ -249,6 +263,8 @@ try {
   assert.deepEqual(report.artifacts.filter(row => row.kind === 'launcher').map(row => row.file), launchers);
   for (const file of launchers) {
     const launcher = report.artifacts.find(row => row.file === file);
+    assert.equal(launcher.imageFile, launcherImages.get(file));
+    assert.equal(report.artifacts.find(row => row.file === launcher.imageFile).kind, 'wasm');
     assert.equal(launcher.mcpBytes, Buffer.byteLength(mcp(file)));
     assert.throws(() => renderImageSizes({...report, artifacts: report.artifacts.map(row =>
       row === launcher ? {...row, mcpBytes: row.rawBytes + 1} : row)}), /MCP byte count/);
@@ -265,21 +281,24 @@ try {
   assert.match(renderImageSizes(report), /href="miriel\/"/);
   assert.match(renderImageSizes(report), /href="mirimacs\/"/);
   const editor = report.artifacts.find(row => row.file === 'mirimacs/');
-  assert.ok(editor.files.some(file => file.file.endsWith('/mirimacs-browser.wasm')));
   assert.ok(!editor.files.some(file => file.file.endsWith('lisp.tar') || file.file.endsWith('mirimacs-node.wasm')));
   assert.ok(report.artifacts.some(row => row.file === 'build/mirimacs/site/lisp.tar'));
   assert.equal(report.artifacts.find(row => row.file === 'build/mirimacs/mirimacs-node.wasm').npmBytes,
     npmPackage.length);
   assert.equal(report.artifacts.find(row => row.file === 'build/miriel/site/miriel-repl.wasm').rawBytes,
     fs.statSync(wasiCommand).size);
-  assert(report.artifacts.find(row => row.file === 'miriel/').files.some(file => file.file === 'build/miriel/site/miriel.wasm'));
-  for (const [app, bundle] of bundles) {
+  for (const [app, bundle] of [...bundles, ['miriel', 'miriel.wasm'], ['mirimacs', 'mirimacs-browser.wasm']]) {
     const site = report.artifacts.find(row => row.file === app + '/');
     const image = 'build/' + app + '/site/' + bundle;
-    assert.ok(site.files.some(row => row.file === image + '.gz'));
+    const row = report.artifacts.find(row => row.file === image + '.gz');
+    assert.equal(row.kind, 'wasm');
+    assert.equal(row.rawFile, image);
+    assert.equal(row.downloadBytes, fs.statSync(path.join(directory, image + '.gz')).size);
+    assert.deepEqual(site.files.map(file => file.file).filter(name => name === image || name === image + '.gz'),
+      [row.file], app);
     assert.ok(renderImageSizes(report).includes(`href="${app}/"`));
-    assert.equal(report.artifacts.find(row => row.file === image).kind, 'wasm');
-    assert.equal(report.artifacts.find(row => row.file === 'build/' + app + '/index.html').kind, 'html');
+    if (bundles.has(app))
+      assert.equal(report.artifacts.find(row => row.file === 'build/' + app + '/index.html').kind, 'html');
   }
   const lem = report.artifacts.find(artifact => artifact.file === 'lem/');
   assert.ok(lem.files.some(file => file.file.endsWith('/miricl-lem.wasm.gz')));
@@ -317,15 +336,41 @@ try {
   assert.equal(restoredCoalton.artifacts.find(artifact => artifact.file.endsWith('/coalton-image.wasm.gz')).uncompressedBytes,
     repeatedSections.length);
   assert.doesNotThrow(() => renderImageSizes(restoredCoalton));
+  const publishedImages = ['miricl-cold.wasm', 'miricl-interpreter.wasm', 'miricl.wasm', 'miricl-asdf.wasm', ...editorLibraries];
+  const wasiComponents = ['miricl-repl.wasm', wasiArtifact, 'build/miriel/site/miriel-repl.wasm'];
+  const nodeImage = 'build/mirimacs/mirimacs-node.wasm';
   const gzipVariant = path.join(directory, 'miricl.wasm.gz');
+  // Reuse a matching download, but replace stale and truncated files.
   fs.writeFileSync(gzipVariant, gzipImage(repeatedSections));
+  fs.utimesSync(gzipVariant, 100, 100);
+  fs.writeFileSync(path.join(directory, 'miricl-cold.wasm.gz'), gzipImage(repeatedSections));
+  fs.writeFileSync(path.join(directory, 'miricl-asdf.wasm.gz'), fs.readFileSync(gzipVariant).subarray(0, 6));
+  const compressor = fileURLToPath(new URL('../scripts/compress-images.mjs', import.meta.url));
+  const packaged = spawnSync(process.execPath, [compressor, ...publishedImages, nodeImage],
+    {cwd: directory, encoding: 'utf8'});
+  assert.ifError(packaged.error);
+  assert.equal(packaged.status, 0, packaged.stderr);
+  assert.equal(fs.statSync(gzipVariant).mtimeMs, 100000);
   const publishedOptions = {publishedPayloads: true, generatedAt: restoredCoalton.generatedAt};
+  fs.copyFileSync(gzipVariant, path.join(selectedRoot, 'miricl.wasm.gz'));
+  const publishedLem = collectImageSizes(selectedRoot, {...publishedOptions, selection: 'lem'});
+  checkMeasurements(publishedLem, selectedRoot);
+  assert.ok(publishedLem.artifacts.some(row => row.file === 'miricl.wasm.gz'));
+  assert.doesNotThrow(() => renderImageSizes(publishedLem));
   const publishedReport = collectImageSizes(directory, publishedOptions);
   checkMeasurements(publishedReport, directory);
-  for (const name of ['build/mirimacs/mirimacs-node.wasm', 'build/mirimacs/site/mirimacs-browser.wasm',
-    'build/mirimacs/site/lisp.tar', 'miricl.html', ...launchers])
+  assert.deepEqual(applications(publishedReport), applications(restoredCoalton));
+  assert.equal(publishedReport.artifacts.find(row => row.file === nodeImage + '.gz').npmBytes, npmPackage.length);
+  for (const name of ['build/mirimacs/site/lisp.tar', 'miricl.html', ...launchers, ...wasiComponents])
     assert.equal(publishedReport.artifacts.find(row => row.file === name).gzipBytes, undefined, name);
-  const downloads = [...editorLibraries, ...launchers, 'build/quil/site/quil.wasm.gz'];
+  for (const file of [manifest, worksheetManifest]) {
+    fs.renameSync(file, file + '.saved');
+    assert.throws(() => collectImageSizes(directory, publishedOptions), error => error.message.includes(file));
+    assert.doesNotThrow(() => collectImageSizes(directory));
+    fs.renameSync(file + '.saved', file);
+  }
+  const downloads = [...editorLibraries, ...launchers, 'build/launchers/miricl.wasm.gz',
+    'build/launchers/miriclj.wasm.gz', 'build/quil/site/quil.wasm.gz'];
   for (const file of downloads) {
     const missing = path.join(directory, file);
     fs.renameSync(missing, missing + '.saved');
@@ -338,9 +383,10 @@ try {
   const alternateGzip = gzipSync(repeatedSections, {level: 0});
   assert.notEqual(alternateGzip.length, fs.statSync(gzipVariant).size);
   fs.writeFileSync(gzipVariant, alternateGzip);
-  const publishedRow = collectImageSizes(directory, publishedOptions).artifacts.find(artifact => artifact.file === 'miricl.wasm');
+  const publishedRow = collectImageSizes(directory, publishedOptions).artifacts.find(artifact => artifact.file === 'miricl.wasm.gz');
   assert.equal(publishedRow.gzipBytes, alternateGzip.length);
-  assert.equal(publishedRow.downloadBytes, repeatedSections.length);
+  assert.equal(publishedRow.downloadBytes, alternateGzip.length);
+  assert.equal(publishedRow.rawBytes, repeatedSections.length);
   assert.deepEqual(collectImageSizes(directory, {generatedAt: restoredCoalton.generatedAt}), restoredCoalton);
   fs.writeFileSync(gzipVariant, gzipSync(Buffer.alloc(repeatedSections.length)));
   assert.throws(() => collectImageSizes(directory, publishedOptions), /miricl\.wasm\.gz.*differs/);
@@ -394,6 +440,7 @@ try {
   const publicDir = path.join(directory, 'public');
   fs.mkdirSync(publicDir);
   fs.cpSync(path.join(directory, 'build/launchers'), path.join(publicDir, 'bin'), {recursive: true});
+  fs.copyFileSync(path.join(directory, nodeImage + '.gz'), path.join(publicDir, 'bin/mirimacs-node.wasm.gz'));
   for (const file of fs.readdirSync(directory).filter(name => /^miricl.*\.wasm(?:\.gz)?$/.test(name)))
     fs.copyFileSync(path.join(directory, file), path.join(publicDir, file));
   fs.cpSync(path.join(directory, 'game-of-life/build'), path.join(publicDir, 'game-of-life'), {recursive: true});
@@ -408,25 +455,35 @@ try {
   assert.equal(siteBuild.status, 0, siteBuild.stderr);
   const siteHtml = fs.readFileSync(siteReport, 'utf8');
   assert.match(siteHtml, /href="\.\/mirimacs\/mirimacs-browser\.wasm" download/);
+  assert.match(siteHtml, /href="\.\/mirimacs\/mirimacs-browser\.wasm\.gz" download/);
+  assert.match(siteHtml, /href="\.\/bin\/mirimacs-node\.wasm\.gz" download/);
   assert.doesNotMatch(siteHtml, /href="[^"]*mirimacs-node\.wasm"/);
   assert.ok(siteHtml.includes('downloads as ' + npmPackage.length + ' bytes'));
   const siteJson = JSON.parse(fs.readFileSync(path.join(publicDir, 'image-sizes.json'), 'utf8'));
-  for (const file of editorLibraries) {
-    assert.deepEqual(siteJson.artifacts.find(row => row.file === file), report.artifacts.find(row => row.file === file));
-    const url = file.replace('build/miriel/site/', 'miriel/');
-    assert.ok(siteHtml.includes(`href="./${url}" download`), url);
+  checkMeasurements(siteJson, directory);
+  for (const file of publishedImages) {
+    const download = siteJson.artifacts.find(row => row.file === file + '.gz');
+    assert.equal(download.rawFile, file);
+    assert.deepEqual(download.sections, report.artifacts.find(row => row.file === file).sections);
+    const url = file.replace(/^build\/([^/]+)\/site\//, '$1/');
+    for (const target of [url, url + '.gz']) assert.ok(siteHtml.includes(`href="./${target}" download`), target);
   }
-  for (const image of ['miriel.wasm', 'miriel-repl.wasm'])
-    assert.ok(siteHtml.includes(`href="./miriel/${image}" download`), image);
-  for (const file of launchers) {
+  for (const image of [...wasiComponents, 'build/miriel/site/miriel.wasm', 'build/miriel/site/miriel.wasm.gz']) {
+    const url = image.replace(/^build\/([^/]+)\/site\//, '$1/');
+    assert.ok(siteHtml.includes(`href="./${url}" download`), image);
+  }
+  for (const [file, image] of launcherImages) {
     const link = `href="./bin/${path.basename(file)}" download`;
     assert.ok(siteHtml.split('</tbody>')[0].includes(link), link);
+    const imageURL = image.replace('build/launchers/', 'bin/').replace('build/miriel/site/', 'miriel/');
+    const launcherRow = siteHtml.split(`data-artifact="${file}"`)[1].split('</tr>')[0];
+    assert.ok(launcherRow.includes(`href="./${imageURL}" download`), imageURL);
     assert.ok(siteHtml.includes(`${mcp(file).length} bytes for MCP. Run <code>${path.basename(file)} --mcp</code>`));
   }
   for (const [app, bundle] of bundles)
     for (const file of ['offline.html', bundle, bundle + '.gz'])
       assert.ok(siteHtml.includes(`href="./${app}/${file}" download`), file);
-  for (const target of ['miricl.wasm', 'miricl.wasm.gz', 'game-of-life/game-of-life.wasm.gz',
+  for (const target of ['game-of-life/game-of-life.wasm.gz',
     'miriclj/miriclj-image.wasm.gz', 'maxima/maxima.core.gz', 'quil/quil.wasm.gz'])
     assert.ok(siteHtml.includes(`href="./${target}" download`), target);
   for (const [, href] of siteHtml.matchAll(/href="([^"]+)" download/g))

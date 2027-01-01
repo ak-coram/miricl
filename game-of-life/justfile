@@ -22,5 +22,5 @@ dev-wasi http='8000' websocket='4006' *options:
 
 # Compile and package a static site in build/.
 build:
-    miricl --optimize game-of-life --native --entry LIFE:START --output build/game-of-life.wasm --report build/retention.txt
+    miricl --optimize game-of-life --native --entry LIFE:START --output build/game-of-life.wasm.gz --report build/retention.txt
     {{quote(node)}} package.mjs

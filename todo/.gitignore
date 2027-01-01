@@ -1,4 +1,4 @@
 /build/
-/miricl-interpreter.wasm
+/miricl-interpreter.wasm.gz
 /miricl-loader.mjs
 /.cache/

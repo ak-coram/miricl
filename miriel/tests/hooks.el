@@ -1,4 +1,49 @@
-;;; Wrapped hooks on GNU Emacs 31.1.  -*- lexical-binding: t; -*-
+;;; Hook callbacks on GNU Emacs 31.1.  -*- lexical-binding: t; -*-
+(unless (and (special-variable-p 'signal-hook-function)
+             (null signal-hook-function))
+  (error "Missing default signal hook binding"))
+(let* ((seen nil)
+       (data (list "Test error"))
+       (hook (lambda (name items)
+               (push (cons name items) seen)
+               (when (eq name 'user-error)
+                 (condition-case nil (car 42) (wrong-type-argument nil)))))
+       (caught
+        (condition-case err
+            (let ((signal-hook-function hook))
+              (let (signal-hook-function)
+                (condition-case nil (signal 'arith-error nil) (error nil)))
+              (signal 'user-error data))
+          (error (push 'caught seen) err))))
+  (unless (and (eq (cdr caught) data)
+               (equal seen '(caught (wrong-type-argument listp 42) (user-error "Test error")))
+               (eq (cdr (nth 2 seen)) data))
+    (error "Incorrect signal hook order or arguments")))
+
+(let* ((seen nil)
+       (missing (make-symbol "missing-error"))
+       (signal-hook-function (lambda (name items) (push (cons name items) seen)))
+       (empty (condition-case err (read "") (end-of-file err)))
+       (partial (condition-case err (read-from-string "(") (end-of-file err)))
+       (invalid (condition-case err (signal (list missing)) (error err))))
+  (unless (and (equal empty '(end-of-file)) (equal partial empty)
+               (equal invalid (list 'error "Invalid error symbol" missing))
+               (equal (nreverse seen) (list empty partial (list missing) invalid)))
+    (error "Signal hook missed a reader or validation error")))
+
+;; Miriel checks malformed hooks before dispatch to avoid recursive errors.
+(when (fboundp 'miriel-host-kind)
+  (unless (and (condition-case nil
+                   (let ((signal-hook-function (make-symbol "missing")))
+                     (signal 'arith-error nil))
+                 (void-function t))
+               (condition-case nil
+                   (let ((signal-hook-function #'identity))
+                     (signal 'arith-error nil))
+                 (wrong-number-of-arguments t))
+               (condition-case nil (signal 'arith-error nil) (arith-error t)))
+    (error "Invalid signal hook or recovery failed")))
+
 (let ((hook (make-symbol "wrapped-hook")))
   (when (run-hook-wrapped hook #'error) (error "Void hook ran"))
   (set hook nil)

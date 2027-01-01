@@ -687,8 +687,8 @@ If DELETE is non-nil, delete the region before running PROGRAM."
 
 (def-el "network-lookup-address-info" (name &optional family hints)
   "Return a list of numeric addresses for ASCII NAME, or nil on failure.
-FAMILY may restrict results to ipv4 or ipv6. HINTS may be numeric.
-Only local numeric conversion is available. No DNS queries are sent."
+FAMILY may restrict results to ipv4 or ipv6. Accept numeric addresses
+and, unless HINTS is numeric, localhost. No DNS queries are sent."
   (setq name (el-check-string name))
   (unless (or (null family) (eq family (el-intern "ipv4")) (eq family (el-intern "ipv6")))
     (el-error "Unsupported family"))
@@ -702,7 +702,12 @@ Only local numeric conversion is available. No DNS queries are sent."
       (el-error "Non-ASCII hostname ~A detected, please use ‘puny-encode-domain’" text))
     (let ((addr (el-numeric-address text family)))
       (cond (addr (list addr))
-            (t (el-funcall (el-intern "message") "%s/0 No matching numeric address" text)
+            ((and (null hints) (or (string-equal text "localhost")
+                                   (string-equal text "localhost.")))
+             (loop for ip in '("127.0.0.1" "::1")
+                   for loopback = (el-numeric-address ip family)
+                   when loopback collect loopback))
+            (t (el-funcall (el-intern "message") "%s/0 No matching address" text)
                nil)))))
 
 (miricl:target-case

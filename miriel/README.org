@@ -51,17 +51,19 @@ lets the returned function retain its own variable.
 #+end_src
 
 #+begin_src sh
-miriel -l counter.el -e '(funcall tick)' --save-image counter.wasm
-miriel --image counter.wasm --hir -e '(funcall tick)'
+miriel -l counter.el -e '(funcall tick)' --save-image counter.wasm.gz
+miriel --image counter.wasm.gz --hir -e '(funcall tick)'
 miriel --lint counter.el
 miriel --lsp --stdio
 miriel --mcp
 #+end_src
 
-The evaluations print 41 and 42. Each of the last two commands starts
-a server for a separate client. =--lsp-port= attaches a loopback language
-server to an interactive session. See the [[file:../editor/lsp/protocol.org][LSP guide]] for navigation,
-diagnostics and formatting, and the [[file:../mcp/README.org][MCP guide]] for =miriel= and
+The evaluations print 41 and 42. The launcher compresses the saved image
+when the filename ends in =.gz= and reads it directly on restore.
+Each of the last two commands starts a server for a separate client.
+=--lsp-port= attaches a loopback language server to an interactive
+session. See the [[file:../editor/lsp/protocol.org][LSP guide]] for navigation, diagnostics and formatting,
+and the [[file:../mcp/README.org][MCP guide]] for =miriel= and
 =miriel-hir= sessions. Use =--directory= to select the project root.
 Use trusted images and code. Programs can invoke JavaScript and access
 the host resources available to the launcher.
@@ -80,8 +82,8 @@ Use =miriel-target-case= wherever you would use an expression.
 #+end_src
 
 #+begin_src sh
-miriel --target browser -l url.el --save-image web.wasm
-miriel --target browser,node -l url.el --save-image shared.wasm
+miriel --target browser -l url.el --save-image web.wasm.gz
+miriel --target browser,node -l url.el --save-image shared.wasm.gz
 #+end_src
 
 Here the request functions stand for application code. A single target
@@ -180,11 +182,13 @@ to update within the declared ranges. Restart the session to use the result.
 
 ** Embed miriel in JavaScript
 
-To embed an image, put the loader next to the image and run this module.
+Download [[https://ak-coram.github.io/miricl/miriel/miricl-loader.mjs][miricl-loader.mjs]] and [[https://ak-coram.github.io/miricl/miriel/miriel.wasm.gz][miriel.wasm.gz]] from the same build.
+Save this module beside both downloads. The loader reads the compressed
+image directly. The launcher and the browser worksheet use the same image.
 
 #+begin_src js
 import {loadMiricl} from './miricl-loader.mjs'
-const vm = await loadMiricl(new URL('miriel.wasm', import.meta.url))
+const vm = await loadMiricl(new URL('miriel.wasm.gz', import.meta.url))
 try {
   const {value} = await vm.evaluateElisp('(defun twice (x) (* 2 x))')
   console.log(value, vm.elispFunction('twice')(21))
@@ -198,10 +202,16 @@ try {
 Pass the original file's dialect and =start=, =line= and =column= when
 evaluating a selection. Callbacks are local to the live VM.
 
+For a custom [[file:../repl/README.org][worksheet]], the matching [[https://ak-coram.github.io/miricl/miriel/miriel-lsp.wasm.gz][miriel-lsp.wasm.gz]] provides the
+Emacs Lisp language server. The launcher already includes it.
+
 * Standalone WASI terminal
 
+Download the uncompressed [[https://ak-coram.github.io/miricl/miriel/miriel-repl.wasm][miriel-repl.wasm]] component for [[file:../README.org::*Run with Wasmtime][Wasmtime]].
+Run this command in the download directory in sh or PowerShell.
+
 #+begin_src sh
-wasmtime run -W stack-switching=y -S p3=y -S http=y build/miriel/miriel-repl.wasm
+wasmtime run -W stack-switching=y -S p3=y -S http=y miriel-repl.wasm
 #+end_src
 
 The standalone command runs the HIR evaluator with target =wasi=.
@@ -209,7 +219,8 @@ It shares the terminal's multiline input, lexical default, and result
 history. Use Wasmtime's =--dir= option to make local files available
 to =load=. JavaScript callbacks and weak hash tables require a JS host.
 Creating a snapshot with =--target wasi= still produces a JS-loadable
-snapshot. The standalone component is built by =just build-miriel-wasi=.
+snapshot. A local =just build-miriel-wasi= writes the component to
+=build/miriel/miriel-repl.wasm=.
 
 * Compatibility
 
@@ -359,9 +370,11 @@ just test-miriel
 #+end_src
 
 The launcher is =build/launchers/miriel=. The hosted worksheet, Wasm
-image, loader and notices are under =build/miriel/site/=. Open
-=repl/build/miriel.html= directly for the offline worksheet. The CI
-checkout caches the Git pack by upstream repository and exact revision.
+images, loader and notices are under =build/miriel/site/=. The hosted
+page fetches =miriel.wasm.gz=. Open =repl/build/miriel.html= directly
+to use the offline worksheet with the same compressed image embedded.
+
+The CI checkout caches the Git pack by upstream repository and exact revision.
 The build reads local sources and checks the expected revision. The
 GNU Emacs code is distributed under the terms in [[file:upstream/COPYING][COPYING]].
 

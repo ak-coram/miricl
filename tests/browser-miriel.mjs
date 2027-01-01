@@ -1,13 +1,31 @@
-// Exercise the offline page, including its real Wasm compiler and LSP worker.
+// Check the worksheet distribution and exercise the offline compiler and LSP worker.
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {readFile} from 'node:fs/promises';
 import {loadMiricl} from '../scripts/miricl-loader.mjs';
 import {inlineLoaderSource} from '../scripts/build-adapter.mjs';
+import {publishedGzip} from '../scripts/wasm-size.mjs';
 import {openBrowser} from './editor-browser.mjs';
 
 const file = process.argv[2] ?? 'repl/build/miriel.html';
+const site = 'build/miriel/site';
+{
+  const {assets, assetVersion} = JSON.parse(await readFile(site + '/build.json', 'utf8'));
+  const compressed = async name => publishedGzip(site + '/' + name + '.gz',
+    await readFile(site + '/' + name)).toString('base64');
+  const payloads = async page => {
+    const scripts = (await readFile(page, 'utf8'))
+      .matchAll(/<script\b[^>]*\bid="miricl-(wasm|lsp)"[^>]*>([^<]*)<\/script>/gu);
+    return Object.fromEntries(Array.from(scripts, ([, key, value]) => [key, value]));
+  };
+  const hosted = await payloads(site + '/index.html'), offline = await payloads(file);
+  assert.ok(assets.includes('miriel.wasm.gz') && !assets.includes('miriel.wasm'));
+  assert.equal(hosted.wasm, './miriel.wasm.gz?v=' + assetVersion);
+  assert.ok(offline.wasm === await compressed('miriel.wasm'), 'Offline worksheet must embed the hosted gzip image');
+  const library = await compressed('miriel-lsp.wasm');
+  assert.ok(offline.lsp === library && hosted.lsp === library, 'Both worksheets must embed the published gzip LSP');
+}
 const browser = await openBrowser();
 const source = 'document.getElementById("source")';
 const ready = source + '?.dataset.lsp === "ready" && !document.getElementById("evaluate").disabled';
@@ -16,7 +34,7 @@ try {
   const {command, evaluate: js, wait} = page;
   // A top-level form runs during the Node build. The function containing
   // the same macro must instead dispatch on the destination VM's host.
-  const vm = await loadMiricl('build/miriel/site/miriel.wasm', {target: 'browser,node'});
+  const vm = await loadMiricl(site + '/miriel.wasm', {target: 'browser,node'});
   try {
     await vm.evaluateElisp(await readFile(new URL('../miriel/tests/targets.el', import.meta.url), 'utf8'));
     const processCheck = await readFile(new URL('../miriel/tests/process.unavailable.el', import.meta.url), 'utf8');

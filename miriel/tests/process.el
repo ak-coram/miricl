@@ -133,6 +133,15 @@
              (equal (network-lookup-address-info "::FFFF:192.0.2.1" 'ipv6 'numeric)
                     '([0 0 0 0 0 65535 49152 513 0])))
   (error "Numeric address conversion or validation failed"))
+;; Localhost resolves without DNS, even if the host offers no resolver.
+(let ((addresses (network-lookup-address-info "localhost")))
+  (unless (and (member [127 0 0 1 0] addresses)
+               (member [0 0 0 0 0 0 0 1 0] addresses)
+               (equal (network-lookup-address-info "LOCALHOST" 'ipv4) '([127 0 0 1 0]))
+               (equal (network-lookup-address-info "localhost." 'ipv6) '([0 0 0 0 0 0 0 1 0]))
+               (null (network-lookup-address-info "localhost." 'ipv6 'numeric))
+               (null (network-lookup-address-info "localhost.invalid")))
+    (error "Incorrect localhost resolution")))
 ;; Exercise the Node bridge without consulting this machine's interfaces.
 (let* ((os (js-invoke (js-global "process") "getBuiltinModule" "node:os"))
        (original (js-get os "networkInterfaces")))

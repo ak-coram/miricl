@@ -366,11 +366,12 @@
       (let* ((noninteractive t)
              (test (ert-get-test (intern-soft name)))
              (result (ert-run-or-rerun-test mirimacs-ert--stats test #'ignore))
+             (failure (and (ert-test-failed-p result)
+                           (ert-test-result-with-condition-condition result)))
              (expected (or (ert-test-result-expected-p test result)
-                           (and (ert-test-failed-p result)
-                                (let ((condition (ert-test-result-with-condition-condition result)))
-                                  (or (mirimacs-ert--browser-process-failure-p test condition)
-                                      (mirimacs-ert--browser-weak-removal-failure-p test condition))))))
+                           (and failure
+                                (or (mirimacs-ert--browser-process-failure-p test failure)
+                                    (mirimacs-ert--browser-weak-removal-failure-p test failure)))))
              (status (cond ((ert-test-skipped-p result) "skip")
                            ((not expected) "unexpected")
                            ((ert-test-passed-p result) "pass")
@@ -383,6 +384,15 @@
                              (symbol-name (type-of result)))
                             ((not expected) "Unexpected pass")
                             (t ""))))
+        ;; ERC creates named buffers before starting sleep or true.
+        ;; Missing browser subprocesses prevent the suite's own teardown,
+        ;; leaving server identities visible to subsequent tests.
+        (when (and (eq (car-safe failure) 'file-missing)
+                   (equal (ert-test-file-name test) "/test/lisp/erc/erc-networks-tests.el")
+                   (member (nth 3 failure) '("sleep" "true"))
+                   (mirimacs-ert--browser-process-failure-p test failure)
+                   (fboundp 'erc-networks-tests--clean-bufs))
+          (erc-networks-tests--clean-bufs))
         (js-object "status" status "details" details))
     (t (js-object "status" "error" "details" (mirimacs-ert--details err)))))
 

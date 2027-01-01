@@ -47,6 +47,9 @@ export async function testProcessStreams() {
     }
     assert(output === split.toString('latin1') + text);
     // A targeted wait for the main child can leave stderr unread.
+    // The host has reaped the child but its handle is still attached.
+    assert.equal(child.kill('SIGINT'), null);
+    assert.equal(child.kill('SIGUNKNOWN'), false);
     let errors = '';
     for (;;) {
       const event = await next(true);

@@ -21,6 +21,13 @@ const launchers = [
   {file: 'build/launchers/miriel', kind: 'launcher',
     description: 'Emacs Lisp launcher for Node.js with an interactive REPL, LSP and MCP'},
 ];
+// The miriel launcher shares the worksheet's image.
+const launcherImages = [
+  {file: 'build/launchers/miricl.wasm.gz', kind: 'wasm',
+    description: 'Common Lisp launcher image with ASDF and Quicklisp'},
+  {file: 'build/launchers/miriclj.wasm.gz', kind: 'wasm',
+    description: 'Clojure launcher image with nREPL'},
+];
 const clEditorLibraries = [
   {file: 'miricl-swank.wasm', description: 'Optional Swank server for SLIME', kind: 'wasm'},
   {file: 'miricl-slynk.wasm', description: 'Optional Slynk server for SLY', kind: 'wasm'},
@@ -78,8 +85,11 @@ const coaltonImage = [
 ];
 const miricljImage = {file: 'build/miriclj/site/miriclj-image.wasm.gz', kind: 'wasm',
   description: 'miriclj — initialized language, runtime and compiler (included in total above)'};
-const mirielImage = {file: 'build/miriel/site/miriel.wasm', kind: 'wasm',
-  description: 'miriel — initialized Elisp libraries, runtime and compiler (included in total above)'};
+function pairedImage(rawFile, description) {
+  return {file: rawFile + '.gz', rawFile, kind: 'wasm', description};
+}
+const mirielImage = pairedImage('build/miriel/site/miriel.wasm',
+  'miriel — initialized Elisp libraries, runtime and compiler (included in total above)');
 const mirielWasi = {file: 'build/miriel/site/miriel-repl.wasm', kind: 'wasm',
   description: 'miriel — standalone Elisp REPL for Wasmtime'};
 const mirielLsp = {file: 'build/miriel/site/miriel-lsp.wasm', kind: 'wasm',
@@ -87,13 +97,13 @@ const mirielLsp = {file: 'build/miriel/site/miriel-lsp.wasm', kind: 'wasm',
 const mirimacsNode = {file: 'build/mirimacs/mirimacs-node.wasm', kind: 'wasm',
   description: 'Terminal editor image for Node.js'};
 function mirimacsBrowser(root) {
-  const image = root + 'mirimacs-browser.wasm';
+  const image = pairedImage(root + 'mirimacs-browser.wasm', 'Browser editor image (included in startup total)');
   return [
     {file: 'mirimacs/', kind: 'application', description: 'Browser editor at startup, including Emacs data files',
       files: ['index.html', 'style.css', 'browser.mjs', 'worker.mjs', 'canvas.mjs', 'display.mjs',
-        'surface.mjs', 'graphical.mjs', 'web-reader.mjs', 'host.mjs', 'miricl-loader.mjs',
-        'mirimacs-browser.wasm'].map(file => root + file)},
-    {file: image, kind: 'wasm', description: 'Browser editor image (included in startup total)'},
+        'surface.mjs', 'graphical.mjs', 'web-reader.mjs', 'host.mjs', 'miricl-loader.mjs']
+        .map(file => root + file).concat(image.file)},
+    image,
     {file: root + 'lisp.tar', kind: 'data',
       description: 'Optional Emacs Lisp sources, fetched by byte range on demand'},
   ];
@@ -101,12 +111,12 @@ function mirimacsBrowser(root) {
 const miricljWasi = {file: 'build/miriclj/site/miriclj-repl.wasm', kind: 'wasm',
   description: 'miriclj — Clojure REPL for Node and Wasmtime'};
 function bundledApp(name, bundle, css, runtime, description) {
-  const image = `build/${name}/site/${bundle}`;
+  const image = pairedImage(`build/${name}/site/${bundle}`, name + ' — compiled application (included in site total)');
   const site = ['index.html', css, 'miricl-loader.mjs', runtime, 'LICENSES.txt'].map(file => `build/${name}/site/${file}`);
   return [
-    {file: name + '/', kind: 'application', files: [...site, image + '.gz'],
+    {file: name + '/', kind: 'application', files: [...site, image.file],
       description: name + ' — ' + description + ', page, styles, runtime, loader and notices'},
-    {file: image, kind: 'wasm', description: name + ' — compiled application (included in site total)'},
+    image,
     {file: `build/${name}/index.html`, kind: 'html', description: name + ' — standalone offline download'},
   ];
 }
@@ -140,10 +150,8 @@ const clysmArtifacts = [
     kind: 'application', files: ['index.html', 'filesystem.bin.gz'].map(file => `build/clysm/site/${file}`)},
   {file: 'build/clysm/site/filesystem.bin.gz', description: 'Clysm — compressed compiler and runtime sources (included in total above)', kind: 'data'},
 ];
-const artifactDefinitions = [...runtime, ...clEditorLibraries, ...applications, ...acl2Preview, ...acl2Image, booksArtifact,
-  ...coaltonArtifacts, ...coaltonImage, miricljImage, miricljWasi, mirielImage, mirielWasi, mirielLsp,
-  ...cljEditorLibraries, ...bundledApps.flat(), mirimacsNode,
-  ...mcclimArtifacts, ...lemArtifacts, quilSite, quilImage, ...clysmArtifacts];
+const languageTools = [miricljWasi, mirielWasi, mirielLsp, ...cljEditorLibraries, ...clEditorLibraries];
+const wasiComponents = new Set(['miricl-repl.wasm', miricljWasi.file, mirielWasi.file]);
 const escape = value => String(value ?? '').replace(/[&<>"']/g,
   char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
 const number = value => value.toLocaleString('en-US');
@@ -171,11 +179,8 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
   clysmDirectory = path.join(directory, 'build/clysm/site'),
   acl2BooksDirectory = path.join(directory, 'build/acl2/books')} = {}) {
   if (selection !== undefined && selection !== 'lem') throw new Error('Unknown size report selection.');
-  const wasm = new Set(artifactDefinitions
-    .filter(artifact => artifact.kind === 'wasm').map(artifact => artifact.file));
   const browserEditor = mirimacsBrowser(fs.existsSync(path.join(directory, 'build/mirimacs/site'))
     ? 'build/mirimacs/site/' : 'build/mirimacs/');
-  wasm.add(browserEditor[1].file);
   const measurements = new Map();
   const measure = (name, kind) => {
     const file = name.startsWith('game-of-life/')
@@ -188,17 +193,23 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       : name.startsWith('build/mcclim/site/') ? path.join(mcclimDirectory, name.slice('build/mcclim/site/'.length))
       : name.startsWith('build/fricas/site/') ? path.join(fricasDirectory, name.slice('build/fricas/site/'.length))
       : name.startsWith('build/maxima/site/') ? path.join(maximaDirectory, name.slice('build/maxima/site/'.length)) : path.join(directory, name);
+    const rawFile = wasm.get(name);
     if (!measurements.has(name)) {
-      // Only the shared runtime and the bundled apps publish both forms.
-      // The other applications already name their actual .gz downloads.
-      const separateGzip = name === 'miricl.wasm' || bundledApps.some(([, image]) => image.file === name);
-      const compression = publishedPayloads && separateGzip ? 'published' : undefined;
-      measurements.set(name, (wasm.has(name) ? measureWasm : measureFile)(file, {compression}));
+      // Check paired downloads against the raw Wasm when reading sections.
+      // The application and its image row share the same gzip measurement.
+      const sizes = rawFile ? measureWasm(path.join(directory, rawFile), {compression: 'published'})
+        : wasm.has(name) ? measureWasm(file) : measureFile(file);
+      if (rawFile) sizes.downloadBytes = sizes.gzipBytes;
+      measurements.set(name, sizes);
       measuredFiles?.set(name, file);
     }
     const {sections, ...sizes} = measurements.get(name);
-    if (kind === 'launcher') sizes.mcpBytes = embeddedMcpBytes(file);
-    if (name === mirimacsNode.file) {
+    if (kind === 'launcher') {
+      sizes.mcpBytes = embeddedMcpBytes(file);
+      const image = name === 'build/launchers/miriel' ? mirielImage.file : name + '.wasm.gz';
+      if (wasm.has(image)) sizes.imageFile = image;
+    }
+    if ((rawFile ?? name) === mirimacsNode.file) {
       const packages = fs.globSync('build/npm/mirimacs-*.tgz', {cwd: directory});
       if (packages.length === 1) sizes.npmBytes = fs.statSync(path.join(directory, packages[0])).size;
       else if (publishedPayloads) throw Error('Expected one mirimacs npm package.');
@@ -229,14 +240,17 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
     }
   }
   // Local builds can produce these downloads independently.
-  const includeDownload = ({file}) => publishedPayloads || fs.existsSync(path.join(directory, file));
+  const built = ({file, rawFile}) => fs.existsSync(path.join(directory, file)) ||
+    (rawFile && fs.existsSync(path.join(directory, rawFile)));
+  const includeDownload = artifact => publishedPayloads || built(artifact);
   function worksheet(name, image, description, ...downloads) {
     const root = 'build/' + name + '/site/';
     const manifest = path.join(directory, root, 'build.json');
-    if (selection === 'lem' || !fs.existsSync(manifest)) return [];
+    if (selection === 'lem' || (!publishedPayloads && !fs.existsSync(manifest))) return [];
     const {assets} = JSON.parse(fs.readFileSync(manifest, 'utf8'));
     if (!Array.isArray(assets) || !assets.includes('index.html') || !assets.includes(path.basename(image.file)) ||
-        [miricljWasi, mirielWasi, mirielLsp, ...cljEditorLibraries, ...clEditorLibraries].some(({file}) => assets.includes(path.basename(file))) ||
+        assets.includes(path.basename(image.file, '.gz')) ||
+        languageTools.some(({file}) => assets.includes(path.basename(file)) || assets.includes(path.basename(file) + '.gz')) ||
         !assets.every(name => typeof name === 'string' &&
           /^(?:[a-z0-9][a-z0-9._-]*|examples\/[a-z0-9][a-z0-9_-]*\.(?:clj|mjs))$/i.test(name)) ||
         new Set(assets).size !== assets.length || assets.includes('build.json'))
@@ -249,8 +263,9 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
   const mirielArtifacts = worksheet('miriel', mirielImage,
     'miriel — Emacs Lisp REPL, compiler, examples and debugger', mirielWasi, mirielLsp);
   const selected = selection === 'lem' ? [runtime.find(artifact => artifact.file === 'miricl.wasm'), ...lemArtifacts] : [
-      ...runtime, ...launchers.filter(includeDownload), ...clEditorLibraries.filter(includeDownload), ...applications,
-      ...bundledApps.filter(([, image]) => fs.existsSync(path.join(directory, image.file))).flat(),
+      ...runtime, ...launchers.filter(includeDownload), ...launcherImages.filter(includeDownload),
+      ...clEditorLibraries.filter(includeDownload), ...applications,
+      ...bundledApps.filter(([, image]) => built(image)).flat(),
       ...acl2Artifacts,
       ...(fs.existsSync(path.join(acl2BooksDirectory, 'manifest.json')) ? [booksArtifact] : []),
       ...selectedCoalton, ...miricljArtifacts, ...mirielArtifacts, ...cljEditorLibraries.filter(includeDownload),
@@ -260,9 +275,13 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
       ...(fs.existsSync(path.join(clysmDirectory, 'index.html')) ? clysmArtifacts : []),
       ...(fs.existsSync(path.join(mcclimDirectory, 'miricl-mcclim.wasm.gz')) ? mcclimArtifacts : []),
       ...(fs.existsSync(path.join(lemDirectory, 'miricl-lem.wasm.gz')) ? lemArtifacts : [])];
+  // Keep the command components ready for Wasmtime.
+  const artifacts = selected.map(artifact => publishedPayloads && artifact.file.endsWith('.wasm') &&
+    !wasiComponents.has(artifact.file) ? pairedImage(artifact.file, artifact.description) : artifact);
+  const wasm = new Map(artifacts.filter(artifact => artifact.kind === 'wasm').map(({file, rawFile}) => [file, rawFile]));
   return {schemaVersion: 1, generatedAt, commit, runURL, ...(selection ? {selection} : {}),
     tools: {node: process.versions.node, zlib: process.versions.zlib},
-    artifacts: selected.map(({files: names, ...artifact}) => {
+    artifacts: artifacts.map(({files: names, ...artifact}) => {
       if (!names) return {...measure(artifact.file, artifact.kind), ...artifact};
       const files = names.map(name => measure(name));
       const totals = Object.fromEntries(['rawBytes', 'downloadBytes'].map(key =>
@@ -273,13 +292,14 @@ export function collectImageSizes(directory, {commit = '', runURL = '', generate
 
 function imageDownloads(report, measuredFiles, outputDirectory, siteLayout) {
   const links = new Map();
-  for (const {file, kind, gzipBytes} of report.artifacts) {
+  for (const {file, rawFile, kind} of report.artifacts) {
     if (siteLayout && file === mirimacsNode.file) continue;
     const image = kind === 'wasm' || file.endsWith('.wasm.gz');
     if (!image && kind !== 'launcher' && !bundledApps.some(([, , offline]) => offline.file === file)) continue;
     const source = measuredFiles.get(file);
     const served = siteLayout
       ? path.join(outputDirectory, file.replace(/^build\/launchers\//, 'bin/')
+        .replace(/^build\/mirimacs\/(mirimacs-node\.wasm\.gz)$/, 'bin/$1')
         .replace(/^build\/([^/]+)\/index\.html$/, '$1/offline.html')
         .replace(/^game-of-life\/build\//, 'game-of-life/')
         .replace(/^build\/([^/]+)\/site\//, '$1/'))
@@ -289,7 +309,8 @@ function imageDownloads(report, measuredFiles, outputDirectory, siteLayout) {
       return './' + path.relative(outputDirectory, filename).split(path.sep).map(encodeURIComponent).join('/');
     };
     const entry = {file: url(served)};
-    if (gzipBytes !== undefined && !file.endsWith('.gz')) entry.gzip = url(served + '.gz');
+    if (rawFile && !(siteLayout && rawFile === mirimacsNode.file))
+      entry.raw = url(path.join(path.dirname(served), path.basename(rawFile)));
     links.set(file, entry);
   }
   return links;
@@ -299,14 +320,15 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
   const required = report.selection === 'lem' ? [{file: 'miricl.wasm'}, ...lemArtifacts] : [...runtime, ...applications];
   if (report.schemaVersion !== 1 || !Array.isArray(report.artifacts)
     || (report.selection !== undefined && report.selection !== 'lem')
-    || required.some(required => !report.artifacts.some(artifact => artifact.file === required.file)))
+    || required.some(({file}) => !report.artifacts.some(artifact => artifact.file === file || artifact.rawFile === file)))
     throw new Error('Expected measurements for the required build artifacts.');
   for (const artifact of report.artifacts) {
     if (artifact.kind === 'launcher' && (!Number.isSafeInteger(artifact.mcpBytes) ||
         artifact.mcpBytes < 0 || artifact.mcpBytes > artifact.rawBytes))
       throw new Error('Invalid launcher MCP byte count.');
-    if (artifact.gzipBytes !== undefined && (!Number.isSafeInteger(artifact.gzipBytes) || artifact.gzipBytes < 0 ||
-        (artifact.file.endsWith('.gz') && artifact.gzipBytes !== artifact.downloadBytes)))
+    if (artifact.rawFile !== undefined && artifact.file !== artifact.rawFile + '.gz')
+      throw new Error(`Invalid rawFile for ${artifact.file}.`);
+    if (artifact.gzipBytes !== (artifact.file.endsWith('.gz') ? artifact.downloadBytes : undefined))
       throw new Error(`Invalid gzipBytes for ${artifact.file}.`);
     for (const key of ['rawBytes', 'downloadBytes']) {
       if (!Number.isSafeInteger(artifact[key]) || artifact[key] < 0) throw new Error(`Invalid ${key}.`);
@@ -324,21 +346,22 @@ export function renderImageSizes(report, {replPage = 'miricl.html', jsonPage = '
     const links = downloads.get(artifact.file);
     const mcp = artifact.kind === 'launcher' && artifact.mcpBytes
       ? `<small>Includes ${number(artifact.mcpBytes)} bytes for MCP. Run <code>${escape(path.basename(artifact.file))} --mcp</code> to start it.</small>` : '';
-    const npm = artifact.file === mirimacsNode.file && Number.isSafeInteger(artifact.npmBytes)
+    const image = downloads.get(artifact.imageFile)?.file;
+    const launcherImage = image ? `<small>${download(image, 'Download the embedded Wasm image (gzip)')}</small>` : '';
+    const npm = (artifact.rawFile ?? artifact.file) === mirimacsNode.file && Number.isSafeInteger(artifact.npmBytes)
       ? `<small>The complete npm package with launcher and Lisp sources downloads as ${number(artifact.npmBytes)} bytes.</small>` : '';
-    const gzip = artifact.gzipBytes !== undefined && !artifact.file.endsWith('.gz')
-      ? `<small>${download(links?.gzip, 'Gzip · ' + number(artifact.gzipBytes) + ' bytes')}</small>` : '';
+    const raw = links?.raw ? `<small>${download(links.raw, 'Raw Wasm')}</small>` : '';
     return `<tr data-artifact="${escape(artifact.file)}">
-    <th scope="row">${download(links?.file, `<code>${escape(artifact.file)}</code>`)}<small>${escape(artifact.description)}</small>${mcp}${npm}</th>
-    <td data-size="rawBytes">${size(artifact.rawBytes)}</td>
-    <td data-size="downloadBytes">${size(artifact.downloadBytes)}${gzip}</td>
+    <th scope="row">${download(links?.file, `<code>${escape(artifact.file)}</code>`)}<small>${escape(artifact.description)}</small>${launcherImage}${mcp}${npm}</th>
+    <td data-size="rawBytes">${size(artifact.rawBytes)}${raw}</td>
+    <td data-size="downloadBytes">${size(artifact.downloadBytes)}</td>
   </tr>`;
   };
   const initializedAcl2 = report.artifacts.some(artifact => artifact.file.endsWith('/' + acl2ImageFile));
-  const isMiriclj = ({file}) => file === 'miriclj/' || file.startsWith('build/miriclj/') ||
-    cljEditorLibraries.some(library => file === library.file);
+  const isMiriclj = ({file, rawFile}) => file === 'miriclj/' || file.startsWith('build/miriclj/') ||
+    cljEditorLibraries.some(library => (rawFile ?? file) === library.file);
   const rows = [
-    ['Runtime files', artifact => artifact.kind === 'launcher' ||
+    ['Runtime files', artifact => artifact.file.startsWith('build/launchers/') ||
       (artifact.kind === 'wasm' && !artifact.file.includes('/') && !isMiriclj(artifact))],
     ['Standalone applications', artifact => artifact.kind === 'html' && !artifact.file.includes('/')],
     ['Game of Life', artifact => artifact.file.startsWith('game-of-life/')],

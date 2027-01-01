@@ -257,10 +257,17 @@ export function startProcess(directory, requests, ready, name, program, args, en
     return disposed || exited || !stdin.writable ? null : !stdin.writableNeedDrain;
   }
   function kill(signal = 'SIGKILL') {
-    if (disposed || exited) return false;
+    if (disposed) return false;
+    // Lisp can still have output and the exit notification to read.
+    // Don't signal a reaped PID, but keep rejecting unknown signal names.
+    if (exited) {
+      if (typeof signal === 'string' && !Object.hasOwn(command.builtin('node:os').constants.signals, signal))
+        return false;
+      return null;
+    }
     try {
       return globalThis.process.platform === 'win32' ? child.kill(signal) : globalThis.process.kill(-pid, signal);
-    } catch {return false;}
+    } catch (error) {return error.code === 'ESRCH' ? null : false;}
   }
   function dispose() {
     if (disposed) return;

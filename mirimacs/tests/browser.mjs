@@ -53,8 +53,10 @@ const site = path.resolve(process.argv[2] ?? 'build/mirimacs');
 const read = name => readFile(new URL(name, import.meta.url), 'utf8');
 const server = await serve(site);
 const libraryRequests = [];
+const imageRequests = new Set();
 server.on('request', request => {
   if (request.url === '/lisp.tar') libraryRequests.push(request.headers.range);
+  if (request.url.startsWith('/mirimacs-browser.wasm')) imageRequests.add(request.url);
 });
 let browser, page;
 try {
@@ -68,6 +70,7 @@ try {
     assert.equal(await js('document.body.dataset.state'), 'ready', await js('document.getElementById("echo").textContent'));
   };
   await ready();
+  assert.deepEqual([...imageRequests], ['/mirimacs-browser.wasm.gz']);
   assert.deepEqual(libraryRequests, []);
   const firstFrame = await js('performance.now()');
   const projection = await js(`(async () => {

@@ -7,6 +7,7 @@ import {pathToFileURL} from 'node:url';
 import {deserialize} from 'node:v8';
 import {isMainThread, parentPort, Worker, workerData} from 'node:worker_threads';
 import {loadMiricl} from './miricl-loader.mjs';
+import {gzipImage} from './image-gzip.mjs';
 import {writeLibraries} from './mirimacs-archive.mjs';
 
 export async function mountLibraryCompilerSources(vm) {
@@ -113,6 +114,7 @@ async function runJobs(site, directory, archive, {checkpoints, files, dataRoot, 
       const filename = 'mirimacs-' + target + '.wasm';
       await writeFile(path.join(site, filename), image);
       console.log('Built', filename, image.length, 'bytes');
+      if (target === 'browser') await writeFile(path.join(site, filename + '.gz'), gzipImage(image));
       if (target === 'node') await writeMcpAssets(path.join(site, 'mcp'), 'miriel', image, component);
     }
   } finally {

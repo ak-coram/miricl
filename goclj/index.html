@@ -14,7 +14,7 @@
 
   const [vm, bundle] = await Promise.all([
     loadMiricl('./miriclj-image.wasm.gz'),
-    readMiriclFile('./study.wasm'),
+    readMiriclFile('./study.wasm.gz'),
   ]);
   vm.mountFile('/study.wasm', bundle);
   await vm.evaluateClojure('(miriclj/load-library "/study.wasm")');

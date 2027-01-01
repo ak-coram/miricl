@@ -9,8 +9,8 @@ Use Node.js 26 and [[https://ak-coram.github.io/miricl/bin/miricl][miricl]] on y
 Run the commands below in your copy of =gocl/=, in PowerShell or a Unix
 shell. The directory can live outside the miricl checkout.
 
-Download [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]] and [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]]
-from the same distribution into this directory.
+Download [[https://ak-coram.github.io/miricl/miricl.wasm.gz][miricl.wasm.gz]] and [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]]
+from the same distribution into this directory. Keep the image compressed.
 
 #+begin_src sh
 miricl --prepare-deps gocl
@@ -23,7 +23,7 @@ Use =miricl --update-deps gocl= to refresh packages within their ranges.
 
 * Develop locally
 
-Download [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]] into the same directory for development.
+Download [[https://ak-coram.github.io/miricl/miricl-asdf.wasm.gz][miricl-asdf.wasm.gz]] into the same directory for development.
 
 #+begin_src sh
 miricl --dev-server
@@ -35,12 +35,12 @@ game. Reload the page to start over.
 * Build for production
 
 #+begin_src sh
-miricl --bundle gocl --output study.wasm
+miricl --bundle gocl --output study.wasm.gz
 node package.mjs
 #+end_src
 
 The launcher bundles the prepared JavaScript with the Lisp code in
-=study.wasm=. [[file:package.mjs][The packager]] writes two versions of the game.
+=study.wasm.gz=. [[file:package.mjs][The packager]] writes two versions of the game.
 Open =build/index.html= directly to play offline. For static hosting,
 publish =build/site/= including =LICENSES.txt=. Serve the gzip files as
 ordinary downloads. The loader decompresses them in the browser.

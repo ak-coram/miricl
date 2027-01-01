@@ -3,6 +3,7 @@
 
 (defvar *editor-target* (miricl:target-case (:node "node") (:browser "browser")))
 (defvar *editor-home* "/")
+(defvar *editor-account* nil)
 (defvar *editor-windows-root* nil)
 (defvar *editor-root* "/.mirimacs/31.1/lisp")
 (defvar *editor-data-directories* (make-hash-table :test 'equal))
@@ -203,12 +204,28 @@
   (or (eql (position #\/ name) 0)
       (and (editor-drive-p name) (> (length name) 2) (char= #\/ (char name 2)))))
 
+(defun editor-host-account ()
+  ;; os.homedir follows HOME. Only userInfo supplies the login and
+  ;; home from the same account record, independent of the environment.
+  (miricl:target-case
+    (:node
+     (handler-case
+         (let* ((os (js:invoke (js:global "process") "getBuiltinModule" "node:os"))
+                (user (js:invoke os "userInfo"))
+                (login (js:from-js (js:property user "username")))
+                (home (js:from-js (js:property user "homedir"))))
+           (when (and (stringp login) (stringp home) (editor-absolute-p home))
+             (cons login home)))
+       ;; A container can run under a UID without an account entry.
+       (js:javascript-error () nil)))
+    (:browser nil)))
+
 (defun editor-home-prefix (name)
   ;; There is one account in the mounted environment. An unrecognized
   ;; ~name is a relative file name, not a reference to the current user.
   (when (and (plusp (length name)) (char= #\~ (char name 0)))
     (let ((end (or (position #\/ name) (length name)))
-          (login (editor-variable "user-login-name")))
+          (login (or (car *editor-account*) (editor-variable "user-login-name"))))
       (when (or (= end 1)
                 (and (el-string-p login) (string= name (el-string login) :start1 1 :end1 end)))
         end))))
@@ -216,8 +233,9 @@
 (defun editor-expand-home (prefix)
   ;; A bare ~ follows process-environment. A named account uses its
   ;; mounted home even while HOME has a different dynamic binding.
-  (let* ((value (when (= prefix 1)
-                  (el-environment-entry "HOME" (editor-variable "process-environment"))))
+  (let* ((value (if (= prefix 1)
+                    (el-environment-entry "HOME" (editor-variable "process-environment"))
+                    (cdr *editor-account*)))
          (home (if (el-string-p value) (editor-guest-name value) *editor-home*)))
     (unless (editor-absolute-p home)
       (let ((cwd (el-cell (el-intern "command-line-default-directory"))))
@@ -261,10 +279,77 @@
   ;; volume checks and component normalization in the editor expander.
   (string-trim "/" (editor-expand path "/")))
 
-(defun editor-file-kind (path)
+(defun editor-stored-file-kind (path)
   (let ((key (editor-file-key path)))
     (cond ((editor-file-service %%filesystem 4 key nil) :directory)
           ((editor-file-service %%source-file-p key) :file))))
+
+(miricl:target-case
+  (:node nil)
+  (:browser
+   ;; A regular file has one backing name in the VM. Extra names and
+   ;; symbolic links are directory entries in the editor's filesystem.
+   (defstruct editor-link names target)
+   (defvar *editor-virtual-links* (make-hash-table :test 'equal))
+
+   (defun editor-virtual-kind (name)
+     ;; Entry operations, including replacement, see dangling links.
+     (if (gethash name *editor-virtual-links*) :file (editor-stored-file-kind name)))
+
+   (defun editor-virtual-path (path &optional nofollow probe)
+     ;; Expand link targets component by component. In a relative target
+     ;; a ".." after another link refers to the resolved parent. A cycle
+     ;; is a second visit while expanding the same link, not a second
+     ;; occurrence later in the path (as in self/self/file for self -> .).
+     (when (or (and (zerop (hash-table-count *editor-virtual-links*))
+                    (or (zerop (length path)) (char/= #\/ (char path (1- (length path))))))
+               (editor-private-path-p path))
+       (return-from editor-virtual-path path))
+     (let ((text (editor-expand path "/")) (start 1) (dir "/") stack)
+       (flet ((fail (message &optional missing)
+                ;; Only a missing target lets file-writable-p fall back
+                ;; to the permissions of the link's parent directory.
+                (when probe (return-from editor-virtual-path (values nil missing)))
+                (el-signal "file-error" (list message path))))
+         (loop
+           (let* ((end (position #\/ text :start start))
+                  (part (subseq text start end))
+                  (name (cond ((or (equal part "") (equal part ".")) (editor-directory-file dir))
+                              ((equal part "..")
+                               (editor-directory-file (editor-directory (editor-directory-file dir))))
+                              (t (concatenate 'string dir part))))
+                  (expanding stack)
+                  (link (gethash name *editor-virtual-links*))
+                  (target (and link (editor-link-target link))))
+             (when (editor-private-path-p name) (fail "Reserved editor library"))
+             (cond
+               ((and target (or end stack (not nofollow)))
+                (when (assoc name stack :test #'equal) (fail "Symbolic link loop"))
+                (push (list name text end) stack)
+                (setq text target start 0)
+                (when (editor-absolute-p target) (setq dir "/" start 1)))
+               (t
+                (loop while (and (null end) stack)
+                      do (destructuring-bind (previous source next) (pop stack)
+                           (declare (ignore previous))
+                           (setq text source end next)))
+                (unless end
+                  (return (if (and link (not nofollow)) (car (editor-link-names link)) name)))
+                ;; A slash after the target, including a final slash in
+                ;; the original name, requires an actual directory.
+                (when (or expanding link (= (1+ end) (length text)))
+                  (case (editor-virtual-kind name)
+                    (:directory)
+                    (:file (fail "Not a directory"))
+                    (otherwise (fail "No such directory" t))))
+                (setq dir (editor-as-directory name) start (1+ end)))))))))))
+
+(defun editor-file-kind (path)
+  (miricl:target-case
+    (:node (editor-stored-file-kind path))
+    (:browser
+     (let ((resolved (editor-virtual-path path nil t)))
+       (when resolved (editor-stored-file-kind resolved))))))
 
 (defun editor-directory-p (path)
   (if (editor-private-path-p path)

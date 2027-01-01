@@ -10,7 +10,7 @@
 <body>
 <main id="app"><p>Loading gocl…</p></main>
 <script type="module">
-  import {loadMiricl} from './miricl-loader.mjs';
+  import {loadMiricl, readMiriclFile} from './miricl-loader.mjs';
 
   const dev = {};
   const port = new URLSearchParams(location.search).get('ws');
@@ -22,9 +22,11 @@
   };
   let vm;
   try {
-    vm = await loadMiricl('./miricl.wasm', {
+    const asdf = await readMiriclFile('./miricl-asdf.wasm.gz');
+    vm = await loadMiricl('./miricl.wasm.gz', {
       dev, onThreadError: report
     });
+    vm.mountFile('/miricl-asdf.wasm', asdf);
     await vm.evaluateAsync('(load "/dev.lisp")', {eof: true});
     await vm.evaluateAsync('(gocl:mount)', {eof: true});
     globalThis.miriclInterpreter = vm;

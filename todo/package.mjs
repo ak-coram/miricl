@@ -1,5 +1,4 @@
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
-import {gzipSync} from 'node:zlib';
 
 // Keep the app readable in View Source and in the page's source panel.
 export function build(sources) {
@@ -9,7 +8,7 @@ export function build(sources) {
   });
   const values = {
     SCRIPTS: scripts.join('\n'),
-    IMAGE: gzipSync(readFileSync('miricl-interpreter.wasm'), {level: 9}).toString('base64'),
+    IMAGE: readFileSync('miricl-interpreter.wasm.gz', 'base64'),
     LOADER: readFileSync('miricl-loader.mjs', 'base64'),
     LICENSE: readFileSync('LICENSE', 'utf8').replaceAll('--', '- -'),
   };

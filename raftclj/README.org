@@ -19,7 +19,7 @@ PixiJS into =deps/=. Repeat it after changing JavaScript imports.
 #+begin_src sh
 miriclj --prepare-deps
 miriclj -i raft.clj -i cluster.clj test.clj
-miriclj --bundle raft.clj cluster.clj view.clj app.clj --native --output raftclj.wasm
+miriclj --bundle raft.clj cluster.clj view.clj app.clj --native --output raftclj.wasm.gz
 miriclj --dev-server
 #+end_src
 

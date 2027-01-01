@@ -32,9 +32,9 @@ const forms = {};
 if (clojure) {
   html = testPort(await example('miriclj/README.org', 'html', 'id="nrepl"'), 'nrepl');
 } else {
-  const base = await example('README.org', 'html', 'loadMiricl("./miricl.wasm", {dev})');
-  const startup = await example('editor.org', 'html', '/editor.lisp');
-  html = base.replace(/<script type="module">[\s\S]*?<\/script>/u, startup);
+  const base = await example('README.org', 'html', 'loadMiricl("./miricl.wasm.gz", {dev})');
+  const startup = await example('editor.org', 'js', '/editor.lisp');
+  html = base.replace('</script>', startup + '</script>');
   // The guide gives one load/create-server pair per editor, separated by a blank line.
   const lisp = await example('editor.org', 'lisp', '(swank:create-server');
   const pairs = lisp.trim().split(/\n\s*\n/u);
@@ -70,13 +70,14 @@ async function check(server, enabled) {
 }
 
 try {
-  const image = clojure ? 'miriclj-image.wasm.gz' : 'miricl.wasm';
+  const image = clojure ? 'miriclj-image.wasm.gz' : 'miricl.wasm.gz';
   const baseDir = clojure ? site : images;
   await fs.writeFile(path.join(directory, 'index.html'), html);
-  await fs.copyFile(path.join(baseDir, image), path.join(directory, image));
-  await fs.copyFile(path.join(clojure ? site : 'scripts', 'miricl-loader.mjs'), path.join(directory, 'miricl-loader.mjs'));
-  for (const server of Object.keys(ports)) {
-    const file = name + '-' + server + '.wasm';
+  for (const file of [image, 'miricl-loader.mjs'])
+    await fs.copyFile(path.join(baseDir, file), path.join(directory, file));
+  const libraries = clojure ? ['nrepl'] : ['asdf', 'swank', 'slynk'];
+  for (const library of libraries) {
+    const file = name + '-' + library + '.wasm.gz';
     await fs.copyFile(path.join(images, file), path.join(directory, file));
   }
   host = await startHost(runtime, path.join(baseDir, name + '-repl.wasm'), 'dev-server+repl-bridge',

@@ -53,11 +53,12 @@ just one session. Look at =kind=, =state=, =instance=, =version=,
 Names use lowercase ASCII letters, digits and hyphens.
 
 With a packaged launcher, =repl_start= needs only a name. The checkout
-server also needs a kind. For example, these arguments start a
-precompiled guest from a specific development image.
+server also needs a kind. To use a downloaded image, save
+[[https://ak-coram.github.io/miricl/miricl.wasm.gz][miricl.wasm.gz]] under =build/candidate/= in the project. These arguments
+start the precompiled guest directly from the compressed file.
 
 #+begin_src json
-{"name":"candidate","kind":"native","image":"build/candidate/miricl.wasm"}
+{"name":"candidate","kind":"native","image":"build/candidate/miricl.wasm.gz"}
 #+end_src
 
 | Kind | Where | Session |
@@ -83,7 +84,7 @@ to 8192 MiB. =QUICKLISP_SETUP= selects the host's setup file.
 To own a session from a terminal and allow MCP clients to use it, run
 
 #+begin_src sh
-node mcp/server.mjs start candidate native build/candidate/miricl.wasm
+node mcp/server.mjs start candidate native build/candidate/miricl.wasm.gz
 #+end_src
 
 The command prints the ready session as JSON and stays in the foreground.

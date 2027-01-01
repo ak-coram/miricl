@@ -107,14 +107,16 @@ worksheet runs its own precompiled image. The build uses the
 Common Lisp launcher for ASDF and npm dependency preparation.
 
 Place the following files from the same distribution beside =build.lisp=.
+Keep the =.wasm.gz= files compressed. Each offline worksheet embeds the
+runtime and language server exactly as downloaded.
 
 | Target | Files |
 |--------+-------|
 | All | [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]] |
 | Common Lisp and Clojure | [[https://ak-coram.github.io/miricl/editor-NOTICE.txt][editor-NOTICE.txt]] |
-| Common Lisp | [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]], [[https://ak-coram.github.io/miricl/miricl-lsp.wasm][miricl-lsp.wasm]] |
-| Clojure | [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]], [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm][miriclj-lsp.wasm]], [[https://ak-coram.github.io/miricl/miriclj/DEPENDENCY-LICENSES.txt][DEPENDENCY-LICENSES.txt]] |
-| Emacs Lisp | =miriel.wasm=, =miriel-lsp.wasm= and =DEPENDENCY-LICENSES.txt= from the miriel build, renaming the last file to =miriel-DEPENDENCY-LICENSES.txt= |
+| Common Lisp | [[https://ak-coram.github.io/miricl/miricl.wasm.gz][miricl.wasm.gz]], [[https://ak-coram.github.io/miricl/miricl-lsp.wasm.gz][miricl-lsp.wasm.gz]] |
+| Clojure | [[https://ak-coram.github.io/miricl/miriclj/miriclj-image.wasm.gz][miriclj-image.wasm.gz]], [[https://ak-coram.github.io/miricl/miriclj-lsp.wasm.gz][miriclj-lsp.wasm.gz]], [[https://ak-coram.github.io/miricl/miriclj/DEPENDENCY-LICENSES.txt][DEPENDENCY-LICENSES.txt]] |
+| Emacs Lisp | [[https://ak-coram.github.io/miricl/miriel/miriel.wasm.gz][miriel.wasm.gz]], [[https://ak-coram.github.io/miricl/miriel/miriel-lsp.wasm.gz][miriel-lsp.wasm.gz]] and [[https://ak-coram.github.io/miricl/miriel/DEPENDENCY-LICENSES.txt][DEPENDENCY-LICENSES.txt]], renaming the last file to =miriel-DEPENDENCY-LICENSES.txt= |
 
 Use the commands for the desired language. These commands work in
 PowerShell and Unix shells.
@@ -137,7 +139,8 @@ page. [[file:package.mjs][The packager]] uses that installation of Rolldown to b
 editor, the worker and, when included, the chess example separately.
 
 The Clojure and Emacs Lisp builds also write =build/miriclj/= and
-=build/miriel/= for hosting with a separately cached runtime.
+=build/miriel/= for hosting. Each hosted page fetches its runtime as a
+separately cached gzip file and embeds the language server.
 To offer the Clojure terminal download, add
 =miriclj-repl.wasm= from the same distribution.
 

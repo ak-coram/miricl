@@ -2,7 +2,7 @@
 import {createHash} from 'node:crypto';
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
-import {gzipSync} from 'node:zlib';
+import {gunzipSync} from 'node:zlib';
 
 const output = path.resolve(process.argv[2] ?? 'build');
 const site = path.join(output, 'site');
@@ -18,17 +18,15 @@ await write('LICENSES.txt', licenses);
 let page = await readFile('index.html', 'utf8');
 let offline = page;
 const hash = createHash('sha256').update(page);
-for (const name of ['go.css', 'miricl-loader.mjs', 'miricl.wasm', 'study.wasm']) {
+for (const name of ['go.css', 'miricl-loader.mjs', 'miricl.wasm.gz', 'study.wasm.gz']) {
   const bytes = await readFile(name);
-  const wasm = name.endsWith('.wasm');
-  const file = wasm ? name + '.gz' : name;
-  const download = wasm ? gzipSync(bytes, {level: 9}) : bytes;
-  if (wasm) await write(name, bytes);
-  await write(file, download);
-  hash.update(download);
+  const wasm = name.endsWith('.wasm.gz');
+  if (wasm) await write(name.slice(0, -3), gunzipSync(bytes));
+  await write(name, bytes);
+  hash.update(bytes);
   const type = wasm ? 'application/octet-stream' : name.endsWith('.css') ? 'text/css' : 'text/javascript';
-  offline = offline.replace('./' + name, 'data:' + type + ';base64,' + download.toString('base64'));
-  page = page.replace('./' + name, './' + file + '?v=@@VERSION@@');
+  offline = offline.replace('./' + name, 'data:' + type + ';base64,' + bytes.toString('base64'));
+  page = page.replace('./' + name, './' + name + '?v=@@VERSION@@');
 }
 await write('index.html', page.replaceAll('@@VERSION@@', hash.digest('hex').slice(0, 16)));
 await writeFile(path.join(output, 'index.html'), offline + '\n<!--\n' + licenses.replaceAll('--', '- -') + '\n-->\n');

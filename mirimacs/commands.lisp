@@ -2155,4 +2155,6 @@
                        (find (char root (1- (length root))) "/\\"))
             (el-error "Invalid Windows root"))
           (substitute #\/ #\\ root)))
+  ;; Only an unrestricted POSIX mount uses native account paths.
+  (setq *editor-account* (unless (or root project-mount) (editor-host-account)))
   (js:callback #'editor-dispatch :async t))

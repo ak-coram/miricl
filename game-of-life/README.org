@@ -10,8 +10,9 @@ Use Node.js 26 and the [[https://ak-coram.github.io/miricl/bin/miricl][miricl la
 live outside the miricl checkout. Run the commands from this directory
 in PowerShell or a Unix shell.
 
-Place [[https://ak-coram.github.io/miricl/miricl.wasm][miricl.wasm]] and [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]] from the same distribution beside
-[[file:game-of-life.asd][game-of-life.asd]]. For live development, add [[https://ak-coram.github.io/miricl/miricl-asdf.wasm][miricl-asdf.wasm]].
+Place [[https://ak-coram.github.io/miricl/miricl.wasm.gz][miricl.wasm.gz]] and [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]] from the same distribution beside
+[[file:game-of-life.asd][game-of-life.asd]]. For live development, add [[https://ak-coram.github.io/miricl/miricl-asdf.wasm.gz][miricl-asdf.wasm.gz]]. Keep both Wasm files
+compressed.
 
 #+begin_src sh
 miricl --script prepare.lisp
@@ -26,13 +27,14 @@ after changing dependencies or the [[file:ports/][ports]].
 * Build for production
 
 #+begin_src sh
-miricl --optimize game-of-life --native --entry LIFE:START --output build/game-of-life.wasm --report build/retention.txt
+miricl --optimize game-of-life --native --entry LIFE:START --output build/game-of-life.wasm.gz --report build/retention.txt
 node package.mjs
 #+end_src
 
-The launcher compiles the retained functions and initializers to Wasm.
-=build/retention.txt= explains which definitions it keeps. The packager
-adds license notices to the page and versions the assets together.
+The launcher compiles the retained functions and initializers to Wasm
+and compresses the bundle. =build/retention.txt= explains which
+definitions it keeps. The packager adds license notices to the page and
+versions the assets together.
 Publish the following files from =build/= in one directory.
 
 - =index.html=

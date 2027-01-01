@@ -8,9 +8,9 @@ or reload the page.
 * Build from this directory
 
 This directory can live outside the miricl checkout. Use Node.js 26
-and the [[https://ak-coram.github.io/miricl/bin/miricl][miricl launcher]] on =PATH=. Place [[https://ak-coram.github.io/miricl/miricl-interpreter.wasm][miricl-interpreter.wasm]] and
+and the [[https://ak-coram.github.io/miricl/bin/miricl][miricl launcher]] on =PATH=. Place [[https://ak-coram.github.io/miricl/miricl-interpreter.wasm.gz][miricl-interpreter.wasm.gz]] and
 [[https://ak-coram.github.io/miricl/miricl-loader.mjs][miricl-loader.mjs]] from the same distribution beside [[file:build.lisp][build.lisp]].
-Run this command in PowerShell or a Unix shell.
+Keep the image compressed. Run this command in PowerShell or a Unix shell.
 
 #+begin_src sh
 miricl --script build.lisp

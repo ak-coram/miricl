@@ -1,7 +1,7 @@
 // Build the static Quil site with an existing miricl runtime and matching ASDF.
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {gzipSync} from 'node:zlib';
+import {gzipImage} from './image-gzip.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
 import {applicationLoaderPath} from './application-loader.mjs';
 import {stageAssets} from './version-assets.mjs';
@@ -62,7 +62,7 @@ try {
     throw Error('Could not verify native Quil entries. ' + result.output);
 } finally {restored.close();}
 
-const compressed = gzipSync(image, {level: 9});
+const compressed = gzipImage(image);
 await stageAssets(source('.'), output, ['index.html', 'style.css', 'ui.mjs', 'worker.mjs'], {
   'miricl-loader.mjs': await fs.readFile(applicationLoaderPath(runtime)),
   'NOTICES.txt': licenses,

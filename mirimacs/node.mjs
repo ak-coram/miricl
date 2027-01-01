@@ -28,6 +28,9 @@ if (process.argv[2] === '--mcp') {
   // minibuffer requests input. One chunk can contain several replies.
   let input, pending = Buffer.alloc(0);
   async function readLine(prompt, mask) {
+    // The VM flushes preceding Lisp output when it suspends to await
+    // this read. Write the prompt after that flush, even for buffered input.
+    await Promise.resolve();
     const raw = mask && process.stdin.isTTY && !process.stdin.isRaw;
     if (raw) process.stdin.setRawMode(true);
     try {

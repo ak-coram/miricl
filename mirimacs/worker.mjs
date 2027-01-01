@@ -8,10 +8,11 @@ const documents = new Map();
 
 const send = graphicalSession({
   async open({columns, rows}) {
-    const url = new URL('./mirimacs-browser.wasm', import.meta.url);
-    // Only the MCP development server provides the Worker bridge. Give the
-    // tab the exact bytes loaded here for the session's image identity.
-    const image = loader.connectWorker ? await loader.readMiriclFile(url) : url;
+    // Let the loader stream the compressed site image. The MCP development
+    // server uses the local Wasm file and needs its bytes for image identity.
+    const image = loader.connectWorker
+      ? await loader.readMiriclFile(new URL('./mirimacs-browser.wasm', import.meta.url))
+      : new URL('./mirimacs-browser.wasm.gz', import.meta.url);
     const editor = await openEditor({target: 'browser', image, columns, rows});
     if (loader.connectWorker) postMessage({kind: 'mcp', image}, [image.buffer]);
     return editor;

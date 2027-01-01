@@ -1062,6 +1062,23 @@
 
 (def-el "func-arity" (function) (el-function-arity function))
 
+(el-defvar (el-intern "signal-hook-function") nil
+           "If non-nil, call this function with the error symbol and data before handling a signal.")
+
+(defun el-signal-hook ()
+  (let* ((key (el-intern-literal "signal-hook-function"))
+         (hook (el-cell key)))
+    (when (and hook (not (eq hook *el-void*)))
+      ;; A malformed hook cannot handle its own lookup or arity error.
+      ;; Keep the live binding for nested signals from inside a valid hook.
+      (setq key (el-variable-target key))
+      (progv (list key) (list (el-binding-value key nil))
+        (let* ((fn (el-function hook)) (arity (el-function-arity fn)))
+          (when (or (> (car arity) 2)
+                    (and (integerp (cdr arity)) (< (cdr arity) 2)))
+            (el-signal "wrong-number-of-arguments" (list hook 2)))
+          fn)))))
+
 ;; Wasm file functions are native even without GNU's .eln toolchain.
 (def-el "native-comp-available-p" () nil)
 (def-el "native-comp-function-p" (object) (not (null (el-native-function-info object))))
@@ -1148,10 +1165,7 @@
 (def-el "macroexpand-1" (form &optional environment) (el-macroexpand-1 form environment))
 (def-el "throw" (tag value) (el-throw tag value))
 (def-el "signal" (error-symbol &optional data)
-  (let ((name (if (consp error-symbol) (car error-symbol) error-symbol)))
-    (unless (and (el-symbol-p name) (el-get name (el-intern "error-conditions")))
-      (el-error "Invalid error symbol ~A" (print-elisp name)))
-    (el-signal error-symbol data)))
+  (el-signal-descriptor (if (consp error-symbol) error-symbol (cons error-symbol data)) t))
 (def-el "add-variable-watcher" (symbol watch-function)
   (let ((sym (el-variable-target (el-writable-symbol symbol))))
     (unless *el-watchers* (setq *el-watchers* (make-hash-table :test 'eq)))
@@ -2177,8 +2191,15 @@
       (multiple-value-bind (form offset eof) (read-elisp source (or start 0) (or end (length source)) origin)
         (when eof (el-end-of-input offset))
         (cons form offset)))))
+
+(defun el-read-string-stream (string &optional start end origin)
+  ;; Only the public string reader turns incomplete input into a bare
+  ;; end-of-file. The editor and terminal handle the raw condition separately.
+  (handler-case (el-read-from-string string start end origin)
+    (incomplete-input () (el-signal "end-of-file"))))
+
 (el-primitives
- ("read-from-string" (string &optional start end) el-read-from-string)
+ ("read-from-string" (string &optional start end) el-read-string-stream)
  ("lread--substitute-object-in-subtree" (object placeholder completed) el-substitute-object-in-subtree))
 (el-defvar (el-intern "standard-input") t)
 (defvar *el-read-stream* nil)
@@ -2216,7 +2237,7 @@
 
 (defun el-read (stream positioning)
   (let ((input (or stream (el-value (el-intern "standard-input")))))
-    (cond ((el-string-p input) (car (el-read-from-string input nil nil (when positioning 0))))
+    (cond ((el-string-p input) (car (el-read-string-stream input nil nil (when positioning 0))))
           ((or (and input (not (eq input t)) (el-symbol-p input)) (el-function-p input))
            (el-read-function-stream input positioning))
           (*el-read-stream* (funcall *el-read-stream* input positioning))

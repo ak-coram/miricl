@@ -81,9 +81,17 @@
 (defun el-error-data (c) (cdr (el-error-descriptor c)))
 
 (defun el-signal (name &optional data)
-  (error 'elisp-error :descriptor
-         (if (consp name) name
-             (cons (if (stringp name) (el-intern name) name) data))))
+  (el-signal-descriptor (if (consp name) name
+                            (cons (if (stringp name) (el-intern name) name) data))))
+
+(defun el-signal-descriptor (descriptor &optional check-symbol)
+  (let ((name (car descriptor)) (hook (el-signal-hook)))
+    (when hook (funcall hook name (cdr descriptor)))
+    ;; Like GNU signal_or_quit, consult the condition list after the hook.
+    (when (and check-symbol
+               (not (and (el-symbol-p name) (el-get name (el-intern "error-conditions")))))
+      (el-signal "error" (list "Invalid error symbol" name)))
+    (error 'elisp-error :descriptor descriptor)))
 
 (defun el-error (fmt &rest args)
   (el-signal "error" (list (apply #'format nil fmt args))))

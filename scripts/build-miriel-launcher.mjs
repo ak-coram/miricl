@@ -18,4 +18,4 @@ await writeLauncher(output, 'miriel', {
   ...await mirielEditorAssets(site),
   image: await read('miriel.wasm'),
   bridge: extractComponentCore(component, 'miricl.repl-bridge'),
-}, notices.join('\n\n'));
+}, notices.join('\n\n'), path.join(site, 'miriel.wasm.gz'));
