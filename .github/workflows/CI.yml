@@ -1247,6 +1247,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - *emacs-sources
+      - run: git submodule update --init --depth 1 -- vendor/sesman
       - uses: ./.github/actions/setup-miricl
         with:
           just: 'true'
@@ -1333,11 +1334,15 @@ jobs:
           - suite: editor
             first: just _test-mirimacs-editor
             second: just _test-mirimacs-adapters
+          - suite: desktop
+            first: xvfb-run -a node mirimacs/tests/desktop.mjs build/mirimacs nw
           - suite: browser
             first: just _test-mirimacs-browser
     steps:
       - uses: actions/checkout@v7
       - *emacs-sources
+      - if: matrix.suite == 'browser'
+        run: git submodule update --init --depth 1 -- vendor/sesman
       - uses: ./.github/actions/setup-miricl
         with:
           just: 'true'

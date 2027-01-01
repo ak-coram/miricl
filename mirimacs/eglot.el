@@ -1,12 +1,47 @@
 ;;; Use the editor's embedded language servers.  -*- lexical-binding: t; -*-
 
 (defconst mirimacs--eglot-contacts
-  '(((emacs-lisp-mode :language-id "elisp")
-     eglot-lsp-server :process mirimacs--elisp-lsp-process)
-    ((lisp-mode :language-id "common-lisp")
-     eglot-lsp-server :process mirimacs--common-lisp-lsp-process)))
+  '(((emacs-lisp-mode :language-id "elisp") . mirimacs--eglot-elisp)
+    ((lisp-mode :language-id "common-lisp") . mirimacs--eglot-common-lisp)))
+
+(defvar eglot-lsp-context)
+(defvar eglot--cached-server)
+(defvar eglot--servers-by-project)
+(defvar-local mirimacs--eglot-page nil
+  "Explicitly linked page's (SESSION-TOKEN . LSP-PROCESS-FACTORY).")
+
+(defun mirimacs--eglot-page-project (token)
+  (cons 'mirimacs--eglot-page token))
+
+(defun mirimacs--eglot-contact (project default)
+  ;; Eglot retains this factory for reconnects from unrelated buffers.
+  (list 'eglot-lsp-server :process
+        (if (and mirimacs--eglot-page
+                 (equal project (mirimacs--eglot-page-project (car mirimacs--eglot-page))))
+            (cdr mirimacs--eglot-page)
+          default)))
+
+(defun mirimacs--eglot-elisp (_interactive project)
+  (mirimacs--eglot-contact project #'mirimacs--elisp-lsp-process))
+
+(defun mirimacs--eglot-common-lisp (_interactive project)
+  (mirimacs--eglot-contact project #'mirimacs--common-lisp-lsp-process))
+
+(defun mirimacs--eglot-track-page (server)
+  ;; Eglot indexes a server only after the initialize reply.  The page
+  ;; can disappear while that request is still in flight.
+  (let ((project (eglot--project server)))
+    (when (eq (car-safe project) 'mirimacs--eglot-page)
+      (put (cdr project) 'mirimacs--eglot-server server))))
 
 (with-eval-after-load 'eglot
+  ;; Eglot indexes servers by project and jsonrpc names process buffers
+  ;; after the project.  Sharing a name would share process output too.
+  (cl-defmethod project-root ((_project (head mirimacs--eglot-page)))
+    "/.mirimacs/")
+  (cl-defmethod project-name ((project (head mirimacs--eglot-page)))
+    (symbol-name (cdr project)))
+  (add-hook 'eglot-server-initialized-hook #'mirimacs--eglot-track-page)
   ;; Existing user associations take precedence.
   (dolist (contact mirimacs--eglot-contacts)
     (add-to-list 'eglot-server-programs contact t)))
@@ -18,7 +53,58 @@
   (when (and eglot-lsp-context (not project-current-directory-override)
              (member (cdr (eglot--lookup-mode major-mode))
                      (mapcar #'cdr mirimacs--eglot-contacts)))
-    '(transient . "/.mirimacs/")))
+    (if mirimacs--eglot-page
+        (mirimacs--eglot-page-project (car mirimacs--eglot-page))
+      '(transient . "/.mirimacs/"))))
+
+(defun mirimacs--eglot-session (token process-fn)
+  "Route this file to TOKEN's LSP process factory PROCESS-FN.
+Use nil for both arguments to return to the editor image."
+  (when (and (featurep 'eglot) buffer-file-name
+             (memq major-mode '(emacs-lisp-mode lisp-mode))
+             (not (eq token (car mirimacs--eglot-page))))
+    (let* ((server (and (eglot-managed-p) (eglot-current-server)))
+           ;; A manually started server can override the default contact.
+           (factory (and server (plist-get (eglot--saved-initargs server) :process)))
+           (ours (or (not server)
+                     (memq factory '(mirimacs--elisp-lsp-process
+                                     mirimacs--common-lisp-lsp-process))
+                     (and mirimacs--eglot-page (eq factory (cdr mirimacs--eglot-page)))))
+           (route (and ours
+                       (let* ((eglot-lsp-context t)
+                              (project (mirimacs--eglot-project default-directory)))
+                         (and project (equal project (project-current)))))))
+      (when (or route mirimacs--eglot-page)
+        ;; Close only this document.  Other files may use the same server.
+        (when (and server ours)
+          (eglot--signal-textDocument/didClose)
+          (eglot--managed-mode-off))
+        (setq mirimacs--eglot-page (and route token (cons token process-fn)))
+        (when route
+          (setq eglot--cached-server nil)
+          (eglot--maybe-activate-editing-mode)
+          (unless (eglot-managed-p) (eglot-ensure)))))))
+
+(defun mirimacs--eglot-close-session (token)
+  "Release TOKEN's servers even if all its source buffers have gone."
+  (when (featurep 'eglot)
+    (let* ((project (mirimacs--eglot-page-project token))
+           (ready (gethash project eglot--servers-by-project))
+           (latest (get token 'mirimacs--eglot-server)))
+      (put token 'mirimacs--eglot-server nil)
+      (when (and latest (not (memq latest ready)) (jsonrpc-running-p latest))
+        ;; An uninitialized server cannot accept shutdown.  Cancel the
+        ;; request and its timer before the process sentinel runs.
+        (dolist (request (jsonrpc--continuations latest))
+          (jsonrpc--remove latest (car request)))
+        (delete-process (jsonrpc--process latest))
+        (jsonrpc-shutdown latest t)
+        (kill-buffer (jsonrpc-events-buffer latest)))
+      (dolist (server ready)
+        (when (jsonrpc-running-p server)
+          (with-demoted-errors "Closing page language server: %s"
+            (eglot-shutdown server))))
+      (remhash project eglot--servers-by-project))))
 
 (defun mirimacs--eglot-ensure ()
   "Connect interactive Emacs Lisp and Common Lisp files to Eglot."

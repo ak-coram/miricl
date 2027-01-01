@@ -85,8 +85,11 @@ async function build() {
       'mirimacs/editor.el',
       'mirimacs/graphical.el',
       'mirimacs/web.el',
+      'mirimacs/web-search.el',
+      'mirimacs/web-input.el',
       'mirimacs/eglot.el',
       'mirimacs/inferior-lisp.el',
+      'mirimacs/sessions.el',
       'mirimacs/cua.el',
       ...(target === 'node' ? ['mirimacs/command-line.el', 'mirimacs/servers.lisp'] : []),
     ]) {

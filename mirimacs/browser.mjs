@@ -54,12 +54,25 @@ worker.onmessage = ({data}) => {
   }
 };
 
-// A Worker reply has no user activation. Present the actual destination
-// as a link and let the user follow it with the keyboard or pointer.
 function showExternal(value) {
   let url;
   try {url = webURL(value);}
   catch (error) {return surface.receive({error: String(error.message ?? error)});}
+  // The initiating click or key can still be active when the Worker
+  // replies. Open an empty tab so a blocked popup is distinguishable
+  // from a successful noopener navigation, which also returns null.
+  if (navigator.userActivation?.isActive) {
+    const tab = window.open('about:blank', '_blank');
+    if (tab) {
+      tab.opener = null;
+      const link = tab.document.createElement('a');
+      link.href = url;
+      link.rel = 'noreferrer';
+      link.click();
+      return;
+    }
+  }
+  // A slow command or popup blocker needs another user gesture.
   externalLink.href = externalLink.textContent = url;
   external.showModal();
 }

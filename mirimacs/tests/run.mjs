@@ -35,12 +35,13 @@ try {
     nativeSource: await read('native-entry.lisp') + await read('native.lisp') + await read('preload.lisp') +
       await read('local-pipe.lisp'),
     eglotSource: await read('eglot.el'), lspSource: await read('lsp.el'),
-    inferiorLispSource: await read('inferior-lisp.el'),
+    inferiorLispSource: await read('inferior-lisp.el'), sessionsSource: await read('sessions.el'),
     historySource: await read('history.lisp'),
     charsetSource: await read('charset-map.el'), directorySource: await read('directories.el'),
     threadSources: [['miriel/threads.el', await read('../../miriel/tests/threads.el'), 'threads-ok'],
       ['mirimacs/threads.el', await read('threads.el'), 'editor-threads-ok']],
     facesSource: await read('faces.el'), webSource: await read('web.el'),
+    webInputSource: await read('web-input.el'), webSearchSource: await read('web-search.el'),
     languagesSource: await read('languages.el'), oclosureSource: await read('oclosure.el')});
   if (process.platform !== 'win32') {
     const child = await stat(path.join(directory, 'mirimacs-private-directory/child'));

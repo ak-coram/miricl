@@ -229,3 +229,6 @@
 [submodule "miriel/upstream"]
 	path = miriel/upstream
 	url = https://git.savannah.gnu.org/git/emacs.git
+[submodule "vendor/sesman"]
+	path = vendor/sesman
+	url = https://github.com/vspinu/sesman.git

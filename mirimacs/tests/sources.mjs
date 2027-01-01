@@ -62,6 +62,11 @@ for (const name of files) {
   assert.ok(start >= 0 && end > start && modules.includes(source.slice(start, end)), name);
 }
 assert.deepEqual(groups.sort(), expected.sort());
+for (const name of ['sesman.el', 'sesman-browser.el']) {
+  const original = await readFile(new URL('../../vendor/sesman/' + name, import.meta.url));
+  assert.ok(original.equals(await library(name)), name);
+}
+await assert.rejects(library('sesman-test.el'), /No such library/u);
 await assert.rejects(library('../host.mjs'), /No such library/u);
 
 // Discover the feature names independently of the packaging manifest.

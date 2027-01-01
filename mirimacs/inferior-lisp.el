@@ -43,6 +43,12 @@
         (unless (and process (eq process mirimacs--lisp-process))
           (kill-buffer (current-buffer)))))))
 
+(defun mirimacs--lisp-buffer ()
+  "Return the inferior buffer for the editor VM, starting it on demand."
+  (require 'inf-lisp)
+  (unless (process-live-p mirimacs--lisp-process) (mirimacs--start-lisp))
+  (process-buffer mirimacs--lisp-process))
+
 (defun miricl ()
   "Open an inferior Common Lisp REPL in the running editor VM.
 Evaluations have the editor's privileges.  From a Lisp source buffer
@@ -50,9 +56,7 @@ use C-M-x for a definition, C-x C-e for the last expression or C-c C-r
 for a region.  If using an external Lisp, select miricl only for this
 source buffer until the REPL closes."
   (interactive)
-  (require 'inf-lisp)
-  (unless (process-live-p mirimacs--lisp-process) (mirimacs--start-lisp))
-  (let ((repl (process-buffer mirimacs--lisp-process)))
+  (let ((repl (mirimacs--lisp-buffer)))
     (cond ((eq inferior-lisp-buffer repl))
           ((and (equal inferior-lisp-program ":miricl")
                 (not (local-variable-p 'inferior-lisp-buffer))

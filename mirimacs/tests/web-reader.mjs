@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {webReader, webURL} from '../web-reader.mjs';
+import {webViews} from '../nw/webview.mjs';
 
 const address = 'https://example.org/doc';
 const queue = [];
@@ -62,3 +63,60 @@ try {
   globalThis.fetch = fetch;
 }
 console.log('Reader URL checks, fetch policy, response types and cancellation passed.');
+
+// Keep identities distinct even for two live pages at the same address.
+const guests = new Set(), events = [];
+let inspected;
+const {webHost, draw} = webViews({
+  getElementById() {return {append(guest) {guests.add(guest);}};},
+  createElement() {
+    const guest = new EventTarget();
+    return Object.assign(guest, {
+      style: {},
+      request: {onBeforeRequest: {addListener(check) {guest.before = check;}}},
+      remove() {guests.delete(guest);},
+      emit(name, fields) {guest.dispatchEvent(Object.assign(new Event(name), fields));},
+      showDevTools(show) {if (show) inspected = guest;},
+      find(_query, _options, complete) {guest.complete = complete;},
+    });
+  },
+}, (guest, handle) => {handle.inputState = value => {guest.active = value;};});
+const desktop = webHost({enqueue: work => queue.push(work)});
+const left = desktop.open((...data) => events.push(data)), right = desktop.open(() => {});
+const [a, b] = guests;
+assert.throws(() => left.navigate('file:///etc/hosts'), TypeError);
+assert.ok(a.before({url: 'file:///etc/hosts'}).cancel);
+left.navigate(address);
+right.navigate(address);
+for (const guest of guests) {
+  assert.equal(guest.src, address);
+  assert.ok(!guest.allownw);
+  guest.emit('loadcommit', {isTopLevel: true, url: address});
+}
+assert.ok(right.openDevTools());
+assert.equal(inspected, b);
+assert.ok(left.openDevTools());
+assert.equal(inspected, a);
+draw({
+  frame: {x: 40, y: 0, width: 40, height: 24, webView: right, webInput: true,
+    windows: [{x: 0, y: 0, width: 40, height: 24, webView: left}]},
+  view: {columns: 80, screen: Array(25)}, cell: {width: 8, height: 16},
+});
+assert.ok(!a.active && b.active);
+assert.equal(a.style.width, 39 * 8 + 'px', 'leave the window divider visible');
+assert.equal(b.style.height, 23 * 16 + 'px', 'leave the mode line visible');
+assert.equal(b.style.left, 40 * 8 + 'px');
+const pending = left.find('example', false, false);
+left.close();
+assert.ok((await pending).canceled);
+a.complete({numberOfMatches: 1});
+assert.ok(!guests.has(a) && guests.has(b));
+assert.ok(!left.openDevTools());
+while (queue.length) await queue.shift()();
+assert.deepEqual(events, [], 'queued navigation resurrected a disposed guest');
+b.emit('loadstart', {isTopLevel: false, url: 'about:blank'});
+assert.ok(guests.has(b));
+b.emit('loadstart', {isTopLevel: true, url: 'about:blank'});
+assert.ok(!guests.has(b));
+desktop.close();
+console.log('Live webview target identity, layout, navigation and teardown passed.');

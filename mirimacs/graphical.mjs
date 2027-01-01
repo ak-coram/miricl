@@ -2,7 +2,7 @@ import {webReader} from './web-reader.mjs';
 
 // The desktop calls this driver from its trusted window. The static site
 // runs it in a Worker and transfers only changed lines to the surface.
-export function graphicalSession({open, start, prepare, project, external, receive}) {
+export function graphicalSession({open, start, prepare, project, external, receive, webHost = webReader}) {
   let editor, columns, rows, ready = false, closed = false, revision = 0;
   let pending = Promise.resolve();
 
@@ -26,7 +26,7 @@ export function graphicalSession({open, start, prepare, project, external, recei
     return pending;
   }
 
-  const web = webReader({project, external, enqueue: complete => enqueue(async () => {
+  const web = webHost({project, external, enqueue: complete => enqueue(async () => {
     await complete();
     await dispatch({kind: 'resize', columns, rows});
   })});

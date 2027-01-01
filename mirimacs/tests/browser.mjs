@@ -393,13 +393,14 @@ try {
     nativeSource: await read('native-entry.lisp') + await read('native.lisp') + await read('preload.lisp') +
       await read('local-pipe.lisp'),
     eglotSource: await read('eglot.el'), lspSource: await read('lsp.el'),
-    inferiorLispSource: await read('inferior-lisp.el'),
+    inferiorLispSource: await read('inferior-lisp.el'), sessionsSource: await read('sessions.el'),
     directorySource: await read('directories.el'),
     processUnavailable: await read('../../miriel/tests/process.unavailable.el'),
     charsetSource: await read('charset-map.el'), historySource: await read('history.lisp'),
     threadSources: [['miriel/threads.el', await read('../../miriel/tests/threads.el'), 'threads-ok'],
       ['mirimacs/threads.el', await read('threads.el'), 'editor-threads-ok']],
     facesSource: await read('faces.el'), webSource: await read('web.el'),
+    webInputSource: await read('web-input.el'), webSearchSource: await read('web-search.el'),
     languagesSource: await read('languages.el'), oclosureSource: await read('oclosure.el')};
   const result = await runWorker(page, exercise, params);
   assert.ifError(result.error);
@@ -467,8 +468,27 @@ try {
     return canvas.width === Math.round(bounds.width * devicePixelRatio) &&
       canvas.height === Math.round(bounds.height * devicePixelRatio);
   })()`));
-  // The current site is readable without a proxy or framing permission.
+  // Follow an ordinary URL through the Worker into a real browser tab.
+  // Use a same-origin asset to inspect the tab without booting an editor.
+  const destination = await js(`(() => {
+    const open = window.open;
+    window.open = (...args) => {
+      window.open = open;
+      return window.openedTab = open.apply(window, args);
+    };
+    return new URL('style.css?tab', location.href).href;
+  })()`);
   await commandByName('browse-url');
+  await wait(prompt);
+  await ctrl('a'); await ctrl('k');
+  await text(destination); await key('Enter');
+  await wait('window.openedTab?.location.href === ' + JSON.stringify(destination) +
+    ' && openedTab.document.readyState === "complete"');
+  assert.ok(await js('openedTab.opener === null && openedTab.document.referrer === ""'));
+  await js('openedTab.close()');
+  await command('Page.bringToFront');
+  // An explicitly requested reader still uses the active editor.
+  await commandByName('mirimacs-web-browse-url');
   await wait(prompt);
   await ctrl('a'); await ctrl('k');
   await text('http://127.0.0.1:' + server.address().port + '/'); await key('Enter');
@@ -495,9 +515,18 @@ try {
   await wait('!' + highlightedHit);
   await ctrl('s'); await text('Keyboard'); await key('Enter');
   await wait('document.querySelector("#mode").textContent !== ' + JSON.stringify(start));
+  // A blocked tab must offer a clickable link to the same destination.
+  await js(`(() => {
+    const open = window.open;
+    window.open = () => {window.open = open; return null;};
+  })()`);
   await key('&');
   await wait('document.querySelector("#external").open');
   assert.equal(await js('document.querySelector("#external-link").href'), await js('location.href'));
+  assert.ok(await js(`(() => {
+    const link = document.querySelector('#external-link');
+    return link.target === '_blank' && link.relList.contains('noopener') && link.relList.contains('noreferrer');
+  })()`));
   await ctrl('g');
   await wait('!document.querySelector("#external").open && document.activeElement.id === "input"');
   await ctrl('x'); await key('b'); await text('faces'); await key('Enter'); await mode('faces');

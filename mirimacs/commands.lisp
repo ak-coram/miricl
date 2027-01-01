@@ -2010,6 +2010,16 @@
                                                       (el-to-js (or (third clip) 0)))))))
       (editor-display-patch frame lines (+ top offset) top clips win)
       (when (editor-variable "mirimacs--canvas")
+        ;; The desktop matches this opaque handle to the exact guest.
+        ;; Two buffers can visit the same address independently.
+        (let ((view (editor-variable "mirimacs-web--view")))
+          (when view
+            (js:define-data-property frame "webView" (el-to-js view))
+            (when (and active (not prompt) (not *editor-composing*)
+                       (zerop (length *editor-prefix*))
+                       (not (editor-variable "prefix-arg"))
+                       (not (editor-variable "isearch-mode")))
+              (js:define-data-property frame "webInput" (el-to-js t)))))
         (js:define-data-property
          frame "modeFields" (apply #'js:array
                                    (loop for (start end) in (editor-mode-fields name)

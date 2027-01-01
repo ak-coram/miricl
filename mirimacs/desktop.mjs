@@ -6,11 +6,11 @@ import {serverServices} from './servers.mjs';
 // separately from Chromium switches. GNU startup gets them exactly once.
 export function desktop({args, program}) {
   let session;
-  return ({receive, project, external}) => {
+  return ({receive, webHost, external}) => {
     if (session) throw Error('The editor already has a display.');
     const servers = serverServices();
     session = graphicalSession({
-      receive, project, external,
+      receive, webHost, external,
       open({columns, rows}) {
         return openEditor({target: 'node', canvas: true, columns, rows, servers,
           image: new URL('./mirimacs-node.wasm', import.meta.url)});

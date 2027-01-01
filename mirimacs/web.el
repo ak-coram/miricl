@@ -1,4 +1,4 @@
-;;; Web pages as read-only editor buffers.  -*- lexical-binding: t; -*-
+;;; Web pages as editor buffers.  -*- lexical-binding: t; -*-
 
 (defvar mirimacs-web--host nil)
 (defvar browse-url-browser-function)
@@ -7,12 +7,16 @@
 (defun mirimacs--web-connect (host)
   "Install HOST and the graphical defaults before running user actions."
   (setq mirimacs-web--host host)
-  (dolist (entry '((browse-url-browser-function . mirimacs-web-browse-url)
-                   (browse-url-secondary-browser-function . mirimacs-web-open-external)))
-    (let ((variable (car entry)))
+  ;; Only the desktop can open real webviews.  In a browser tab, hand
+  ;; normal links to the browser and keep the reader as the alternative.
+  (let ((live (not (js-nullish-p (js-get host "open")))))
+    (dolist (variable '(browse-url-browser-function browse-url-secondary-browser-function))
       (when (or (not (default-boundp variable))
                 (eq (default-value variable) 'browse-url-default-browser))
-        (set-default variable (cdr entry)))))
+        (set-default variable
+                     (if (eq live (eq variable 'browse-url-browser-function))
+                         'mirimacs-web-browse-url
+                       'mirimacs-web-open-external)))))
   t)
 
 (defvar-local mirimacs-web-url nil "URL of the last successfully loaded page.")
@@ -20,6 +24,7 @@
 (defvar-local mirimacs-web-load-state nil
   "Current navigation state, one of loading, ready, stopped, error or nil.")
 (defvar-local mirimacs-web-capabilities nil "Web operations available in this buffer.")
+(defvar-local mirimacs-web--view nil "This buffer's live desktop guest handle.")
 (defvar mirimacs-web-after-navigation-hook nil
   "Hook run in a web buffer after committing a successful navigation.")
 
@@ -137,10 +142,30 @@ and false for every other tag.  Never intern strings from a page."
 
 (defun mirimacs-web--fail (reason)
   (setq mirimacs-web-load-state 'error)
-  (let ((text (format "Could not read %s\n%s\n\nPress & to open externally or g to retry."
-                      (car mirimacs-web--request) reason)))
-    (unless mirimacs-web-url (mirimacs-web--replace text))
+  (let ((text (format "Could not load %s\n%s\n\nUse M-x mirimacs-web-open-external or C-c C-r to retry."
+                      (or (car mirimacs-web--request) mirimacs-web-url) reason)))
+    (unless (or (and mirimacs-web-url (not (memq 'live mirimacs-web-capabilities)))
+                buffer-file-name (buffer-modified-p))
+      (mirimacs-web--replace text))
     (message "%s" text)))
+
+(defun mirimacs-web--identify (address title)
+  (setq mirimacs-web-url address
+        mirimacs-web-title (if (and (stringp title) (> (length title) 0))
+                               (replace-regexp-in-string "[[:cntrl:]]" " " title)
+                             address))
+  (rename-buffer
+   (if (equal address mirimacs-web-title)
+       (format "*web: %s*" address)
+     (string-match "\\`[^:]+://[^/?#]+" address)
+     (format "*web: %s — %s*" (match-string 0 address) mirimacs-web-title))
+   t))
+
+(defun mirimacs-web--ready ()
+  (setq mirimacs-web--request nil mirimacs-web-load-state 'ready)
+  (condition-case err
+      (run-hooks 'mirimacs-web-after-navigation-hook)
+    (error (message "%s" (error-message-string err)))))
 
 (defun mirimacs-web--commit (url title tree action)
   (let* ((address (mirimacs-web--check-url url))
@@ -164,21 +189,63 @@ and false for every other tag.  Never intern strings from a page."
       ('reload nil)
       (_ (when previous (push previous mirimacs-web--back))
          (setq mirimacs-web--forward nil)))
-    (setq mirimacs-web-url address
-          mirimacs-web-title (if (and (stringp title) (> (length title) 0))
-                                 (replace-regexp-in-string "[[:cntrl:]]" " " title)
-                               address)
-          mirimacs-web--request nil
-          mirimacs-web-load-state 'ready)
-    (rename-buffer
-     (if (equal address mirimacs-web-title)
-         (format "*web: %s*" address)
-       (string-match "\\`[^:]+://[^/?#]+" address)
-       (format "*web: %s — %s*" (match-string 0 address) mirimacs-web-title))
-     t)
+    (mirimacs-web--identify address title)
+    (mirimacs-web--ready)))
+
+(defun mirimacs-web--update-view (buffer view state url detail)
+  "Apply one top-level navigation update from VIEW if BUFFER still owns it."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (eq view mirimacs-web--view)
+        (pcase state
+          ("background" (mirimacs-web--open url 'background))
+          ("loading"
+           (setq mirimacs-web--request (list (mirimacs-web--check-url url))
+                 mirimacs-web-load-state 'loading))
+          ((or "commit" "ready")
+           (let ((address (mirimacs-web--check-url url)))
+             ;; Stop targeting the old document as soon as Chromium
+             ;; replaces it, before the new page has finished loading.
+             (when (equal state "commit") (mirimacs--end-page-sessions))
+             ;; Chromium owns the back/forward stack. Keep visited addresses
+             ;; for completion, including links followed inside the guest.
+             (when (and mirimacs-web-url (not (equal address mirimacs-web-url)))
+               (push (list mirimacs-web-url) mirimacs-web--back))
+             (unless (or buffer-file-name (buffer-modified-p)
+                         (equal address (buffer-string)))
+               (mirimacs-web--replace address))
+             (mirimacs-web--identify address detail)
+             (when (equal state "ready") (mirimacs-web--ready))))
+          ("error" (mirimacs-web--fail detail))
+          ("exit"
+           (setq mirimacs-web--view nil)
+           (mirimacs--end-page-sessions)
+           (mirimacs-web--fail detail))))))
+  nil)
+
+(defun mirimacs-web--create-view ()
+  (let ((buffer (current-buffer)) view)
+    (setq view
+          (js-invoke mirimacs-web--host "open"
+                     (js-callback (lambda (state url detail)
+                                    (mirimacs-web--update-view buffer view state url detail))
+                                  t))
+          mirimacs-web--view view)
     (condition-case err
-        (run-hooks 'mirimacs-web-after-navigation-hook)
-      (error (message "%s" (error-message-string err))))))
+        (progn
+          (mirimacs-web--input-setup)
+          (mirimacs-web--isearch-setup)
+          view)
+      (error
+       (setq mirimacs-web--view nil)
+       (js-invoke view "close")
+       (signal (car err) (cdr err))))))
+
+(defun mirimacs-web-devtools ()
+  "Open Chromium DevTools for the live page in this web buffer."
+  (interactive)
+  (unless (and mirimacs-web--view (js-invoke mirimacs-web--view "openDevTools"))
+    (user-error "DevTools requires a loaded desktop web page")))
 
 (defun mirimacs-web-stop ()
   "Stop loading the requested page, keeping the previous page."
@@ -188,10 +255,18 @@ and false for every other tag.  Never intern strings from a page."
       (setq mirimacs-web--cancel nil
             mirimacs-web-load-state 'stopped)
       (when cancel (js-call cancel))
+      (when mirimacs-web--view (js-invoke mirimacs-web--view "stop"))
       (if mirimacs-web-url
           (setq mirimacs-web--request nil)
         (unless (or buffer-file-name (buffer-modified-p))
-          (mirimacs-web--replace "Load stopped.  Press g to retry."))))))
+          (mirimacs-web--replace "Load stopped.  Press C-c C-r to retry."))))))
+
+(defun mirimacs-web--dispose ()
+  (if mirimacs-web--view
+      (let ((view mirimacs-web--view))
+        (setq mirimacs-web--view nil)
+        (js-invoke view "close"))
+    (mirimacs-web-stop)))
 
 (defun mirimacs-web--finish (buffer request url title tree failure)
   (when (buffer-live-p buffer)
@@ -211,9 +286,7 @@ and false for every other tag.  Never intern strings from a page."
   nil)
 
 (defun mirimacs-web--visit (url &optional action)
-  "Request URL for ACTION and keep cancellation private to this buffer.
-Between editor commands the host calls back with final URL, title,
-document and an error string or false."
+  "Request URL for ACTION and keep cancellation private to this buffer."
   (mirimacs-web-stop)
   (when (or buffer-file-name (buffer-modified-p))
     (user-error "This buffer has local edits or visits a file"))
@@ -225,27 +298,38 @@ document and an error string or false."
       (mirimacs-web--replace (format "Loading %s…" url)))
     (condition-case err
         (progn
-          (setq mirimacs-web--cancel
-                (js-invoke
-                 mirimacs-web--host "load" url
-                 (js-callback
-                  (lambda (final title tree failure)
-                    (mirimacs-web--finish buffer request final title tree failure))
-                  t)))
+          (if (memq 'live mirimacs-web-capabilities)
+              (if (and (eq action 'reload) mirimacs-web--view)
+                  (js-invoke mirimacs-web--view "reload")
+                (js-invoke (or mirimacs-web--view (mirimacs-web--create-view))
+                           "navigate" url))
+            (setq mirimacs-web--cancel
+                  (js-invoke
+                   mirimacs-web--host "load" url
+                   (js-callback
+                    (lambda (final title tree failure)
+                      (mirimacs-web--finish buffer request final title tree failure))
+                    t))))
           t)
       (error (mirimacs-web--fail (error-message-string err)) nil))))
 
 (defun mirimacs-web-back ()
   "Visit the previous page."
   (interactive)
-  (unless mirimacs-web--back (user-error "No previous page"))
-  (mirimacs-web--visit (caar mirimacs-web--back) 'back))
+  (if (memq 'live mirimacs-web-capabilities)
+      (unless (and mirimacs-web--view (js-invoke mirimacs-web--view "back"))
+        (user-error "No previous page"))
+    (unless mirimacs-web--back (user-error "No previous page"))
+    (mirimacs-web--visit (caar mirimacs-web--back) 'back)))
 
 (defun mirimacs-web-forward ()
   "Visit the next page."
   (interactive)
-  (unless mirimacs-web--forward (user-error "No next page"))
-  (mirimacs-web--visit (caar mirimacs-web--forward) 'forward))
+  (if (memq 'live mirimacs-web-capabilities)
+      (unless (and mirimacs-web--view (js-invoke mirimacs-web--view "forward"))
+        (user-error "No next page"))
+    (unless mirimacs-web--forward (user-error "No next page"))
+    (mirimacs-web--visit (caar mirimacs-web--forward) 'forward)))
 
 (defun mirimacs-web-reload (&optional _ignore-auto _noconfirm)
   "Reload the current page or retry a failed request."
@@ -295,13 +379,20 @@ document and an error string or false."
 
 (put 'mirimacs-web-bookmark-jump 'bookmark-handler-type "Web")
 
+(defvar-keymap mirimacs-web--navigation-map
+  "C-b" #'mirimacs-web-back
+  "C-f" #'mirimacs-web-forward
+  "C-l" #'browse-url
+  "C-r" #'mirimacs-web-reload
+  "C-w" #'mirimacs-web-copy-url)
+
+(defvar-keymap mirimacs-web-live-map
+  :doc "Keys for a live desktop web page."
+  "C-c" mirimacs-web--navigation-map)
+
 (defvar-keymap mirimacs-web-mode-map
   :doc "Keys for the read-only web reader."
-  "C-c C-b" #'mirimacs-web-back
-  "C-c C-f" #'mirimacs-web-forward
-  "C-c C-l" #'browse-url
-  "C-c C-r" #'mirimacs-web-reload
-  "C-c C-w" #'mirimacs-web-copy-url
+  "C-c" mirimacs-web--navigation-map
   "g" #'mirimacs-web-reload
   "&" #'mirimacs-web-open-external
   "TAB" #'shr-next-link
@@ -310,13 +401,17 @@ document and an error string or false."
   "M-RET" #'mirimacs-web-follow-new)
 
 (define-derived-mode mirimacs-web-mode special-mode "Web"
-  "Read a web page as text.  Use TAB to visit links and RET to follow one."
-  (require 'shr)
-  (setq-local mirimacs-web-capabilities '(reader external)
-              bookmark-make-record-function #'mirimacs-web--bookmark-record
+  "Visit a web page using the desktop browser or the hosted text reader."
+  (if (and mirimacs-web--host (not (js-nullish-p (js-get mirimacs-web--host "open"))))
+      (progn
+        (setq-local mirimacs-web-capabilities '(live external devtools find))
+        (use-local-map mirimacs-web-live-map))
+    (require 'shr)
+    (setq-local mirimacs-web-capabilities '(reader external)))
+  (setq-local bookmark-make-record-function #'mirimacs-web--bookmark-record
               revert-buffer-function #'mirimacs-web-reload)
-  (add-hook 'kill-buffer-hook #'mirimacs-web-stop nil t)
-  (add-hook 'change-major-mode-hook #'mirimacs-web-stop nil t))
+  (add-hook 'kill-buffer-hook #'mirimacs-web--dispose nil t)
+  (add-hook 'change-major-mode-hook #'mirimacs-web--dispose nil t))
 
 (defun mirimacs-web--open (url new-window &optional position)
   (unless mirimacs-web--host (user-error "No graphical browser available"))
@@ -326,7 +421,7 @@ document and an error string or false."
                   (generate-new-buffer "*web*"))))
     (with-current-buffer buffer
       (unless (derived-mode-p 'mirimacs-web-mode) (mirimacs-web-mode)))
-    (pop-to-buffer buffer)
+    (unless (eq new-window 'background) (pop-to-buffer buffer))
     (with-current-buffer buffer (mirimacs-web--visit url position))
     buffer))
 

@@ -57,6 +57,7 @@ _test-mirimacs-adapters:
     {{ quote(node) }} mirimacs/tests/desktop-launch.mjs
     {{ quote(node) }} mirimacs/tests/desktop.mjs {{ quote(mirimacs_site) }}
     {{ quote(node) }} mirimacs/tests/web-reader.mjs
+    {{ quote(node) }} mirimacs/tests/web-input.mjs
     {{ quote(node) }} mirimacs/tests/display.mjs {{ quote(mirimacs_site) }}
     {{ quote(node) }} mirimacs/tests/canvas.mjs
     {{ quote(node) }} mirimacs/tests/process.mjs {{ quote(mirimacs_site) }}

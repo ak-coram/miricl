@@ -1,6 +1,7 @@
 // Runs in Node and inside a fresh Chromium Worker after the page UI exits.
 export async function exercise({base, target, editorSource, nativeSource, charsetSource, directorySource, threadSources, facesSource,
-  languagesSource, oclosureSource, historySource, webSource, eglotSource, lspSource, inferiorLispSource,
+  languagesSource, oclosureSource, historySource, webSource, webInputSource, webSearchSource,
+  eglotSource, lspSource, inferiorLispSource, sessionsSource,
   directory, processUnavailable, expressions}) {
   const {openEditor} = await import(new URL('host.mjs', base));
   const image = new URL('mirimacs-' + target + '.wasm', base);
@@ -221,7 +222,8 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(/disabled/iu.test(frame.echo), 'Disable CUA mode');
     for (const lexical of [false, true]) {
       for (const [file, source] of [['lsp', lspSource], ['eglot', eglotSource],
-        ['inferior-lisp', inferiorLispSource], ['web', webSource]]) {
+        ['inferior-lisp', inferiorLispSource], ['sessions', sessionsSource], ['web', webSource],
+        ['web-input', webInputSource], ['web-search', webSearchSource]]) {
         const test = await editor.vm.evaluateElisp(source, {mode: 'native', lexical, file: '/tests/' + file + '.el'});
         check(test.value === file + '-ok', 'Failed ' + file + ' with lexical binding ' + lexical);
       }

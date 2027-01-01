@@ -17,6 +17,8 @@ const component = await readFile(path.join(path.dirname(base), 'miricl-repl.wasm
 const root = path.resolve(import.meta.dirname, '..');
 const upstream = path.join(root, 'miriel/upstream');
 const revision = 'a360712c9d272d950d8d8255ef74570f7e90b7d9';
+const sesman = path.join(root, 'vendor/sesman');
+const sesmanFiles = ['sesman.el', 'sesman-browser.el'];
 const dictionaries = [
   ['CXTERM-DIC/Punct.tit', 'Punct.el'], ['CXTERM-DIC/Punct-b5.tit', 'Punct-b5.el'],
   ['CXTERM-DIC/TONEPY.tit', 'TONEPY.el'], ['CXTERM-DIC/PY-b5.tit', 'PY-b5.el'],
@@ -29,13 +31,19 @@ const grammars = [
   ['srecode-template.wy', 'srecode/srt-wy.el'], ['js.wy', 'semantic/wisent/js-wy.el'],
   ['java-tags.wy', 'semantic/wisent/javat-wy.el'], ['python.wy', 'semantic/wisent/python-wy.el'],
 ];
-const git = (...args) => execFileSync('git', args, {cwd: upstream, encoding: 'utf8'}).trim();
+const gitIn = (cwd, ...args) => execFileSync('git', args, {cwd, encoding: 'utf8'}).trim();
+const git = (...args) => gitIn(upstream, ...args);
 if (git('rev-parse', 'HEAD') !== revision) throw Error('Expected GNU Emacs 31.1 in miriel/upstream.');
 git('diff', '--quiet', 'HEAD', '--', 'lisp', 'src', 'etc', 'COPYING', 'Makefile.in', 'build-aux/move-if-change',
   'admin/charsets', 'admin/unidata', 'admin/grammars',
   'leim/leim-ext.el', ...dictionaries.map(([file]) => 'leim/' + file));
 const catalog = git('ls-files', '-z', '--', 'lisp/*.el').split('\0').filter(Boolean)
   .map(file => file.slice('lisp/'.length));
+const sesmanRevision = gitIn(root, 'rev-parse', ':vendor/sesman');
+if (gitIn(sesman, 'rev-parse', 'HEAD') !== sesmanRevision)
+  throw Error('Expected vendor/sesman at ' + sesmanRevision + '.');
+gitIn(sesman, 'ls-files', '--error-unmatch', '--', ...sesmanFiles);
+gitIn(sesman, 'diff', '--quiet', 'HEAD', '--', ...sesmanFiles);
 
 const read = file => readFile(path.join(root, file));
 const write = (name, data) => writeFile(path.join(site, name), data);
@@ -43,6 +51,8 @@ const autoloadInputs = new Set(), autoloadOutputs = new Set();
 const notices = ['GNU Emacs 31.1 (https://git.savannah.gnu.org/git/emacs.git, ' + revision + ')'];
 notices.push('Lisp sources are in lisp.tar. The images contain Emacs data files from etc/.');
 notices.push('The DOC file contains primitive documentation from GNU Emacs src/.');
+notices.push('Sesman (https://github.com/vspinu/sesman, ' + sesmanRevision + ')\n' +
+  'Copyright (C) 2018, Vitalie Spinu. GPLv3 or later. Sources are in lisp.tar.');
 notices.push(await readFile(path.join(upstream, 'COPYING'), 'utf8'));
 notices.push((await read('editor/NOTICE')).toString('utf8'));
 notices.push('Chinese input methods in lisp.tar retain the CXTERM and CCE notices in leim/quail/.');
@@ -59,6 +69,11 @@ for (const name of catalog) {
   sources.set(name, bytes);
 }
 console.log('Packaged', catalog.length, 'GNU Emacs Lisp sources');
+for (const name of sesmanFiles) {
+  if (sources.has(name)) throw Error('Duplicate Lisp library ' + name);
+  sources.set(name, await readFile(path.join(sesman, name)));
+  catalog.push(name);
+}
 // Makefile.in install-arch-indep omits change logs and refcard build
 // inputs. Generate the installed version file as in etc-emacsver.
 const dataRoot = '/.mirimacs/31.1/etc/', data = new Map();

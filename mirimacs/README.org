@@ -37,8 +37,8 @@ calls the editor directly. The hosted page uses the browser image in
 a Worker. Both graphical displays use the same canvas text grid and
 Emacs window splits. Currently each invocation has one top-level frame.
 
-Use =C-s= and =C-r= for GNU incremental search in the terminal, the
-desktop window and the hosted editor, including reader buffers. The
+Use =C-s= and =C-r= for GNU incremental search in text buffers,
+including the hosted web reader. The
 =isearch= face marks the current match. Other visible matches use
 =lazy-highlight= after a pause. Repeat to move between matches, use
 =M-p= and =M-n= for search history, or start a regexp search with
@@ -57,28 +57,47 @@ The NW.js download cache is shared across profiles.
 
 ** Web buffers
 
-On either graphical display, use =M-x browse-url= or follow an HTTP(S)
-link to read it in =mirimacs-web-mode=. A custom =browse-url= handler
+On the desktop, use =M-x browse-url= or follow an HTTP(S)
+link to visit it in =mirimacs-web-mode=. A custom =browse-url= handler
 still takes precedence. Lisp callers can use
 =(mirimacs-web-browse-url url new-window)=. A non-nil second argument
 creates a new buffer. Otherwise a web buffer can be reused.
 
 | Key | Action |
 |-----+--------|
-| =TAB=, =S-TAB= | Move to the next or previous link |
-| =RET=, =M-RET= | Follow the link here or in a new buffer |
 | =C-s=, =C-r= | Search incrementally forward or backward. Repeat to move to another match, =RET= to accept, =C-g= to return |
 | =C-c C-b=, =C-c C-f= | Go back or forward |
-| =C-c C-l=, =g= | Visit a URL or reload |
+| =C-c C-l=, =C-c C-r= | Visit a URL or reload |
 | =C-c C-w= | Copy the current URL |
-| =&= | Open externally |
+| =M-x mirimacs-web-open-external= | Open in your external browser |
 
-The reader accepts HTML and plain text, passes text and links to GNU
-SHR and keeps navigation history in the buffer. It omits credentials,
-rejects redirects and skips scripts, forms, frames and media. The
-hosted site also requires the destination to allow cross-origin reads.
-Use =&= for sign-in and interactive sites. Live webviews and native
-multi-frame support are covered in the [[file:PLAN.org][desktop plan]].
+On the desktop each web buffer owns a live Chromium webview. A normal
+link opens in the same buffer. Middle-click a link to open a new buffer
+in the background. Type into forms and scroll with the mouse wheel.
+Emacs bindings take precedence. Ordinary typing and unbound keys go
+to the page. Use =C-q= to send the next key directly, or
+=M-x mirimacs-web-direct-input-mode= to send keys directly until
+=C-g=. Isearch uses Chromium's literal text search and highlighting.
+
+Use =M-x mirimacs-web-devtools= to inspect the current page in a
+separate Chromium DevTools window. Closing that window leaves the page
+running. Switching buffers keeps the page alive. Killing its buffer or
+changing major mode closes the guest and its tools. If a guest exits,
+=C-c C-r= creates a new one. Use =M-x mirimacs-web-clone= for a second
+independent view of a page.
+
+Desktop guests share a persistent partition in the selected profile.
+They run without Node.js access. Mirimacs blocks popups, permission
+requests and top-level navigation outside HTTP(S).
+
+In the hosted editor, HTTP(S) links and =M-x browse-url= open a new
+browser tab. If the browser blocks the tab, follow the link in the
+dialog. Use =M-x mirimacs-web-browse-url= to read text with GNU SHR.
+In the reader, =TAB= and =S-TAB= move between links. =RET= opens a
+new tab, =C-u RET= follows the link in the reader, and =g= reloads.
+The reader accepts HTML and plain text from sites that allow cross-origin
+reads. It omits credentials, rejects redirects and skips scripts,
+forms, frames and media.
 
 ** Developing Lisp
 
@@ -95,6 +114,14 @@ hook.
 (remove-hook 'emacs-lisp-mode-hook #'mirimacs--eglot-ensure)
 (remove-hook 'lisp-mode-hook #'mirimacs--eglot-ensure)
 #+end_src
+
+The editor image provides two default [[https://github.com/vspinu/sesman][Sesman]] sessions, =miriel= in
+Emacs Lisp buffers and =miricl= in Common Lisp buffers. Use =C-c C-s i=
+for session information, =C-c C-s w= for the session browser and
+=C-c C-s s= to open IELM or the inferior Lisp. An explicit link
+(=C-c C-s b=) applies to the current buffer. Unlink with =C-c C-s u=
+to return to the previous setup. Sessions are independent of project
+directories. The editor image stays available until Mirimacs exits.
 
 In a Common Lisp file, =C-c C-z= or =M-x run-lisp= opens the default
 inferior Lisp in =*miricl*=. Use =C-M-x= for a definition, =C-x C-e=
@@ -156,7 +183,12 @@ The pinned charset and Unicode rules run at build time with a POSIX
 shell, awk, sed, sort, gunzip, expr, cat and cp. They run in a temporary
 directory. Set =AWK= to select an executable.
 
+Both editor images include native code for =sesman.el= and
+=sesman-browser.el= from the pinned [[https://github.com/vspinu/sesman][Sesman]] checkout. The build preserves
+their original sources in =lisp.tar=.
+
 #+begin_src sh
+git submodule update --init --depth 1 -- miriel/upstream vendor/slime vendor/sly vendor/sesman
 just build-mirimacs
 just mirimacs
 #+end_src

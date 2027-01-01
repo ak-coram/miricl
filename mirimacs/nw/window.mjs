@@ -1,5 +1,6 @@
 import {startSurface} from '../surface.mjs';
-import {projectDocument} from '../web-reader.mjs';
+import {webViews} from './webview.mjs';
+import {webInput} from './web-input.mjs';
 
 const win = nw.Window.get();
 const block = (_frame, _url, policy) => policy.ignore();
@@ -14,11 +15,12 @@ win.on('close', () => {
 
 try {
   const attach = await nw.global.mirimacs;
+  const {webHost, draw} = webViews(document, webInput, (kind, value) => surface.send(kind, value));
   let send;
   surface = startSurface({
-    desktop: true,
+    desktop: true, draw,
     dispatch(data, receive) {
-      send ??= attach({receive, project: projectDocument, external: url => nw.Shell.openExternal(url)});
+      send ??= attach({receive, webHost, external: url => nw.Shell.openExternal(url)});
       send(data);
     },
     close() {

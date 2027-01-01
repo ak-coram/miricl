@@ -498,39 +498,46 @@ export function displayTimers(send) {
   };
 }
 
-// Keep modifier bits on named keys. The command reader can then prefer
-// an explicit binding to Emacs shift translation.
-export function namedKey(name, ctrl, meta, shift, superKey) {
-  if (/^[Ff][1-9]\d*$/u.test(name) ||
-      ((ctrl || meta || shift || superKey) && /^(?:left|right|up|down|home|end|prior|next|delete)$/u.test(name)))
-    return (ctrl ? 'C-' : '') + (meta ? 'M-' : '') + (shift ? 'S-' : '') +
-      (superKey ? 's-' : '') + '<' + name.toLowerCase() + '>';
+// Keep these together so a desktop guest can translate native events
+// in its isolated script using the same keyboard rules as the canvas.
+export function browserKeys() {
+  // Keep modifier bits on named keys. The command reader can then prefer
+  // an explicit binding to Emacs shift translation.
+  function namedKey(name, ctrl, meta, shift, superKey) {
+    if (/^[Ff][1-9]\d*$/u.test(name) ||
+        ((ctrl || meta || shift || superKey) && /^(?:left|right|up|down|home|end|prior|next|delete)$/u.test(name)))
+      return (ctrl ? 'C-' : '') + (meta ? 'M-' : '') + (shift ? 'S-' : '') +
+        (superKey ? 's-' : '') + '<' + name.toLowerCase() + '>';
+  }
+
+  // Keep native clipboard and IME events intact. Alt is Emacs Meta.
+  const special = new Map(Object.entries({
+    Enter: 'RET', Escape: 'escape', Tab: 'TAB', Backspace: 'DEL', Delete: 'delete',
+    Home: 'home', End: 'end', PageUp: 'prior', PageDown: 'next',
+    ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+  }));
+  function browserKey(event, prefix) {
+    const {key, shiftKey} = event;
+    if (event.isComposing || event.keyCode === 229 || event.metaKey ||
+        event.getModifierState?.('AltGraph') || (shiftKey && key === 'Tab') ||
+        (event.ctrlKey && shiftKey && key.toLowerCase() === 'v')) return;
+    const ctrlKey = event.ctrlKey || prefix === 'Ctrl';
+    const altKey = event.altKey || prefix === 'Meta';
+    const superKey = prefix === 'Super';
+    if (prefix && key === 'Escape') return 'escape';
+    if (ctrlKey && shiftKey && /^[a-z]$/iu.test(key))
+      return (altKey ? 'C-M-S-' : 'C-S-') + (superKey ? 's-' : '') + key.toLowerCase();
+    let name = special.get(key);
+    const named = namedKey(name ?? key, ctrlKey, altKey, shiftKey, superKey);
+    if (named) return named;
+    if (!name) {
+      if ([...key].length !== 1) return;
+      name = ctrlKey ? key.toLowerCase() : key;
+      if ((ctrlKey || superKey) && name === ' ') name = 'SPC';
+    }
+    return (ctrlKey ? 'C-' : '') + (altKey ? 'M-' : '') + (superKey ? 's-' : '') + name;
+  }
+  return {namedKey, browserKey};
 }
 
-// Keep native clipboard and IME events intact. Alt is Emacs Meta.
-const special = new Map(Object.entries({
-  Enter: 'RET', Escape: 'escape', Tab: 'TAB', Backspace: 'DEL', Delete: 'delete',
-  Home: 'home', End: 'end', PageUp: 'prior', PageDown: 'next',
-  ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
-}));
-export function browserKey(event, prefix) {
-  const {key, shiftKey} = event;
-  if (event.isComposing || event.keyCode === 229 || event.metaKey ||
-      event.getModifierState?.('AltGraph') || (shiftKey && key === 'Tab') ||
-      (event.ctrlKey && shiftKey && key.toLowerCase() === 'v')) return;
-  const ctrlKey = event.ctrlKey || prefix === 'Ctrl';
-  const altKey = event.altKey || prefix === 'Meta';
-  const superKey = prefix === 'Super';
-  if (prefix && key === 'Escape') return 'escape';
-  if (ctrlKey && shiftKey && /^[a-z]$/iu.test(key))
-    return (altKey ? 'C-M-S-' : 'C-S-') + (superKey ? 's-' : '') + key.toLowerCase();
-  let name = special.get(key);
-  const named = namedKey(name ?? key, ctrlKey, altKey, shiftKey, superKey);
-  if (named) return named;
-  if (!name) {
-    if ([...key].length !== 1) return;
-    name = ctrlKey ? key.toLowerCase() : key;
-    if ((ctrlKey || superKey) && name === ' ') name = 'SPC';
-  }
-  return (ctrlKey ? 'C-' : '') + (altKey ? 'M-' : '') + (superKey ? 's-' : '') + name;
-}
+export const {namedKey, browserKey} = browserKeys();
