@@ -1,4 +1,14 @@
 ;;; Editor destinations and upstream process-file dispatch.
+;; Split "node" so only the dynamically bound default suffixes find it.
+(let ((exec-suffixes (mapcar (lambda (suffix) (concat "e" suffix)) exec-suffixes)))
+  (with-temp-buffer
+    (setq-local exec-suffixes '(".remote"))
+    (unless (zerop (call-process "nod" nil nil nil "--version"))
+      (error "Subprocess did not use the default executable suffixes"))
+    (setq-local exec-path nil)
+    (unless (condition-case nil (progn (call-process "nod" nil nil nil "--version") nil)
+              (file-missing t))
+      (error "Subprocess ignored the buffer-local search path"))))
 (with-temp-buffer
   (let ((default-directory (file-name-quote "/work/")))
     (unless (and (zerop (call-process "node" nil t nil "child.mjs" "0" "/:literal"))
@@ -76,6 +86,7 @@
     (error "Whole-buffer input or deletion before program lookup failed")))
 (with-temp-buffer
   (setq default-directory (file-name-quote "/work/"))
+  (setq-local exec-suffixes '(".remote"))
   (insert "input")
   (let ((child (make-process :name "mirimacs-test" :buffer (current-buffer)
                              :command '("node" "child.mjs" "stdin" "input")

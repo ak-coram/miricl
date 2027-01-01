@@ -26,6 +26,7 @@ const command = async (key, name) => {
 };
 const visit = name => command('C-f', name);
 const save = () => command('C-s');
+const copy = (from, to, replace) => editor.filesystem.copyFile(from, to, replace, false, false, false, 0o600);
 const execute = async name => {
   await send('key', 'M-x');
   await send('text', name);
@@ -66,6 +67,7 @@ try {
   if (process.platform !== 'win32') {
     await symlink('/dev/null', at('device'));
     await assert.rejects(editor.filesystem.readDevice('/device', 1), {code: 'EACCES'});
+    await assert.rejects(copy('/bad.txt', '/device', true), {code: 'EACCES'});
   }
   const access = editor.vm.elispFunction('file-accessible-directory-p');
   assert.equal(access('/sub'), true);
@@ -319,6 +321,21 @@ try {
   await send('key', 'C-a');
   assert.equal(editor.vm.elispFunction('window-hscroll')(), 0);
 
+  // C-x C-s must preserve the bytes of a binary visit, including CRLF.
+  const binary = Buffer.of(0x61, 0, 0xc3, 0xa9, 13, 10, 0xff);
+  const editedBinary = Buffer.concat([Buffer.from('!'), binary]);
+  await writeFile(at('display.bin'), binary);
+  await visit('/display.bin');
+  await send('text', '!');
+  await save();
+  assert.deepEqual(await readFile(at('display.bin')), editedBinary);
+  assert.equal(modified(), false);
+  assert.equal(visitedIdentity(), true);
+  assert.equal(editor.vm.elispFunction('mirimacs-test-binary-listing')(), true);
+  await save();
+  assert.equal(modified(), true);
+  assert.deepEqual(await readFile(at('display.bin')), editedBinary);
+
   // The display's C-x C-s adapter must preserve the handler's representation
   // and compare against its previous output on subsequent saves.
   await writeFile(at('display.marked'), '!abc');
@@ -345,6 +362,13 @@ try {
   process.chdir(at('sub'));
   editor = await openEditor({...options, file: 'copy.txt'});
   if (process.platform !== 'win32') {
+    // The same link now resolves inside the mount. Only an explicit
+    // replacement may copy a regular file to the null device.
+    await assert.rejects(copy(at('bad.txt'), at('device'), false), {code: 'EEXIST'});
+    await assert.rejects(copy(at('device'), at('from-device'), true), /regular file/u);
+    if (editor.filesystem.access('/dev/zero', 0))
+      await assert.rejects(copy(at('bad.txt'), '/dev/zero', true), /regular file/u);
+    await copy(at('bad.txt'), at('device'), true);
     assert.equal((await editor.filesystem.readDevice(at('device'), -1)).length, 0);
     if (editor.filesystem.access('/dev/urandom', 0))
       await assert.rejects(editor.filesystem.readDevice('/dev/urandom', -1), /end offset/u);

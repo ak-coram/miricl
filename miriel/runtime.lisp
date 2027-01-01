@@ -3422,3 +3422,17 @@
   (el-output (string #\Newline) stream ensure))
 (def-el "write-char" (character &optional stream)
   (el-output (string (el-character character)) stream) character)
+(def-el "external-debugging-output" (character)
+  "Write CHARACTER to standard error and return it."
+  (unless (typep character 'fixnum) (el-wrong-type "fixnump" character))
+  (let ((char (code-char (el-display-code (el-check-char-code character)))))
+    ;; The VM's console is shared with stdout. Use Node's stderr for
+    ;; that stream only, respecting a guest's redirected *error-output*.
+    (or (miricl:target-case
+          (:browser)
+          (:wasi)
+          (t (when (and (miricl:node-p) (eq (type-of *error-output*) 'stream))
+               (js:invoke (js:property (js:global "process") "stderr") "write" (js:to-js (string char)))
+               t)))
+        (write-char char *error-output*)))
+  character)

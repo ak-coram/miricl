@@ -4,7 +4,11 @@
 (dolist (symbol '(submit eval-source el-key-binding el-viewport el-edit el-self-insert el-map-charset el-skip
                   el-thread-run el-condition-change el-key-character-event el-key-character-sequence
                   el-key-parser-state-p
-                  editor-dispatch editor-visit editor-save editor-call))
+                  editor-dispatch editor-visit editor-save editor-call
+                  editor-load-user-library editor-read-elw editor-write-elw
+                  editor-window-event editor-drag-edge editor-window-click editor-window-indicators
+                  editor-help-echo editor-display-patch el-map-display-runs el-overlay-display-runs
+                  el-native-choice-value))
   (test-mirimacs-native symbol (symbol-function symbol)))
 (dolist (entry '(("backquote" "emacs-lisp/backquote.el") ("key-parse" "keymap.el")
                  ("key-valid-p" "keymap.el")
@@ -12,7 +16,8 @@
                  ("command-execute" "simple.el") ("find-file" "files.el")
                  ("insert-tab" "indent.el") ("delete-horizontal-space" "simple.el")
                  ("back-to-indentation" "simple.el")
-                 ("switch-to-buffer" "window.el") ("radix-tree-lookup" "emacs-lisp/radix-tree.el")
+                 ("switch-to-buffer" "window.el") ("adjust-window-trailing-edge" "window.el")
+                 ("radix-tree-lookup" "emacs-lisp/radix-tree.el")
                  ("icalendar-errors-p" "calendar/icalendar.el")
                  ("rx" "emacs-lisp/rx.el") ("regexp-opt" "emacs-lisp/regexp-opt.el")
                  ("cua-mode" "emulation/cua-base.el") ("cua-paste" "emulation/cua-base.el")

@@ -5,10 +5,25 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
-import {mountLibraryCompilerSources} from '../../scripts/mirimacs-libraries.mjs';
+import {libraryJobs, mountLibraryCompilerSources} from '../../scripts/mirimacs-libraries.mjs';
 import {testEieioAutoload} from '../../miriel/tests/eieio.mjs';
 import {exercise} from './exercise.mjs';
 import {reportHistory} from './history.mjs';
+
+{
+  // The root has many small files. Share it between runners but keep the
+  // same ordered batches in each disposable compiler here and in CI.
+  const peers = ['d', 'e', 'f'].map(dir => [dir + '/a.el', dir + '/b.el']);
+  const expected = [['a.el', 'b.el', 'c.el'], ...peers, ['x.el', 'y.el', 'z.el']];
+  const files = expected.flat().map((name, index) => ({name, index, size: name.includes('/') ? 2 : 1}));
+  const batches = jobs => jobs.map(job => job.files).sort((a, b) => a[0].index - b[0].index);
+  const local = batches(libraryJobs(files, 0, 1));
+  const shards = Array.from({length: 4}, (_, i) => libraryJobs(files, i, 4));
+  assert.deepEqual(batches(shards.flat()), local);
+  assert.deepEqual(local.map(batch => batch.map(file => file.name)), expected);
+  const root = shards.filter(shard => shard.some(job => !job.files[0].name.includes('/')));
+  assert.ok(root.length > 1);
+}
 
 const read = name => readFile(new URL(name, import.meta.url), 'utf8');
 const site = path.resolve(process.argv[2] ?? 'build/mirimacs');

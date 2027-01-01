@@ -1263,8 +1263,8 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # Both targets consume the same native bundles. Divide whole library
-  # directories between runners without changing their compile order.
+  # Both targets consume the same native bundles. Distribute the same
+  # ordered batches as a local build across the runners.
   mirimacs-libraries:
     name: Compile mirimacs libraries / ${{ matrix.shard }}
     needs: mirimacs-prepare

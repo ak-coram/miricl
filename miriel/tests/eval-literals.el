@@ -25,6 +25,18 @@
 
 (defvar miriel-test-mark 7)
 
+;; Conditional operands can read explicit lexical cells. A nonliteral
+;; alternative still runs only when selected.
+(let* ((flag (make-symbol "flag"))
+       (choice (list 'if flag "yes" "no"))
+       (form (list 'concat choice "!")))
+  (set flag t)
+  (unless (and (equal (eval form lexical-binding) "yes!")
+               (equal (eval form (list (cons flag nil))) "no!")
+               (progn (setcar (last choice) '(error "unselected"))
+                      (equal (eval form lexical-binding) "yes!")))
+    (error "Conditional operand lost its environment or evaluated both arms")))
+
 ;; The callee can edit the call and replace itself. Nested operands
 ;; can replace the operator too, after it was selected for this call.
 (let* ((op (make-symbol "read-mark"))

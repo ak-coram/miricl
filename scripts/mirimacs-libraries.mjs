@@ -18,19 +18,45 @@ export async function mountLibraryCompilerSources(vm) {
 
 export function libraryJobs(files, index, total) {
   // Use the entire archive, including generated files that become visible
-  // only after preload. Keep compilation order within a directory independent
-  // of CPU count, so scheduling cannot change the available macros.
+  // only after preload. A compiler can retain compile-time loads, so its
+  // ordered inputs must be independent of runner and worker counts.
   const groups = Map.groupBy(files, file => path.posix.dirname(file.name));
   if (!Number.isSafeInteger(index) || !Number.isSafeInteger(total) || index < 0 ||
       index >= total || total > groups.size) throw Error('Invalid library shard');
-  const jobs = [...groups].map(([name, files]) => ({
-    name, files, size: files.reduce((sum, file) => sum + file.size, 0),
-  })).sort((a, b) => b.size - a.size);
-  // Schedule the largest directories first on the least loaded runner.
+
+  // Give file count and source bytes equal weight across the archive.
+  // Even a short file can load dependencies and needs its own native bundle.
+  const bytes = files => files.reduce((sum, file) => sum + file.size, 0);
+  const average = bytes(files) / files.length || 1;
+  const job = (name, files) => ({name, files, size: bytes(files)});
+  const cost = job => job.size + job.files.length * average;
+  const largestFirst = (a, b) => cost(b) - cost(a);
+  const jobs = [...groups].map(([name, files]) => job(name, files)).sort(largestFirst);
+
+  // Keep related libraries together unless one directory can fill several
+  // jobs as large as the next directory. Assign each file by its midpoint
+  // to cut at the nearest file boundary without reordering or empty jobs.
+  const parts = jobs.length > 1 ? Math.floor(cost(jobs[0]) / cost(jobs[1])) : 1;
+  if (parts > 1 && jobs[0].files.length > 1) {
+    const largest = jobs.shift();
+    const target = cost(largest) / parts;
+    let start = 0;
+    const batches = Map.groupBy(largest.files, file => {
+      const weight = file.size + average;
+      const midpoint = start + weight / 2;
+      start += weight;
+      return Math.floor(midpoint / target);
+    });
+    let part = 0;
+    for (const batch of batches.values()) jobs.push(job(largest.name + '#' + ++part, batch));
+    jobs.sort(largestFirst);
+  }
+
+  // Schedule the largest jobs first on the least loaded runner.
   const loads = Array(total).fill(0);
   return jobs.filter(job => {
     const runner = loads.indexOf(Math.min(...loads));
-    loads[runner] += job.size;
+    loads[runner] += cost(job);
     return runner === index;
   }).reverse();
 }
@@ -114,7 +140,7 @@ if (isMainThread && import.meta.main) {
   const archive = path.join(site, 'lisp.tar');
   if (shard === 'install') await runJobs(site, directory, archive, inputs);
   else {
-    // Deserialized views share the entire staging buffer. Each directory
+    // Deserialized views share the entire staging buffer. Each compiler
     // worker only needs a copy of the browser checkpoint.
     inputs.checkpoints.set('browser', new Uint8Array(inputs.checkpoints.get('browser')));
     await mkdir(directory, {recursive: true});
@@ -151,7 +177,7 @@ if (!isMainThread) {
   try {
     vm = await loadMiricl(checkpoint, options);
     if (!target) {
-      // Compile the helpers once per directory, inside its disposable editor.
+      // Compile the helpers once per batch, inside its disposable editor.
       phase = 'mount library compiler';
       await mountLibraryCompilerSources(vm);
       await stage('library-compiler');

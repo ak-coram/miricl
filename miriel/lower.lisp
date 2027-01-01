@@ -2240,6 +2240,21 @@
                         (when description (setf (getf info :result-description) description))
                         (el-note-open-lambda entry doc (when *el-lexical* (list t)) body info)))))))))))))
 
+(defun el-native-choice-p (form)
+  ;; A closed EVAL can select literal data with a live variable, e.g.
+  ;; conditional help strings, also inside an ordinary call. Require the
+  ;; actual IF operator and self-evaluating arms. Never expand either arm.
+  (and (consp form) (eq (car form) (el-intern-literal "if"))
+       (eql (el-constructor-length form) 4) (symbolp (second form))
+       (el-self-evaluating-p (third form)) (el-self-evaluating-p (fourth form))
+       (eq (el-operator (car form)) :if)))
+
+(defun el-native-choice-value (form)
+  (let ((*el-frames* (el-enter-form form (when *el-lexical* '(t)) nil))
+        (flag (second form)))
+    (if (if (el-self-evaluating-p flag) flag (el-value (el-check-symbol flag)))
+        (third form) (fourth form))))
+
 (defun el-native-call-form (form op factory)
   ;; Only a closed lexical EVAL can use the generated LET* entry.
   ;; A mismatching expansion must not furnish a lambda body factory.
@@ -2252,7 +2267,9 @@
     (setq factory nil))
   ;; Accept a function value on its own or as a literal call operand,
   ;; e.g. the expansion of defun. Never expand any child speculatively.
-  (cond ((member op '(:function :lambda))
+  (cond ((and (eq op :if) (el-native-choice-p form))
+         (values (el-native-choice-value form) t))
+        ((member op '(:function :lambda))
          (let ((fn (el-native-call-lambda form factory)))
            (when fn (values fn t))))
         ((and factory (member op '(:defun :defsubst)))
@@ -2272,12 +2289,14 @@
              ;; EVAL with no lexical cells can pass live bindings alongside
              ;; constants. Check all operands before reading any binding.
              (let ((count (1- (el-list-length form))))
-               (when (every (lambda (x) (or (symbolp x) (el-literal-form-p x))) (cdr form))
+               (when (every (lambda (x) (or (symbolp x) (el-literal-form-p x) (el-native-choice-p x)))
+                            (cdr form))
                  (let ((*el-frames* (el-enter-form form (when *el-lexical* '(t)) nil)))
                    (el-check-primitive-arity (car form) fn count)
                    (dolist (operand (cdr form))
-                     (push (if (el-literal-form-p operand) (el-literal-value operand)
-                               (el-value (el-check-symbol operand)))
+                     (push (cond ((el-literal-form-p operand) (el-literal-value operand))
+                                 ((symbolp operand) (el-value (el-check-symbol operand)))
+                                 (t (el-native-choice-value operand)))
                            args))
                    (return-from el-native-call-form (values (el-apply-in-frame fn (nreverse args)) t)))))
              (dolist (operand (cdr form))
@@ -2286,9 +2305,9 @@
                      args))
              (values (el-evaluated-call (car form) fn (nreverse args) (when *el-lexical* '(t))) t))))))
 
-(defun el-run-form (form cells debug &optional inspect)
+(defun el-run-form (form cells debug &optional inspect emit)
   (let ((*el-current-range* (el-form-range form)))
-    (el-run-expanded form (el-macroexpand form nil t) cells debug inspect)))
+    (el-run-expanded form (el-macroexpand form nil t) cells debug inspect nil emit)))
 
 (defun el-native-eval-expansion (form cells &optional pattern body)
   ;; A replacement macro inherits EVAL's validated bindings and special
@@ -2316,7 +2335,7 @@
                  (apply #'el-open-environment (reverse (mapcar #'car *el-eval-bindings*)) (reverse cells)))
                 '(t)))))
 
-(defun el-run-expanded (form expanded cells debug inspect &optional pending)
+(defun el-run-expanded (form expanded cells debug inspect &optional pending emit)
   (let* ((op (and (consp expanded) (el-operator (car expanded))))
          (native (and (not pending) (eq *el-evaluation-mode* :native) (not debug) (consp expanded)
                       (not *el-source-file*) (not *el-file-expander*) (not *el-compiling-library*)
@@ -2331,6 +2350,16 @@
       ;; Avoid compiling a one-use wrapper around a literal. Leave malformed
       ;; quotes to normal validation and retain source steps under the debugger.
       ((and (not debug) (el-literal-form-p expanded)) (el-literal-value expanded))
+      ((and (not pending) (member op '(:progn :eval-and-compile :eval-when-compile)))
+       ;; Top-level definitions take effect before expanding their siblings.
+       (el-list-length expanded)
+       (when (member expanded *el-lowering-path*) (el-signal "circular-list" (list expanded)))
+       (let ((*el-lowering-path* (cons expanded *el-lowering-path*)) (value nil))
+         (dolist (child (copy-list (cdr expanded)) value)
+           (setq value (el-run-form child cells debug inspect emit)))))
+      ;; File initializers include calls the interactive evaluator can run
+      ;; directly. Pass EMIT only to siblings, never to nested loads or EVAL.
+      (emit (funcall emit expanded))
       ;; A bare variable needs just the same lookup as el-hir-variable.
       ;; Explicit eval environments retain the first matching lexical cell.
       ((and (not debug) (atom expanded))
@@ -2347,13 +2376,6 @@
          (if inspect
              (el-evaluated-call (car expanded) (el-function (car expanded)) args (el-eval-environment cells))
              (el-apply (car expanded) args))))
-      ((and (not pending) (member op '(:progn :eval-and-compile :eval-when-compile)))
-       ;; Top-level definitions take effect before expanding their siblings.
-       (el-list-length expanded)
-       (when (member expanded *el-lowering-path*) (el-signal "circular-list" (list expanded)))
-       (let ((*el-lowering-path* (cons expanded *el-lowering-path*)) (value nil))
-         (dolist (child (copy-list (cdr expanded)) value)
-           (setq value (el-run-form child cells debug inspect)))))
       (t
        ;; Other native call templates require a closed datum.
        (when (and native (not *el-eval-bindings*) (not *el-local-specials*))

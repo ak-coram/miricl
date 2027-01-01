@@ -65,8 +65,14 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     const style = frame.faces?.[0]?.[2];
     check(style?.[0] === 'font-lock-string-face' && style[1] != null,
       'Merge overlay foreground and background on an idle callback');
+    const beforeHelp = frame.column;
+    if (target === 'browser') {
+      check(frame.hover?.[0]?.length && await editor.dispatch('help-echo', '0,0,0') === 'Overlay help',
+        'Call help with the hovered window, highest priority overlay and position');
+    }
     await send('j');
-    check(!frame.faces?.[0]?.length && frame.lines[0] === 'λ',
+    check(!frame.faces?.[0]?.length && !frame.hover?.[0]?.length &&
+      frame.lines[0] === 'λ' && frame.column === beforeHelp,
       'Retain the key prefix and redraw after removing overlays');
     await send('M-x', {text: 'emacs-vers'}, 'TAB');
     check(frame.echo === 'M-x emacs-version', 'Complete an installed command');
@@ -162,11 +168,21 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     await send('M-x', {text: 'keymap-local-unset'}, 'RET', '<f7>', '<f7>');
     check(frame.column === 1 && frame.lines[0] === 'xxxy', 'Remove the local binding');
     await send('C-a', 'C-k', 'M-x', {text: 'mirimacs-test-button'}, 'RET');
+    if (target === 'browser') {
+      check(frame.hover?.[0]?.length, 'Text button inherits mouse properties from its category');
+      await send('C-x');
+      const help = await editor.dispatch('help-echo', '0,2,0');
+      check(help.includes('mouse-2'), 'Resolve text button help');
+      frame = await editor.dispatch('echo-keys', frame.keyEcho);
+      check(frame.echo.startsWith('C-x-') && frame.hover?.[0]?.length, 'Hover preserves the pending prefix');
+      await send('C-g');
+    }
     frame = await editor.dispatch('down-mouse-1', '0,2,0');
     check(frame.column === 6 && frame.lines[0] === 'Button', 'Press starts a gesture');
     frame = await editor.dispatch('point', '0,2,0');
     check(frame.echo === 'Followed Button', 'Follow a text button through mouse.el');
     await send('C-a', 'C-k');
+    check(!frame.hover?.[0]?.length, 'Removing a text button clears its hit range');
     await send('M-x', {text: 'cua-mode'}, 'RET');
     check(/enabled/iu.test(frame.echo), 'Enable CUA mode');
     await send({text: 'hello'}, 'C-a', 'C-SPC', 'C-e', 'C-c', 'C-v');
@@ -211,6 +227,28 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     frame = await editor.dispatch('resize', '', 100, 30);
     check(frame.windows.some(win => win.width === 100) &&
       frame.windows.some(win => win.x + win.width === 100 && win.y + win.height === 31), 'Resize splits');
+    const adjust = async (kind, ...args) => {frame = await editor.dispatch(kind, args.join(','), 100, 30);};
+    const {width, y, column} = frame;
+    await adjust('window-width', 0, y, width + 4);
+    check(frame.width === width + 4 && frame.y === y && frame.column === column &&
+      frame.windows.some(win => win.x === width + 4 && win.x + win.width === 100), 'Drag a nested vertical divider');
+    await adjust('window-height', 0, 0, y - 2);
+    check(frame.width === width + 4 && frame.y === y - 2 && frame.column === column &&
+      frame.windows.some(win => win.x > 0 && win.y === frame.y), 'Drag an inactive mode line above both children');
+    await adjust('window-height', 0, 0, 31);
+    const clamped = frame.y;
+    await adjust('window-height', 0, 0, 30);
+    check(frame.windows?.length === 2 && frame.y === clamped && clamped > y && !frame.echo,
+      'Preserve both children at minimum height');
+    await adjust('window-height', 0, 0, y);
+    check(frame.y === y && frame.column === column, 'Reverse a drag after reaching the minimum');
+    const upper = frame.windows.find(win => win.y === 0);
+    await adjust('window-click', 2, y - 1, 2, 'mouse-1');
+    check(frame.y === 0 && frame.column === upper.column, 'Select by mode line without moving point');
+    await adjust('window-click', 0, y - 1, 0, 'mouse-1');
+    check(frame.mode.startsWith('%'), 'Toggle read-only through the mode-line local map');
+    await adjust('window-click', 0, y - 1, 0, 'mouse-1');
+    check(!frame.mode.startsWith('%'), 'Restore writable buffer');
     await editor.dispatch('down-mouse-1', '0,1,0');
     frame = await editor.dispatch('point', '0,1,0');
     check(frame.y === 0 && frame.column === 1, 'Select window by position');
@@ -252,6 +290,9 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.lines.length === 24 && frame.lines[frame.row] === 'x', 'Scrolled viewport');
     frame = await editor.dispatch('wheel', '-1000');
     check(frame.lines[0] === 'z' + text.slice(0, 79) && frame.row === 23, 'Wheel scroll and keep point visible');
+    check(frame.overflow?.[0], 'Report the hidden suffix of a clipped line');
+    await send('C-a');
+    check(frame.overflow?.[0], 'Keep the hidden suffix on a point-only frame');
     await send('C-v');
     check(frame.top === 22 && frame.row === 1 && !frame.echo, 'Scroll forward with two context lines');
     await send('M-v');

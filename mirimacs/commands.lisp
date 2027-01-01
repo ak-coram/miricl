@@ -1547,7 +1547,8 @@
                                  :test #'equal)))
                (not (and (editor-reading-keys-p)
                          (member kind *editor-mouse-events* :test #'equal)))
-               (not (member kind '("key" "resize" "down-mouse-1" "echo-keys" "timer" "export" "wheel") :test #'equal)))
+               (not (member kind '("key" "resize" "down-mouse-1" "echo-keys" "timer" "export" "wheel"
+                                   "window-width" "window-height" "window-click") :test #'equal)))
       ;; Paste and mouse actions terminate the current sequence as an
       ;; unbound key would. A method can return the key through the
       ;; normal unread queue. Its display action runs in editor-accept.
@@ -1578,6 +1579,33 @@
                        (+ (el-line-bound line nil) (or (first clip) 0) column))))
         (editor-position-list win pos column y (get-internal-real-time))))))
 
+(defun editor-help-echo (coordinates)
+  ;; Query only the hovered character. Like keyboard.c:show_help_echo,
+  ;; pass the actual overlay or buffer and evaluate forms lexically.
+  (let* ((position (editor-mouse-position coordinates))
+         (win (first position)) (pos (second position))
+         (*editor-dispatching* nil) (*editor-redisplaying* t) (*editor-echo* *editor-echo*)
+         (*el-match-data* *el-match-data*) (*el-match-buffer* *el-match-buffer*))
+    (el-with-thread-buffer ((editor-window-buffer win))
+      (let* ((entry (el-get-char-property pos (el-intern "help-echo") win nil t))
+             (help (car entry)) (buffer *el-buffer*) (goal (el-buffer-goal buffer))
+             (scroll (el-intern "point-before-scroll")))
+        ;; Both the callback and restoring point can end a scroll series
+        ;; or reset the preferred column for vertical motion.
+        (progv (list scroll) (list (el-binding-value scroll (el-value scroll)))
+          (let ((saved (el-copy-marker (el-point))))
+            (unwind-protect
+                 (let ((text (cond ((el-string-p help) help)
+                                   ((el-function-p help)
+                                    (el-funcall help win (or (cdr entry) buffer) pos))
+                                   (help (eval-form help t)))))
+                   (when (and (el-string-p text) (plusp (el-length text)))
+                     (el-display-string
+                      (if (el-get-text-property 0 (el-intern "help-echo-inhibit-substitution") text)
+                          text (el-funcall (el-intern "substitute-command-keys") text)))))
+              (el-restore-excursion saved)
+              (setf (el-buffer-goal buffer) goal))))))))
+
 (defun editor-touch-event (event)
   ;; touch-screen.el sets up function-key-map.  Its translation
   ;; function reads subsequent contacts through read-event and emits
@@ -1595,6 +1623,68 @@
   (let ((type (el-intern name)))
     (el-put type (el-intern "event-kind") (el-intern "mouse-click"))
     (list type start (or end 1))))
+
+(defun editor-drag-edge (win horizontal edge)
+  ;; The host follows the pointer across windows. Use the actual edge
+  ;; on each report, since window.el can clamp a move or resize siblings.
+  (let* ((position (if horizontal (+ (el-window-x win) (el-window-width win))
+                       (+ (el-window-y win) (el-window-height win))))
+         (limit (if horizontal *editor-columns* (el-window-y (el-frame-minibuffer *editor-frame*))))
+         (delta (- edge position)))
+    (when (and (< position limit) (<= 0 edge limit) (not (zerop delta)))
+      (handler-case
+          (el-funcall (el-intern "adjust-window-trailing-edge") win delta horizontal t)
+        ;; A further move against an already reached minimum is normal.
+        (elisp-error (c)
+          (unless (eq (el-error-symbol c) (el-intern "user-error")) (error c)))))))
+
+(defun editor-mode-hit (win index)
+  ;; Only a click needs the propertized string. The normal key reader
+  ;; consults its local map before looking up the global mode-line keys.
+  (el-with-thread-buffer ((editor-window-buffer win))
+    (let* ((end (+ 4 (length (el-buffer-name *el-buffer*))))
+           (field (cond ((< index 2) "mode-line-modified")
+                        ((<= 4 index (1- end)) "mode-line-buffer-identification"))))
+      (when field
+        (let ((text (editor-format-mode-line (el-intern field) nil win))
+              (at (if (< index 2) index (- index 4))))
+          (when (< at (length text)) (cons text at)))))))
+
+(defun editor-window-click (win x y index button)
+  (let* ((col (- x (el-window-x win))) (row (- y (el-window-y win)))
+         ;; A painted vertical divider continues across the mode line.
+         (area (if (and (= col (1- (el-window-width win))) (< (1+ x) *editor-columns*))
+                   (el-intern "vertical-line") (editor-cell-area win col row))))
+    (when (and (<= 0 index)
+               (or (eq area (el-intern "mode-line")) (eq area (el-intern "vertical-line"))))
+      (let ((pos (editor-position-list win nil col row (get-internal-real-time) area)))
+        (when (eq area (el-intern "mode-line"))
+          (setf (fifth pos) (editor-mode-hit win index)))
+        (let ((event (editor-mouse-event button pos)))
+          (cond ((editor-reading-keys-p) (editor-send-input event))
+                ((not *editor-composing*)
+                 (editor-cancel)
+                 (setq *editor-echo* "")
+                 (editor-record-key event)
+                 (editor-handle-key event nil))))))))
+
+(defun editor-window-event (kind value)
+  (let* ((a (position #\, value))
+         (b (and a (position #\, value :start (1+ a))))
+         (click (equal kind "window-click"))
+         (c (and click b (position #\, value :start (1+ b))))
+         (button (when c (subseq value (1+ c)))))
+    (unless (and b (or (not click) (member button '("mouse-1" "mouse-2" "mouse-3" "C-mouse-2")
+                                            :test #'equal)))
+      (el-error "Invalid window event: ~A" value))
+    (let* ((x (parse-integer value :end a)) (y (parse-integer value :start (1+ a) :end b))
+           (n (parse-integer value :start (1+ b) :end c))
+           (win (editor-window-at x y)))
+      ;; Ignore reports from geometry superseded by a command or resize.
+      (when (and win (not (editor-mini-p win)) (not *editor-prompt*))
+        (cond (click (editor-window-click win x y n button))
+              ((and (= x (el-window-x win)) (= y (el-window-y win)))
+               (editor-drag-edge win (equal kind "window-width") n)))))))
 
 (defun editor-mouse (kind coordinates)
   ;; Both displays supply character offsets in the displayed logical
@@ -1698,6 +1788,8 @@
                            (editor-mouse kind value))
                  (editor-set "mirimacs--primary-selection" nil))
                (editor-mouse kind value))))
+        ((member kind '("window-width" "window-height" "window-click") :test #'equal)
+         (editor-window-event kind value))
         ((equal kind "echo-area")
          (unless *editor-prompt*
            (let* ((type (el-intern "mouse-1"))
@@ -1788,32 +1880,75 @@
         (setf (gethash face cache)
               (el-funcall (el-intern "mirimacs--display-face") face win)))))
 
-(defun editor-face-patch (lines first top clips win)
+(defun editor-display-patch (frame lines first top clips win)
   (when (plusp (length lines))
-    (let ((text (el-current-text))
-          (layers (el-overlay-face-runs (el-line-bound first nil)
-                                        (el-line-bound (+ first (length lines) -1) t) win)))
+    (let* ((text (el-current-text))
+           (hover (equal *editor-target* "browser"))
+           (layers (el-overlay-display-runs (el-line-bound first nil)
+                                            (el-line-bound (+ first (length lines) -1) t) win hover)))
       (when (or layers (el-text-properties text))
-        (let ((cache (make-hash-table :test 'eq)) styles present)
+        (let ((cache (make-hash-table :test 'eq)) styles present hits)
           (loop for line across lines for n from first
                 for start = (+ (el-clip-offset clips (- n top)) (el-line-bound n nil))
-                do (let (runs)
+                do (let (runs targets last group)
                      (setq layers
-                           (el-map-face-runs
-                            text start (+ start (length line)) layers
-                            (lambda (a b face)
-                              (let ((color (editor-colors face cache win)))
+                           (el-map-display-runs
+                            text start (+ start (length line)) layers hover
+                            (lambda (a b face mouse pointer help)
+                              (let ((color (and face (editor-colors face cache win))))
                                 (when color
                                   (push (el-to-js (- a start)) runs)
                                   (push (el-to-js (- b start)) runs)
-                                  (push (el-to-js color) runs))))))
+                                  (push (el-to-js color) runs)))
+                              ;; A face or help boundary need not break mouse highlighting.
+                              ;; Ship only the presence of help. Evaluating it can run Lisp.
+                              (unless (eq mouse last)
+                                (setq last mouse group (and mouse (- a start))))
+                              (when (or mouse pointer help)
+                                (let ((shape (and pointer (el-symbol-p pointer)
+                                                  (el-symbol-name (el-check-symbol pointer)))))
+                                  (push (el-to-js (- a start)) targets)
+                                  (push (el-to-js (- b start)) targets)
+                                  (push (el-to-js group) targets)
+                                  (push (el-to-js shape) targets)
+                                  (push (el-to-js (not (null help))) targets))))))
+                     (when targets
+                       (unless hits (setq hits (make-array (length lines) :initial-element nil)))
+                       (setf (aref hits (- n first)) (apply #'js:array (nreverse targets))))
                      (when runs (setq present t))
                      (push (apply #'js:array (nreverse runs)) styles)))
-          (when present (apply #'js:array (nreverse styles))))))))
+          (when hits
+            (js:define-data-property frame "hover" (apply #'js:array (map 'list #'el-to-js hits))))
+          (when present (js:define-data-property frame "faces" (apply #'js:array (nreverse styles)))))))))
 
 (defun editor-fontify (start end)
   (when (and (< start end) (editor-variable "font-lock-mode"))
     (el-funcall (el-intern "mirimacs--fontify") start end)))
+
+(defun editor-window-indicators (frame win top count offset lines clips)
+  (multiple-value-bind (left right sides width) (editor-display-margins win)
+    (when (plusp left) (js:define-data-property frame "leftMargin" (el-to-js left)))
+    (when (plusp right) (js:define-data-property frame "rightMargin" (el-to-js right)))
+    (when sides
+      (let ((begin (= top (el-first-accessible-line)))
+            (end (> (+ top count) (el-last-accessible-line))))
+        (js:define-data-property
+         frame "fringe" (el-js-object "first" (if begin (first sides) (third sides))
+                                      "last" (if end (second sides) (fourth sides))
+                                      "begin" begin "end" end))))
+    (when (editor-variable "indicate-empty-lines")
+      (js:define-data-property frame "emptyLines" (el-to-js t)))
+    ;; Only a full-width scalar slice needs a suffix check. Do this on
+    ;; the damage interval, never by fetching the rest of a long line.
+    (let ((overflow nil))
+      (loop for line across lines for row from offset for n = (+ top row)
+            when (and (= width (length line))
+                      (< (+ (el-line-bound n nil) (el-clip-offset clips row) width)
+                         (el-line-bound n t)))
+              do (unless overflow (setq overflow (make-array (length lines) :initial-element nil)))
+                 (setf (aref overflow (- row offset)) t))
+      (when overflow
+        (js:define-data-property frame "overflow" (apply #'js:array (map 'list #'el-to-js overflow)))))))
 
 (defun editor-window-frame (win active export prepare)
   (editor-auto-hscroll win)
@@ -1843,15 +1978,13 @@
               "row" (if prompt (el-window-height win) row)
               "column" (if prompt (+ (length label) (editor-prompt-cursor prompt)) col)
               "region" (and active (editor-region row col clips top))
-              "mode" (format nil "~A  ~A    L~D C~D    (~A)"
-                             (if (el-buffer-modified *el-buffer*) "**" "--")
+              "modeNameEnd" (+ 4 (length name))
+              "mode" (format nil "~A~A  ~A    L~D C~D    (~A)"
+                             (editor-mode-field #\* win) (editor-mode-field #\+ win)
                              name line (+ left col) (if (consp mode) (car mode) mode))
               "echo" (if prompt (concatenate 'string label (editor-prompt-input prompt)) (el-display-string *editor-echo*))
               "quit" *editor-quit*)))
-      (when (plusp (el-window-left-margin win))
-        (js:define-data-property frame "leftMargin" (el-to-js (el-window-left-margin win))))
-      (when (plusp (el-window-right-margin win))
-        (js:define-data-property frame "rightMargin" (el-to-js (el-window-right-margin win))))
+      (editor-window-indicators frame win top count offset lines clips)
       (when (el-window-parent win)
         (js:define-data-property frame "x" (el-to-js (el-window-x win)))
         (js:define-data-property frame "y" (el-to-js (el-window-y win)))
@@ -1875,8 +2008,9 @@
                               (loop for clip across clips
                                     collect (js:array (el-to-js (or (second clip) 0))
                                                       (el-to-js (or (third clip) 0)))))))
-      (let ((faces (editor-face-patch lines (+ top offset) top clips win)))
-        (when faces (js:define-data-property frame "faces" faces)))
+      (editor-display-patch frame lines (+ top offset) top clips win)
+      (when (and (equal *editor-target* "browser") (not (editor-variable "mouse-highlight")))
+        (js:define-data-property frame "noHighlight" (el-to-js t)))
       (when export
         (js:define-data-property frame "name" (el-to-js name))
         (js:define-data-property frame "text" (el-to-js (editor-export-text))))
@@ -1951,6 +2085,15 @@
     (unless (and (every #'stringp (list kind value name home))
                  (integerp columns) (plusp columns) (integerp rows) (plusp rows))
       (el-error "Invalid editor input"))
+    ;; Help is a display query. Leave the input queue, pending prefix,
+    ;; idle timer and damage interval alone, even if a callback signals.
+    (when (equal kind "help-echo")
+      (return-from editor-dispatch
+        (el-to-js
+         (handler-case
+             (editor-with-command-thread *editor-dispatch-thread*
+               (editor-help-echo value))
+           (elisp-error () nil)))))
     (editor-resize-frame columns rows)
     (handler-case
         (editor-with-command-thread *editor-dispatch-thread*
@@ -1978,8 +2121,10 @@
           (handler-case (editor-wait-frame frame)
             (error () frame)))))))
 
-(def-el "mirimacs--connect" (target &optional root)
+(def-el "mirimacs--connect" (target &optional root project-mount)
   (unless (equal target *editor-target*) (el-error "Expected ~A display" *editor-target*))
+  ;; A project mount can supply its own home, including executable files.
+  (setq *el-library-compiler* (unless project-mount #'editor-load-user-library))
   (setq *editor-windows-root*
         (when root
           (unless (and (stringp root) (plusp (length root))

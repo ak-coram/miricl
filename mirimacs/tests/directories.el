@@ -308,6 +308,60 @@
 (defun mirimacs-test-written (file)
   (with-temp-buffer (insert-file-contents file) (buffer-string)))
 
+;; Binary visits preserve even valid UTF-8 byte pairs and CRLF. Explicit
+;; UTF-8 and ordinary text still use the editor's strict decoder.
+(let* ((file (make-temp-file (expand-file-name "visit-") nil ".txt"))
+       (bytes (unibyte-string ?a 0 #xc3 #xa9 13 10 #xff))
+       (coding-system-for-write 'no-conversion)
+       (coding-system-for-read nil) buffer)
+  (unwind-protect
+      (progn
+        (write-region bytes nil file nil 'silent)
+        (let ((auto-coding-alist '(("\\.txt\\'" . no-conversion-multibyte))))
+          (let ((coding-system-for-read 'utf-8))
+            (unless (and (condition-case err (progn (find-file-noselect file) nil)
+                           (file-error (string-match-p "UTF-8" (error-message-string err))))
+                         (not (get-file-buffer file)))
+              (error "Malformed UTF-8 created a visit")))
+          (with-current-buffer (setq buffer (find-file-noselect file))
+            (unless (and enable-multibyte-characters
+                         (eq buffer-file-coding-system 'no-conversion-multibyte)
+                         (equal (buffer-string) (string-to-multibyte bytes))
+                         (verify-visited-file-modtime) (not (buffer-modified-p)))
+              (error "File name coding lost bytes or file identity"))))
+        (kill-buffer buffer)
+        (with-temp-buffer
+          (let ((inhibit-null-byte-detection t))
+            (unless (and (condition-case nil (progn (insert-file-contents file t) nil) (file-error t))
+                         (zerop (buffer-size)) (not buffer-file-name))
+              (error "A failed text visit left partial contents")))
+          (insert-file-contents file t)
+          (unless (and (eq buffer-file-coding-system 'no-conversion)
+                       (equal (buffer-string) (string-to-multibyte bytes)))
+            (error "NUL detection did not preserve the binary file")))
+        (with-temp-buffer
+          (let ((coding-system-for-read 'binary))
+            (insert-file-contents file t)
+            (unless (and (not enable-multibyte-characters) (equal (buffer-string) bytes))
+              (error "An explicit binary visit did not create a unibyte buffer"))))
+        ;; No NUL to rediscover on revert. The visit must retain the
+        ;; explicit choice after coding-system-for-read goes out of scope.
+        (let ((plain (unibyte-string ?a #xff)))
+          (write-region plain nil file nil 'silent)
+          (with-temp-buffer
+            (set-buffer-multibyte nil)
+            (insert-file-contents file t)
+            (unless (equal (buffer-string) plain)
+              (error "A unibyte visit decoded the file as text")))
+          (let ((coding-system-for-read 'binary))
+            (setq buffer (find-file-noselect file)))
+          (with-current-buffer buffer
+            (revert-buffer t t)
+            (unless (and (not enable-multibyte-characters) (equal (buffer-string) plain))
+              (error "Reverting a binary file lost its explicit coding")))))
+    (when (buffer-live-p buffer) (kill-buffer buffer))
+    (delete-file file)))
+
 ;; Literal visits keep the original bytes, including invalid UTF-8.
 ;; Use a normally recognized extension to exercise mode selection.
 (let* ((file (make-temp-file (expand-file-name "literal-") nil ".el"))

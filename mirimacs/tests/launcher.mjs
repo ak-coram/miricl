@@ -77,6 +77,7 @@ try {
     '--eval=(message "diagnostic")', '--eval', "(require 'radix-tree)"]);
   assert.equal(result.stdout, 'loaded a\nαbc');
   assert.match(result.stderr, /diagnostic/u);
+  assert.match(result.stderr, /stderr λ!\r?\n/u);
   const batch = run(['--batch', '--chdir', work, '-L', 'lib one', '-l', 'mirimacs-test-launch',
     '-f', 'mirimacs-test-batch-input'], 0, 'αβ\n\nxyz\nend');
   assert.equal(batch.stdout, 'first> second> masked> !!!\ntail> eof> ' +

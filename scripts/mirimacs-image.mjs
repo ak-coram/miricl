@@ -1,4 +1,5 @@
 // Prepare one detached editor checkpoint per target, before library installation.
+import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -46,7 +47,11 @@ async function build() {
   const {editorImports, decodeSource} = await import(pathToFileURL(path.resolve(site, 'host.mjs')));
   const options = {imports: editorImports({source}), processDirectory: false,
     onOutput: text => process.stdout.write('[' + target + '] ' + text)};
-  let vm = await loadMiricl(base, {target, ...options});
+  // A user module links to this target's compiler, runtime and editor.
+  // Compute its cache namespace once, before shipping the startup image.
+  const runtime = await readFile(base);
+  const abi = createHash('sha256').update(target).update(runtime);
+  let vm = await loadMiricl(runtime, {target, ...options});
   let phase = 'mount';
   async function stage(name) {
     phase = name;
@@ -62,14 +67,18 @@ async function build() {
         'process', 'pipe', 'interop', 'time', 'session'].map(name => 'miriel/' + name + '.lisp'),
       'compatibility/utf8.lisp',
       ...['buffer', 'properties', 'overlay', 'characters', 'charset-map', 'keymap', 'regexp', 'threads', 'motion', 'syntax', 'parse',
-        'comments', 'scan', 'platform', 'window', 'configuration', 'bidi', 'files', 'process', 'pipe',
+        'comments', 'scan', 'platform', 'window', 'configuration', 'bidi', 'elw', 'files', 'process', 'pipe',
         'evaluation', 'faces', 'commands']
         .map(name => 'mirimacs/' + name + '.lisp'),
       'miriel/target.el', 'miriel/interop.el', 'miriel/cl-generic.el', 'miriel/eieio.el',
       'mirimacs/editor.el',
       'mirimacs/cua.el',
       ...(target === 'node' ? ['mirimacs/command-line.el'] : []),
-    ]) vm.mountFile('/' + file, await read(file));
+    ]) {
+      const bytes = await read(file);
+      abi.update(file).update(bytes);
+      vm.mountFile('/' + file, bytes);
+    }
     await stage('build');
     if (target === 'node') {
       // The first loadup already needs the case tables. Expand the table
@@ -96,6 +105,7 @@ async function build() {
       vm.close();
       vm = await loadMiricl(checkpoint, options);
     }
+    vm.mountFile('/mirimacs/elw-abi', Buffer.from(abi.digest('hex')));
     await stage('compile');
     for (const [file, bytes] of data) vm.mountFile(dataRoot + file, bytes);
     vm.mountFile('/mirimacs/data', lines(data.keys()));

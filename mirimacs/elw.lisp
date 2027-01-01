@@ -1,0 +1,238 @@
+;;;; Native initializers for user files. Keep the editor's live bindings,
+;;;; closures and source reader out of the saved object graph.
+(in-package #:miriel)
+
+(defun editor-elw-symbol (name)
+  (miricl-compiler::compiler-primitive 10 1 name))
+
+(defun editor-elw-entry (expanded)
+  ;; Resolve forward calls as in a compiled library. Macros can themselves
+  ;; load files and evaluate new source in the ordinary editor environment.
+  (let* ((*el-compiling-library* t)
+         (*el-file-expander*
+           (lambda (form)
+             (let ((*el-compiling-library* nil) (*el-file-expander* nil))
+               (el-macroexpand form nil t))))
+         (unit (el-hir-unit nil
+                 (lambda ()
+                   (el-hir-at-source expanded nil (lambda () (el-lower-expanded expanded nil))))
+                 nil)))
+    ;; An explicit entry gives the module the same ABI as COMPILE-FILE.
+    ;; Emit just once, for both this load and the file on disk.
+    (multiple-value-bind (bytes pools debug)
+        (miricl-compiler:emit-native-module unit :entries (list (first (miricl-compiler:hir-unit-functions unit))))
+      (let ((code (map 'string #'code-char bytes)))
+        (when debug (setf (svref debug 0) code))
+        (miricl-compiler::native-file-entry code debug 0 (first pools))))))
+
+(defun editor-elw-link (entry debug)
+  (multiple-value-bind (fn native)
+      (miricl-compiler::compiler-primitive 17 (svref entry 1) (svref entry 2) 'submission)
+    (unless native (error "Cannot install native Elisp initializer."))
+    (if debug (miricl-compiler::compiler-primitive 34 fn debug (svref entry 4)) fn)))
+
+(defun editor-elw-dump (entry records seen)
+  ;; Preserve shared and circular data, including text properties held in
+  ;; the editor's weak table. Decline objects needing executable recipes
+  ;; or live identities, before the FASL writer can invoke MAKE-LOAD-FORM.
+  (let ((work (list entry)) (visited (make-hash-table :test 'eq)) properties)
+    (loop while work for object = (pop work)
+          unless (or (symbolp object) (integerp object) (characterp object)
+                     (gethash object seen) (gethash object visited)) do
+      (setf (gethash object visited) t)
+      (cond ((consp object) (push (car object) work) (push (cdr object) work))
+            ((el-string-p object)
+             (unless (eq object (el-string-data object)) (return-from editor-elw-dump nil))
+             (let ((runs (el-string-runs object)))
+               (when runs
+                 (push (cons object runs) properties)
+                 (push runs work))))
+            ((simple-vector-p object) (loop for element across object do (push element work)))
+            ((or (bit-vector-p object)
+                 (and (floatp object) (not (or (el-nan-p object) (el-infinite-p object))))))
+            (t (return-from editor-elw-dump nil))))
+    (progv (mapcar #'editor-elw-symbol '("%FASL-RECORDS" "%FASL-SEEN" "%FILE-LOAD-VALUES"))
+        (list records seen nil)
+      (funcall (editor-elw-symbol "%FASL-DUMP") (cons entry properties)))))
+
+(defun editor-elw-data-p (records)
+  ;; The file reader checks record shapes and edges. Restrict its general
+  ;; reconstruction machinery to passive data. The numeric reader must not
+  ;; see dispatch syntax, nor may an array type refer back into its array
+  ;; or ask the type system to expand an arbitrary type.
+  (flet ((vector-type-p (item)
+           (or (equal item '(4 "T" "COMMON-LISP" 0))
+               (equal item '(4 "BIT" "COMMON-LISP" 0))
+               (and (= (first item) 5)
+                    (equal (aref records (second item)) '(4 "UNSIGNED-BYTE" "COMMON-LISP" 0))
+                    (let ((tail (aref records (third item))))
+                      (and (= (first tail) 5)
+                           (member (aref records (second tail)) '((1 "8") (1 "32")) :test #'equal)
+                           (= (first (aref records (third tail))) 0)))))))
+    (loop for record across records always
+      (case (first record)
+        ((0 2 3 4 5) t)
+        (1 (every (lambda (c) (find c "0123456789.+-eEdDfF")) (second record)))
+        (6 (and (= (length (second record)) 1) (vector-type-p (aref records (third record)))))))))
+
+(defun editor-write-elw (file source path identity)
+  (let ((records (make-array 32 :adjustable t :fill-pointer 0))
+        (seen (make-hash-table :test 'eq)) roots)
+    (flet ((emit (expanded)
+             (let ((entry (editor-elw-entry expanded)))
+               ;; Freeze each literal at first use, before user code is
+               ;; allowed to mutate it. Never retry a failed initializer.
+               (when records
+                 (let ((root (ignore-errors (editor-elw-dump entry records seen))))
+                   (if root (push root roots) (setq roots nil records nil seen nil))))
+               (funcall (editor-elw-link entry (svref entry 3))))))
+      (eval-source source :file file :mode :native
+                   :include (lambda (form) (el-run-form form nil nil nil #'emit) nil)))
+    (and records
+         (ignore-errors
+           (when (editor-elw-data-p records)
+             (funcall (editor-elw-symbol "%FASL-WRITE") path (nreverse roots) records identity)
+             t)))))
+
+(defun editor-elw-restore (root)
+  (let* ((data (miricl-compiler::compiler-primitive 27 root))
+         (entry (car data))
+         (debug (funcall (editor-elw-symbol "%CHECK-NATIVE-INITIALIZER") entry)))
+    (miricl-compiler::compiler-list-length (cdr data) "Elisp string properties")
+    (dolist (item (cdr data))
+      (unless (and (consp item) (el-string-p (car item))
+                   (plusp (miricl-compiler::compiler-list-length (cdr item) "Elisp string runs")))
+        (error "Invalid Elisp string properties."))
+      (let ((end (length (car item))))
+        (dolist (run (cdr item))
+          (unless (and (consp run) (integerp (car run)) (<= 0 (car run)) (< (car run) end)
+                       (evenp (miricl-compiler::compiler-list-length (cdr run) "Elisp property list")))
+            (error "Invalid Elisp string run."))
+          (setq end (car run)))
+        (unless (zerop end) (error "Missing first Elisp string run.")))
+      (el-store-string-runs (car item) (cdr item) t))
+    (editor-elw-link entry debug)))
+
+(defun editor-read-elw (path identity)
+  ;; Ordinary LOAD interleaves reconstruction and execution. Finish all
+  ;; validation and linking before the caller starts the first initializer.
+  (with-open-file (stream path :element-type '(unsigned-byte 8))
+    (funcall (editor-elw-symbol "%FASL-READ-HEADER") stream)
+    (let ((end (funcall (editor-elw-symbol "%FASL-SECTION-END") stream)))
+      (unless (= end (file-length stream)) (error "Trailing Elisp cache data."))
+      (destructuring-bind (roots records key)
+          (miricl-compiler::read-unit-payload stream end :metadata t)
+        (unless (equal key identity) (return-from editor-read-elw nil))
+        (unless (editor-elw-data-p records) (error "Unsupported Elisp cache literal."))
+        (let ((n (length records))
+              (miricl-compiler::*location-dictionary* (make-hash-table :test 'equal)))
+          (progv (mapcar #'editor-elw-symbol '("%FASL-RECORDS" "%FASL-VALUES" "%FASL-STATES"
+                                              "%FASL-READTABLE" "%FASL-DEBUG"))
+              (list records (make-array n) (make-array n :initial-element 0) (copy-readtable nil) t)
+            (unwind-protect (cons t (mapcar #'editor-elw-restore roots))
+              (miricl-compiler::compiler-primitive 34 nil nil 0))))))))
+
+;; The build stamps the compiler, target and editor identity into the image.
+(defvar *editor-elw-abi* nil)
+
+(defun editor-elw-identity (file source)
+  ;; A macro can capture the spelling of load-file-name. Hash that exact
+  ;; path and the decoded input the compiler sees, independent of mtimes.
+  (flet ((digest (text) (el-hash-hex (editor-host-digest (el-intern "sha256") text))))
+    (let* ((name (editor-basename file))
+           (end (search ".el" name :from-end t)))
+      (when (and end (member (subseq name end) '(".el" ".el.gz") :test #'equal))
+        (let ((suffix (concatenate 'string (digest file) "-" (digest source) ".elw")))
+          (concatenate 'string *editor-elw-abi* "/"
+                       ;; Omit the decorative stem if the component would
+                       ;; exceed NAME_MAX. Both hashes cover the full inputs.
+                       (if (and (plusp end) (<= (+ end 1 (length suffix)) 255))
+                           (concatenate 'string
+                             (substitute-if-not (code-char 95)
+                               (lambda (c) (and (< (char-code c) 128) (or (alphanumericp c) (char= c #\-))))
+                               (subseq name 0 end)) "-")
+                           "")
+                       suffix))))))
+
+(miricl:target-case
+  (:node
+   (defun editor-elw-attributes (path directory follow)
+     ;; Never follow links within the cache. Only accept executable data
+     ;; controlled by this user. Windows uses the user's directory ACL.
+     (let ((info (js:from-js (editor-host-attributes path (if follow 1 0)))))
+       (unless (eq info js:+null+)
+         (let ((mode (el-from-js (js:property info "mode"))))
+           (unless (and (= (ash mode -12) (if directory #o4 #o10))
+                        (or (minusp *el-user-uid*)
+                            (and (= *el-user-uid* (el-from-js (js:property info "uid")))
+                                 (zerop (logand mode #o022)))))
+             (error "Unsafe native Elisp cache path ~A" path)))
+         t)))
+
+   (defun editor-elw-directory (path home create)
+     (unless (editor-elw-attributes path t home)
+       (unless create (return-from editor-elw-directory nil))
+       (let ((missing nil) (name path))
+         (loop until (or (equal name "/") (editor-file-access-p name 0))
+               do (push name missing) (setq name (editor-directory-file (editor-directory name))))
+         (dolist (dir missing) (js:await (editor-host-mkdir dir #o700))))
+       (unless (editor-elw-attributes path t home) (error "Missing cache directory ~A" path)))
+     t)
+
+   (defun editor-elw-store (home key &optional bytes)
+     ;; Recheck on write, after arbitrary library initializers. The editor
+     ;; save service publishes complete files and checks any replacement.
+     (let* ((cache (editor-expand "elw-cache" home))
+            (path (editor-expand key cache)))
+       (when (and (editor-elw-directory home t bytes)
+                  (editor-elw-directory cache nil bytes)
+                  (editor-elw-directory (editor-directory-file (editor-directory path)) nil bytes))
+         (let ((old (and (editor-elw-attributes path nil nil) (editor-read-file path nil nil t)))
+               (*editor-file-modes* #o600))
+           (if bytes (editor-write-file path bytes old) old))))))
+  (:browser
+   (defun editor-elw-store (home key &optional bytes)
+     ;; Cache Storage keeps binary responses across Worker restarts. The
+     ;; synthetic same-origin key is never fetched over the network.
+     (let* ((store (js:await-invoke (js:global "caches") "open" "mirimacs-elw"))
+            (uri (concatenate 'string (js:from-js (js:property (js:global "location") "origin"))
+                              "/.mirimacs/elw-cache/"
+                              (js:from-js (js:call (js:global "encodeURIComponent") home)) "/" key)))
+       (if bytes
+           (js:await-invoke store "put" uri (js:new (js:global "Response") (editor-host-file-value bytes)))
+           (let ((hit (js:await-invoke store "match" uri)))
+             (unless (js:strict-equal hit js:+undefined+)
+               (editor-js-octets (js:new (js:global "Uint8Array") (js:await-invoke hit "arrayBuffer"))))))))))
+
+(defun editor-load-user-library (key file source include)
+  (declare (ignore key))
+  (let* ((home (and *editor-elw-abi* (eq *el-evaluation-mode* :native)
+                    (not (or include *el-compiling-library* *el-source-codes* (el-private-library-p file)))
+                    (js:can-await-p)
+                    (ignore-errors (editor-directory-file (editor-expand (editor-variable "user-emacs-directory"))))))
+         (identity (and home (not (editor-private-path-p home))
+                        (ignore-errors (editor-elw-identity file source)))))
+    (unless identity
+      (return-from editor-load-user-library
+        (eval-source source :file file :mode *el-evaluation-mode* :include include)))
+    ;; The FASL reader and writer use a private virtual file. Do not retain
+    ;; data in the VM between loads or expose partially written entries.
+    (let ((temp (concatenate 'string "/.mirimacs/" (editor-temp-token) ".elw")))
+      (unwind-protect
+           (let ((hit (ignore-errors
+                        (let ((bytes (editor-elw-store home identity)))
+                          (when bytes
+                            (with-open-file (out temp :direction :output :element-type '(unsigned-byte 8)
+                                                 :if-exists :error)
+                              (write-sequence bytes out))
+                            (editor-read-elw temp identity))))))
+             ;; Errors from user code must escape without a second attempt.
+             (cond (hit
+                    (el-initialize-library file
+                      (list* (source-lexical-p source nil) (editor-variable "read-symbol-shorthands") (cdr hit))))
+                   ((editor-write-elw file source temp identity)
+                    (ignore-errors (editor-elw-store home identity (editor-read-file temp nil nil t))))))
+        (ignore-errors (delete-file temp))))))
+
+(in-package #:cl-user)
+(values)

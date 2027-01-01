@@ -11,6 +11,17 @@ import {HostFilesystem} from '../scripts/host-filesystem.mjs';
 const fileTime = seconds => seconds < 0 ? new Date(seconds * 1000) : seconds;
 const lockId = info => [info.dev, info.ino, info.ctimeNs].join(':');
 
+async function isNullDevice(info) {
+  if (!info.isCharacterDevice()) return false;
+  const empty = await fs.stat('/dev/null', {bigint: true});
+  return empty.isCharacterDevice() && info.rdev === empty.rdev;
+}
+
+function sameDevice(info, current) {
+  return current.isCharacterDevice() && info.dev === current.dev && info.ino === current.ino &&
+    info.rdev === current.rdev;
+}
+
 // Node has no pathconf(_PC_CASE_SENSITIVE). On macOS, compare a changed
 // spelling of an existing entry without creating a test file or following
 // a differently named symlink. Two hard links would be ambiguous.
@@ -168,8 +179,7 @@ class EditorFilesystem extends HostFilesystem {
     if (!info.isCharacterDevice()) throw Error('Not a character device.');
     if (end === -1) {
       // Only the null device is known to return immediate EOF.
-      const empty = await fs.stat('/dev/null', {bigint: true});
-      if (!empty.isCharacterDevice() || info.rdev !== empty.rdev)
+      if (!(await isNullDevice(info)))
         throw Error('Reading a character device requires an end offset.');
       end = 0;
     }
@@ -178,7 +188,7 @@ class EditorFilesystem extends HostFilesystem {
     const input = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NOCTTY | O_NONBLOCK);
     try {
       const current = await input.stat({bigint: true});
-      if (!current.isCharacterDevice() || info.dev !== current.dev || info.ino !== current.ino)
+      if (!sameDevice(info, current))
         throw Error('Device changed before reading.');
       const parts = [];
       let total = 0;
@@ -370,32 +380,42 @@ class EditorFilesystem extends HostFilesystem {
   async copyFile(name, destination, replace, keepTime, ownership, permissions, modes) {
     // Follow an existing target only after checking its canonical path.
     // Never truncate first: source and destination may share an inode.
-    const {O_RDONLY, O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW = 0, O_NONBLOCK = 0} = fs.constants;
-    const flags = O_NOFOLLOW | O_NONBLOCK;
-    const regular = async path => {
-      const file = await this.writablePath(path, true);
-      if (!(await fs.stat(file)).isFile()) throw Error('Not a regular file.');
-      return file;
-    };
-    const source = await fs.open(await regular(name), O_RDONLY | flags);
+    const {O_RDONLY, O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW = 0, O_NOCTTY = 0, O_NONBLOCK = 0} = fs.constants;
+    const flags = O_NOFOLLOW | O_NOCTTY | O_NONBLOCK;
+    const input = await this.writablePath(name, true);
+    if (!(await fs.stat(input)).isFile()) throw Error('Not a regular file.');
+    const source = await fs.open(input, O_RDONLY | flags);
     try {
       const info = await source.stat({bigint: true});
       if (!info.isFile()) throw Error('Not a regular file.');
       const mode = Number(info.mode) & 0o777;
       const target = await this.writablePath(destination, false);
-      let out;
+      let out, sink;
       try {
         out = await fs.open(target, O_WRONLY | O_CREAT | O_EXCL | flags, mode & modes);
       } catch (error) {
         if (error.code !== 'EEXIST' || !replace) throw error;
-        out = await fs.open(await regular(destination), O_WRONLY | flags);
+        const file = await this.writablePath(destination, true);
+        const existing = await fs.stat(file, {bigint: true});
+        if (!existing.isFile()) {
+          // process-file can copy stderr to the null device. Allow only
+          // the byte stream, never truncation or device metadata changes.
+          if (keepTime || ownership || permissions || !(await isNullDevice(existing)))
+            throw Error('Not a regular file.');
+          sink = existing;
+        }
+        out = await fs.open(file, O_WRONLY | flags);
       }
       try {
         const to = await out.stat({bigint: true});
-        if (!to.isFile()) throw Error('Not a regular file.');
-        if (info.ino === to.ino && info.dev === to.dev)
-          throw Error('Input and output files are the same.');
-        await out.truncate(0);
+        if (sink) {
+          if (!sameDevice(sink, to)) throw Error('Device changed before writing.');
+        } else {
+          if (!to.isFile()) throw Error('Not a regular file.');
+          if (info.ino === to.ino && info.dev === to.dev)
+            throw Error('Input and output files are the same.');
+          await out.truncate(0);
+        }
         await out.writeFile(source.createReadStream({autoClose: false}));
         if (ownership && process.platform !== 'win32') {
           try {await out.chown(Number(info.uid), Number(info.gid));}

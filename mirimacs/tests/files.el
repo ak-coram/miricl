@@ -11,6 +11,14 @@
          (equal buffer-file-truename (abbreviate-file-name target))
          (equal buffer-file-number (file-attribute-file-identifier (file-attributes target))))))
 
+(defun mirimacs-test-binary-listing ()
+  ;; A mode's writer owns this representation even with an output override.
+  (setq-local save-buffer-coding-system 'utf-8-unix)
+  (add-hook 'write-contents-functions (lambda () (error "Listing cannot be saved")) nil t)
+  (erase-buffer)
+  (insert "Generated listing")
+  (buffer-modified-p))
+
 (defun mirimacs-test-buffer-handler (_op file)
   (if (equal file "/magic/current") (current-buffer) :missing))
 (put 'mirimacs-test-buffer-handler 'operations '(get-file-buffer))

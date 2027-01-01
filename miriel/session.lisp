@@ -54,6 +54,7 @@
 (defun initialize-session ()
   (reset-terminal-history)
   (el-initialize-process-environment)
+  (el-initialize-network-processes)
   (setq *js-adapters* nil *el-stdout-newline* nil)
   (setf miricl-debugger::*frame-frontend* #'frame-frontend)
   (register-lookup (js:callback #'lookup-function))

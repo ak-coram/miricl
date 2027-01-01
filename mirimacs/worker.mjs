@@ -2,16 +2,24 @@ import {openEditor} from './host.mjs';
 import {linePatch} from './display.mjs';
 import * as loader from './miricl-loader.mjs';
 
-let editor, pending = Promise.resolve(), sent;
+let editor, pending = Promise.resolve(), sent, revision = 0;
 function display(kind, frame, columns, rows) {
   // Only the viewport changes cross the Worker boundary. Resizing and
   // switching buffers can shrink the line vector, even to a single row.
-  const {lines, faces, ...status} = frame;
-  postMessage({kind, frame: status, ...linePatch(frame, sent), columns, rows});
-  sent = {lines, faces, top: frame.top};
+  const {lines, faces, hover, ...status} = frame;
+  postMessage({kind, frame: status, revision: ++revision, ...linePatch(frame, sent), columns, rows});
+  sent = {lines, faces, hover, top: frame.top};
 }
 
 async function dispatch({kind, value, columns, rows, primary}) {
+  if (kind === 'help-echo') {
+    // Queued commands can have replaced the window or its contents.
+    // Never call a help function at coordinates from an older display.
+    const {id, location} = value;
+    if (value.revision !== revision) return postMessage({kind, id, stale: true});
+    const title = await editor.dispatch(kind, location, columns, rows);
+    return postMessage({kind, id, title});
+  }
   let frame;
   if (editor) editor.onRedisplay = view => display('redisplay', view, columns, rows);
   if (kind === 'start') {

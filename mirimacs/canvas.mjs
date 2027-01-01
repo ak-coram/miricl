@@ -42,7 +42,7 @@ function paintRow(ctx, grid, view, row) {
     // Both face runs and the region are UTF-16 offsets in printable text.
     // A region can interrupt a face or cover several separate faces.
     const highlighted = range && offset >= range[0] && offset < range[1];
-    let end = line.length, color = text, fill;
+    let end = line.length, color = text, fill, border = false, mode = false, indicator;
     if (highlighted) {
       end = range[1];
       color = selected;
@@ -57,7 +57,15 @@ function paintRow(ctx, grid, view, row) {
           if (Array.isArray(name)) {
             if (name[0] !== false) color = face(name[0]);
             if (!grid.forced) fill = face(name[1]);
-          } else if (name === 'mode-line' || name === 'mode-line-inactive') fill = face(name);
+          } else if (name === 'vertical-border') border = true;
+          else if (name === 'left-truncation' || name === 'right-truncation' || name === 'fringe') {
+            color = face('shadow');
+            if (name !== 'fringe') indicator = name === 'left-truncation' ? '←' : '→';
+          }
+          else if (name === 'mode-line' || name === 'mode-line-inactive') {
+            mode = true;
+            fill = face(name);
+          }
           else color = face(name);
           end = Math.min(end, runs[run + 1]);
         }
@@ -68,8 +76,21 @@ function paintRow(ctx, grid, view, row) {
       ctx.fillStyle = fill;
       ctx.fillRect(x, top, advance, bottom - top);
     }
-    ctx.fillStyle = color;
-    glyphs(ctx, piece, x, (top + bottom) / 2, cell.width);
+    if (border || mode) {
+      // Share a device-pixel boundary between successive rows. Keep
+      // the entire cell available for grabbing the narrow divider.
+      const rule = Math.max(1, Math.round(scale)) / scale;
+      ctx.fillStyle = text;
+      ctx.globalAlpha = grid.forced ? 1 : 0.35;
+      if (border) ctx.fillRect(Math.round((x + (advance - rule) / 2) * scale) / scale,
+        top, rule, bottom - top);
+      else ctx.fillRect(x, bottom - rule, advance, rule);
+      ctx.globalAlpha = 1;
+    }
+    if (!border) {
+      ctx.fillStyle = color;
+      glyphs(ctx, indicator ?? piece, x, (top + bottom) / 2, cell.width);
+    }
     x += advance;
     offset = end;
   }

@@ -131,7 +131,8 @@ a specific encoding.
 The browser filesystem has no links. It tracks owner permissions for
 the session. These checks do not isolate Lisp or JavaScript code.
 
-In the browser, *Open* imports UTF-8 into a private session. =C-x C-s=
+In the browser, use *Open* or drop UTF-8 files onto the editor to
+import them into the tab's private session. =C-x C-s=
 saves to that session, including new files created with =C-x C-f=.
 *Download* exports the current buffer. Reloading or closing the page
 discards the session, including files saved there.
@@ -143,6 +144,31 @@ For ordinary editing commands, see the [[https://www.gnu.org/software/emacs/manu
 The browser's *Keys* dialog lists shortcuts for the toolbar and system
 clipboard, including alternatives for keys reserved by the browser.
 For example, use =<f2> w= to send =C-w= without closing the tab.
+The *s-* button applies Super to the next key, as in =s-x=.
+
+Drag the vertical divider between windows to change their widths.
+Drag an interior mode line up or down to change window heights.
+The browser pointer shows the resize direction. In either display,
+click the mode line to select its window, middle-click to keep only
+that window, or right-click to close it. Control-middle-click splits
+the window at the clicked column.
+
+The two status characters at the start of the mode line toggle
+read-only and modified state respectively. Click the buffer name to
+visit the previous buffer or right-click it for the next one. Hover
+over these fields in the browser to see their actions.
+
+In buffers such as =M-x ibuffer=, hover over a name to highlight
+it and see the available mouse actions. The browser reads =mouse-face=
+and =pointer= from text and overlays. It uses a common highlight on
+the current row and asks Lisp for =help-echo= only when the pointer
+pauses. The browser displays the result as a tooltip.
+
+Arrows in the browser and =$= signs in the terminal mark truncated
+lines. Set =indicate-buffer-boundaries= to =left= or =right= to show
+buffer ends and scroll arrows. Set =indicate-empty-lines= to =t= to
+mark unused rows below the buffer. Both displays use text cells for
+fringe indicators and keep them out of the buffer and selection.
 
 Use a terminal with SGR mouse reporting. Many terminals let you
 hold Shift while dragging to use their own text selection. The
@@ -186,11 +212,27 @@ The editor supplies =HOME= from the active mount, and starts with
 Elisp can adjust =process-environment= and =exec-path=. Other settings,
 such as an SSH agent socket, require an explicit environment entry.
 On Node, Elisp programs can use =make-process= and =start-process=
-with pipes, process buffers, filters and sentinels. The terminal
-displays output while waiting for input. See the [[file:../miriel/README.org][miriel guide]].
+with pipes, process buffers, filters and sentinels. The Node process
+service also supports plain TCP clients and listeners through
+=make-network-process=. The terminal displays output while waiting for
+input. See the [[file:../miriel/README.org][miriel guide]].
 The browser signals a Lisp error for external processes. Both hosts
 support commandless pipes and process markers for Lisp-driven buffers.
 Pseudoterminals, TRAMP and Magit are still pending.
+
+Browser Elisp can make HTTP and HTTPS requests through the worker's
+[[https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch][Fetch API]]. For example, evaluate this expression to read the editor's
+own HTML page without sending credentials.
+
+#+begin_src emacs-lisp
+(let ((response (js-await (js-invoke (js-global "self") "fetch" "./index.html"
+                                    (js-object "credentials" "omit")))))
+  (list (js-get response "status") (js-await (js-invoke response "text"))))
+#+end_src
+
+The browser enforces cross-origin and mixed-content rules. A remote
+server must allow the page to read its response. Browser builds lack
+the raw TCP connections used by Emacs's =url-retrieve-synchronously=.
 
 * Verify
 

@@ -1475,7 +1475,10 @@ function coreImageParts(bytes) {
 const coreSigned = value => ((value << 1) ^ (value >> 31)) >>> 0;
 const coreUnsigned = value => (value >>> 1) ^ -(value & 1);
 const coreReference = type => type === 'r' || type === 'R';
+const savedEntries = new WeakMap();
 const coreEntryIndex = entry => {
+  const saved = savedEntries.get(entry);
+  if (saved) return saved.index;
   const name = entry?.name;
   if (!/^\d+$/.test(name) || Number(name) > 0xffffffff)
     throw new Error('Missing Wasm function index in Miricl image.');
@@ -3115,6 +3118,11 @@ function nativeLocationChecker({roles, entryStart, single, marked}) {
   };
 }
 
+// Some engines keep a copy of the constructor's entire caller URL for
+// every module. A data URL can contain the whole embedded adapter. Keep
+// that constructor in a short standalone module in data URL embeddings.
+let nativeWasmModule = bytes => new WebAssembly.Module(bytes);
+
 // Preflighting a bundle without a descriptor must inspect the module
 // that will actually supply its entries. A mutable Lisp byte string is
 // the cache key, not the authority for an existing instance.
@@ -3124,7 +3132,7 @@ function cachedNativeModule(owner, imports, code, unmarked) {
   if (!loaded) {
     const [address, size] = vm['native-code-bytes'](key);
     const bytes = new Uint8Array(vm.memory.buffer, address, size).slice();
-    const module = new WebAssembly.Module(bytes);
+    const module = nativeWasmModule(bytes);
     const check = WebAssembly.Module.imports(module).some(row => row.module === 'm' && row.name === 'site')
       ? () => nativeLayout(module, bytes, true).bounds[3](null) : null;
     if (unmarked && check) check();
@@ -3156,7 +3164,7 @@ function bindNativeLocations(owner, imports) {
       // for byte before the runtime can attach any of its maps.
       const [address, size] = vm['native-code-bytes'](code);
       const bytes = new Uint8Array(vm.memory.buffer, address, size);
-      const {bounds} = nativeLayout(new WebAssembly.Module(bytes), bytes, true);
+      const {bounds} = nativeLayout(nativeWasmModule(bytes), bytes, true);
       bounds[3](vectors.read(info, 0), vectors.read(info, 1), ids, vectors, false);
       return null;
     } catch (error) {
@@ -3794,14 +3802,15 @@ const pollTypes = [0x7e, 0x7f, 0x7f];
 function promoteNative(bytes, offsets) {
   const promoted = bytes.slice();
   for (const offset of offsets) promoted[offset] = 1;
-  return new WebAssembly.Module(promoted);
+  return nativeWasmModule(promoted);
 }
 function instantiateNative(module, bytes, vm, imports, descriptors, promoted) {
   // WebAssembly ref.eq accepts eqref operands. Compare the actual exported
   // Wasm functions here, preserving identity across every module instance.
   if (descriptors.some(entry => entry.module === "m" && entry.name === "same-entry"))
-    imports = {__proto__: null, ...imports, m: {__proto__: null, ...imports.m,
-      "same-entry": (actual, expected) => actual === expected}};
+    imports = {__proto__: null, ...imports, m: {__proto__: imports.m,
+      "same-entry": (actual, expected) => actual === expected ||
+        (savedEntries.get(actual)?.target ?? actual) === (savedEntries.get(expected)?.target ?? expected)}};
   if (!promoted && !descriptors.some(entry => entry.module === "p" ||
       entry.module === "m" && entry.name === "poll-token")) {
     return new WebAssembly.Instance(module, imports);
@@ -3863,7 +3872,7 @@ function instantiateNative(module, bytes, vm, imports, descriptors, promoted) {
   const epoch = vm["poll-epoch-base"], active = vm["thread-active"];
   const token = vm["poll-epoch-token"], debug = vm["debug-evaluating"];
   if (!epoch || !active || !token || (offsets.length === 3 && !debug)) {
-    if (promoted) module = new WebAssembly.Module(bytes);
+    if (promoted) module = nativeWasmModule(bytes);
     return new WebAssembly.Instance(module, {...imports, p: {epoch: 0n, active: 1, debug: 1}});
   }
 
@@ -3873,7 +3882,7 @@ function instantiateNative(module, bytes, vm, imports, descriptors, promoted) {
     module = promoteNative(bytes, offsets);
   return new WebAssembly.Instance(module, {
     ...imports, p: {epoch, active, debug},
-    m: {__proto__: null, ...imports.m, "poll-token": token},
+    m: {__proto__: imports.m, "poll-token": token},
   });
 }
 
@@ -3911,11 +3920,8 @@ function exposeNativeEntries(bytes, indices, aliases, part) {
   return result.result();
 }
 
-// A saved closure or a fresh proof can need any defined function. Expose
-// these in one compilation, even before worker discovery knows the live
-// indices. Section 7 follows all imports, so poll offsets stay fixed.
-function expandSavedNative(bytes) {
-  let first = 0, count = 0, promoted;
+function savedNativeHeader(bytes) {
+  let first = 0, count = 0, promoted, functions;
   for (const part of wasmSections(bytes)) {
     const {kind, payload} = part;
     if (kind === 2) {
@@ -3936,36 +3942,204 @@ function expandSavedNative(bytes) {
         reader.word();
       }
     } else if (kind === 3) {
+      functions = part;
       count = new CoreReader(payload).word();
       if (16 * count >= bytes.length) return;
     } else if (kind === 7 && count) {
-      const expanded = {first, end: first + count, promoted};
-      expanded.bytes = exposeNativeEntries(bytes, expanded, null, part);
-      if (expanded.bytes) return expanded;
-      return;
+      return {first, count, promoted, functions, exports: part};
     }
   }
 }
 
-function compileSavedNative(bytes) {
+// A saved closure or a fresh proof can need any defined function. Expose
+// these in one compilation, even before worker discovery knows the live
+// indices. Section 7 follows all imports, so poll offsets stay fixed.
+function expandSavedNative(bytes, header) {
+  if (!header) return;
+  const {first, count, promoted} = header;
+  const expanded = {first, end: first + count, promoted};
+  expanded.bytes = exposeNativeEntries(bytes, expanded, null, header.exports);
+  if (expanded.bytes) return expanded;
+}
+
+function validatedNativeHeader(bytes) {
   // An extra export can declare REF.FUNC and promotion can permit a
-  // GLOBAL.SET. Validate the original before either change.
-  const expanded = WebAssembly.validate(bytes) && expandSavedNative(bytes);
+  // GLOBAL.SET. Validate the original before either change. The ordinary
+  // constructor diagnoses a rejected module with the engine's exact error.
+  return WebAssembly.validate(bytes) ? savedNativeHeader(bytes) ?? null : null;
+}
+
+function compileSavedNative(bytes, header = validatedNativeHeader(bytes)) {
+  const expanded = expandSavedNative(bytes, header);
   if (expanded) {
     const {bytes: copy, promoted} = expanded;
     try {
-      return {module: promoted ? promoteNative(copy, promoted) : new WebAssembly.Module(copy), expanded};
+      return {module: promoted ? promoteNative(copy, promoted) : nativeWasmModule(copy), expanded};
     } catch (error) {
       // A colliding name or engine export limit needs exact aliases.
       if (!(error instanceof WebAssembly.CompileError)) throw error;
     }
   }
-  return {module: new WebAssembly.Module(bytes)};
+  return {module: nativeWasmModule(bytes)};
 }
 
-function loadNativeInstance(module, bytes, vm, imports, requested, listed, prepared) {
+// Eager machine-code generation can cost many times the size of the saved
+// Wasm. Keep native modules with a fixed entry table in their precompiled
+// form until first use. These three shared adapter modules provide a batch
+// of forwarding functions for each saved signature. Sixty-four slots keep
+// every I32.CONST a single signed byte. Allocate more batches as needed.
+const forwardingModules = [];
+function appendSection(writer, kind, payload) {
+  writer.byte(kind);
+  writer.word(payload.length);
+  writer.append(payload);
+}
+function forwardingModule(arity) {
+  const module = new CoreWriter(), code = new CoreWriter();
+  module.append([0,97,115,109,1,0,0,0]);
+  appendSection(module, 1, [2,96,0,0,96,arity,...Array(arity).fill(externref),1,externref]);
+  appendSection(module, 2, [1,1,109,1,102,0,0]); // m.f, the initializer
+  appendSection(module, 3, [64,...Array(64).fill(1)]);
+  appendSection(module, 4, [1,funcref,1,64,64]);
+  appendSection(module, 7, [1,1,116,1,0]); // t, the private target table
+  // Export only the table. Take just the needed forwarders out of it,
+  // leaving their slots empty until first use.
+  appendSection(module, 9, [1,0,65,0,11,64,...Array.from({length:64}, (_, i) => i + 1)]);
+  code.word(64);
+  for (let i = 0; i < 64; i++) {
+    // TABLE.GET, REF.IS_NULL, IF, CALL initializer, END. The initializer
+    // returns before any native code can yield, throw or call back into us.
+    const body = [0,65,i,37,0,209,4,64,16,0,11];
+    for (let j = 0; j < arity; j++) body.push(32,j);
+    body.push(65,i,19,1,0,11); // RETURN_CALL_INDIRECT
+    code.byte(body.length);
+    code.append(body);
+  }
+  appendSection(module, 10, code.result());
+  return nativeWasmModule(module.result());
+}
+
+function forwardSavedNative(bytes, vm, imports, requested, arities) {
+  const bindings = new Map(), batches = [];
+  let pending = [];
+  function initialize() {
+    // No start functions or imported tables. Installation does not run
+    // guest code. Publish all targets together from this exact instance.
+    const loaded = loadNativeInstance(null, bytes, vm, imports, requested, false);
+    for (const [table, slot, saved] of pending) {
+      saved.target = loaded.bindings.get(saved.index);
+      table.set(slot, saved.target);
+    }
+    bytes = requested = pending = null;
+  }
+  for (const index of requested) {
+    const arity = arities.get(index);
+    let batch = batches[arity];
+    if (!batch || batch.used === 64) {
+      const module = forwardingModules[arity] ??= forwardingModule(arity);
+      const {exports} = new WebAssembly.Instance(module, {m:{f:initialize}});
+      batches[arity] = batch = {table: exports.t, used: 0};
+    }
+    const slot = batch.used++, entry = batch.table.get(slot);
+    batch.table.set(slot, null);
+    const saved = {index};
+    savedEntries.set(entry, saved);
+    bindings.set(index, entry);
+    pending.push([batch.table, slot, saved]);
+  }
+  return bindings;
+}
+
+// Check the complete, unchanged Wasm before considering this path. Use
+// a disposable module with the exact import/type prefix and a trap body
+// per distinct signature to link the imports and validate every table
+// slot without retaining machine code for the whole library. Only the
+// original bytes can supply executable entries or proof authority.
+function deferSavedNative(bytes, vm, imports, requested, listed, header) {
+  const {functions, first, promoted} = header;
+  const tableExport = [1,7,101,110,116,114,105,101,115,1,0]; // entries
+  const original = header.exports.payload;
+  if (original.length !== tableExport.length || !original.every((v, i) => v === tableExport[i])) return;
+  // The probe exposes fewer aliases than activation. For poll modules,
+  // leave the exact size check to the eager loader unless even all defined
+  // functions fit. The count can grow by four bytes and each alias needs
+  // at most a length, '_' and ten digits, a kind and a five-byte index.
+  if (promoted && original.length + 4 + 18 * header.count > nativeInterfaceLimit) return;
+  const types = new Map(), indices = new Uint32Array(header.count);
+  const declarations = new CoreReader(functions.payload);
+  declarations.word();
+  for (let i = 0; i < indices.length; i++) {
+    const type = declarations.word();
+    if (!types.has(type)) types.set(type, first + types.size);
+    indices[i] = types.get(type);
+  }
+  const check = new CoreWriter();
+  check.append(bytes.subarray(0, 8));
+  for (const {kind, payload, start, end} of wasmSections(bytes)) {
+    if (kind === 3 || kind === 10) {
+      const section = new CoreWriter();
+      section.word(types.size);
+      for (const type of types.keys()) {
+        if (kind === 3) section.word(type);
+        else section.append([3,0,0,11]); // no locals, UNREACHABLE, END
+      }
+      appendSection(check, kind, section.result());
+    } else if (kind === 9) {
+      const reader = new CoreReader(payload), section = new CoreWriter();
+      let active = false;
+      for (let n = reader.word(); n--; ) {
+        const flags = reader.word();
+        if (flags === 3 && !reader.byte()) {
+          for (let k = reader.word(); k--; ) reader.word();
+          continue;
+        }
+        if (flags || active || reader.byte() !== 65 || reader.byte() || reader.byte() !== 11) return;
+        active = true;
+        const length = reader.word();
+        section.append([1,0,65,0,11]);
+        section.word(length);
+        for (let j = 0; j < length; j++) {
+          const index = indices[reader.word() - first];
+          if (index === undefined) return;
+          section.word(index);
+        }
+      }
+      if (!active) return;
+      appendSection(check, kind, section.result());
+    } else if ([0,1,2,4,7].includes(kind)) check.append(bytes.subarray(start, end));
+    else return;
+  }
+  const aliases = {first, end: first + types.size};
+  const probe = exposeNativeEntries(check.result(), aliases);
+  if (!probe) return;
+  const module = promoted ? promoteNative(probe, promoted) : nativeWasmModule(probe);
+  const {imports: descriptors, compact, bounds} = nativeLayout(module, bytes, listed, aliases);
+  if (!compact) return;
+  const instance = instantiateNative(module, probe, vm, imports, descriptors, promoted);
+  bindCompactNativeEntries(compact, instance, vm, null, requested);
+  const arities = new Map();
+  for (const index of requested) {
+    const signature = indices[index - first];
+    if (signature === undefined) return;
+    const entry = instance.exports['_' + signature];
+    const valid = vm['native-entry-valid'];
+    const arity = valid(entry, 0) ? 2 : valid(entry, 1) ? 5 : valid(entry, 2) ? 17 : 0;
+    if (!arity) return;
+    arities.set(index, arity);
+  }
+  return {bindings: forwardSavedNative(bytes, vm, imports, requested, arities), bounds};
+}
+
+function loadNativeInstance(module, bytes, vm, imports, requested, listed, prepared, defer) {
   let expanded = prepared?.expanded;
-  if (!module) ({module, expanded} = compileSavedNative(bytes));
+  if (!module) {
+    const header = validatedNativeHeader(bytes);
+    if (header && defer) {
+      const saved = deferSavedNative(bytes, vm, imports, requested, listed, header);
+      if (saved) return saved;
+    }
+    ({module, expanded} = compileSavedNative(bytes, header));
+  }
   // Only discovery can tell which saved modules require source checks.
   // Repeat a failed speculative scan for the ordinary diagnostic.
   if (listed && !prepared?.bounds) prepared = undefined;
@@ -3988,7 +4162,7 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed, prepa
   if (expanded) for (const index of targets) {
     if (index >= expanded.first && index < expanded.end) continue;
     expanded = null;
-    module = new WebAssembly.Module(bytes);
+    module = nativeWasmModule(bytes);
     break;
   }
   let names;
@@ -4009,7 +4183,7 @@ function loadNativeInstance(module, bytes, vm, imports, requested, listed, prepa
     }
     if (missing.size) {
       bytes = exposeNativeEntries(bytes, missing, names);
-      module = new WebAssembly.Module(bytes);
+      module = nativeWasmModule(bytes);
     }
   }
   const instance = instantiateNative(module, bytes, vm, imports, descriptors, expanded?.promoted);
@@ -4078,6 +4252,7 @@ if (import.meta.url.endsWith(nativeWorkerTag) && typeof DedicatedWorkerGlobalSco
   };
 }
 
+const largeNativeColumn = ({source, lengths}) => source.length > 2 * 1024 * 1024 || lengths.length > 1024;
 function startNativeWorker(payload) {
   if (!payload || payload.byteLength < 262144 ||
       typeof Worker !== 'function' || !import.meta.url.startsWith('data:')) return;
@@ -4099,7 +4274,7 @@ function startNativeWorker(payload) {
       timer = setTimeout(() => resolve(null), 5000);
     }).finally(close);
     function submit(source, lengths) {
-      if (!worker || source.length < 131072 || source.length > 2 * 1024 * 1024 || lengths.length > 1024) return;
+      if (!worker || source.length < 131072 || largeNativeColumn({source, lengths})) return;
       try {
         const data = [source.slice(), lengths.slice()];
         worker.postMessage(data, data.map(a => a.buffer));
@@ -4136,7 +4311,7 @@ function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
   // page directories need a later pass over their target layouts.
   const typedObjects = [];
   const wide = kind => kind === 'l' || kind === 'L';
-  const columns = coreFieldColumns(types);
+  let columns = coreFieldColumns(types);
   function descriptor(layout, mask, fresh, prefix) {
     const {signature, entry} = layout;
     if (entry >= 0 && !(mask & 1 << entry)) throw new Error("Missing native entry in Miricl image.");
@@ -4204,7 +4379,8 @@ function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
     streams.push(column);
     return column;
   }
-  const streams = [], headers = open();
+  const streams = [];
+  let headers = open();
   function openBytes() {
     const data = new RestoreColumn(unpackCoreBytes(open()));
     streams.push(data);
@@ -4240,7 +4416,8 @@ function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
     if (end > words.length) {
       // Budget a common three-word row plus one extra word per object.
       // Bound the initial estimate even for very large header streams.
-      const estimate = words.length ? Math.ceil(words.length * 1.5) : Math.min(objectCount * 4, 1 << 24);
+      const estimate = Math.max(Math.ceil(words.length * 1.5),
+        Math.min(objectCount * 4, words.length ? words.length * 2 : 1 << 24));
       const capacity = Math.min(0xffffffff, Math.max(end, estimate));
       const grown = new Uint32Array(capacity);
       grown.set(words);
@@ -4575,7 +4752,10 @@ function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
     const prepared = job && (yield job);
     if (prepared && prepared.items.length !== nativeBytes.size)
       throw new Error('Invalid native module count in Miricl image.');
-    const data = new RestoreColumn(prepared?.bytes ?? unpackCoreBytes(new CoreReader(source)));
+    const bytes = prepared?.bytes ?? unpackCoreBytes(new CoreReader(source));
+    // Raw byte columns can still alias the input. Deferred initialization
+    // must use exactly the private bytes checked during restoration.
+    const data = new RestoreColumn(!source[0] && largeNativeColumn(nativeColumn) ? bytes.slice() : bytes);
     streams.push(data);
     let index = 0;
     for (const [id, row] of nativeBytes) {
@@ -4588,6 +4768,12 @@ function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
       streams.some(column => column.position !== column.bytes.length))
     throw new Error("Unexpected data after Miricl image.");
   if (orphan) invalidPackedStorage(orphan);
+  const defer = nativeColumn && largeNativeColumn(nativeColumn);
+  // All fields now live in WORDS. Release the column buffers before the
+  // engine allocates native instances and the remaining graph identities.
+  for (const layout of layouts) if (layout) layout.columns = null;
+  streams.length = rows.length = 0;
+  columns = headers = group = nativeColumn = null;
   const view = new DataView(words.buffer);
   function readArrayReferences(offset, visit) {
     const length = words[offset];
@@ -4617,7 +4803,7 @@ function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
       if (module.size !== undefined && bytes.length !== module.size)
         throw new Error('Invalid native code size in Miricl image.');
       const {bindings, bounds} = loadNativeInstance(prepared?.module,
-        bytes, vm, runtimeImports, module.entries, module.debug, prepared);
+        bytes, vm, runtimeImports, module.entries, module.debug, prepared, defer);
       if (bounds) listingBounds.set(objects[code >>> 1], bounds);
       modules.set(code, bindings);
     } else {
@@ -4632,6 +4818,7 @@ function* restoreCore(vm, imageBytes, runtimeImports, tables, parallel) {
       modules.set(code, entries);
     }
   }
+  nativeBytes.clear();
   function resolve(word, layout, slot) {
     if (!word) return null;
     if (word & 1) return coreUnsigned(word >>> 1);
@@ -5246,6 +5433,10 @@ export class Miricl {
     runtimeImports.m = Object.create(null);
     for (const [name, value] of Object.entries(this.vm))
       if (name.startsWith('native-')) runtimeImports.m[name.slice(7)] = value;
+    // Poll and identity overrides inherit only this VM's fixed namespace.
+    // Delayed linking must see the same imports as the initial checks.
+    Object.freeze(runtimeImports.m);
+    Object.freeze(runtimeImports);
     this.onOutput = onOutput;
     this.onThreadError = onThreadError;
     this.onDebugger = onDebugger;
@@ -5372,6 +5563,11 @@ export class Miricl {
   }
 
   static async instantiate(bytes, options) {
+    if (import.meta.url.startsWith('data:')) {
+      // Keep the import dynamic through bundling and adapter extensions.
+      const url = new URL('data:text/javascript,export default bytes=>new WebAssembly.Module(bytes)');
+      nativeWasmModule = (await import(url)).default;
+    }
     const isModule = Object.prototype.toString.call(bytes) === '[object WebAssembly.Module]';
     const sections = isModule ? WebAssembly.Module.customSections(bytes, 'miricl.core') : [];
     if (sections.length > 1) throw new Error('Duplicate Miricl image sections.');

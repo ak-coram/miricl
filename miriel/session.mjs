@@ -1,7 +1,7 @@
 // Bundle against the adapter from the exact base image. Each VM owns its
 // callbacks, terminal input and in-flight request.
 import {Miricl} from 'miricl:adapter';
-import {runProcess, startProcess, processEnvironment} from './process.mjs';
+import {runProcess, startProcess, startNetwork, processEnvironment} from './process.mjs';
 export {Miricl, MiriclError} from 'miricl:adapter';
 
 const instantiate = Miricl.instantiate.bind(Miricl);
@@ -32,6 +32,10 @@ Miricl.instantiate = async (image, {dev, imports, processDirectory, ...options} 
     startProcess(...args) {
       if (!vm.threads) throw Error('Asynchronous subprocesses require a scheduler.');
       return startProcess(directory, requests, ready, ...args);
+    },
+    startNetwork(...args) {
+      if (!vm.threads) throw Error('Network processes require a scheduler.');
+      return startNetwork(directory, requests, ready, ...args);
     },
     source: () => active.source, file: () => active.file,
     lookup(fn) {lookup = fn;},

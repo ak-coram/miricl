@@ -2616,12 +2616,18 @@ confers no [[*Executable permissions][execution permission]].
    entries before publishing roots. Restored functions retain their
    captures and literal identities. The loader validates the original
    module before adding private export aliases for saved closure entries
-   and adapting interrupt globals. When these transformations are safe,
-   one compiled module serves all entries. The original bytes remain
-   available for proof checks, inspection and the next save. Name
-   collisions and unsupported layouts retain the ordinary restore path.
+   and adapting interrupt globals. The original bytes remain available
+   for proof checks, inspection and the next save.
+   For large columns the loader can delay engine instantiation of native
+   modules with a fixed entry table. It validates the complete Wasm and
+   checks imports and table signatures using a temporary module with
+   the same types. Typed forwarding functions preserve the saved entry
+   indices. The first call links the original precompiled code to the
+   same VM, fills the private target tables and tail-calls the selected
+   entry. Other layouts use ordinary installation during restore.
 5. The adapter reestablishes eligible projection, grouped call and scalar
-   packet proofs against installed functions. Certificates used only
+   packet proofs against installed functions. Forwarding functions carry
+   no executable permissions from the target. Certificates used only
    at first installation stay absent. Decoders, scheduler and dispatch
    rebuild transient state or take ordinary paths. After graph
    installation the restart hook creates the public main thread against

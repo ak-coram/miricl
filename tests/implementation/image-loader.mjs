@@ -710,6 +710,94 @@ function checkNativeEntries(vm) {
   return {entry, worker, bytes};
 }
 
+// Exercise a saved library larger than the speculative worker's directory.
+// The same packet occurs twice, with distinct narrow and wide workers.
+async function checkSavedLibrary(vm) {
+  const signature = n => [96,n,...Array(n).fill(111),1,111];
+  const part = (id, ...data) => [id, ...word(data.length), ...data];
+  const owner = [6,0,32,0,18,0,11]; // tail-call RETURN1 on local zero
+  const definitions = [
+    ...header, ...part(1,4,...signature(2),...signature(5),...signature(17),...signature(1)),
+    ...part(2,1,1,109,7,...new TextEncoder().encode('return1'),0,3),
+    ...part(3,3,0,1,2), ...part(4,1,112,1,4,4),
+    ...part(7,1,7,...new TextEncoder().encode('entries'),1,0),
+    ...part(9,1,0,65,0,11,4,1,1,2,3),
+  ];
+  const bodies = Buffer.from(part(10,3,...owner,...owner,...owner));
+  const bytes = section(Uint8Array.from([...definitions, ...bodies]),
+    'miricl.entries', [2,2,1,1,6]);
+  const module = new WebAssembly.Module(bytes);
+  const core = vm.vm, box = fixtureValue(vm, '*embedded-image-bytes*');
+  const vector = core['core-object-type'](box), write = core[`core-set:${vector}`];
+  const count = Math.floor(1024 / word(bytes.length).length) + 1;
+  const library = core[`core-new:${vector}`](count + 1);
+  const store = core[`core-set:${core['core-native-bytes-type'].value}`];
+  const address = core['javascript-buffer'](bytes.length);
+  new Uint8Array(core.memory.buffer, address, bytes.length).set(bytes);
+  let code;
+  for (let i = 0; i < count; i++) {
+    const table = new WebAssembly.Instance(module, {m:{return1: core['native-return1']}}).exports.entries;
+    code = core['core-native-code'](null, address, bytes.length);
+    const fn = () => core['core-native-function'](table.get(0), null, null, bytes.length, code);
+    write(library, i, core['native-attach-direct-root'](fn(), table.get(2), 0));
+    if (!i) write(library, count, core['native-attach-direct-root'](fn(), table.get(3), 5));
+  }
+  write(box, 0, library);
+  // A bad signature in an unused slot must fail during restoration.
+  const last = definitions.length - 1;
+  let valid, invalid;
+  try {
+    valid = vm.saveImage();
+    store(code, last, 2);
+    invalid = vm.saveImage();
+  } finally {write(box, 0, null);}
+  await assert.rejects(loadMiricl(invalid), /wrong function signature/u);
+  // Observe only the fixture's own code section. The engine can validate
+  // the interface and prepare dispatch without loading any saved bodies.
+  const {Module} = WebAssembly;
+  let restored, loaded = 0;
+  WebAssembly.Module = new Proxy(Module, {construct(target, args) {
+    if (Buffer.from(args[0]).includes(bodies)) loaded++;
+    return Reflect.construct(target, args);
+  }});
+  try {
+    restored = await loadMiricl(valid);
+    assert.equal(loaded, 0, 'Restoring the library leaves its bodies dormant.');
+    // Resave before first use, then with both initialized and cold modules.
+    for (let pass = 0; pass < 2; pass++) {
+      const before = loaded;
+      const saved = restored.saveImage();
+      restored.close();
+      restored = await loadMiricl(saved);
+      const vm = restored.vm, read = vm[`core-read:${vector}`];
+      const list = read(fixtureValue(restored, '*embedded-image-bytes*'), 0);
+      const narrow = read(list, 0), wide = read(list, count), other = read(list, count - 1);
+      const entry = (fn, worker = false) => {
+        const type = vm['core-object-type'](fn);
+        const name = Object.keys(vm).find(name => name.startsWith(`core-read:${type}:`));
+        const fields = vm[name](fn), slot = name.split(':')[2].indexOf('e');
+        return worker ? entry(fields[slot + 2]) : fields[slot];
+      };
+      assert.equal(entry(narrow), entry(wide));
+      assert.notEqual(entry(narrow), entry(other));
+      assert.deepEqual(restored.javascript.nativeCode(wide, true), {entry: 1, worker: 3, bytes});
+      assert.equal(loaded, before, 'Saving, restoring and inspecting code leave the library dormant.');
+      assert.equal(vm['native-call0'](narrow), narrow);
+      assert.equal(loaded, before + 1, 'First use loads only the called module.');
+      assert.equal(vm['native-call0'](narrow), narrow);
+      assert.equal(entry(wide, true)(wide, ...Array(16).fill(null)), wide);
+      assert.equal(entry(wide)(wide, null), wide);
+      assert.equal(loaded, before + 1, 'All entries share a single activation.');
+      assert.equal(entry(other)(other, null), other);
+      assert.equal(loaded, before + 2, 'A distinct module loads on its own first call.');
+      assert.deepEqual(restored.javascript.nativeCode(narrow, true), {entry: 1, worker: 2, bytes});
+    }
+  } finally {
+    WebAssembly.Module = Module;
+    restored?.close();
+  }
+}
+
 function checkOpaqueString(vm, assign = false) {
   // Mix instruction markers into ordinary data. A long repetitive suffix
   // exercises the expansion limit while preserving a partial final operand.
@@ -1117,6 +1205,7 @@ for (const filename of [image, scripting]) {
       await rejectMalformedDirectories(vm, original);
       await checkReferenceDictionaries(vm, original);
       await checkReferenceRows(vm, original);
+      await checkSavedLibrary(vm);
       const integer = await fs.readFile(new URL('../fixtures/image-large-integer.lisp', import.meta.url), 'utf8');
       await vm.evaluateAsync(integer, {eof: true});
     }

@@ -54,9 +54,11 @@ button[aria-pressed="true"] { color: HighlightText; background: Highlight; borde
   font: inherit;
   font-variant-ligatures: none;
   user-select: text;
-  cursor: text;
+  cursor: inherit;
 }
-#echo { position: relative }
+/* The block cursor uses difference blending. Give it an opaque backdrop
+   here too, as it has on the canvas. */
+#echo { position: relative; background: var(--background) }
 #measure { position: absolute; visibility: hidden; height: var(--line) }
 #input {
   position: absolute;
@@ -80,8 +82,25 @@ button[aria-pressed="true"] { color: HighlightText; background: Highlight; borde
 #echo .cursor { margin-left: var(--gutter) }
 #editor:focus-within .cursor { background: white; border: none; mix-blend-mode: difference }
 #mode, #echo { padding-inline: var(--gutter); flex: 0 0 var(--line) }
-#mode { background: var(--mode-line-inactive, ButtonFace); border: 1px solid ButtonBorder; flex-basis: calc(var(--line) + 2px) }
-#editor:focus-within #mode { background: var(--mode-line, ButtonFace); border-style: outset }
+#mode {
+  position: relative;
+  background: var(--mode-line-inactive, ButtonFace);
+  border-block: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+  flex-basis: calc(var(--line) + 2px);
+  user-select: none;
+}
+#editor:focus-within #mode { background: var(--mode-line, ButtonFace) }
+#mode span { display: inline-block; vertical-align: top; overflow: hidden }
+#mode .divider { width: 1ch; height: var(--line); background: var(--background) }
+#mode .divider::after { content: ''; display: block; width: 1px; height: 100%; margin: auto; background: currentColor; opacity: .35 }
+.mouse-face {
+  position: absolute;
+  height: var(--line);
+  pointer-events: none;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 50%, transparent);
+}
+#mode .mouse-face { margin-left: var(--gutter) }
 body[data-state="failed"] #echo { color: var(--error, red); white-space: pre-wrap; flex: auto }
 kbd { font: 12px var(--mono); background: ButtonFace; border: 1px solid ButtonBorder; padding: 2px 5px }
 dialog { padding: 18px; border: 1px solid ButtonBorder; max-width: min(94vw, 29rem) }
@@ -99,6 +118,8 @@ details p { margin-top: .5rem }
   button svg { display: none }
 }
 @media (forced-colors: active) {
+  .mouse-face { border: 1px solid Highlight }
+  #mode .divider::after { background: CanvasText; opacity: 1; forced-color-adjust: none }
   #lines {
     --background: Canvas;
     --text: CanvasText;

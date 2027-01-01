@@ -26,26 +26,121 @@ export function cells(text, count = Infinity, tabWidth = 8, origin = 0) {
   return cell;
 }
 
-export function characterAt(text, position, tabWidth = 8, origin = 0) {
+export function characterAt(text, position, tabWidth = 8, origin = 0, whole = false) {
   let cell = origin, index = 0;
   for (const char of text) {
     const size = width(glyph(char, cell, tabWidth));
-    if (position < cell + size / 2) break;
+    if (position < cell + (whole ? size : size / 2)) break;
     cell += size;
     index++;
   }
   return index;
 }
 
-// Capture the original window and its painted cells until button 1 is
-// released. Lisp resolves character offsets in that window's buffer.
-export function mouseTarget(view, column, row) {
+// Window controls occupy whole cells. Preserve the fractional coordinate
+// for text hits, where the nearest character boundary matters instead.
+export function windowTarget(view, column, row) {
+  const bottom = view?.screen.length - 2;
+  column = Math.floor(column);
+  if (!view || column < 0 || column >= view.columns || row < 0 || row > bottom ||
+      view.row > bottom) return;
+  const win = view.windows ? view.windows.find(w => w.x <= column && column < w.x + w.width &&
+    w.y <= row && row < w.y + w.height) : view;
+  if (!win) return;
+  const {x = 0, y = 0, columns, rows, height = rows + 1} = win;
+  if (column === x + columns)
+    return {x, y, column, row, axis: 'col', limit: view.columns, title: 'Drag to resize windows'};
+  if (height <= rows || row !== y + rows) return;
+  // A wide glyph that crosses the right edge is omitted. Treat that
+  // last blank cell as ordinary mode line, including on click.
+  const index = column - x < win.modeColumns ? characterAt(win.mode, column - x, 8, 0, true) : win.mode.length;
+  const axis = row < bottom ? 'row' : undefined;
+  let title = 'Select window · Middle click to maximize · Right click to close', highlight;
+  if (index < 2) {
+    title = index === 0 ? 'Toggle read-only' : 'Toggle buffer modification state';
+    highlight = {row, left: column, width: 1};
+  } else if (index >= 4 && index < win.modeNameEnd) {
+    title = 'Left click for previous buffer · Right click for next buffer';
+    highlight = {row, left: x + 4, width: Math.min(win.modeColumns, cells(win.mode, win.modeNameEnd)) - 4};
+  }
+  return {x, y, column, row, index, axis, highlight, limit: bottom + 1,
+    title: axis ? title + ' · Drag to resize' : title};
+}
+
+// Keep the pane under the original press. Send absolute edges, so a
+// dropped motion or a minimum size never accumulates a pointer offset.
+export function startWindowDrag(target, send, button) {
+  const {x, y, column, row, index = 0, axis, limit} = target;
+  let last = (axis === 'col' ? column : row) + 1, moved = false;
+  return (cx, cy, release = false) => {
+    cx = Math.floor(cx);
+    if (cx !== column || cy !== row) moved = true;
+    if (release && !moved) send('window-click', [column, row, index, button].join(','));
+    if (axis && button === 'mouse-1') {
+      const edge = Math.max(0, Math.min(limit, (axis === 'col' ? cx : cy) + 1));
+      if (edge !== last) {
+        send(axis === 'col' ? 'window-width' : 'window-height', [x, y, edge].join(','));
+        last = edge;
+      }
+    }
+  };
+}
+
+function textWindow(view, column, row) {
   if (!view || column < 0 || column >= view.columns || row < 0 || row >= view.screen.length - 2) return;
   const win = view.windows ? view.windows.find(w => w.x <= column && column < w.x + w.columns &&
     w.y <= row && row < w.y + w.rows) : view;
   if (!win?.raw.length) return;
-  const {x = 0, y = 0, raw, start, tabWidth, leftMargin, textColumns} = win;
+  const {x = 0, y = 0, raw, leftMargin, textColumns} = win;
   if (column < x + leftMargin || column >= x + leftMargin + textColumns) return;
+  const clip = win.trim?.[row - y];
+  if ((win.emptyLines && row - y >= raw.length && column < x + 1) ||
+      (clip && (column < x + clip.from || column >= x + clip.limit))) return;
+  return win;
+}
+
+const pointers = new Map([
+  ['text', 'text'], ['arrow', 'default'], ['vdrag', 'default'], ['modeline', 'default'],
+  ['hand', 'pointer'], ['hdrag', 'ew-resize'], ['nhdrag', 'ns-resize'], ['hourglass', 'wait'],
+]);
+
+// Unlike click placement, hover belongs to the whole glyph, including
+// the second cell of a wide character and the visible part of a tab.
+export function bufferTarget(view, column, row) {
+  const win = textWindow(view, column, row);
+  if (!win?.hover || view.row > view.screen.length - 2) return;
+  const {x = 0, y = 0, tabWidth, leftMargin, textColumns} = win;
+  const line = row - y, runs = win.hover[line];
+  if (!runs?.length) return;
+  const raw = win.raw[line], [origin, first] = win.clips?.[line] ?? [0, win.start];
+  const index = characterAt(raw, column - x - leftMargin + first, tabWidth, origin, true);
+  // Each run carries start, end, mouse-face group start (or false),
+  // pointer name and whether the guest can supply help.
+  const stride = 5;
+  for (let i = 0; i < runs.length && runs[i] <= index; i += stride) {
+    if (runs[i + 1] <= index) continue;
+    const group = runs[i + 2], pointer = pointers.get(runs[i + 3]);
+    let highlight;
+    if (!win.noHighlight && Number.isSafeInteger(group)) {
+      let end = i;
+      while (runs[end + stride + 2] === group) end += stride;
+      const clip = win.trim[line];
+      const at = n => leftMargin + cells(raw, n, tabWidth, origin) - first;
+      const left = Math.max(clip?.from ?? leftMargin, at(group));
+      const right = Math.min(clip?.limit ?? leftMargin + textColumns, at(runs[end + 1]));
+      if (left < right) highlight = {row, left: x + left, width: right - left};
+    }
+    return {cursor: pointer ?? (highlight ? 'pointer' : 'text'), highlight,
+      help: runs[i + 4] ? [row, index, x].join(',') : undefined, runs};
+  }
+}
+
+// Capture the original window and its painted cells until button 1 is
+// released. Lisp resolves character offsets in that window's buffer.
+export function mouseTarget(view, column, row) {
+  const win = textWindow(view, column, row);
+  if (!win) return;
+  const {x = 0, y = 0, raw, start, tabWidth, leftMargin} = win;
   const coordinates = (line, index) => (y + line) + ',' + index + ',' + x;
   function position(column, row, encode = coordinates) {
     const line = Math.max(0, Math.min(row - y, raw.length - 1));
@@ -168,19 +263,25 @@ function sameRuns(a, b) {
   return a.length === b?.length && a.every((v, i) => v === b[i]);
 }
 
-export function linePatch({lines, faces, top}, previous) {
+export function linePatch({lines, faces, hover, top}, previous) {
   const before = previous?.lines ?? [];
   const patch = {scroll: 0, changes: [], length: lines.length};
   // An absent faceChanges drops the entire styling vector. An empty
   // patch on a styled screen preserves it, including on point motion.
   if (faces) patch.faceChanges = [];
-  if (before === lines && previous.faces === faces && previous.top === top) return patch;
+  if (hover) patch.hoverChanges = [];
+  if (before === lines && previous.faces === faces && previous.hover === hover && previous.top === top)
+    return patch;
   const scroll = previous ? scrollRows(before, lines, top - previous.top) : 0;
   patch.scroll = scroll;
   for (let i = 0; i < lines.length; i++) {
     if (lines[i] !== before[i + scroll]) patch.changes.push([i, lines[i]]);
     if (faces && !sameRuns(faces[i], previous?.faces?.[i + scroll]))
       patch.faceChanges.push([i, faces[i]]);
+    // A changed property can replace a help function without changing
+    // its visible bounds. Preserve the row identity only on a clean row.
+    if (hover && (hover[i] || undefined) !== (previous?.hover?.[i + scroll] || undefined))
+      patch.hoverChanges.push([i, hover[i]]);
   }
   return patch;
 }
@@ -195,8 +296,12 @@ function patchRows(lines, scroll, length, changes) {
   return lines;
 }
 
-export function applyPatch(lines, {scroll, changes, length, faceChanges}, faces) {
+export function applyPatch(lines, {scroll, changes, length, faceChanges, hoverChanges}, faces, hover) {
   patchRows(lines, scroll, length, changes);
+  if (hover) {
+    if (hoverChanges) patchRows(hover, scroll, length, hoverChanges);
+    else hover.length = 0;
+  }
   if (faceChanges) return patchRows(faces ?? [], scroll, length, faceChanges);
 }
 
@@ -212,8 +317,20 @@ export function layout(frame, columns, rows, previous) {
   return layoutWindow(frame, columns, rows, previous?.windows ? undefined : previous);
 }
 
-function layoutWindow(frame, columns, rows, previous) {
-  const {lines, faces, top, row, column, mode, echo, region, clips, tabWidth = 8} = frame;
+function boundary(frame, row, side) {
+  const {fringe, lines} = frame;
+  if (row >= lines.length) return frame.emptyLines && side === 'left' ? '~' : '';
+  if (!fringe) return '';
+  const first = row === 0 && fringe.first === side;
+  const last = row === lines.length - 1 && fringe.last === side;
+  if (first && last && fringe.begin && fringe.end) return side === 'left' ? '[' : ']';
+  if (first) return !fringe.begin ? '↑' : side === 'left' ? '┌' : '┐';
+  if (last) return !fringe.end ? '↓' : side === 'left' ? '└' : '┘';
+  return '';
+}
+
+function layoutWindow(frame, columns, rows, previous, active = true) {
+  const {lines, faces, top, row, column, mode, echo, region, clips, overflow, fringe, emptyLines, tabWidth = 8} = frame;
   // The host can shrink before a resized frame arrives. Leave a text cell.
   const leftMargin = Math.min(frame.leftMargin ?? 0, Math.max(0, columns - 1));
   const textColumns = Math.max(1, columns - leftMargin - (frame.rightMargin ?? 0));
@@ -225,24 +342,63 @@ function layoutWindow(frame, columns, rows, previous) {
     Math.max(0, cursor - (row < rows ? textColumns : columns) + 1);
   const start = row < rows ? left : 0;
   const bottom = row < rows ? 0 : left;
+  const caret = row < rows ? Math.min(textColumns - 1, Math.max(0, cursor - left)) : cursor - left;
+  const point = active && !frame.cursorHidden && row < rows ? caret : -1;
+  const atRight = point >= 0 && (point === textColumns - 1 || (point === textColumns - 2 &&
+    cells(lines[row] ?? '', column + 1, tabWidth, clips?.[row]?.[0]) >= left + textColumns));
   // Several patches can update the row vector between paints. Align to
   // the last painted snapshot independently of any one Worker message.
   const reuse = !clips && !previous?.clips && previous?.start === start && previous.columns === columns && previous.tabWidth === tabWidth &&
     previous.leftMargin === leftMargin && previous.textColumns === textColumns && previous.screen.length === rows + 2;
   const scroll = reuse ? scrollRows(previous.raw, lines, top - previous.top) : 0;
-  const styles = faces && [];
+  const trim = [], styles = [];
   const screen = Array.from({length: rows}, (_, i) => {
-    const j = i + scroll, runs = faces?.[i];
+    const j = i + scroll, runs = faces?.[i], raw = lines[i] ?? '';
     if (reuse && j >= 0 && j < previous.raw.length && lines[i] === previous.raw[j] &&
-        (!runs?.length || sameRuns(runs, previous.rawFaces?.[j]))) {
-      if (runs?.length) styles[i] = previous.faces[j];
+        !fringe && !previous.fringe && !emptyLines && !previous.emptyLines &&
+        !!overflow?.[i] === !!previous.overflow?.[j] && sameRuns(runs, previous.rawFaces?.[j]) &&
+        (i !== row || !atRight) && (j !== previous.row || !previous.atRight)) {
+      if (previous.faces?.[j]) styles[i] = previous.faces[j];
+      if (previous.trim[j]) trim[i] = previous.trim[j];
       return previous.screen[j];
     }
     const offsets = runs?.length ? [] : undefined;
     const [origin, first] = clips?.[i] ?? [0, start];
-    const text = visible(lines[i] ?? '', first, first + textColumns, tabWidth, offsets, origin);
-    if (offsets) styles[i] = visibleFaces(runs, offsets, first - origin, text.length, leftMargin);
-    return padding + text;
+    // Keep at least one editable cell. Never put a truncation glyph
+    // under point, or slice the UTF-16 output to drop a wide character.
+    const cutLeft = first > 0 && (origin > 0 || raw.length > 0) && textColumns > 1 && (i !== row || point !== 0);
+    const clipped = overflow?.[i] || cells(raw, Infinity, tabWidth, origin) > first + textColumns;
+    const cutRight = clipped && textColumns > 1 + Number(cutLeft) && (i !== row || !atRight);
+    const begin = first + Number(cutLeft), from = leftMargin + Number(cutLeft);
+    const text = visible(raw, begin, first + textColumns - Number(cutRight), tabWidth, offsets, origin);
+    let runsOnScreen = offsets && visibleFaces(runs, offsets, begin - origin, text.length, from);
+    const leftMark = boundary(frame, i, 'left');
+    const rightMark = leftMargin + textColumns < columns && boundary(frame, i, 'right');
+    let line = padding;
+    if (cutLeft) (runsOnScreen ??= []).unshift(leftMargin, leftMargin + 1, 'left-truncation');
+    if (leftMark && (leftMargin || i >= lines.length)) {
+      line = padding.slice(1) + leftMark;
+      const index = Math.max(0, leftMargin - 1);
+      (runsOnScreen ??= []).unshift(index, index + 1, 'fringe');
+    }
+    if (cutLeft) line += '$';
+    line += text;
+    if (cutLeft || clipped || rightMark)
+      trim[i] = {from, end: line.length, limit: clipped ? from + cells(text) : leftMargin + textColumns};
+    if (cutRight || rightMark) {
+      line += ' '.repeat(leftMargin + textColumns - cells(line) - Number(cutRight));
+      if (cutRight) {
+        (runsOnScreen ??= []).push(line.length, line.length + 1, 'right-truncation');
+        line += '$';
+      }
+      if (rightMark) {
+        (runsOnScreen ??= []).push(line.length, line.length + 1, 'fringe');
+        line += rightMark;
+      }
+    }
+    if (runsOnScreen)
+      styles[i] = sameRuns(runsOnScreen, previous?.faces?.[j]) ? previous.faces[j] : runsOnScreen;
+    return line;
   });
   screen.push(visible(mode, 0, columns), visible(echo, bottom, bottom + columns));
   const ranges = [];
@@ -250,14 +406,17 @@ function layoutWindow(frame, columns, rows, previous) {
     const {fromRow, from, toRow, to} = region;
     for (let i = Math.max(0, fromRow); i <= toRow && i < rows && i < lines.length; i++) {
       const [origin, first] = clips?.[i] ?? [0, start];
-      const text = screen[i].slice(leftMargin);
-      const a = i === fromRow ? screenOffset(lines[i], text, first, from, tabWidth, origin) : 0;
-      const b = i === toRow ? screenOffset(lines[i], text, first, to, tabWidth, origin) : text.length;
-      if (a < b) ranges[i] = [a + leftMargin, b + leftMargin];
+      const pad = trim[i]?.from ?? leftMargin, begin = first + pad - leftMargin;
+      const text = screen[i].slice(pad, trim[i]?.end);
+      const a = i === fromRow ? screenOffset(lines[i], text, begin, from, tabWidth, origin) : 0;
+      const b = i === toRow ? screenOffset(lines[i], text, begin, to, tabWidth, origin) : text.length;
+      if (a < b) ranges[i] = [a + pad, b + pad];
     }
   }
-  return {screen, ranges, faces: styles, rawFaces: faces?.slice(), row,
-    column: row < rows ? leftMargin + Math.min(textColumns - 1, Math.max(0, cursor - left)) : cursor - left,
+  return {screen, ranges, faces: styles, rawFaces: faces?.slice(), row, rows,
+    mode, modeColumns: cells(screen[rows]), modeNameEnd: frame.modeNameEnd,
+    hover: frame.hover?.slice(), noHighlight: frame.noHighlight,
+    trim, fringe, emptyLines, overflow, atRight, column: row < rows ? leftMargin + caret : caret,
     start, clips, raw: lines.slice(), columns, leftMargin, textColumns, top, scroll, tabWidth};
 }
 
@@ -270,8 +429,10 @@ function layoutWindows(frame, columns, rows, previous) {
     const {x, y, width, height} = pane;
     const border = x + width < columns;
     const body = Math.max(1, height - 1);
-    const view = layoutWindow(pane, width - Number(border), body);
-    windows.push({x, y, columns: view.columns, rows: body, start: view.start, clips: view.clips,
+    const view = layoutWindow(pane, width - Number(border), body, undefined, pane === frame);
+    windows.push({x, y, width, height, columns: view.columns, rows: body, mode: pane.mode,
+      modeColumns: view.modeColumns, modeNameEnd: pane.modeNameEnd, start: view.start, clips: view.clips,
+      trim: view.trim, emptyLines: view.emptyLines, hover: view.hover, noHighlight: view.noHighlight,
       leftMargin: view.leftMargin, textColumns: view.textColumns,
       raw: view.raw, tabWidth: view.tabWidth});
     if (pane === frame) {
@@ -281,14 +442,18 @@ function layoutWindows(frame, columns, rows, previous) {
     for (let i = 0; i < height; ++i) {
       const r = y + i, offset = screen[r].length, mode = i === body;
       const line = view.screen[i], runs = view.faces?.[i];
-      screen[r] += line + ' '.repeat(width - cells(line) - Number(!mode && border));
+      screen[r] += line + ' '.repeat(view.columns - cells(line));
       if (mode) {
         (faces[r] ??= []).push(offset, screen[r].length, pane === frame ? 'mode-line' : 'mode-line-inactive');
       } else {
-        if (border) screen[r] += '|';
         if (view.ranges[i]) ranges[r] = view.ranges[i].map(index => index + offset);
         for (let j = 0; j < (runs?.length ?? 0); j += 3)
           (faces[r] ??= []).push(offset + runs[j], offset + runs[j + 1], runs[j + 2]);
+      }
+      if (border) {
+        const edge = screen[r].length;
+        (faces[r] ??= []).push(edge, edge + 1, 'vertical-border');
+        screen[r] += '|';
       }
     }
   }
@@ -336,10 +501,11 @@ export function displayTimers(send) {
 
 // Keep modifier bits on named keys. The command reader can then prefer
 // an explicit binding to Emacs shift translation.
-export function namedKey(name, ctrl, meta, shift) {
+export function namedKey(name, ctrl, meta, shift, superKey) {
   if (/^[Ff][1-9]\d*$/u.test(name) ||
-      ((ctrl || meta || shift) && /^(?:left|right|up|down|home|end|prior|next|delete)$/u.test(name)))
-    return (ctrl ? 'C-' : '') + (meta ? 'M-' : '') + (shift ? 'S-' : '') + '<' + name.toLowerCase() + '>';
+      ((ctrl || meta || shift || superKey) && /^(?:left|right|up|down|home|end|prior|next|delete)$/u.test(name)))
+    return (ctrl ? 'C-' : '') + (meta ? 'M-' : '') + (shift ? 'S-' : '') +
+      (superKey ? 's-' : '') + '<' + name.toLowerCase() + '>';
 }
 
 // Keep native clipboard and IME events intact. Alt is Emacs Meta.
@@ -355,15 +521,17 @@ export function browserKey(event, prefix) {
       (event.ctrlKey && shiftKey && key.toLowerCase() === 'v')) return;
   const ctrlKey = event.ctrlKey || prefix === 'Ctrl';
   const altKey = event.altKey || prefix === 'Meta';
+  const superKey = prefix === 'Super';
+  if (prefix && key === 'Escape') return 'escape';
   if (ctrlKey && shiftKey && /^[a-z]$/iu.test(key))
-    return (altKey ? 'C-M-S-' : 'C-S-') + key.toLowerCase();
+    return (altKey ? 'C-M-S-' : 'C-S-') + (superKey ? 's-' : '') + key.toLowerCase();
   let name = special.get(key);
-  const named = namedKey(name ?? key, ctrlKey, altKey, shiftKey);
+  const named = namedKey(name ?? key, ctrlKey, altKey, shiftKey, superKey);
   if (named) return named;
   if (!name) {
     if ([...key].length !== 1) return;
     name = ctrlKey ? key.toLowerCase() : key;
-    if (ctrlKey && name === ' ') name = 'SPC';
+    if ((ctrlKey || superKey) && name === ' ') name = 'SPC';
   }
-  return (ctrlKey ? 'C-' : '') + (altKey ? 'M-' : '') + name;
+  return (ctrlKey ? 'C-' : '') + (altKey ? 'M-' : '') + (superKey ? 's-' : '') + name;
 }

@@ -1,4 +1,4 @@
-;;;; Buffer associations for miriel's subprocesses and in-memory pipes.
+;;;; Buffer associations for miriel's subprocesses, sockets and pipes.
 (in-package #:miriel)
 
 ;; The distribution does not ship a hexl executable. The nil program of
@@ -52,5 +52,7 @@
 (def-el "set-process-buffer" (process buffer)
   (el-check-process process)
   (when buffer (el-check-buffer buffer))
-  (editor-attach-process process buffer))
+  (prog1 (editor-attach-process process buffer)
+    (when (or (el-process-pipe process) (el-process-network-p process))
+      (el-process-contact-put process ":buffer" buffer))))
 (def-el "process-mark" (process) (el-process-mark (el-check-process process)))

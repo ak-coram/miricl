@@ -88,6 +88,18 @@
   (unless (and (plusp files) (plusp initializers)) (error "Empty library inventory"))
   (format t "Restored ~D native initializers for ~D libraries~%" initializers files))
 
+;; A help-echo value can be a fresh expression over live bindings.
+;; Both the direct choice and its use inside a call need native entries.
+(let* ((*el-allow-compilation* nil) (*el-evaluation-mode* :native)
+       (flag (make-symbol "flag")) (then (copy-seq "on")) (else (copy-seq "off"))
+       (choice (list (el-intern "if") flag then else)))
+  (dolist (lexical '(nil t))
+    (dolist (value '(nil t))
+      (progv (list flag) (list (el-binding-value flag value))
+        (assert (eq (if value then else) (eval-form choice lexical)))
+        (assert (el-equal (if value "on!" "off!")
+                          (eval-form (list (el-intern "concat") choice "!") lexical)))))))
+
 ;; GNU advice starts with a saved open closure and copies it again when
 ;; inserting or removing an inner function. Exercise the real copiers and
 ;; the lookup of a redefined callback with compilation disabled.

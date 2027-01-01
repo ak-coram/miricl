@@ -1,4 +1,4 @@
-// Loaded with the portable adapter. Only the Node host can start children.
+// Loaded with the portable adapter. Only the Node host can start children or open sockets.
 // The mount maps default-directory and redirected files. Programs and argv refer to the real host
 // and the child has the user's permissions, independent of that mount.
 
@@ -125,7 +125,7 @@ function openRedirect(directory, name, write, fs, path) {
   return fs.openSync(file, O_NOFOLLOW | (write ? O_WRONLY | O_TRUNC : O_RDONLY));
 }
 
-export function runProcess(directory, name, program, args, capture, merge, environment, paths, suffixes, input, background, files) {
+export function runProcess(directory, name, program, args, capture, merge, environment, paths, suffixes, input, background, files, raw) {
   const command = prepare(directory, name, program, environment, paths, suffixes);
   if (!command.builtin) return command;
   const {builtin, fs, path, executable, cwd, env} = command;
@@ -180,12 +180,24 @@ export function runProcess(directory, name, program, args, capture, merge, envir
       if (err !== 'ignore') fs.closeSync(err);
     }
     if (child.error) return {programError: child.error.message, code: child.error.code};
-    const output = capture ? new TextDecoder('utf-8', {fatal: true, ignoreBOM: true})
-      .decode(fs.readFileSync(file)) : '';
+    const output = !capture ? '' : raw ? fs.readFileSync(file, 'latin1')
+      : new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(fs.readFileSync(file));
     return {status: child.status ?? child.signal, output};
   } finally {
     if (temp) temp.remove();
   }
+}
+
+function notifier(requests, handle, ready, wake) {
+  let scheduled = false;
+  return () => {
+    if (scheduled || !requests.has(handle)) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      if (requests.has(handle)) ready(wake);
+    });
+  };
 }
 
 export function startProcess(directory, requests, ready, name, program, args, environment, paths, suffixes, wake, separate) {
@@ -194,15 +206,7 @@ export function startProcess(directory, requests, ready, name, program, args, en
   const child = spawn(command, args, 'pipe');
   if (!child.pid) return child;
   const {stdin, stdout, stderr, pid} = child;
-  let events = [], scheduled = false, disposed = false, exited = false, finished = false, stderrClosed = false;
-  function notify() {
-    if (scheduled || disposed) return;
-    scheduled = true;
-    queueMicrotask(() => {
-      scheduled = false;
-      if (!disposed) ready(wake);
-    });
-  }
+  let events = [], disposed = false, exited = false, finished = false, stderrClosed = false;
   function enqueue(event, stream) {
     if (disposed || finished) return;
     events.push({event, stream});
@@ -227,9 +231,6 @@ export function startProcess(directory, requests, ready, name, program, args, en
     stream.on('error', () => stream.destroy());
     if (errorStream) stream.on('close', closeStderr);
   }
-  listen(stdout, false);
-  listen(stderr, separate);
-  stdin.on('drain', notify).on('error', notify).on('close', notify);
   function finish() {
     if (disposed || finished) return;
     closeStderr();
@@ -309,5 +310,125 @@ export function startProcess(directory, requests, ready, name, program, args, en
     },
   };
   requests.add(handle);
+  const notify = notifier(requests, handle, ready, wake);
+  listen(stdout, false);
+  listen(stderr, separate);
+  stdin.on('drain', notify).on('error', notify).on('close', notify);
   return handle;
+}
+
+// Keep sockets in the same VM-owned set as children. A listener owns its
+// pending accepts until Lisp takes them. Accepted streams then outlive it.
+export function startNetwork(directory, requests, ready, host, port, family, server, backlog, wake) {
+  const builtin = globalThis.process?.getBuiltinModule;
+  if (!builtin || directory === false) throw Error('Network processes are unavailable in this session.');
+  const net = builtin('node:net');
+  const ip = net.isIP(host);
+  if (ip && family && family !== ip) throw Error('Address does not match the requested family.');
+
+  function endpoint(stream, listening) {
+    const events = [];
+    let pendingAccepts = 0;
+    function enqueue(event) {
+      if (!requests.has(handle)) return;
+      events.push(event);
+      notify();
+    }
+    function writable() {
+      return listening || !stream.writable ? null : !stream.writableNeedDrain;
+    }
+    const handle = {
+      pending() {return events.length;},
+      take(read) {
+        const event = events[0];
+        if (!event || (!read && (event.client || event.output !== undefined))) return null;
+        events.shift();
+        if (event.client) {
+          --pendingAccepts;
+          event.client.resume();
+        }
+        if (event.output) stream.resume();
+        return event;
+      },
+      dispose() {
+        if (!requests.delete(handle)) return;
+        for (const event of events) event.client?.dispose();
+        events.length = 0;
+        if (listening) stream.close();
+        else stream.destroy();
+      },
+      resume() {stream.resume();},
+      writable,
+      write(bytes) {return writable() === null ? null : stream.write(bytes, 'latin1');},
+      end() {
+        if (writable() === null) return false;
+        stream.end();
+        return true;
+      },
+    };
+    requests.add(handle);
+    const notify = notifier(requests, handle, ready, wake);
+    function failure(error) {
+      enqueue({status: Math.abs(error.errno || 1), error: error.message});
+    }
+    function contact(socket) {
+      return {local: socket.localAddress, localPort: socket.localPort,
+        remote: socket.remoteAddress, remotePort: socket.remotePort};
+    }
+    if (listening) {
+      stream.on('error', failure);
+      stream.on('listening', () => {
+        if (!requests.has(handle)) return stream.close();
+        const {address, port} = stream.address();
+        enqueue({open: true, local: address, localPort: port});
+      });
+      stream.on('connection', socket => {
+        // Node accepts in the event loop, even when Lisp has stopped the
+        // listener. Hold at most the requested backlog of paused sockets.
+        if (!requests.has(handle) || pendingAccepts >= backlog) return socket.destroy();
+        ++pendingAccepts;
+        enqueue({client: endpoint(socket, false), ...contact(socket)});
+      });
+    } else {
+      let error, finished = false;
+      stream.on('connect', () => enqueue({open: true, ...contact(stream)}));
+      stream.on('data', chunk => {
+        stream.pause();
+        enqueue({output: chunk.toString('latin1')});
+      });
+      stream.on('drain', notify);
+      stream.on('error', cause => {error = cause;});
+      function finish() {
+        if (finished) return;
+        finished = true;
+        if (!error || stream.bytesRead) enqueue({output: ''});
+        if (error) failure(error);
+        else enqueue({status: 0});
+      }
+      stream.on('end', finish).on('close', finish);
+    }
+    return handle;
+  }
+
+  // A filter must be able to reply to bytes received just before EOF.
+  // Lisp closes the socket after dispatching the queued input and EOF.
+  const stream = server ? net.createServer({pauseOnConnect: true, allowHalfOpen: true})
+    : new net.Socket({allowHalfOpen: true});
+  const handle = endpoint(stream, server);
+  try {
+    if (!server) stream.connect({host, port, family});
+    else if (ip) stream.listen({host, port, backlog});
+    else {
+      // Server.listen does not take a family option.
+      builtin('node:dns').lookup(host, {family}, (error, address) => {
+        if (!requests.has(handle)) return;
+        if (error) stream.emit('error', error);
+        else stream.listen({host: address, port, backlog});
+      });
+    }
+    return handle;
+  } catch (error) {
+    handle.dispose();
+    throw error;
+  }
 }

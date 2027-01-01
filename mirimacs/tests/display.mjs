@@ -8,7 +8,8 @@ import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import {setImmediate} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
-import {applyPatch, browserKey, cells, characterAt, faceColor, layout, linePatch, mouseTarget, startDrag} from '../display.mjs';
+import {applyPatch, browserKey, bufferTarget, cells, characterAt, faceColor, layout, linePatch, mouseTarget,
+  startDrag, startWindowDrag, windowTarget} from '../display.mjs';
 import {terminal} from '../terminal.mjs';
 
 {
@@ -16,24 +17,55 @@ import {terminal} from '../terminal.mjs';
   const shifted = layout({lines: ['\tb', '界bc', 'plain'], clips, top: 0, row: 0, column: 1,
     mode: '', echo: '', region: {fromRow: 0, from: 0, toRow: 0, to: 1},
     faces: [[1, 2, 'error']]}, 10, 3);
-  assert.deepEqual(shifted.screen.slice(0, 3), ['     b', 'bc', 'plain']);
+  assert.deepEqual(shifted.screen.slice(0, 3), ['$    b', '$c', 'plain']);
   assert.equal(shifted.column, 5);
-  assert.deepEqual(shifted.ranges[0], [0, 5]);
-  assert.deepEqual(shifted.faces[0], [5, 6, 'error']);
+  assert.deepEqual(shifted.ranges[0], [1, 5]);
+  assert.deepEqual(shifted.faces[0].slice(-3), [5, 6, 'error']);
+  assert.equal(mouseTarget(shifted, 0, 0), undefined);
   const hits = [];
   startDrag(mouseTarget(shifted, 5, 0), (...args) => hits.push(args))(5, 0, true);
   assert.deepEqual(hits, [['down-mouse-1', '0,1,0'], ['point', '0,1,0']]);
 }
 
 const frame = {top: 0, lines: ['abc', 'a\t😀界\x1b', ''], row: 1, column: 3, mode: '*scratch*', echo: ''};
+{
+  // A change in the pointer or help inside one mouse-face must leave
+  // the highlight intact. The second cell of a wide glyph still owns it.
+  const hover = [[0, 1, false, 'hand', false, 1, 2, false, false, true],
+    [1, 2, 1, 'hourglass', false, 2, 3, 1, false, true, 3, 4, 3, 'text', false]];
+  const view = layout({...frame, hover, leftMargin: 2}, 20, 3);
+  assert.equal(bufferTarget(view, 1, 0), undefined);
+  assert.equal(bufferTarget(view, 2.9, 0).cursor, 'pointer');
+  assert.equal(bufferTarget(view, 3.9, 0).help, '0,1,0');
+  assert.equal(bufferTarget(view, 4, 0), undefined);
+  const tab = bufferTarget(view, 8, 1), emoji = bufferTarget(view, 11.9, 1);
+  assert.equal(tab.cursor, 'wait');
+  assert.equal(emoji.cursor, 'pointer');
+  assert.equal(emoji.help, '1,2,0');
+  assert.deepEqual(tab.highlight, {row: 1, left: 3, width: 9});
+  assert.deepEqual(emoji.highlight, tab.highlight);
+  const explicit = bufferTarget(view, 12, 1);
+  assert.equal(explicit.cursor, 'text');
+  assert.equal(explicit.highlight.width, 2);
+  const off = layout({...frame, hover, noHighlight: true}, 20, 3);
+  assert.equal(bufferTarget(off, 8, 1).highlight, undefined);
+  assert.equal(bufferTarget(off, 8, 1).help, '1,2,0');
+  const split = layout({...frame, x: 0, y: 0, width: 4, height: 4, row: 0, column: 0,
+    windows: [{...frame, x: 4, y: 0, width: 6, height: 4, lines: ['\tabc'], row: 0, column: 1,
+      clips: [[1, 3]], hover: [[0, 4, 0, false, true]]}]}, 10, 3);
+  assert.equal(bufferTarget(split, 4, 0), undefined);
+  assert.equal(bufferTarget(split, 9, 0), undefined);
+  assert.equal(bufferTarget(split, 8, 0).help, '0,0,4');
+  assert.deepEqual(bufferTarget(split, 8, 0).highlight, {row: 0, left: 5, width: 4});
+}
 const full = layout(frame, 20, 3);
 assert.equal(full.screen[1], 'a       😀界^[');
 assert.equal(full.column, 10);
 assert.equal(characterAt(frame.lines[1], full.column), frame.column);
 assert.equal(cells('e\u0301\t👀'), 10);
-const narrow = layout({...frame, column: 4}, 5, 3);
-assert.equal(narrow.screen[1], '😀界');
-assert.equal(narrow.column, 4);
+const narrow = layout({...frame, column: 4}, 6, 3);
+assert.equal(narrow.screen[1], '$😀界');
+assert.equal(narrow.column, 5);
 const region = {fromRow: 0, from: 1, toRow: 1, to: 3};
 const selection = layout({...frame, region}, 20, 3);
 {
@@ -57,7 +89,7 @@ assert.equal(tabs.screen[1].slice(...tabs.ranges[1]), 'a   😀');
 assert.equal(characterAt(tabs.raw[1], 6, tabs.tabWidth), 3);
 assert.equal(selection.screen[0].slice(...selection.ranges[0]), 'bc');
 assert.equal(selection.screen[1].slice(...selection.ranges[1]), 'a       😀');
-const clipped = layout({...frame, region, column: 4}, 5, 3);
+const clipped = layout({...frame, region, column: 4}, 6, 3);
 assert.equal(clipped.screen[1].slice(...clipped.ranges[1]), '😀');
 const echo = layout({...frame, row: 4, column: 6, echo: 'abcdef'}, 4, 3);
 assert.equal(echo.screen.at(-1), 'def');
@@ -71,12 +103,61 @@ assert.equal(echo.screen[0], 'abc');
   assert.equal(view.screen[0], '界     |right     ');
   assert.equal(view.column, 9);
   assert.equal(view.screen[0].slice(...view.ranges[0]), 'right');
-  assert.equal(view.screen[0].slice(...view.faces[0].slice(0, 2)), 'right');
-  assert.deepEqual(view.faces[2], [0, 8, 'mode-line-inactive', 8, 18, 'mode-line']);
+  const at = view.faces[0].indexOf('font-lock-keyword-face');
+  assert.equal(view.screen[0].slice(...view.faces[0].slice(at - 2, at)), 'right');
+  assert.ok(view.faces[2].includes('mode-line-inactive') && view.faces[2].includes('mode-line'));
   const prompt = layout({...split, row: 3, column: 14, echo: 'Find file: abc'}, 18, 2);
   assert.equal(prompt.screen[3], 'Find file: abc');
   assert.equal(prompt.row, 3);
   assert.equal(prompt.column, 14);
+  assert.equal(windowTarget(prompt, 7, 0), undefined);
+  assert.equal(windowTarget(view, 8, 0), undefined);
+  const events = [], send = (...args) => events.push(args);
+  const drag = startWindowDrag(windowTarget(view, 7.8, 1), send, 'mouse-1');
+  drag(8.7, 1);
+  drag(8.1, 0);
+  drag(7.7, 0, true);
+  assert.deepEqual(events, [['window-width', '0,0,9'], ['window-width', '0,0,8']]);
+  const click = startWindowDrag(windowTarget(view, 10, 2), send, 'mouse-3');
+  click(10, 2, true);
+  assert.deepEqual(events.at(-1), ['window-click', '10,2,2,mouse-3']);
+}
+{
+  // An edit beyond a full-width patch changes only the indicator.
+  const exact = {...frame, lines: ['abcd', 'x界界', 'x\ty'], row: 0, column: 0,
+    leftMargin: 1, rightMargin: 1, region: {fromRow: 0, from: 0, toRow: 1, to: 3}};
+  const first = layout(exact, 6, 3);
+  assert.equal(first.screen[0], ' abcd');
+  const cut = layout({...exact, overflow: [true]}, 6, 3, first);
+  assert.deepEqual(cut.screen.slice(0, 3), [' abc$', ' x界$', ' x  $']);
+  assert.equal(cut.screen[0].slice(...cut.ranges[0]), 'abc');
+  assert.equal(cut.screen[1].slice(...cut.ranges[1]), 'x界');
+  assert.equal(mouseTarget(cut, 4, 0), undefined);
+  assert.equal(mouseTarget(cut, 3, 2), undefined);
+  assert.deepEqual(cut.raw, exact.lines);
+  assert.equal(layout(exact, 6, 3, cut).screen[0], first.screen[0]);
+  assert.equal(layout({...exact, overflow: [true], column: 3}, 6, 3, cut).screen[0], ' abcd');
+  assert.equal(layout({...frame, row: 0, column: 0}, 1, 3).screen[0], 'a');
+  const marked = {...exact, fringe: {first: 'left', last: 'right', begin: true, end: true},
+    lines: ['abc', 'xyz'], emptyLines: true};
+  const view = layout(marked, 6, 4);
+  assert.deepEqual(view.screen.slice(0, 4), ['┌abc', ' xyz ┘', '~', '~']);
+  const scrolled = layout({...marked, top: 1, fringe: {first: 'right', last: 'left'}}, 6, 4, view);
+  assert.deepEqual(scrolled.screen.slice(0, 2), [' abc ↑', '↓xyz']);
+  assert.equal(layout(exact, 6, 4, scrolled).screen[3].trim(), '');
+  const mode = layout({...frame, mode: '--  界abc', modeNameEnd: 8}, 20, 3);
+  assert.deepEqual(windowTarget(mode, 5, 3).highlight, {left: 4, width: 5, row: 3});
+  assert.equal(windowTarget(mode, 9, 3).highlight, undefined);
+  // Point can suppress the truncation sign, leaving a blank cell where
+  // a wide glyph would not fit. Only painted glyphs have mouse actions.
+  const narrow = layout({...frame, mode: '--  a界', modeNameEnd: 6, lines: ['abcde界'],
+    row: 0, column: 5, hover: [[0, 6, 0, false, true]]}, 6, 1);
+  assert.equal(bufferTarget(narrow, 4, 0).highlight.width, 5);
+  assert.equal(bufferTarget(narrow, 5, 0), undefined);
+  assert.equal(windowTarget(narrow, 4, 1).highlight.width, 1);
+  const blank = windowTarget(narrow, 5, 1);
+  assert.equal(blank.highlight, undefined);
+  assert.ok(blank.index >= narrow.modeNameEnd);
 }
 const edited = {...frame, lines: frame.lines.slice()};
 const original = layout(edited, 20, 3);
@@ -92,15 +173,16 @@ const keyword = 'font-lock-keyword-face', string = 'font-lock-string-face', comm
   assert.deepEqual(colored.ranges, selection.ranges);
   const motion = layout({...frame, column: 2, faces}, 20, 3, colored);
   assert.equal(motion.faces[1], colored.faces[1], 'Moving point rebuilt the runs on an unchanged row.');
-  const narrow = layout({...frame, column: 4, faces}, 5, 3, motion);
-  assert.deepEqual(narrow.faces[1], [0, 2, comment, 2, 3, keyword]);
-  assert.equal(narrow.faces[0], undefined);
+  const narrow = layout({...frame, column: 4, faces}, 6, 3, motion);
+  assert.deepEqual(narrow.faces[1].slice(-6), [1, 3, comment, 3, 4, keyword]);
+  assert.ok(!narrow.faces[0].includes(keyword));
   const tab = layout({...frame, faces}, 6, 3);
-  assert.equal(tab.screen[1], '   😀');
-  assert.deepEqual(tab.faces[1], [0, 3, string, 3, 5, comment]);
+  assert.equal(tab.screen[1], '$  😀');
+  assert.deepEqual(tab.faces[1].slice(-6), [1, 3, string, 3, 5, comment]);
   const marks = layout({...frame, lines: ['e\u0301😀xx'], row: 0, column: 0,
     faces: [[0, 2, comment, 2, 3, string, 3, 5, keyword]]}, 4, 1);
-  assert.deepEqual(marks.faces[0], [0, 2, comment, 2, 4, string, 4, 5, keyword]);
+  assert.deepEqual(marks.faces[0].slice(0, 6), [0, 2, comment, 2, 4, string]);
+  assert.equal(marks.screen[0], 'e\u0301😀$');
   const unknown = layout({...frame, faces: [[0, 1, 'constructor', 1, 2, 'region', 2, 3, 'unknown']]}, 20, 3);
   assert.equal(unknown.faces[0], undefined);
   const resolved = layout({...frame, faces: [[0, 1, 0, 1, 2, '#ff0000', 2, 3, '#00ff00;']]}, 20, 3);
@@ -142,6 +224,26 @@ const keyword = 'font-lock-keyword-face', string = 'font-lock-string-face', comm
   assert.deepEqual(receive(0, ['a', 'b', 'c'], [[], [], b]).faceChanges, [[2, b]]);
 }
 
+// A point-only patch keeps the pending help. Property edits can replace
+// a help function even when the characters and hit boundaries match.
+{
+  const lines = [], hover = [], hit = [0, 1, 0, false, true];
+  const first = {lines: ['a', 'b', 'c'], hover: [false, hit, false], top: 0};
+  const receive = (next, previous) => applyPatch(lines, linePatch(next, previous), undefined, hover);
+  assert.deepEqual(linePatch(first).hoverChanges, [[1, hit]]);
+  receive(first);
+  receive({...first, column: 1}, first);
+  assert.equal(hover[1], hit);
+  const second = {lines: ['b', 'c', 'd'], hover: [hit, false, false], top: 1};
+  receive(second, first);
+  assert.equal(hover[0], hit);
+  const edit = {...second, hover: [hit.slice(), false, false]};
+  receive(edit, second);
+  assert.notEqual(hover[0], hit);
+  receive({...edit, hover: undefined}, edit);
+  assert.equal(hover[0], undefined);
+}
+
 // Patch the same mutable vector through a burst. The display has only
 // painted the first frame when the last one arrives.
 {
@@ -157,16 +259,16 @@ const keyword = 'font-lock-keyword-face', string = 'font-lock-string-face', comm
   }
   const wide = frame.lines[1];
   receive(0, ['first', 'second', wide, 'fourth']);
-  const previous = layout({...frame, lines: buffer, row: 2}, 12, 4);
+  const previous = layout({...frame, lines: buffer, row: 2}, 13, 4);
   assert.deepEqual(receive(1, ['second', wide, 'fourth', '']), [[3, '']]);
   assert.deepEqual(receive(2, [wide, 'fourth!', '', 'sixth']), [[1, 'fourth!'], [3, 'sixth']]);
   const now = {...frame, lines: buffer, top: 2, row: 0, region};
-  const painted = layout(now, 12, 4, previous);
+  const painted = layout(now, 13, 4, previous);
   assert.equal(painted.scroll, 2);
-  assert.deepEqual(painted.screen, layout(now, 12, 4).screen);
+  assert.deepEqual(painted.screen, layout(now, 13, 4).screen);
   assert.equal(painted.screen[0].slice(...painted.ranges[0]), '       😀界');
-  const clipped = layout({...now, column: 4}, 5, 4, painted);
-  assert.equal(clipped.screen[0], '😀界');
+  const clipped = layout({...now, column: 4}, 6, 4, painted);
+  assert.equal(clipped.screen[0], '$😀界');
   assert.equal(clipped.scroll, 0);
   // Shrink from the top, then grow upward. No stale or missing rows
   // should survive a resize, buffer change or a nonoverlapping jump.
@@ -193,6 +295,10 @@ for (const [event, value] of [
 assert.equal(browserKey({key: 'F3'}, 'Ctrl'), 'C-<f3>');
 assert.equal(browserKey({key: 'w'}, 'Ctrl'), 'C-w');
 assert.equal(browserKey({key: 'v'}, 'Meta'), 'M-v');
+assert.equal(browserKey({key: 'v'}, 'Super'), 's-v');
+assert.equal(browserKey({key: 'ArrowLeft'}, 'Super'), 's-<left>');
+assert.equal(browserKey({key: ' '}, 'Super'), 's-SPC');
+assert.equal(browserKey({key: 'Escape'}, 'Super'), 'escape');
 assert.equal(browserKey({key: 'Tab'}, 'Meta'), 'M-TAB');
 
 function tty() {
@@ -416,14 +522,24 @@ function tty() {
   input.write('\x1b[<64;5;1M\x1b[<65;5;1M');
   input.write('\x1b[<2;12;1M\x1b[<2;12;1m');
   input.write('\x1b[<0;12;8M\x1b[<0;12;8m\x1b[<0;12;8M\x1b[<0;13;8m');
-  // Ignore the divider, mode line, modified button and malformed reports.
+  // Distinguish clicks from drags, even when motion finishes back at
+  // the original divider or only the release changes coordinates.
   input.write('\x1b[<0;9;1M\x1b[<0;9;1m\x1b[<0;12;3M\x1b[<0;12;3m\x1b[<4;2;1M\x1b[<4;2;1m');
+  input.write('\x1b[<0;9;1M\x1b[<32;13;');
+  input.write('6M\x1b[<32;13;4M\x1b[<0;9;1m\x1b[<0;12;3M\x1b[<0;2;4m');
+  input.write('\x1b[<17;20;7M\x1b[<17;20;7m');
+  input.write('\x1b[<0;9;1M');
+  output.emit('resize');
+  input.write('\x1b[<0;11;1m');
   input.write('\x1b[<0;0;1M\x1b[<0;;1M\x1b[<64;1;1;2M\x1b[<65;99999999999999999999;1M\x1b[<0;1\x1b[C');
   input.end('\x1b[200~\x1b[<0;2;1M\x1b[<0;2;1m\x1b[201~b');
   await active;
   assert.deepEqual(events, [
     ['mouse-movement', '3,4,9;3,0,9'], ['drag-mouse-1', '3,4,9;3,0,9'],
-    ['wheel', '-1'], ['wheel', '1'], ['mouse-3', '0,2,9'], ['echo-area', ''], ['key', 'right'],
+    ['wheel', '-1'], ['wheel', '1'], ['mouse-3', '0,2,9'], ['echo-area', ''],
+    ['window-click', '8,0,0,mouse-1'], ['window-click', '11,2,2,mouse-1'],
+    ['window-width', '0,0,13'], ['window-width', '0,0,9'], ['window-height', '9,0,4'],
+    ['window-click', '19,6,9,C-mouse-2'], ['resize', ''], ['key', 'right'],
     ['text', '\x1b[<0;2;1M\x1b[<0;2;1m'], ['key', 'b'],
   ]);
 }

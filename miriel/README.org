@@ -259,12 +259,21 @@ can read a mounted file as standard input and discard output, overwrite
 a file with =(:file NAME)= or insert output in a mirimacs buffer.
 Use =(DESTINATION ERROR-FILE)= to redirect standard error separately.
 File redirection passes bytes directly between the file and child.
+Captured output uses UTF-8 by default. Bind =coding-system-for-read=
+to =no-conversion= or =binary= to preserve each byte.
 =call-process-region= can supply a UTF-8 string as standard input.
 In mirimacs it can also send the whole buffer or a region and optionally
 delete the input before launching the program.
 Standalone miriel provides the line-oriented wrappers without requiring
 buffers. Destination =0= starts the program in the background and
 discards the output.
+
+On Linux with the Node process service enabled, =list-system-processes=
+lists PIDs visible in =/proc=. Use =(process-attributes (emacs-pid))=
+to inspect the current process. The result includes available command,
+ownership, scheduling and memory information. User names are available
+for the current account. CPU times and usage require =getconf CLK_TCK=.
+Both operations honor file name handlers for =default-directory=.
 
 On Node, =make-process= and =start-process= create [[file:pipe.lisp][asynchronous processes]]
 with UTF-8 pipes by default. Pass =:coding 'binary= to =make-process=
@@ -280,6 +289,17 @@ sentinel sees the final status. Use =accept-process-output= to wait or
 poll from a Lisp program. Callbacks also run during =sleep-for= and
 while mirimacs waits for input. Editor hooks connect process objects
 to buffers and markers.
+
+On Node, =make-network-process= opens TCP streams and listeners when
+the process service is enabled. Use =:host 'local= for loopback,
+=:family 'ipv6= for IPv6 loopback and =:server t :service t= to let
+the operating system choose a listening port. Read the port with
+=(process-contact listener :service)=. Clients accept numeric ports and
+can connect asynchronously with =:nowait t=. Each accepted stream gets
+its own process, filter, sentinel and copy of the listener's property
+list. The same wait and coding rules apply as for pipes. Unix domain
+sockets, datagrams, TLS, service-name lookup and changing socket
+options are unsupported.
 
 The browser and WASI signal an Elisp error for external programs.
 Commandless processes still work without a child. Pseudoterminals

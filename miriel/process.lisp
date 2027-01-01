@@ -10,6 +10,7 @@
 (defvar *el-process-region* nil)
 (defvar *el-process-file* nil)
 (defvar *el-process-available* nil)
+(defvar *el-process-clock-rate* nil)
 
 ;; Lisp runs on a virtual filesystem, including in an image saved on
 ;; another machine. The editor identifies its additional services at startup.
@@ -154,7 +155,7 @@ Signal an error if the system does not provide load averages."
            ;; environment, independent of Elisp's exec-path and subprocesses.
            (handler-case
                (let* ((result (el-host-process "/" "getent" (js:array "group" (format nil "~D" id))
-                                               t nil (js:array) js:+null+ js:+null+ "" nil js:+null+))
+                                               t nil (js:array) js:+null+ js:+null+ "" nil js:+null+ nil))
                       (output (js:from-js (js:property result "output")))
                       (end (and (eql (el-from-js (js:property result "status")) 0)
                                 (stringp output) (position #\: output))))
@@ -256,7 +257,7 @@ In an explicit nonempty ENV, return t for a name with no value."
   (t
    (js:define-import el-host-environment ("miriel" "processEnvironment") () :value)
    (js:define-import el-host-process ("miriel" "runProcess")
-     (:string :string :value :boolean :boolean :value :value :value :string :boolean :value) :value)
+     (:string :string :value :boolean :boolean :value :value :value :string :boolean :value :boolean) :value)
    (js:define-import el-host-start-process ("miriel" "startProcess")
      (:string :string :value :value :value :value :value :boolean) :value)
 
@@ -280,7 +281,8 @@ In an explicit nonempty ENV, return t for a name with no value."
   (let ((*el-locals* nil) (entries (list "HOME=/")) (separator ":")
         (login "unknown") (full-name "unknown") (system-name (el-system-label)))
     (setq *el-user-uid* -1 *el-real-uid* -1 *el-group-gid* -1 *el-real-gid* -1)
-    (setq *el-process-available* nil *el-omp-threads* nil *el-omp-limit* nil)
+    (setq *el-process-available* nil *el-process-clock-rate* nil
+          *el-omp-threads* nil *el-omp-limit* nil)
     (miricl:target-case
       (:browser)
       (:wasi)
@@ -336,6 +338,150 @@ In an explicit nonempty ENV, return t for a name with no value."
                           (when directory (list directory))))))))
   (values))
 
+;; System processes are independent of the editor's child process registry.
+(miricl:target-case
+  (:browser)
+  (:wasi)
+  (t
+   (defun el-system-process-handler (operation)
+     (let ((find (el-intern "find-file-name-handler")))
+       (when (el-fboundp find)
+         (el-funcall find (el-value (el-intern "default-directory")) operation))))
+
+   (defun el-linux-procfs ()
+     (when (and *el-process-available* (miricl:node-p)
+                (equal (js:from-js (js:property (js:global "process") "platform")) "linux"))
+       (js:invoke (js:global "process") "getBuiltinModule" (js:to-js "node:fs"))))
+
+   (def-el "list-system-processes" ()
+     "Return the numerical IDs of running processes, or nil if unavailable."
+     (let* ((op (el-intern "list-system-processes")) (handler (el-system-process-handler op)))
+       (if handler (el-funcall handler op)
+           (let ((fs (el-linux-procfs)))
+             (when fs
+               (handler-case
+                   (let ((files (js:invoke fs "readdirSync" (js:to-js "/proc"))))
+                     (loop for i below (el-from-js (js:property files "length"))
+                           for name = (js:from-js (js:property files i))
+                           when (every #'digit-char-p name) collect (parse-integer name)))
+                 (js:javascript-error () nil)))))))
+
+   (defun el-proc-read (fs path)
+     ;; A process can exit between reads or deny access to individual files.
+     (handler-case
+         (js:from-js (js:invoke fs "readFileSync" (js:to-js path) (js:to-js "utf8")))
+       (js:javascript-error () nil)))
+
+   (defun el-proc-clock-rate ()
+     ;; Node has no sysconf. Query the kernel's clock tick frequency once
+     ;; per session, independently of the guest's exec-path and environment.
+     (or *el-process-clock-rate*
+         (setq *el-process-clock-rate*
+               (or (handler-case
+                       (let* ((result (el-host-process "/" "getconf" (js:array "CLK_TCK")
+                                                       t nil (js:array) js:+null+ js:+null+ "" nil js:+null+ nil))
+                              (output (js:from-js (js:property result "output"))))
+                         (when (and (eql (el-from-js (js:property result "status")) 0) (stringp output))
+                           (parse-integer output :junk-allowed t)))
+                     (js:javascript-error () nil))
+                   0))))
+
+   (defun el-proc-command-line (text command)
+     ;; As in GNU sysdep.c, discard trailing NULs, separate arguments by
+     ;; spaces and escape embedded ASCII whitespace and backslashes.
+     (let ((end (position-if-not (lambda (c) (zerop (char-code c))) text :from-end t)))
+       (if end
+           (with-output-to-string (out)
+             (loop for i from 0 to end for c = (char text i) do
+               (case (char-code c)
+                 (0 (write-char #\Space out))
+                 ((9 10 11 12 13 32 92) (write-char #\\ out) (write-char c out))
+                 (t (write-char c out)))))
+           (concatenate 'string "[" command "]"))))
+
+   (defun el-proc-status-number (status field &optional effective)
+     ;; Skip Name, which can itself contain a field name. Uid and Gid
+     ;; give the real ID first, followed by the effective ID.
+     (let* ((start (and status (position #\Newline status)))
+            (pos (and start (search field status :start2 start))))
+       (when pos
+         (multiple-value-bind (n next)
+             (parse-integer status :start (+ pos (length field)) :junk-allowed t)
+           (if effective (parse-integer status :start next :junk-allowed t) n)))))
+
+   (defun el-linux-process-attributes (fs pid)
+     ;; Linux pid_t is signed. Check the original value before conversion
+     ;; so neither a fractional float nor an overflowing PID can alias a process.
+     (unless (numberp pid) (el-wrong-type "numberp" pid))
+     (unless (and (not (el-nan-p pid)) (<= (- #x80000000) pid #x7fffffff) (= pid (truncate pid)))
+       (el-error "Process ID must be an in-range integer or integral float"))
+     (let* ((path (format nil "/proc/~D/" (truncate pid)))
+            (stat (el-proc-read fs (concatenate 'string path "stat")))
+            ;; Field 2 is parenthesized and can contain spaces and ')'.
+            (left (and stat (position #\( stat)))
+            (right (and left (position #\) stat :from-end t))))
+       (when (and right (< left right) (< (+ right 2) (length stat)))
+         (let* ((command (subseq stat (1+ left) right))
+                (pos (+ right 3)) (fields (make-array 24)) attrs)
+           ;; Fields 4 through 23 in /proc/PID/stat are decimal numbers.
+           (loop for i from 4 to 23 do
+             (multiple-value-bind (value next) (parse-integer stat :start pos :junk-allowed t)
+               (unless value (return-from el-linux-process-attributes nil))
+               (setf (aref fields i) value pos next)))
+           (flet ((put (key value) (when value (push (cons (el-intern key) value) attrs))))
+             (put "comm" command)
+             (put "state" (string (char stat (+ right 2))))
+             (loop for i from 4 for key in '("ppid" "pgrp" "sess" nil "tpgid" nil
+                                              "minflt" "cminflt" "majflt" "cmajflt")
+                   when key do (put key (aref fields i)))
+             (put "pri" (aref fields 18))
+             (put "nice" (aref fields 19))
+             (put "thcount" (aref fields 20))
+             (put "vsize" (truncate (aref fields 23) 1024))
+             (let* ((os (js:invoke (js:global "process") "getBuiltinModule" (js:to-js "node:os")))
+                    (status (el-proc-read fs (concatenate 'string path "status")))
+                    (uid (el-proc-status-number status "Uid:" t))
+                    (rss (el-proc-status-number status "VmRSS:")))
+               (put "euid" uid)
+               (put "egid" (el-proc-status-number status "Gid:" t))
+               (when uid
+                 (handler-case
+                     (let ((user (js:invoke os "userInfo")))
+                       (when (eql uid (el-from-js (js:property user "uid")))
+                         (put "user" (js:from-js (js:property user "username")))))
+                   (js:javascript-error () nil)))
+               (when rss
+                 (put "rss" rss)
+                 (let ((total (js:from-js (js:invoke os "totalmem"))))
+                   (when (plusp total) (put "pmem" (min 100d0 (/ (* 102400d0 rss) total)))))))
+             (let ((hz (el-proc-clock-rate)))
+               (when (plusp hz)
+                 (flet ((stamp (key ticks) (put key (el-time-convert (cons ticks hz) nil))))
+                   (loop for i from 14 for key in '("utime" "stime" "cutime" "cstime")
+                         do (stamp key (aref fields i)))
+                   (stamp "ctime" (+ (aref fields 16) (aref fields 17)))
+                   (let* ((cpu (+ (aref fields 14) (aref fields 15)))
+                          (uptime (el-proc-read fs "/proc/uptime")))
+                     (stamp "time" cpu)
+                     (when uptime
+                       (let* ((seconds (js:from-js (js:call (js:global "parseFloat") (js:to-js uptime))))
+                              (elapsed (unless (or (el-nan-p seconds) (el-infinite-p seconds))
+                                         (- (round (* seconds hz)) (aref fields 22)))))
+                         (when (and elapsed (>= elapsed 0))
+                           (stamp "etime" elapsed)
+                           (stamp "start" (- (car (el-time-convert nil hz)) elapsed))
+                           (when (plusp elapsed) (put "pcpu" (/ (* 100d0 cpu) elapsed))))))))))
+             (let ((text (el-proc-read fs (concatenate 'string path "cmdline"))))
+               (when text (put "args" (el-proc-command-line text command))))
+             attrs)))))
+
+   (def-el "process-attributes" (pid)
+     "Return an alist of available attributes for PID, or nil if unavailable."
+     (let* ((op (el-intern "process-attributes")) (handler (el-system-process-handler op)))
+       (if handler (el-funcall handler op pid)
+           (let ((fs (el-linux-procfs)))
+             (when fs (el-linux-process-attributes fs pid))))))))
+
 (defun el-require-process-host (program args)
   ;; A detached JS session has no executables. Let libraries probing
   ;; optional programs handle the same condition as a failed lookup.
@@ -369,7 +515,12 @@ In an explicit nonempty ENV, return t for a name with no value."
            (let* ((arguments (apply #'js:array argv))
                   (environment (el-process-array "process-environment"))
                   (paths (el-process-array "exec-path"))
-                  (suffixes (el-process-array "exec-suffixes"))
+                  ;; Local processes use the buffer's exec-path, but
+                  ;; connection-local suffixes describe remote executables.
+                  (suffixes (let ((*el-locals* nil)) (el-process-array "exec-suffixes")))
+                  (coding (and capture (el-value (el-intern "coding-system-for-read"))))
+                  (raw (and coding (eq (el-coding-category (el-coding coding))
+                                       (el-intern "coding-category-raw-text"))))
                   (result (if wake
                               (el-host-start-process directory command arguments environment paths
                                                      suffixes (js:callback wake) separate)
@@ -378,7 +529,8 @@ In an explicit nonempty ENV, return t for a name with no value."
                                                (if files
                                                    (apply #'js:array
                                                           (mapcar (lambda (path) (or path js:+null+)) files))
-                                                   js:+null+))))
+                                                   js:+null+)
+                                               raw)))
                   (file-error (js:from-js (js:property result "fileError")))
                   (dir-error (js:from-js (js:property result "directoryError")))
                   (program-error (js:from-js (js:property result "programError"))))
@@ -392,8 +544,16 @@ In an explicit nonempty ENV, return t for a name with no value."
                                 (t (list "Searching for program" program-error program)))))
              (cond (wake (values result (el-from-js (js:property result "pid"))))
                    (background nil)
-                   (t (values (el-from-js (js:property result "status"))
-                              (js:from-js (js:property result "output"))))))
+                   (t (let ((output (js:from-js (js:property result "output"))))
+                        ;; As with pipes the host carries raw bytes in Latin-1.
+                        ;; Leave character and EOL conversion to the guest.
+                        (multiple-value-bind (text used)
+                            (if raw
+                                (el-convert-string (map '(vector (unsigned-byte 8)) #'char-code output)
+                                                   coding nil t)
+                                (values output (el-intern "utf-8-unix")))
+                          (when capture (el-set (el-intern "last-coding-system-used") used))
+                          (values (el-from-js (js:property result "status")) text))))))
          (js:javascript-error (c)
            (el-signal "file-error"
                       (list (js:from-js (js:property (js:javascript-error-value c) "message"))
@@ -427,7 +587,8 @@ In an explicit nonempty ENV, return t for a name with no value."
 
 (def-el "call-process" (program &optional infile destination display &rest args)
   "Run PROGRAM with ARGS and wait for its exit status. INFILE defaults to the null device.
-Discard output with nil, redirect to (:file NAME), or insert UTF-8 output in a buffer.
+Discard output with nil, redirect to (:file NAME), or insert output in a buffer.
+Output defaults to UTF-8. Bind coding-system-for-read to no-conversion for raw bytes.
 With DESTINATION 0, discard output and return nil immediately."
   (declare (ignore display))
   (el-call-process program "" destination args (and infile (el-process-filename infile :input))))
@@ -590,7 +751,7 @@ FAMILY may restrict the list to ipv4 or ipv6. Return nil if unavailable."
            (js:javascript-error () nil)))))))
 
 ;; Address formatting is also used on hosts without network processes.
-(def-el "format-network-address" (address &optional omit-port)
+(defun el-format-network-address (address &optional omit-port)
   (cond ((el-string-p address) address)
         ((consp address) (el-format "<Family %d>" (car address)))
         ((el-vector-p address)
@@ -609,6 +770,8 @@ FAMILY may restrict the list to ipv4 or ipv6. Return nil if unavailable."
                    collect part into args
                    finally (return (el-format-string pattern args nil))))))))
 
+(el-primitives ("format-network-address" (address &optional omit-port) el-format-network-address))
+
 (defun install-standalone-processes ()
   ;; No file name handlers or temporary buffers in the language image.
   ;; Use the same entry points as simple.el and subr.el. The public
@@ -620,5 +783,10 @@ FAMILY may restrict the list to ipv4 or ipv6. Return nil if unavailable."
     (multiple-value-bind (status text) (el-run-process program args :capture t)
       (cond (status-handler (el-funcall status-handler status))
             ((not (eql status 0)) (el-error "~A exited with status ~A" program status)))
-      (with-input-from-string (stream text)
-        (loop for line = (read-line stream nil) while line collect line)))))
+      ;; Match the multibyte temporary buffer that subr.el reads from.
+      (loop with newline = (if (stringp text) #\Newline 10)
+            for start = 0 then (1+ end)
+            for end = (position newline text :start start)
+            while (< start (length text))
+            collect (el-to-multibyte (subseq text start end))
+            while end))))

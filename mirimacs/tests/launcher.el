@@ -21,6 +21,13 @@
     (error "Wrong batch invocation %S %S %S" invocation-directory invocation-name (car command-line-args)))
   (mirimacs-test-launch-check (message "batch message") "batch message")
   (mirimacs-test-launch-check (current-message))
+  (let ((standard-output (lambda (_char) (error "Diagnostic went to standard-output"))))
+    (mirimacs-test-launch-check
+     (condition-case err (external-debugging-output 'invalid) (wrong-type-argument err))
+     '(wrong-type-argument fixnump invalid))
+    (mirimacs-test-launch-check (princ "stderr λ" #'external-debugging-output) "stderr λ")
+    (mirimacs-test-launch-check (external-debugging-output ?!) ?!)
+    (mirimacs-test-launch-check (external-debugging-output ?\n) ?\n))
   (let ((noninteractive nil))
     (mirimacs-test-launch-check (message "still batch") "still batch")
     (mirimacs-test-launch-check (current-message))

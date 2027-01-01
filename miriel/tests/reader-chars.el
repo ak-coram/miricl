@@ -176,6 +176,7 @@
       (error "Reader or printer lost sharing")))
   (dolist (input '("#1=(x . #1#)" "#1=(#1# . #1#)" "#1=[#1#]"
                    "#1=#s(z #1#)" "#1=#(\"a\" 0 1 (a #1#))"
+                   "#(\"ab\" 0 1 (p #1=(x)) 1 2 (p #1#))"
                    "(#2=(a) #1=[x] #1# #2#)"
                    "(0 . #1=(0 . #1#))" "(#1=\"shared\" #1#)" "([] \"\" [] \"\")"))
     (unless (equal input (prin1-to-string (read input)))

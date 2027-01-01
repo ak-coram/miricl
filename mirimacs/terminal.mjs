@@ -1,6 +1,7 @@
 import {constants} from 'node:os';
 import {emitKeypressEvents} from 'node:readline';
-import {faceColor, layout, mouseTarget, namedKey, previousRow, displayTimers, startDrag} from './display.mjs';
+import {faceColor, layout, mouseTarget, namedKey, previousRow, displayTimers,
+  startDrag, startWindowDrag, windowTarget} from './display.mjs';
 
 // Request SGR coordinates and motion only while a button is held.
 const enter = '\x1b[?1049h\x1b[?2004h\x1b[?1006h\x1b[?1002h\x1b[?7l';
@@ -176,17 +177,29 @@ export async function terminal(editor, input = process.stdin, output = process.s
     }).catch(stop);
   };
   const schedule = displayTimers(send);
-  let drag, right;
-  const resize = () => {drag = right = undefined; send('resize', '');};
+  let drag, right, control;
+  const resize = () => {drag = right = control = undefined; send('resize', '');};
   const end = () => pending.then(() => stop());
   const keypress = decode(send, (button, column, row, release) => {
     if (release) {
       // Basic reports identify a release with 3, SGR retains the button.
-      if (button === 0 || button === 3) drag?.(column, row, true);
+      if (control && (button === control.button || button === 3)) control.update(column, row, true);
+      else if (button === 0 || button === 3) drag?.(column, row, true);
       if ((button === 2 || button === 3) && right && mouseTarget(previous, column, row)?.anchor === right)
         send('mouse-3', right);
-      drag = right = undefined;
-    } else if (button === 0) {
+      drag = right = control = undefined;
+      return;
+    }
+    if (button <= 2 || button === 17) {
+      drag = right = control = undefined;
+      const target = windowTarget(previous, column, row);
+      if (target && (target.axis !== 'col' || button === 0 || button === 17)) {
+        const key = button === 17 ? 'C-mouse-2' : 'mouse-' + (button + 1);
+        control = {button, update: startWindowDrag(target, send, key)};
+        return;
+      }
+    }
+    if (button === 0) {
       right = undefined;
       if (previous && row === previous.screen.length - 1 && row !== previous.row && column < previous.columns)
         drag = (x, y, up) => {if (up && column === x && row === y) send('echo-area', '');};
@@ -194,7 +207,8 @@ export async function terminal(editor, input = process.stdin, output = process.s
     } else if (button === 2) {
       drag = undefined;
       right = mouseTarget(previous, column, row)?.anchor;
-    } else if (button === 32) drag?.(column, row);
+    } else if (control && button === (control.button | 32)) control.update(column, row);
+    else if (button === 32) drag?.(column, row);
     else if (button === 64 || button === 65) send('wheel', button === 64 ? '-1' : '1');
   });
   const restore = () => {

@@ -492,8 +492,8 @@
 (defun el-string-runs (string)
   (when *el-string-properties* (values (gethash (el-string-data string) *el-string-properties*))))
 
-(defun el-store-string-runs (string runs)
-  (cond ((some #'cdr runs)
+(defun el-store-string-runs (string runs &optional keep-empty)
+  (cond ((if keep-empty runs (some #'cdr runs))
          (unless *el-string-properties*
            (setq *el-string-properties* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
          (setf (gethash (el-string-data string) *el-string-properties*) runs))
@@ -885,10 +885,9 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
               do (when (and (not keep) (el-plist-member plist charset))
                    (el-check-property-list plist)
                    (setq plist (loop for (k v) on plist by #'cddr unless (eq k charset) append (list k v))))
-                 (when plist
-                   (if (and fields (= (first fields) end) (el-same-properties-p plist (third fields)))
-                       (setf (first fields) start)
-                       (setq fields (list* start end plist fields))))
+                 ;; As in print.c:print_interval, emit each nonempty
+                 ;; interval even when adjacent plists compare equal.
+                 (when plist (setq fields (list* start end plist fields)))
                  (setq end start)
               finally (return fields))))))
 

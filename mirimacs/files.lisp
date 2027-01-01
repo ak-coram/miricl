@@ -1111,7 +1111,7 @@
                     (mapcar (lambda (key) (* block (el-from-js (js:property info key))))
                             '("blocks" "bfree" "bavail")))))))))))
 
-(defun editor-detect-file-coding (path bytes beg end replace)
+(defun editor-detect-file-coding (path bytes visit beg end replace)
   ;; Give Mule's cookie detector and file-name callbacks the undecoded
   ;; bytes at point, without exposing a partial insertion to the caller.
   (let ((work (el-create-buffer (el-unique-buffer-name " *code-converting-work*") t))
@@ -1123,14 +1123,15 @@
            (when bytes (el-buffer-reset (el-string bytes)))
            (or (and bytes detect (plusp (length bytes)) (el-funcall detect path (length bytes)))
                (car (el-funcall (el-intern "find-operation-coding-system")
-                                (el-intern "insert-file-contents") path nil beg end replace))))
+                                (el-intern "insert-file-contents") path visit beg end replace))))
       (el-kill-buffer work))))
 
-(defun editor-insert-coding (path bytes beg end replace &optional loading)
+(defun editor-insert-coding (path bytes beg end replace
+                            &optional (multibyte (editor-variable "enable-multibyte-characters")) visit)
   ;; In a unibyte buffer only the requested conversion of line endings applies.
   (let ((coding (or (editor-variable "coding-system-for-read")
-                    (editor-detect-file-coding path bytes beg end replace))))
-    (cond ((or loading (editor-variable "enable-multibyte-characters")) (or coding (el-intern "undecided")))
+                    (editor-detect-file-coding path bytes visit beg end replace))))
+    (cond (multibyte (or coding (el-intern "undecided")))
           ((and coding (eq (el-coding-category (el-coding coding)) (el-intern "coding-category-raw-text"))) coding)
           (t (el-coding-ending (el-intern "raw-text") (and coding (el-coding-eol (el-coding coding))))))))
 
@@ -1215,14 +1216,19 @@
              (el-goto start)
              (length text)))))
 
-(defun editor-after-file-read (count visit replace)
+(defun editor-record-read-coding (count visit)
   ;; Mule decides buffer-file-coding-system using the existing local
-  ;; settings and last-coding-system-used, including for non-visits.
+  ;; settings and last-coding-system-used. A visit also records an
+  ;; explicit read coding for subsequent reverts.
   (let ((fn (el-intern "after-insert-file-set-coding")))
     (if (el-fboundp fn)
         (let ((result (el-funcall fn count visit)))
           (when result (setq count (editor-inserted-count result))))
         (when visit (editor-set "buffer-file-coding-system" (editor-variable "last-coding-system-used")))))
+  count)
+
+(defun editor-after-file-read (count visit replace)
+  (setq count (editor-record-read-coding count visit))
   (let ((hooks (editor-variable "after-insert-file-functions")))
     (when (and (plusp count) hooks)
       (el-list-length hooks)
@@ -1241,14 +1247,33 @@
                       (setq count result))))))))))
   count)
 
-(defun editor-read-buffer-file (path decode &optional beg end)
+(defun editor-read-buffer-file (path visit &optional beg end replace (multibyte t))
   ;; A source read returns decoded text and optional Emacs character
   ;; codes. Never look for an unregistered private name on the host.
   (if (and (editor-private-path-p path) (not (eq (gethash path *el-library-files*) :data)))
       (when (gethash path *el-library-files*)
         (when (or beg end) (editor-file-error path "Expected a complete library"))
         (el-read-library path))
-      (editor-read-file path beg end (not decode))))
+      (let ((bytes (editor-read-file path beg end t)))
+        (unless (and bytes visit) (return-from editor-read-buffer-file bytes))
+        ;; Only a raw coding or Mule's binary detection can bypass strict
+        ;; UTF-8 on visits. Keep the requested coding for buffer setup.
+        (let* ((coding (editor-insert-coding path bytes beg end replace multibyte visit))
+               (spec (el-coding coding))
+               (category (el-coding-category spec)))
+          (if (or (eq category (el-intern "coding-category-raw-text"))
+                  (and (eq category (el-intern "coding-category-undecided"))
+                       (find 0 bytes)
+                       (eq (el-auto-decoder bytes (el-coding-base spec) nil nil)
+                           (el-intern "no-conversion"))))
+              (values bytes nil coding)
+              (editor-file-text path bytes))))))
+
+(defun editor-visit-representation (coding)
+  ;; fileio.c checks :for-unibyte before automatic detection. A multibyte
+  ;; buffer can also preserve each octet as an eight-bit character.
+  (when (and coding (el-plist-get (el-coding-plist (el-coding coding)) (el-intern ":for-unibyte")))
+    (el-funcall (el-intern "set-buffer-multibyte") nil)))
 
 (miricl:target-case
   (:node
@@ -1292,7 +1317,8 @@
     (when (and beg end) (setq end (max beg end)))
     (when (editor-directory-p path)
       (el-signal "file-error" (list "Read error" "Is a directory" path)))
-    (multiple-value-bind (regular codes) (editor-read-buffer-file path (and visit (not literal)) beg end)
+    (multiple-value-bind (regular codes selected)
+        (editor-read-buffer-file path visit beg end replace (editor-variable "enable-multibyte-characters"))
       (let ((source (or regular (miricl:target-case
                                  (:node (editor-read-device path visit beg end replace))
                                  (:browser nil)))))
@@ -1312,9 +1338,10 @@
             (if (el-byte-string-p source)
                 ;; On replacement compare the fully converted text to the
                 ;; old contents. Otherwise run the hook in the destination.
-                (el-convert-string source (editor-insert-coding path regular beg end replace)
+                (el-convert-string source (or selected (editor-insert-coding path regular beg end replace))
                                    nil (if replace t :buffer))
                 (editor-decode-text source codes literal))
+          (unless replace (editor-visit-representation selected))
           (let ((text (editor-coded-text body))
                 (point (when replace (el-copy-marker (el-point)))))
             (unwind-protect
@@ -1374,16 +1401,20 @@
                     (and now (= (car now) (car recorded))
                          (or (null (cdr recorded)) (eql (cdr now) (cdr recorded)))))))))))
 
-(defun editor-file-buffer (file path original &optional imported codes)
-  (multiple-value-bind (text coding) (editor-decode-text (or original "") codes)
+(defun editor-file-buffer (file path original &optional imported codes selected)
+  (multiple-value-bind (text coding)
+      (if selected (el-convert-string original selected nil t)
+          (editor-decode-text (or original "") codes))
     (let* ((true (editor-visit-truename file))
            (buffer (el-funcall (el-intern "create-file-buffer") file)))
       (el-with-thread-buffer (buffer)
-        (el-buffer-reset text file)
+        (editor-visit-representation selected)
+        (el-buffer-reset (if selected (el-buffer-input text) text) file)
         (editor-record-visit path true (unless imported original) codes)
         (editor-set "default-directory" (editor-directory file))
-        (editor-set "buffer-file-coding-system" coding)
         (editor-set "last-coding-system-used" coding)
+        (if selected (editor-record-read-coding (length text) t)
+            (editor-set "buffer-file-coding-system" coding))
         (when (editor-private-path-p path)
           ;; Use GNU format.el for the read-only distribution, including
           ;; text/enriched greetings. Never save decoded text over these files.
@@ -1413,14 +1444,15 @@
                  (el-funcall (el-intern "pop-to-buffer-same-window") (editor-file-buffer file path text t))
                  (return file))))))
 
+(defun editor-host-file-value (contents)
+  (if (or (null contents) (stringp contents)) (js:to-js contents)
+      (let ((bytes (js:new (js:global "Uint8Array") (length contents))))
+        (dotimes (i (length contents) bytes)
+          (setf (js:property bytes i) (aref contents i))))))
+
 (miricl:target-case
   (:node
    (js:define-import editor-host-save ("mirimacs" "save") (:string :value :value :i32 :i32 :i32) :promise)
-   (defun editor-host-file-value (contents)
-     (if (or (null contents) (stringp contents)) (js:to-js contents)
-         (let ((bytes (js:new (js:global "Uint8Array") (length contents))))
-           (dotimes (i (length contents) bytes)
-             (setf (js:property bytes i) (aref contents i))))))
    (defun editor-write-file (path contents previous &optional operation)
      (unless (js:can-await-p) (editor-file-error path "Saving requires an asynchronous callback"))
      (handler-case (js:await (editor-host-save path (editor-host-file-value contents)
@@ -2163,6 +2195,20 @@ If CURRENT-ONLY is non-nil, save only the current buffer."
         (multiple-value-bind (path storage handler) (editor-visit-path target)
           (editor-save-current buffer path storage name handler))))))
 
+(defun editor-save-needs-writer-p (buffer raw)
+  (let ((original (el-buffer-visited-text buffer)))
+    (if (or raw (el-byte-string-p original))
+        ;; A binary buffer can contain a generated listing even when
+        ;; save-buffer-coding-system requests text output.
+        (or (editor-variable "write-contents-functions")
+            (editor-variable "write-file-functions")
+            (editor-variable "buffer-file-format"))
+        ;; An extracted member can be ordinary text. Its local writer
+        ;; owns a synthetic file name with no corresponding disk read.
+        (and (null original) (el-buffer-file buffer)
+             (el-local-p (el-intern "write-file-functions"))
+             (editor-variable "write-file-functions")))))
+
 (defun editor-save-current (buffer path storage name handler)
   (let* ((file (el-buffer-file buffer))
          (same (equal file path))
@@ -2176,11 +2222,15 @@ If CURRENT-ONLY is non-nil, save only the current buffer."
       (let* ((recent (and (el-buffer-auto-save-tick buffer)
                           (editor-variable "buffer-auto-save-file-name")))
              (true (editor-visit-truename path))
-             (handled (and handler same (not name) (not (editor-variable "find-file-literally"))
+             (literal (editor-variable "find-file-literally"))
+             (coding (editor-file-coding))
+             (raw (eq (el-coding-category (el-coding coding)) (el-intern "coding-category-raw-text")))
+             (handled (and handler same (not name) (not literal)
                            (editor-file-handler path (el-intern "insert-file-contents"))))
-             (text (cond (handled (editor-save-via-handler buffer path true previous))
-                         ((editor-variable "find-file-literally")
-                          (editor-encode-output (el-buffer-string) (editor-file-coding)))
+             (text (cond ((and (not literal) (editor-save-needs-writer-p buffer raw))
+                          (el-error "Use Lisp save-buffer for this buffer's custom writer"))
+                         (handled (editor-save-via-handler buffer path true previous))
+                         ((or literal raw) (editor-encode-output (el-buffer-string) coding))
                          (t (editor-export-text)))))
         (unless handled (editor-write-file storage text previous))
         ;; Commit the new file identity only after a successful close.
@@ -2289,8 +2339,8 @@ If CURRENT-ONLY is non-nil, save only the current buffer."
                               buffer
                               (el-funcall gnu-visit name nowarn rawfile)))
                          ((or rawfile handler) (editor-visit-via-files-el name path nowarn rawfile))
-                         (t (multiple-value-bind (source codes) (editor-read-buffer-file path t)
-                              (editor-file-buffer name path source nil codes))))))))))))
+                         (t (multiple-value-bind (source codes selected) (editor-read-buffer-file path t)
+                              (editor-file-buffer name path source nil codes selected))))))))))))
 
 (def-el "save-buffer" (&optional arg)
   (declare (ignore arg))

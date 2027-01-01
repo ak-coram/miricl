@@ -1,10 +1,10 @@
-;;;; Pipe connections and asynchronous programs. The editor owns the
+;;;; Pipes, TCP connections and asynchronous programs. The editor owns the
 ;;;; buffers and markers. Only Lisp wait points dispatch process events.
 (in-package #:miriel)
 
 (defstruct el-process name pipe buffer mark status command query filter sentinel plist
   pid (exit-status 0) handle stderr (thread *el-thread*) waiter
-  decoding encoding pending-output pending-error)
+  decoding encoding pending-output pending-error contact)
 (setf (gethash 'el-process *el-struct-types*) (el-intern "process"))
 (el-defvar (el-intern "process-connection-type") nil)
 (el-defvar (el-intern "delete-exited-processes") t)
@@ -50,28 +50,47 @@
       (and *el-buffer-process* (funcall *el-buffer-process* object))
       (el-error "No process for ~A" (print-elisp object))))
 
+(defun el-process-network-p (process)
+  (and (not (el-process-pipe process)) (el-process-contact process)))
+
+(defun el-process-server-p (process)
+  (and (el-process-network-p process) (el-option (el-process-contact process) ":server")))
+
 (defun el-check-process-coding (name)
   ;; Stateful conversions need their own incremental decoder. Never
   ;; silently apply a fresh string decoder to every chunk of such a stream.
-  (let ((base (el-coding-base (el-coding name))))
-    (unless (member (el-symbol-name base)
-                    '("no-conversion" "raw-text" "utf-8" "utf-8-emacs"
-                      "undecided" "prefer-utf-8" "iso-latin-1" "iso-latin-5" "iso-latin-9")
-                    :test #'equal)
+  (let* ((spec (el-coding name)) (base (el-coding-base spec))
+         (attrs (el-coding-plist spec))
+         (sets (el-option attrs ":charset-list")))
+    (unless (or (member (el-symbol-name base)
+                        '("no-conversion" "raw-text" "utf-8" "utf-8-emacs"
+                          "undecided" "prefer-utf-8" "iso-latin-1" "iso-latin-5" "iso-latin-9")
+                        :test #'equal)
+                ;; The editor supplies single-byte Mule charset codecs.
+                (and (eq (el-coding-category spec) (el-intern "coding-category-charset"))
+                     (consp sets) (el-list-length sets) (el-fboundp (el-intern "charset-plist"))
+                     (not (el-option attrs ":pre-write-conversion"))
+                     (not (el-option attrs ":post-read-conversion"))
+                     (loop for set in sets
+                           always (eql 1 (el-option (el-funcall (el-intern "charset-plist") set)
+                                                    ":dimension")))))
       (el-error "Unsupported process coding system: ~A" (print-elisp name))))
   name)
 
-(defun el-prepare-process (name pipe query &optional command stop filter sentinel plist coding buffer)
+(defun el-prepare-process (name pipe query &optional command stop filter sentinel plist coding buffer contact)
   (let* ((read (if coding (if (consp coding) (car coding) coding)
                    (el-value (el-intern "coding-system-for-read"))))
          (write (if coding (if (consp coding) (cdr coding) coding)
                     (el-value (el-intern "coding-system-for-write"))))
          (operation (el-intern "find-operation-coding-system"))
-         (defaults (or (and (first command) (or (not read) (not write))
-                            (el-fboundp operation)
-                            (apply #'el-funcall operation (el-intern "start-process") name buffer command))
+         (defaults (or (and (or (not read) (not write)) (el-fboundp operation)
+                            (cond ((first command)
+                                   (apply #'el-funcall operation (el-intern "start-process") name buffer command))
+                                  ((and contact (not pipe) (not coding) (el-option contact ":service"))
+                                   (el-funcall operation (el-intern "open-network-stream") name buffer
+                                               (el-option contact ":host") (el-option contact ":service")))))
                        (el-value (el-intern "default-process-coding-system")))))
-    (when (and (consp defaults) (not (and pipe coding)))
+    (when (and (consp defaults) (not (and (or pipe contact) coding)))
       (setq read (or read (car defaults)) write (or write (cdr defaults))))
     (make-el-process :name name :pipe pipe :query query
                    :decoding (el-check-process-coding read)
@@ -80,7 +99,7 @@
                    :command (if stop t (copy-list command))
                    :filter (or filter (el-intern "internal-default-process-filter"))
                    :sentinel (or sentinel (el-intern "internal-default-process-sentinel"))
-                   :plist (copy-list plist))))
+                   :plist (copy-list plist) :contact (copy-list contact))))
 
 (defun el-register-process (process)
   (let ((name (el-process-name process)))
@@ -90,8 +109,9 @@
                 unless (el-get-process candidate) return candidate)))
   (push process *el-processes*))
 
-(defun el-connect-process (process target stderr)
-  (let* ((command (unless (el-process-pipe process) (el-process-command process)))
+(defun el-connect-process (process target stderr &optional start)
+  (let* ((command (unless (or (el-process-pipe process) (el-process-network-p process))
+                    (el-process-command process)))
          (new-pipe (when (and stderr (not (el-process-p stderr)))
                      (el-prepare-process (concatenate 'string (el-process-name process) " stderr")
                                          t (el-process-query process))))
@@ -111,6 +131,7 @@
                (el-error "Expected an available pipe process for :stderr"))
              ;; Publish both endpoints only after a successful launch. Each
              ;; consumes its own stream, including its own terminal event.
+             (when start (funcall start process))
              (when (first command)
                (multiple-value-bind (handle pid)
                    (el-run-process (car command) (cdr command)
@@ -168,7 +189,7 @@
       ;; An ordinary process defaults to nil.
       (el-connect-process
        (el-prepare-process name pipe query command stop (arg ":filter") (arg ":sentinel") plist
-                           (arg ":coding") (second buffer))
+                           (arg ":coding") (second buffer) (when pipe args))
        (if buffer (second buffer) (and pipe *el-attach-process* name))
        stderr))))
 
@@ -205,6 +226,7 @@
 (defun el-process-live-p (process)
   (let ((status (el-process-status process)))
     (or (eq status (el-intern "run")) (eq status (el-intern "open"))
+        (eq status (el-intern "connect")) (eq status (el-intern "listen"))
         (eq status (el-intern "stop")))))
 
 (defun el-process-reason (code signal)
@@ -222,29 +244,35 @@
 (defun el-finish-process (process code signal &optional delete)
   ;; Publish the final state and detach the handle before invoking Lisp.
   ;; A sentinel can delete this object again or reuse its old name.
-  (let ((pipe (el-process-pipe process)) errors)
+  (let* ((pipe (el-process-pipe process)) (network (el-process-network-p process))
+         (failed (and network (not delete) (eq (el-process-status process) (el-intern "connect"))))
+         errors)
     (when (miricl-threads:without-interrupts
             (when (or delete (el-value (el-intern "delete-exited-processes")))
               (setq *el-processes* (delete process *el-processes*)))
             (when (el-process-live-p process)
-              (when (and delete (el-process-handle process))
+              (when (and (or delete network) (el-process-handle process))
                 (el-process-control process (if pipe "discardStderr" "dispose"))
                 (setq errors (el-process-stderr process)))
               (setf (el-process-handle process) nil (el-process-stderr process) nil
                     (el-process-exit-status process) code
                     (el-process-status process)
-                    (el-intern (cond (pipe "closed") (signal "signal") (t "exit"))))))
+                    (el-intern (cond (failed "failed") ((or network pipe) "closed")
+                                     (signal "signal") (t "exit"))))))
       (el-process-wake)
       ;; Deleting the child disposes both streams. A sentinel that waits
       ;; on the other endpoint must see it closed already.
       (unwind-protect
            (when (and errors (el-process-handle errors)) (el-finish-process errors 0 nil))
         (miricl-threads:with-interrupts
-          (funcall *el-notify-process* process (el-process-reason code signal)))))))
+          (funcall *el-notify-process* process
+                   (cond (failed (format nil "failed with code ~D~%" code))
+                         (network (format nil "~A~%" (if delete "deleted" "connection broken by remote peer")))
+                         (t (el-process-reason code signal)))))))))
 
 (defun el-delete-process (&optional object)
   (let ((process (el-resolve-process object)))
-    (if (el-process-pipe process)
+    (if (or (el-process-pipe process) (el-process-network-p process))
         (el-finish-process process 0 nil t)
         (el-finish-process process 9 "SIGKILL" t)))
   nil)
@@ -261,6 +289,178 @@
   (let ((owner (el-process-owner process)) (waiter (el-process-waiter process)))
     (and (or (not owner) (eq owner *el-thread*))
          (or (not waiter) (eq waiter *el-thread*)))))
+
+(defun el-process-contact-put (process key value)
+  (setf (el-process-contact process)
+        (el-plist-put (el-process-contact process) (el-intern key) value)))
+
+(defun el-connection-status (process)
+  (el-intern (cond ((el-process-command process) "stop")
+                   ((el-process-server-p process) "listen")
+                   (t "open"))))
+
+(miricl:target-case
+  (:browser)
+  (:wasi)
+  (t
+   (js:define-import el-host-start-network ("miriel" "startNetwork")
+     (:string :i32 :i32 :boolean :i32 :value) :value)
+
+   (defun el-network-endpoint (args server)
+     ;; An explicit address overrides the family, hostname and service.
+     (let* ((address (el-option args (if server ":local" ":remote")))
+            (family (el-option args ":family")) (host (el-option args ":host"))
+            (service (el-option args ":service")))
+       (when address
+         (unless (and (el-vector-p address) (member (length address) '(5 9))
+                      (typep (aref address (1- (length address))) '(unsigned-byte 16)))
+           (el-error "Malformed network address: ~A" (print-elisp address)))
+         (return-from el-network-endpoint
+           (values (or (el-format-network-address address t)
+                       (el-error "Malformed network address: ~A" (print-elisp address)))
+                   (aref address (1- (length address))) (if (= (length address) 5) 4 6))))
+       (let* ((ip (cond ((not family) 0) ((eq family (el-intern "ipv4")) 4)
+                        ((eq family (el-intern "ipv6")) 6)
+                        (t (el-error "Unsupported address family: ~A" (print-elisp family)))))
+              (text (if (or (null host) (eq host (el-intern "local")))
+                        (if (= ip 6) "::1" "127.0.0.1") (el-process-string host)))
+              (port (cond ((and server (eq service t)) 0)
+                          ((typep service '(unsigned-byte 16)) service)
+                          ((el-string-p service)
+                           (let ((s (el-string service))) (el-address-number s 0 (length s) 10 16))))))
+         (unless port (el-error "Expected a numeric TCP service: ~A" (print-elisp service)))
+         (unless (and (plusp (length text)) (every (lambda (c) (< (char-code c) 128)) text))
+           (el-error "Expected a nonempty ASCII hostname: ~A" text))
+         (values text port ip))))
+
+   (defun el-network-address (event address port)
+     (let* ((text (js:from-js (js:property event address)))
+            (vector (and (stringp text) (el-interface-address text (find #\: text)))))
+       (unless vector (el-error "Invalid TCP endpoint from host: ~A" text))
+       (setf (aref vector (1- (length vector))) (el-from-js (js:property event port)))
+       vector))
+
+   (defun el-network-opened (process event)
+     (let ((local (el-network-address event "local" "localPort")))
+       (el-process-contact-put process ":local" local)
+       (if (el-process-server-p process)
+           ;; A :local vector can override :service or omit it altogether.
+           (el-process-contact-put process ":service" (aref local (1- (length local))))
+           (el-process-contact-put process ":remote" (el-network-address event "remote" "remotePort"))))
+     (setf (el-process-status process) (el-connection-status process)))
+
+   (defun el-start-network (process host port family server backlog nowait)
+     (let ((operation (if server "make server process failed" "make client process failed")))
+       (handler-case
+           (let ((handle (el-host-start-network host port family server backlog (js:callback #'el-process-wake))))
+             (setf (el-process-handle process) handle
+                   (el-process-status process) (el-intern "connect"))
+             ;; A synchronous connection has no opening sentinel. Only
+             ;; publish it once the host has supplied the actual endpoints.
+             (unless nowait
+               (miricl-threads:with-interrupts
+                 (el-wait-for-events nil (lambda () (plusp (el-process-control process "pending"))) t))
+               (let* ((event (js:invoke handle "take" t))
+                      (error (js:from-js (js:property event "error"))))
+                 (when (stringp error)
+                   (el-signal "file-error" (list* operation error (el-process-contact process))))
+                 (el-network-opened process event))))
+         (js:javascript-error (c)
+           (el-signal "file-error"
+                      (list* operation (js:from-js (js:property (js:javascript-error-value c) "message"))
+                             (el-process-contact process)))))))
+
+   (defun el-open-network (args)
+     (unless *el-process-available*
+       (el-signal "file-error" (list "Network processes are unavailable in this session")))
+     (unless args (return-from el-open-network nil))
+     (when (oddp (length args)) (el-signal "malformed-keyword-arg-list"))
+     (flet ((arg (key) (el-option args key)))
+       (let* ((name (arg ":name")) (buffer (arg ":buffer")) (server (arg ":server"))
+              (nowait (arg ":nowait")) (plist (arg ":plist"))
+              (backlog (if (integerp server) server 5)))
+         (unless (el-string-p name) (el-error "Expected a string for :name"))
+         (when (and server nowait) (el-error "`:server' is incompatible with `:nowait'"))
+         (unless (and (plusp backlog) (typep backlog '(signed-byte 32)))
+           (el-error "Invalid TCP listen backlog: ~A" backlog))
+         (when (arg ":type") (el-error "Unsupported connection type: ~A" (print-elisp (arg ":type"))))
+         (when (arg ":tls-parameters") (el-error "TLS connections are unavailable"))
+         ;; Don't silently open a less restricted connection when the
+         ;; host can't honor a requested socket option.
+         (dolist (key '(":bindtodevice" ":dontroute" ":keepalive" ":linger"
+                        ":nodelay" ":oobinline" ":priority"))
+           (when (arg key) (el-error "Unsupported TCP option: ~A" key)))
+         (unless (el-option args ":reuseaddr" t) (el-error "Unsupported TCP option: :reuseaddr nil"))
+         (unless (el-option args ":filter-multibyte" t)
+           (el-error "Unsupported TCP option: :filter-multibyte nil"))
+         (el-list-length plist)
+         (multiple-value-bind (host port family) (el-network-endpoint args server)
+           (el-connect-process
+            (el-prepare-process (el-string name) nil (not (arg ":noquery")) nil (arg ":stop")
+                                (arg ":filter") (arg ":sentinel") plist (arg ":coding") buffer args)
+            buffer nil
+            (lambda (process)
+              (el-start-network process host port family (not (null server)) backlog nowait)))))))
+
+   (defun el-accept-network-client (server event)
+     ;; Inherit the current server state at accept time, including a
+     ;; private copy of its plist. The log runs before the opening sentinel.
+     (let ((handle (js:property event "client")) client)
+       (unwind-protect
+            (let* ((remote (el-network-address event "remote" "remotePort"))
+                   (host (el-format-network-address remote t))
+                   (suffix (format nil " <~A>" (el-format-network-address remote)))
+                   (name (concatenate 'string (el-process-name server) suffix))
+                   (filter (el-process-filter server))
+                   (target (when (and *el-attach-process*
+                                      (or (eq filter t) (eq filter (el-intern "internal-default-process-filter"))))
+                             (if (el-process-buffer server)
+                                 (concatenate 'string (el-funcall (el-intern "buffer-name")
+                                                                  (el-process-buffer server)) suffix)
+                                 name)))
+                   (contact (el-process-contact server))
+                   (log (el-option contact ":log"))
+                   (plist (el-process-plist server))
+                   (coding (cons (el-process-decoding server) (el-process-encoding server))))
+              (el-list-length plist)
+              (let ((process (el-prepare-process name nil t nil nil filter (el-process-sentinel server)
+                                                 plist coding target contact)))
+                (el-process-contact-put process ":server" nil)
+                (el-process-contact-put process ":host" host)
+                (el-process-contact-put process ":service" (aref remote (1- (length remote))))
+                (el-network-opened process event)
+                (setf (el-process-thread process) (el-process-thread server)
+                      (el-process-handle process) handle)
+                (setq client (el-connect-process process target nil)))
+              (miricl-threads:with-interrupts
+                (when log (el-funcall log server client (format nil "accept from ~A~%" host)))
+                (when (el-process-live-p client)
+                  (funcall *el-notify-process* client (format nil "open from ~A~%" host)))))
+         (unless client (js:invoke handle "dispose")))))))
+
+(defvar *el-network-primitive* nil)
+
+(defun el-initialize-network-processes ()
+  ;; A portable image may move between Node, a detached host and the browser.
+  (miricl:target-case
+    (:browser)
+    (:wasi)
+    (t
+     (let ((name (el-intern "make-network-process")) (features (el-intern "features")))
+       (cond (*el-process-available*
+              (setq *el-network-primitive*
+                    (def-el "make-network-process" (&rest args) (el-open-network args)))
+              (el-provide name
+                          (list (list (el-intern ":family") (el-intern "ipv4"))
+                                (list (el-intern ":family") (el-intern "ipv6"))
+                                (list (el-intern ":server") t)
+                                (list (el-intern ":service") t)
+                                (list (el-intern ":nowait") t))))
+             (*el-network-primitive*
+              (when (eq *el-network-primitive* (el-symbol-function name))
+                (el-store-function name *el-void*))
+              (el-set features (remove name (el-value features)))
+              (el-put name (el-intern "subfeatures") nil)))))))
 
 (miricl:target-case
   (:browser)
@@ -304,17 +504,20 @@
              (el-utf8-encode result) result))))))
 
 (defun el-take-process-event (process)
-  ;; Return a text chunk, a numeric terminal status plus optional signal,
-  ;; or nil. The host drains pending chunks before the terminal status.
+  ;; Drain pending chunks before terminal status. Network connections
+  ;; also report opening and accept events at the same Lisp wait points.
   (declare (ignorable process))
   (miricl:target-case
     (:browser)
     (:wasi)
     (t
-     (let* ((pipe (el-process-pipe process))
-            (read (if (or (eq (el-process-filter process) t)
-                          (and pipe (eq (el-process-command process) t)))
-                      "discard-on-exit" t))
+     (let* ((pipe (el-process-pipe process)) (network (el-process-network-p process))
+            (read (cond (network (and (not (el-process-command process))
+                                      (or (not (eq (el-process-filter process) t))
+                                          (not (null (el-process-server-p process))))))
+                        ((or (eq (el-process-filter process) t)
+                             (and pipe (eq (el-process-command process) t))) "discard-on-exit")
+                        (t t)))
             (event (js:invoke (el-process-handle process) "take"
                               (unless pipe read) (when pipe read))))
        (unless (eq (js:from-js event) js:+null+)
@@ -322,6 +525,14 @@
            (cond ((stringp text) (el-process-decode process text
                                    (eq t (js:from-js (js:property event "fromError")))))
                  (pipe 0)
+                 ((and network (eq t (js:from-js (js:property event "open"))))
+                  (el-network-opened process event)
+                  (miricl-threads:with-interrupts
+                    (funcall *el-notify-process* process (format nil "open~%")))
+                  :partial)
+                 ((and network (not (eq js:+undefined+ (js:from-js (js:property event "client")))))
+                  (el-accept-network-client process event)
+                  :partial)
                  (t (let ((signal (js:from-js (js:property event "signal"))))
                       (values (el-from-js (js:property event "status"))
                               (when (stringp signal) signal)))))))))))
@@ -385,15 +596,27 @@
         (setf (el-process-waiter process) nil)
         (el-process-wake)))))
 
-(defun el-active-child (object)
+(defun el-await-network (process)
+  (when (eq (el-process-status process) (el-intern "connect"))
+    (el-wait-for-events nil
+      (lambda ()
+        (unless (el-process-readable-p process)
+          (el-error "Process ~A is locked to another thread" (el-process-name process)))
+        (el-read-process-output process)
+        (not (eq (el-process-status process) (el-intern "connect")))))))
+
+(defun el-active-child (object &optional stream)
   (let ((process (el-resolve-process object)))
-    (unless (and (el-process-handle process) (el-process-pid process))
+    (when stream (el-await-network process))
+    (unless (and (el-process-handle process)
+                 (or (el-process-pid process)
+                     (and stream (el-process-network-p process) (not (el-process-server-p process)))))
       (el-error "Process ~A is not running a program" (el-process-name process)))
     process))
 
 (defun el-process-send-string (object string)
   (unless (el-string-p string) (el-wrong-type "stringp" string))
-  (let* ((process (el-active-child object))
+  (let* ((process (el-active-child object t))
          (coding (el-coding-ending (or (el-process-encoding process) (el-intern "raw-text")) 0))
          (bytes (el-convert-string string coding t t))
          (state (el-process-control process "write" (el-string bytes))))
@@ -416,7 +639,7 @@
   (unless end (el-wrong-type "integer-or-marker-p" end))
   (el-process-send-string process (funcall *el-process-region* start end nil)))
 (def-el "process-send-eof" (&optional process)
-  (unless (el-process-control (el-active-child process) "end")
+  (unless (el-process-control (el-active-child process t) "end")
     (el-error "Process input is closed"))
   process)
 
@@ -461,11 +684,12 @@
 
 (defun el-stop-process (object stop)
   (let ((process (el-resolve-process object)))
-    (if (el-process-pipe process)
+    (if (or (el-process-pipe process) (el-process-network-p process))
         (progn
+          (el-await-network process)
           (unless (el-process-live-p process) (el-error "Process is closed"))
           (setf (el-process-command process) stop
-                (el-process-status process) (el-intern (if stop "stop" "open")))
+                (el-process-status process) (el-connection-status process))
           (el-process-wake))
         (el-send-process-signal process (if stop "SIGTSTP" "SIGCONT"))))
   object)
@@ -498,7 +722,18 @@
         (el-process-encoding process) (el-coding-ending (or encoding (el-intern "raw-text")) 0))
   nil)
 (def-el "process-type" (process)
-  (el-intern (if (el-process-pipe (el-resolve-process process)) "pipe" "real")))
+  (let ((p (el-resolve-process process)))
+    (el-intern (cond ((el-process-pipe p) "pipe") ((el-process-network-p p) "network") (t "real")))))
+(def-el "process-contact" (process &optional key no-block)
+  (el-check-process process)
+  (unless (and no-block (eq (el-process-status process) (el-intern "connect")))
+    (el-await-network process)
+    (let ((contact (el-process-contact process)))
+      (cond ((not (or (el-process-pipe process) contact)) t)
+            ((eq key t) (copy-list contact))
+            (key (el-plist-get contact key))
+            ((el-process-pipe process) t)
+            (t (list (el-option contact ":host") (el-option contact ":service")))))))
 (def-el "process-status" (process)
   (let ((p (if (el-string-p process) (el-get-process process) (el-resolve-process process))))
     (and p (el-process-status p))))
@@ -529,11 +764,15 @@
 (def-el "set-process-filter" (process filter)
   (prog1 (setf (el-process-filter (el-check-process process))
                (or filter (el-intern "internal-default-process-filter")))
+    (when (or (el-process-pipe process) (el-process-network-p process))
+      (el-process-contact-put process ":filter" (el-process-filter process)))
     (el-process-wake)))
 (def-el "process-sentinel" (process) (el-process-sentinel (el-check-process process)))
 (def-el "set-process-sentinel" (process sentinel)
-  (setf (el-process-sentinel (el-check-process process))
-        (or sentinel (el-intern "internal-default-process-sentinel"))))
+  (prog1 (setf (el-process-sentinel (el-check-process process))
+               (or sentinel (el-intern "internal-default-process-sentinel")))
+    (when (or (el-process-pipe process) (el-process-network-p process))
+      (el-process-contact-put process ":sentinel" (el-process-sentinel process)))))
 (def-el "process-plist" (process) (el-process-plist (el-check-process process)))
 (def-el "set-process-plist" (process plist)
   (el-check-process process)
@@ -548,6 +787,7 @@
   (el-check-process process)
   (unless (el-string-p message) (el-wrong-type "stringp" message))
   (when (and (el-process-buffer process)
-             (not (eq (el-process-status process) (el-intern "run"))))
+             (not (eq (el-process-status process) (el-intern "run")))
+             (not (eq (el-process-status process) (el-intern "open"))))
     (funcall *el-process-output* process
              (format nil "~%Process ~A ~A" (el-process-name process) (el-string message)) nil)))

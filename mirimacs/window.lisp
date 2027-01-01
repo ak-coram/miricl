@@ -907,10 +907,40 @@
     (el-with-thread-buffer ((el-live-buffer (or buffer-or-name *el-buffer*)))
       (editor-text-size win nil nil x-limit y-limit nil nil))))
 
+(defun editor-boundary-sides (setting)
+  ;; TOP, BOTTOM, UP and DOWN have independent placement. Preserve an
+  ;; explicit nil in the alist, even when there is a catch-all entry.
+  (when setting
+    (let ((left (el-intern "left")) (right (el-intern "right")))
+      (cond ((eq setting left) '("left" "left" "left" "left"))
+            ((eq setting right) '("right" "right" "right" "right"))
+            ((and (consp setting) (consp (car setting)))
+             (let* ((entries (loop repeat (el-list-length setting t) for pair = (pop setting)
+                                   when (consp pair) collect pair))
+                    (default (assoc t entries)))
+               (loop for key in '("top" "bottom" "up" "down")
+                     for side = (cdr (or (assoc (el-intern key) entries) default))
+                     collect (cond ((eq side left) "left") ((eq side right) "right")))))
+            (t '("left" "left" nil nil))))))
+
+(defun editor-display-margins (win)
+  ;; Optional boundary indicators take a cell between margin and text.
+  ;; Leave room for point even on a very narrow terminal.
+  (let* ((left (el-window-left-margin win)) (right (el-window-right-margin win))
+         (buffer (el-window-contents win))
+         (sides (when (and buffer (not (editor-mini-p win)))
+                  (let ((*el-locals* (el-buffer-locals buffer)))
+                    (editor-boundary-sides (editor-variable "indicate-buffer-boundaries")))))
+         (l (if (member "left" sides :test #'equal) (1+ left) left))
+         (r (if (member "right" sides :test #'equal) (1+ right) right))
+         (width (- (el-window-width win)
+                   (if (< (+ (el-window-x win) (el-window-width win)) *editor-columns*) 1 0))))
+    (if (> width (+ l r)) (values l r sides (- width l r))
+        (values left right nil (max 1 (- width left right))))))
+
 (defun editor-body-width (win)
   ;; Text frames reserve the last column for a vertical border.
-  (max 1 (- (el-window-width win) (el-window-left-margin win) (el-window-right-margin win)
-            (if (< (+ (el-window-x win) (el-window-width win)) *editor-columns*) 1 0))))
+  (nth-value 3 (editor-display-margins win)))
 (defun editor-body-height (win)
   (max 1 (1- (el-window-height win))))
 
@@ -1020,8 +1050,11 @@
   (cond ((>= row (editor-body-height win)) (el-intern "mode-line"))
         ((and (= col (1- (el-window-width win))) (< (+ (el-window-x win) col 1) *editor-columns*))
          (el-intern "vertical-line"))
-        ((< col (el-window-left-margin win)) (el-intern "left-margin"))
-        ((>= col (- (el-window-width win) (el-window-right-margin win))) (el-intern "right-margin"))))
+        (t
+         (multiple-value-bind (left right sides width) (editor-display-margins win)
+           (declare (ignore right sides))
+           (cond ((< col left) (el-intern "left-margin"))
+                 ((>= col (+ left width)) (el-intern "right-margin")))))))
 
 (def-el "coordinates-in-window-p" (coordinates window)
   (let ((win (editor-window window)))
@@ -1030,10 +1063,10 @@
           (y (el-funcall (el-intern "truncate") (cdr coordinates))))
       (when (editor-window-contains-p win x y)
         (let ((col (- x (el-window-x win))) (row (- y (el-window-y win))))
-          (or (editor-cell-area win col row) (cons (- col (el-window-left-margin win)) row)))))))
+          (or (editor-cell-area win col row) (cons (- col (editor-display-margins win)) row)))))))
 
 (defun editor-position-at-cell (win col y &optional (time 0))
-  (let ((area (editor-cell-area win col y)) (x (- col (el-window-left-margin win))))
+  (let ((area (editor-cell-area win col y)) (x (- col (editor-display-margins win))))
     (if area (editor-position-list win nil x y time area)
         (el-with-thread-buffer ((editor-window-buffer win))
           (let* ((top (editor-window-top win))
@@ -1056,7 +1089,7 @@
     (when (< n -1) (el-wrong-type "wholenump" n)))
   (if (or (null frame-or-window) (el-window-p frame-or-window))
       (let ((win (editor-window frame-or-window)))
-        (unless whole (incf x (el-window-left-margin win)))
+        (unless whole (incf x (editor-display-margins win)))
         (incf x (el-window-x win))
         (incf y (el-window-y win)))
       (editor-frame-for frame-or-window))

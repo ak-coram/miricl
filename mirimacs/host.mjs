@@ -216,16 +216,17 @@ export async function openEditor({target, image, directory, file = '', columns =
       }
     } else if (target !== 'browser') throw Error('Expected node or browser.');
     const root = files && directory === undefined && process.platform === 'win32' ? files.root : false;
-    const send = vm.elispFunction('mirimacs--connect')(target, root);
-    let lines = [], faces, top = 0;
+    const send = vm.elispFunction('mirimacs--connect')(target, root, directory !== undefined);
+    let lines = [], faces, hover, overflow, top = 0;
     async function dispatch(kind, value = '', width = columns, height = rows, name = '') {
       if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0)
         throw RangeError('Expected positive integer viewport dimensions.');
       if (![kind, value, name].every(x => typeof x === 'string'))
         throw TypeError('Expected an editor event and text values.');
-      return snapshot(await send(kind, value, width, height, name, home));
+      const result = await send(kind, value, width, height, name, home);
+      return kind === 'help-echo' ? result : snapshot(result);
     }
-    function snapshot({lines: patch, faces: runs, offset, count, ...frame}) {
+    function snapshot({lines: patch, faces: runs, hover: targets, overflow: clipped, offset, count, ...frame}) {
       // Frames handed to a slow display must remain valid while the VM
       // processes further input. Motion alone reuses the whole snapshot.
       const shift = frame.top - top;
@@ -242,14 +243,24 @@ export async function openEditor({target, image, directory, file = '', columns =
           return rows;
         };
         lines = merge(lines, patch);
+        if (overflow || clipped) {
+          overflow = merge(overflow, clipped);
+          if (!overflow?.some(Boolean)) overflow = undefined;
+        }
         if (faces || runs) {
           faces = merge(faces, runs);
           if (!faces?.some(row => row?.length)) faces = undefined;
         }
+        if (hover || targets) {
+          hover = merge(hover, targets);
+          if (!hover?.some(row => row?.length)) hover = undefined;
+        }
       }
       top = frame.top;
       frame.lines = lines;
+      if (overflow) frame.overflow = overflow;
       if (faces) frame.faces = faces;
+      if (hover) frame.hover = hover;
       return frame;
     }
     // A synchronous callback can request a quit while the command's

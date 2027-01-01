@@ -24,7 +24,7 @@ function observeCanvas() {
         paint.rows[row].selected = true;
       // Matching parentheses and other face backgrounds fill only part
       // of a row. Only a full-width clear starts a new text record.
-      else if (x === 0 && Math.round(w * devicePixelRatio) === this.canvas.width)
+      else if (x === 0 && h > height() / 2 && Math.round(w * devicePixelRatio) === this.canvas.width)
         paint.rows[row] = {text: '', runs: []};
     }
     return fillRect.apply(this, arguments);
@@ -130,6 +130,23 @@ try {
   await ctrl('x'); await ctrl('f');
   await wait(prompt);
   await checkGeometry();
+  // A block with a transparent blending backdrop has the right DOM
+  // position but can disappear completely. Compare the painted cursor
+  // with the blank cell after it.
+  const clip = await js(`(() => {
+    const box = document.querySelector('#echo .cursor').getBoundingClientRect();
+    return {x: box.x, y: box.y, width: 2 * box.width, height: box.height, scale: 1};
+  })()`);
+  const {data} = await command('Page.captureScreenshot', {clip});
+  assert.ok(await js(`(async () => {
+    const image = new Image();
+    image.src = 'data:image/png;base64,${data}';
+    await image.decode();
+    const context = document.createElement('canvas').getContext('2d');
+    context.drawImage(image, 0, 0);
+    const sample = x => context.getImageData(image.width * x, image.height / 2, 1, 1).data.join();
+    return sample(.25) !== sample(.75);
+  })()`), 'Minibuffer point is visible against the prompt background');
   assert.deepEqual(await js('editorEvents.slice(-2)'), [['x', true], ['f', true]]);
   await ctrl('g');
   await wait('!' + prompt);
@@ -137,6 +154,28 @@ try {
   assert.equal(await js('document.querySelector("#meta").ariaPressed'), 'true');
   await key('Escape');
   assert.equal(await js('document.querySelector("#meta").ariaPressed'), 'false');
+  assert.equal(await js('document.getElementById("super").textContent'), 's-');
+  const pressSuper = async press => {
+    await js(`(() => {
+      document.getElementById('super').click();
+      const post = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function(event) {
+        if (event.kind === 'key') {
+          window.superEvent = event.value;
+          Worker.prototype.postMessage = post;
+        }
+        return post.apply(this, arguments);
+      };
+    })()`);
+    assert.equal(await js('document.getElementById("super").ariaPressed'), 'true');
+    await press();
+    assert.equal(await js('document.getElementById("super").ariaPressed'), 'false');
+    return js('window.superEvent');
+  };
+  assert.equal(await pressSuper(() => key('z')), 's-z');
+  assert.equal(await pressSuper(() => key('F2')), 's-<f2>');
+  assert.equal(await pressSuper(() => js(`document.getElementById("input").dispatchEvent(
+    new InputEvent("beforeinput", {inputType: "deleteContentBackward", cancelable: true}))`)), 's-DEL');
   await prefix('x'); await prefix('f');
   await wait(prompt);
   await text('note.txt'); await key('Enter');
@@ -174,7 +213,8 @@ try {
     return {x: box.left + 2 * cell.width, y: box.top + cell.height + 2};
   })()`);
   const mouse = (type, where, button = 'left') => command('Input.dispatchMouseEvent',
-    {...where, type, button, buttons: type === 'mouseReleased' ? 0 : button === 'right' ? 2 : 1, clickCount: 1});
+    {...where, type, button, buttons: type === 'mouseReleased' ? 0 : button === 'right' ? 2 :
+      button === 'middle' ? 4 : 1, clickCount: 1});
   await mouse('mousePressed', point);
   await mouse('mouseMoved', end);
   await wait('paint.rows[0]?.selected && paint.rows[1]?.selected');
@@ -213,6 +253,73 @@ try {
   await wait('!' + prompt);
   await ctrl('x'); await ctrl('f'); await text('note.txt'); await key('Enter');
   await line(0, 'Aö'); await line(1, '😀界');
+  const grid = await js(`(() => {
+    const box = id => document.getElementById(id).getBoundingClientRect();
+    return {left: box('lines').left, top: box('lines').top, bottom: box('mode').top,
+      width: box('measure').width, height: box('measure').height};
+  })()`);
+  const at = (col, row) => ({x: grid.left + (col + .5) * grid.width,
+    y: (row === undefined ? grid.bottom : grid.top + row * grid.height) + grid.height / 2});
+  const pointer = ({x, y}) => js(`getComputedStyle(document.elementFromPoint(${x}, ${y})).cursor`);
+  const hover = where => command('Input.dispatchMouseEvent', {...where, type: 'mouseMoved'});
+  await commandByName('ibuffer');
+  await mode('*Ibuffer*');
+  const entry = await js(`(() => {
+    const row = paint.rows.findIndex(line => line?.text.includes('note.txt'));
+    return row < 0 ? null : [paint.rows[row].text.indexOf('note.txt'), row];
+  })()`);
+  assert.ok(entry, 'Ibuffer lists the visited file');
+  await hover(at(...entry));
+  assert.equal(await pointer(at(...entry)), 'pointer');
+  await wait(`document.querySelector('#lines .mouse-face') &&
+    document.getElementById('lines').title.includes('mouse-2')`);
+  await hover(at(0, entry[1]));
+  assert.equal(await pointer(at(0, entry[1])), 'text');
+  assert.ok(await js(`!document.querySelector('#lines .mouse-face') && !document.getElementById('lines').title`));
+  await ctrl('x'); await key('b'); await text('note.txt'); await key('Enter');
+  await mode('note.txt');
+  await hover(at(5));
+  assert.equal(await pointer(at(5)), 'pointer');
+  assert.ok(await js(`document.querySelector('#mode .mouse-face') && document.querySelector('#mode').title`));
+  await hover(at(0));
+  for (const type of ['mousePressed', 'mouseReleased']) await mouse(type, at(0));
+  await wait(`document.querySelector('#mode').textContent.startsWith('%')`);
+  for (const type of ['mousePressed', 'mouseReleased']) await mouse(type, at(0));
+  await wait(`!document.querySelector('#mode').textContent.startsWith('%')`);
+  await ctrl('x'); await key('3');
+  const edge = `document.querySelector('#mode .divider')?.getBoundingClientRect().left`;
+  await wait(edge);
+  const x = await js(edge);
+  const border = {x: x + grid.width / 2, y: at(0, 0).y};
+  const pulled = {...border, x: border.x + 2 * grid.width};
+  await hover(border);
+  assert.equal(await pointer(border), 'col-resize');
+  await mouse('mousePressed', border);
+  await mouse('mouseMoved', pulled);
+  assert.equal(await pointer(pulled), 'col-resize');
+  await mouse('mouseReleased', pulled);
+  await wait(edge + ' > ' + (x + grid.width));
+  await hover(point);
+  assert.equal(await pointer(point), 'text');
+  await ctrl('x'); await key('2');
+  const modeRow = `paint.rows.findIndex(row => row?.text.includes('note.txt'))`;
+  await wait(modeRow + ' >= 0');
+  const row = await js(modeRow);
+  await hover(at(2, row));
+  assert.equal(await pointer(at(2, row)), 'row-resize');
+  await mouse('mousePressed', at(2, row));
+  await mouse('mouseMoved', at(2, row + 1));
+  await mouse('mouseReleased', at(2, row + 1));
+  await wait(modeRow + ' === ' + (row + 1));
+  assert.equal(await js('document.getElementById("selection").value'), '');
+  assert.equal(await js('document.activeElement.id'), 'input');
+  // Detect accidental middle-click paste even if PRIMARY is empty.
+  await js(`document.getElementById('input').addEventListener('paste',
+    () => { window.modeLinePaste = true; }, {once: true})`);
+  for (const type of ['mousePressed', 'mouseReleased']) await mouse(type, at(2, row + 1), 'middle');
+  await wait(`!${edge}`);
+  assert.equal(await js('Boolean(window.modeLinePaste)'), false);
+  await line(0, 'Aö'); await line(1, '😀界');
   const oldRows = await js('paint.rows.length');
   await command('Emulation.setDeviceMetricsOverride', {width: 390, height: 360, deviceScaleFactor: 1, mobile: false});
   await wait('paint.rows.length !== ' + oldRows);
@@ -235,6 +342,11 @@ try {
     input.dispatchEvent(new Event('change'));
   })()`);
   await wait('/UTF-8/i.test(document.querySelector("#echo").textContent)');
+  // Repainting an unchanged editor must leave the import error readable.
+  const narrowRows = await js('paint.rows.length');
+  await command('Emulation.clearDeviceMetricsOverride');
+  await wait('paint.rows.length !== ' + narrowRows);
+  assert.match(await js('document.querySelector("#echo").textContent'), /UTF-8/i);
   await line(0, 'Aö');
   await js(`(() => {
     const input = document.getElementById('file'), data = new DataTransfer();
@@ -243,7 +355,19 @@ try {
     input.dispatchEvent(new Event('change'));
   })()`);
   await mode('import.txt'); await line(0, '<b>λ</b>');
+  assert.doesNotMatch(await js('document.querySelector("#echo").textContent'), /UTF-8/i);
   assert.equal(await js('document.querySelector("#lines b")'), null);
+  await ctrl('x'); await ctrl('s');
+  assert.ok(await js(`(() => {
+    const target = document.getElementById('selection'), dataTransfer = new DataTransfer();
+    const drag = type => new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer});
+    dataTransfer.items.add('leave text alone', 'text/plain');
+    if (!target.dispatchEvent(drag('dragover'))) return false;
+    dataTransfer.items.add(new File(['dropped 界'], 'dropped.txt'));
+    return !target.dispatchEvent(drag('dragover')) && !target.dispatchEvent(drag('drop'));
+  })()`));
+  await mode('dropped.txt'); await line(0, 'dropped 界');
+  assert.equal(await js('document.activeElement.id'), 'input');
   await ctrl('x'); await ctrl('s');
   await ctrl('x'); await ctrl('c');
   await wait('document.body.dataset.state === "closed"');
@@ -306,7 +430,7 @@ try {
   await key('λ');
   await line(0, 'λ(defun test () "hello")');
   await ctrl('x'); await key('3');
-  await wait('document.querySelectorAll("#mode > span").length === 2');
+  await wait('Boolean(document.querySelector("#mode .divider"))');
   const click = await js(`(() => {
     const box = document.querySelector('#lines').getBoundingClientRect();
     return {x: box.left + box.width * .75, y: box.top + 4};
@@ -315,7 +439,7 @@ try {
     await command('Input.dispatchMouseEvent', {...click, type, button: 'left', clickCount: 1});
   await wait('parseFloat(document.querySelector("#lines > .cursor").style.left) > document.querySelector("#lines").clientWidth / 2');
   await ctrl('x'); await key('1');
-  await wait('!document.querySelector("#mode > span")');
+  await wait('!document.querySelector("#mode .divider")');
   await command('Emulation.setDeviceMetricsOverride', {width: 620, height: 410, deviceScaleFactor: 2, mobile: false});
   await wait('document.querySelector("#buffer").width > 800');
   await checkGeometry();

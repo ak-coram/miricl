@@ -164,6 +164,29 @@
       (error "Expected whole-buffer, zero-based interval offsets")))
   (when (object-intervals buffer) (error "Killed buffer retained intervals")))
 
+;; Editing keys can leave adjacent intervals with identical properties.
+;; Only a raw interval scan sees the boundaries in that case.
+(with-temp-buffer
+  (insert (propertize "aabbcc" 'tag t))
+  (put-text-property 3 5 'tag 'other)
+  (add-text-properties 2 6 '(tag t))
+  (unless (and (equal (mapcar #'car (object-intervals (current-buffer))) '(0 2 4))
+               (not (next-property-change 1)) (= (next-property-change 1 nil t) 3))
+    (error "Adding a key merged intervals or split unchanged text"))
+  (put-text-property 3 5 'face 'bold)
+  (let ((text (buffer-string)))
+    (remove-list-of-text-properties 1 5 '(face) text)
+    (unless (and (equal-including-properties text (propertize "aabbcc" 'tag t))
+                 (equal (mapcar #'car (object-intervals text)) '(0 2 4)))
+      (error "Removing a key lost interval boundaries"))
+    (set-text-properties 1 5 '(tag t) text)
+    (remove-text-properties 0 6 '(tag nil) text)
+    (unless (and (equal (object-intervals text) '((0 1 nil) (1 5 nil) (5 6 nil)))
+                 (not (next-property-change 0 text)))
+      (error "Replacing the entire plist must join only the assigned range"))
+    (set-text-properties 0 6 nil text)
+    (when (object-intervals text) (error "Clearing a string retained intervals"))))
+
 (let* ((values (list 'bold))
        (text (propertize "élan" 'face values 'composition '(7 . t)))
        (copy (copy-sequence text))

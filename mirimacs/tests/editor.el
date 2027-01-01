@@ -319,6 +319,13 @@
                          (overlay-put ink 'face 'font-lock-string-face)
                          (overlay-put paper 'face 'show-paren-match)
                          (overlay-put paper 'priority 5)
+                         (overlay-put ink 'help-echo "Lower priority")
+                         (overlay-put paper 'help-echo
+                                      (lambda (window object pos)
+                                        (when (and (eq window (selected-window))
+                                                   (eq object paper) (= pos 1))
+                                          (goto-char pos)
+                                          "Overlay help")))
                          (setq overlays (list ink paper))))))))))
 
 (defun mirimacs-test-button ()
