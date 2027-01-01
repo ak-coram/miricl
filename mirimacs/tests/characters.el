@@ -381,10 +381,74 @@
       (not (decode-char 'ascii 128)) (not (encode-char ?界 'ascii))
       (condition-case nil (progn (decode-char 'ascii 0.5) nil) (error t))) 'charsets)
 
+(mirimacs-character-check
+ (and (equal (func-arity 'define-charset-internal) '(17 . many))
+      (condition-case nil
+          (progn (apply #'define-charset-internal (make-list 18 nil)) nil)
+        (wrong-number-of-arguments t))
+      (eq (iso-charset 1 94 ?B) 'ascii)
+      (eq (iso-charset 1 96 ?A) 'latin-iso8859-1)
+      (eq (iso-charset 2 94 ?B) 'japanese-jisx0208)
+      (condition-case nil (progn (iso-charset 1 94 -1) nil) (wrong-type-argument t))
+      (condition-case nil (progn (iso-charset 1 94 127) nil) (error t))
+      (condition-case nil (progn (get-unused-iso-final-char 1 95) nil) (error t))
+      (condition-case nil (progn (get-unused-iso-final-char 4 94) nil) (error t)))
+ 'iso-parameters)
+
+(let* ((unused (get-unused-iso-final-char 2 96))
+       ;; Reuse the same designation when another dialect runs in this image.
+       (final (if (charsetp 'mirimacs-iso)
+                  (get-charset-property 'mirimacs-iso :iso-final-char) unused)))
+  (mirimacs-character-check
+   (and (<= ?0 unused ??) (null (iso-charset 2 96 unused))
+        (condition-case nil
+            (progn (declare-equiv-charset 2 96 unused 'mirimacs-absent) nil)
+          (wrong-type-argument t))
+        (= unused (get-unused-iso-final-char 2 96)))
+   'iso-private-final)
+  (declare-equiv-charset 2 96 final 'ascii)
+  (define-charset 'mirimacs-iso "Private ISO charset."
+    :code-space [32 127 32 127] :iso-final-char final :code-offset #x290000)
+  (mirimacs-character-check
+   (and (eq (iso-charset 2 96 final) 'mirimacs-iso)
+        (not (eq (get-unused-iso-final-char 2 96) final)))
+   'iso-registration))
+
+(let ((original (iso-charset 1 94 ?I)) (bytes "\e(I!"))
+  (unwind-protect
+      (mirimacs-character-check
+       (and (null (declare-equiv-charset 1 94 ?I 'ascii))
+            (eq (iso-charset 1 94 ?I) 'ascii)
+            (equal (decode-coding-string bytes 'iso-2022-7bit) "!")
+            ;; An equivalence to a non-ISO charset is visible to lookup
+            ;; but cannot authorize that charset in this coding system.
+            (null (declare-equiv-charset 1 94 ?I 'ucs))
+            (eq (iso-charset 1 94 ?I) 'unicode)
+            (equal (decode-coding-string bytes 'iso-2022-7bit) bytes))
+       'iso-equivalence)
+    (declare-equiv-charset 1 94 ?I original))
+  (mirimacs-character-check
+   (equal (decode-coding-string bytes 'iso-2022-7bit) (string (decode-char original ?!)))
+   'iso-restore))
+
 (let ((priority (charset-priority-list)))
   (unwind-protect
       (progn
         (set-charset-priority 'unicode)
+        (let* ((names (list 'ascii 'ucs 'ascii)) (tail (cdr names))
+               (bad (list 'ascii 'unicode 'mirimacs-absent))
+               (cycle (list 'ascii)))
+          (setcdr cycle cycle)
+          (mirimacs-character-check
+           (and (null (sort-charsets nil))
+                (eq names (sort-charsets names)) (eq tail (cdr names))
+                (equal names '(ucs ascii ascii))
+                (condition-case nil (progn (sort-charsets bad) nil) (wrong-type-argument t))
+                (equal bad '(ascii unicode mirimacs-absent))
+                (condition-case nil (progn (sort-charsets cycle) nil) (circular-list t))
+                (condition-case nil (progn (sort-charsets (cons 'ascii 1)) nil)
+                  (wrong-type-argument t)))
+           'sort-charsets))
         (with-temp-buffer
           (insert "aé😀")
           (goto-char 2)

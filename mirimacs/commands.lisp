@@ -618,7 +618,8 @@
 (def-el "current-message" ()
   (unless (editor-variable "mirimacs--batch-output")
     (when (plusp (length *editor-echo*)) *editor-echo*)))
-(def-el "message" (string &rest args)
+
+(defun editor-message (string &rest args)
   (let ((message (when string (apply #'el-format-message string args))))
     ;; Start the log with the editor session, after building the image.
     (when (and (plusp (length message)) (editor-variable "message-log-max")
@@ -634,6 +635,12 @@
             (:browser nil))
           (setq *editor-echo* (or message ""))))
     message))
+
+;; Neither host supports popup dialogs, so even mouse commands use the echo area.
+(el-primitives
+ ("message" (string &rest args) editor-message)
+ ("message-box" (string &rest args) editor-message)
+ ("message-or-box" (string &rest args) editor-message))
 
 (defun editor-scroll (arg direction)
   ;; window.el owns scroll-up-command, scroll-down-command and the
@@ -1560,6 +1567,12 @@
 
 (def-el "mouse-position" () (editor-query-mouse))
 (def-el "mouse-pixel-position" () (editor-query-mouse))
+(def-el "mouse-position-in-root-frame" ()
+  ;; The text frame is its own root. GNU reports the origin when the
+  ;; terminal has a frame but no pointer coordinates.
+  (let ((pos (editor-query-mouse)))
+    (when (and (consp pos) (eq (car pos) *editor-frame*) (consp (cdr pos)))
+      (cons (or (cadr pos) 0) (or (cddr pos) 0)))))
 
 (defun editor-mouse-reader ()
   (when (and *editor-composing* (not *editor-prompt*))

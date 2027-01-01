@@ -8,6 +8,9 @@
 
 (def-el "max-char" (&optional unicode) (if unicode #x10ffff #x3fffff))
 
+;; WebAssembly stores multi-byte numbers in little-endian order.
+(def-el "byteorder" () (char-code #\l))
+
 ;; The top 128 character codes belong to the eight-bit charset. They
 ;; identify raw bytes in Lisp and are outside the host Unicode range.
 (def-el "unibyte-char-to-multibyte" (ch)
@@ -30,6 +33,22 @@
         (t (map '(vector (unsigned-byte 32)) #'char-code string))))
 
 (el-primitives ("string-to-multibyte" (string) el-to-multibyte))
+
+;; The older string-make functions preserve the object and its properties
+;; when no conversion is needed, including a unibyte ASCII string.
+(def-el "string-make-multibyte" (string)
+  (let ((data (el-check-string string)))
+    (if (and (el-byte-string-p data) (some (lambda (c) (>= c 128)) data))
+        (el-to-multibyte data)
+        string)))
+
+(def-el "string-make-unibyte" (string)
+  (let ((data (el-check-string string)))
+    (if (el-multibyte-string-p data)
+        (let ((out (make-array (length data) :element-type '(unsigned-byte 8))))
+          (dotimes (i (length data) out)
+            (setf (aref out i) (logand #xff (el-string-code data i)))))
+        string)))
 
 (def-el "byte-to-string" (byte)
   (unless (typep byte 'fixnum) (el-wrong-type "fixnump" byte))

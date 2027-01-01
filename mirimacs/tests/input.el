@@ -14,6 +14,19 @@
                (not (read-event nil nil 0)) (not (input-pending-p)))
     (error "Event queues, command recording or input method translation failed")))
 
+;; A mouse command requesting a dialog still uses the echo area and log.
+(with-temp-buffer
+  (let ((last-nonmenu-event '(mouse-1)) (use-dialog-box t)
+        (before-init-time (current-time)) (messages-buffer-name (buffer-name)) (message-log-max t))
+    (unless (and (equal (message-box "%s %d" "Mouse" 1) "Mouse 1")
+                 (equal (current-message) "Mouse 1")
+                 (equal (let ((inhibit-message t)) (message-or-box "Hidden %s" "λ")) "Hidden λ")
+                 (equal (current-message) "Mouse 1")
+                 (null (message-or-box nil))
+                 (null (current-message))
+                 (equal (buffer-string) "Mouse 1\nHidden λ\n"))
+      (error "Dialog fallback failed to display, inhibit, clear or log messages"))))
+
 ;; The backend can post a notification from a process filter. Only an
 ;; input read should invoke the callback, outside the filter's stack.
 (let ((notice (list 'watch 'stopped "file"))
@@ -190,12 +203,14 @@
 (let ((mouse-position-function nil)
       (mouse-1-click-follows-link t))
   (unless (and (equal (mouse-position) (list (selected-frame) nil))
+               (equal (mouse-position-in-root-frame) '(0 . 0))
                (equal (mouse-fixup-help-message "mouse-2: sample") "mouse-2: sample"))
     (error "A text display without pointer coordinates lost its help text"))
   (let ((mouse-position-function
          (lambda (pos) (and (eq (car pos) (selected-frame)) (cons (car pos) '(3 . 4))))))
     (unless (and (equal (cdr (mouse-position)) '(3 . 4))
-                 (equal (cdr (mouse-pixel-position)) '(3 . 4)))
+                 (equal (cdr (mouse-pixel-position)) '(3 . 4))
+                 (equal (mouse-position-in-root-frame) '(3 . 4)))
       (error "Mouse query ignored mouse-position-function"))))
 
 (let* ((win (selected-window)) (second (split-window win))

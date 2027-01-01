@@ -159,6 +159,8 @@
  ("make-char-table" (purpose &optional init) el-make-char-table)
  ("set-char-table-range" (char-table range value) el-set-char-range)
  ("map-char-table" (function char-table) el-map-char-table))
+(def-el-direct "vector-or-char-table-p" (object)
+  (or (el-vector-p object) (el-char-table-p object)))
 (def-el "char-table-subtype" (table) (el-char-table-purpose (el-check-char-table table)))
 (def-el "char-table-parent" (table) (el-char-table-parent (el-check-char-table table)))
 (def-el "set-char-table-parent" (table parent)

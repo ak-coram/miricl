@@ -18,6 +18,11 @@
    (and (char-table-p table) (arrayp table) (sequencep table) (not (vectorp table))
         (eq (type-of table) 'char-table) (= (length table) (1+ (max-char)))
         (= (max-char t) #x10ffff) (eq (char-table-subtype table) 'case-table)) 'type)
+  (miriel-char-table-check
+   (equal (mapcar #'vector-or-char-table-p
+                  (list table [a] "a" (make-bool-vector 1 t) '(a)))
+          '(t t nil nil nil))
+   'vector-or-char-table)
   (set-char-table-range parent '(128 . 256) 'inherited)
   (set-char-table-parent table parent)
   (set-char-table-range table '(129 . 255) 'child)

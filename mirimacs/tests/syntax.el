@@ -19,6 +19,42 @@
       (condition-case nil (syntax-class-to-char 16) (args-out-of-range t))
       (condition-case nil (string-to-syntax "") (error t))) 'descriptor)
 
+;; describe-char looks up the syntax in one buffer and explains it in another.
+(with-temp-buffer
+  (insert "x")
+  (setq-local parse-sexp-lookup-properties t)
+  (put-text-property 1 2 'syntax-table (string-to-syntax "(界"))
+  (let ((entry (syntax-after 1)))
+    (with-temp-buffer
+      (insert "[]")
+      (goto-char 2)
+      (mirimacs-syntax-check
+       (and (eq entry (internal-describe-syntax-value entry))
+            (eq (char-after) ?\])
+            (equal (buffer-string) "[(界\twhich means: open, matches 界]"))
+       'describe-match))))
+
+(with-temp-buffer
+  (let ((text-quoting-style 'straight))
+    (internal-describe-syntax-value (string-to-syntax ". nbc32p"))
+    (mirimacs-syntax-check
+     (equal (buffer-string)
+            (concat ". 23pbcn\twhich means: punctuation,"
+                    "\n\t  is the second character of a comment-start sequence,"
+                    "\n\t  is the first character of a comment-end sequence"
+                    " (comment style b) (comment style c) (nestable),"
+                    "\n\t  is a prefix character for 'backward-prefix-chars'"))
+     'describe-flags)))
+
+(dolist (entry (list nil (make-char-table nil) '(16) '(4 . -1) 'bad))
+  (with-temp-buffer
+    (mirimacs-syntax-check
+     (and (eq entry (internal-describe-syntax-value entry))
+          (equal (buffer-string) (cond ((null entry) "default")
+                                       ((char-table-p entry) "deeper char-table ...")
+                                       (t "invalid"))))
+     'describe-other)))
+
 (with-temp-buffer
   (let* ((std (standard-syntax-table))
          (parent (make-syntax-table))

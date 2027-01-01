@@ -62,16 +62,55 @@
             collect value
             do (setq start (if width stop (1+ stop)))))))
 
+(defun editor-rgb-components (rgb)
+  (loop repeat 3
+        unless (and (consp rgb) (typep (car rgb) 'fixnum)) return nil
+        collect (logand #xffff (pop rgb))))
+
+(defun editor-tty-color (color frame)
+  ;; Both text displays use tty-color-desc for palette approximation.
+  ;; An indexed color without RGB data uses the terminal's default RGB.
+  (let* ((text (el-check-string color))
+         (end (position (if (stringp text) (code-char 0) 0) text))
+         (name (if end (el-subseq text 0 end t) text))
+         (lookup (el-intern "tty-color-desc")))
+    (editor-check-frame frame)
+    (or (when (zerop (length name)) '(0 0 0))
+        (when (el-fboundp lookup)
+          (let ((desc (el-funcall lookup name (or frame *editor-frame*))))
+            (cond ((and (consp desc) (consp (cdr desc)))
+                   (when (typep (second desc) 'fixnum)
+                     (or (editor-rgb-components (cddr desc))
+                         (unless (= (second desc) -1) '(0 0 0)))))
+                  ;; Before the palette is initialized, xfaces.c accepts
+                  ;; color requests using the terminal defaults.
+                  ((null (editor-variable "tty-defined-color-alist")) '(0 0 0)))))
+        (when (member name '("unspecified-fg" "unspecified-bg") :test #'el-string-equal)
+          '(0 0 0)))))
+
+(def-el "color-supported-p" (color &optional frame background-p)
+  "Return non-nil if FRAME can display COLOR, optionally as a background."
+  ;; Foreground and background share the same palette on both hosts.
+  (declare (ignore background-p))
+  (not (null (editor-tty-color color frame))))
+
+(def-el "color-gray-p" (color &optional frame)
+  "Return non-nil if COLOR is a shade of gray on FRAME."
+  (let ((rgb (editor-tty-color color frame)))
+    ;; xfaces.c accepts near-black or less than 5% pairwise variation.
+    ;; The largest and smallest components give the strictest comparison.
+    (when rgb
+      (let ((high (reduce #'max rgb)))
+        (or (< high 5000) (< (- high (reduce #'min rgb)) (floor high 20)))))))
+
 (defun editor-color-rgb (color frame)
   ;; tty-color-values uses this frame's palette, including true color
   ;; on the browser canvas. A metric receives fresh component lists.
   (let ((rgb (cond ((not (el-string-p color)) color)
                    ((zerop (length color)) '(0 0 0))
                    (t (el-funcall (el-intern "tty-color-values") color frame)))))
-    (loop repeat 3
-          unless (and (consp rgb) (typep (car rgb) 'fixnum))
-            do (el-signal "error" (cons "Invalid color" (if (listp color) color (list color))))
-          collect (logand #xffff (pop rgb)))))
+    (or (editor-rgb-components rgb)
+        (el-signal "error" (cons "Invalid color" (if (listp color) color (list color)))))))
 
 (def-el "color-distance" (color1 color2 &optional frame metric)
   (let* ((display (editor-frame-for frame))
@@ -533,18 +572,190 @@
   (or (eq value (el-intern "unspecified")) (eq value (el-intern ":ignore-defface"))
       (and (eq attr (el-intern ":height")) (not (integerp value)))))
 
-(defun editor-merge-height (value base)
-  (cond ((and (floatp value) (integerp base)) (values (truncate (* value base))))
+(defun editor-merge-height (value base &optional (invalid value))
+  (cond ((typep value 'fixnum) value)
+        ((and (floatp value) (integerp base)) (values (truncate (* value base))))
         ((and (floatp value) (floatp base)) (* value base))
+        ((and (floatp value) (eq base (el-intern "unspecified"))) value)
         ((el-function-p value)
          (let ((result (el-funcall value base)))
-           (if (and (integerp base) (not (integerp result))) value result)))
-        (t value)))
+           (if (and (integerp base) (not (integerp result))) invalid result)))
+        (t invalid)))
 
 (def-el "merge-face-attribute" (attr value1 value2)
   (cond ((or (eq value1 (el-intern "unspecified")) (eq value1 (el-intern ":ignore-defface"))) value2)
         ((eq attr (el-intern ":height")) (editor-merge-height value1 value2))
         (t value1)))
+
+;; Anonymous face specifications are merged for display. Unlike setting
+;; a named face, a bad attribute does not discard the other properties.
+(defun editor-face-property-p (attr value)
+  (let ((key (el-symbol-name attr))
+        (styles (assoc attr *editor-font-style-table*)))
+    (cond (styles (and (el-symbol-p value) (editor-font-style styles value)))
+          ((member key '(":family" ":foundry" ":foreground" ":background" ":distant-foreground")
+                   :test #'equal) (el-string-p value))
+          ((member key '(":extend" ":inverse-video") :test #'equal) (or (null value) (eq value t)))
+          ((member key '(":underline" ":overline" ":strike-through" ":box") :test #'equal)
+           (or (null value) (eq value t) (el-string-p value)
+               (and (consp value) (or (equal key ":underline") (equal key ":box")))
+               (and (equal key ":box") (typep value 'fixnum) (not (zerop value)))))
+          ((equal key ":font") (el-font-spec-p value))
+          ((equal key ":stipple")
+           (or (null value) (el-string-p value)
+               (and (consp value) (consp (cdr value)) (consp (cddr value))
+                    (typep (first value) '(integer 1 *)) (typep (second value) '(integer 1 *))
+                    (el-string-p (third value))
+                    (<= (* (ceiling (first value) 8) (second value)) (el-string-bytes (third value)))))))))
+
+(defun editor-face-clear-font (attrs attr)
+  ;; A later style choice supersedes the corresponding constraints of
+  ;; an earlier :font. Never change the caller's font specification.
+  (let* ((slot (editor-face-index (el-intern ":font")))
+         (font (aref attrs slot)))
+    (when (el-font-spec-p font)
+      (let* ((key (el-symbol-name attr))
+             (clear (cond ((equal key ":family")
+                           '(":family" ":foundry" ":width" ":adstyle" ":registry" ":size" ":dpi" ":spacing" ":avgwidth"))
+                          ((equal key ":foundry")
+                           '(":foundry" ":adstyle" ":registry" ":size" ":dpi" ":spacing" ":avgwidth"))
+                          ((equal key ":height") '(":size" ":dpi" ":spacing" ":avgwidth"))
+                          ((equal key ":width") '(":width" ":avgwidth"))
+                          (t (list key)))))
+        (setf (aref attrs slot)
+              (make-el-font-spec
+               :properties (loop for (name . value) in (el-font-spec-properties font)
+                                 unless (or (eq name (el-intern ":name"))
+                                            (member (el-symbol-name name) clear :test #'equal))
+                                   collect (cons name value))))))))
+
+(defun editor-face-overlay (attrs attr value &optional named)
+  (let ((slot (position attr *editor-face-attributes* :start 1)))
+    (cond ((eq value (el-intern "unspecified")) t)
+          ((null slot) nil)
+          ((eq attr (el-intern ":height"))
+           (let ((height (handler-case (editor-merge-height value (aref attrs slot) nil)
+                           (elisp-error () nil))))
+             (when height
+               (setf (aref attrs slot) height)
+               (editor-face-clear-font attrs attr)
+               t)))
+          ((or named (editor-face-property-p attr value))
+           (when (and (eq attr (el-intern ":box")) (eq value t)) (setq value 1))
+           (setf (aref attrs slot) value)
+           (when (<= slot (editor-face-index (el-intern ":slant")))
+             (editor-face-clear-font attrs attr))
+           t))))
+
+(defun editor-overlay-named-face (attrs from)
+  (let* ((slot (editor-face-index (el-intern ":font")))
+         (font (aref from slot))
+         (props (and (el-font-spec-p font) (el-font-spec-properties font)))
+         (inherit (editor-face-index (el-intern ":inherit"))))
+    ;; In a named remapping a font spec supplies face styles as well.
+    ;; Its size is separate from the face height.
+    (when (el-font-spec-p font)
+      (setf (aref attrs slot)
+            (make-el-font-spec :properties (remove (el-intern ":size") props :key #'car))))
+    (loop for i from 1 below (length from)
+          unless (or (= i slot) (= i inherit))
+            do (editor-face-overlay attrs (aref *editor-face-attributes* i) (aref from i) t))
+    (when props
+      (loop for name in '(":family" ":foundry" ":width" ":weight" ":slant")
+            for key = (el-intern name) for value = (cdr (assoc key props))
+            when value
+              do (setf (aref attrs (editor-face-index key))
+                       (if (or (equal name ":family") (equal name ":foundry"))
+                           (el-symbol-name value) value))))
+    (setf (aref attrs inherit) nil)))
+
+(def-el "face-attributes-as-vector" (plist)
+  "Return a fresh vector of the face attributes specified by PLIST."
+  ;; Walk face references on an explicit stack. Earlier faces in a list
+  ;; win, but properties in an anonymous face take effect left to right.
+  ;; Track only the active path so shared subtrees are applied each time.
+  (let* ((unspecified (el-intern "unspecified"))
+         (inherit (el-intern ":inherit"))
+         (parent (editor-face-index inherit))
+         (attrs (make-array (length *editor-face-attributes*) :initial-element unspecified))
+         (active (make-hash-table :test 'eq))
+         (pending (list (cons :face plist)))
+         (valid t))
+    (labels ((visit (ref) (when ref (push (cons :face ref) pending)))
+             (enter (key state)
+               (push (list* :leave key (gethash key active)) pending)
+               (setf (gethash key active) state))
+             (named (ref)
+               (let* ((name (handler-case (editor-face-name ref)
+                              (elisp-error (c)
+                                (if (eq (el-error-symbol c) (el-intern "circular-list"))
+                                    (el-intern "default") (error c)))))
+                      (state (gethash name active))
+                      (remap (unless state
+                               (el-search-list name (editor-variable "face-remapping-alist") :eq :car))))
+                 (cond (remap
+                        ;; Resolve a replacement separately. A reference
+                        ;; back to NAME then uses its original definition.
+                        (enter name :remap)
+                        (push (list* :remap attrs valid) pending)
+                        (setq attrs (editor-empty-face) valid t)
+                        (visit (cdr remap)))
+                       ((eq state :named) (setq valid nil))
+                       (t
+                        (let ((from (copy-seq (editor-face name nil t))))
+                          (cond ((null from) (setq valid nil))
+                                (t
+                                 (enter name :named)
+                                 (loop for i from 1 below (length from)
+                                       when (eq (aref from i) (el-intern "reset"))
+                                         do (setf (aref from i) (aref (editor-face (el-intern "default") nil) i)))
+                                 (push (list* :overlay from valid) pending)
+                                 (unless (eq (aref from parent) unspecified) (visit (aref from parent))))))))))
+             (properties (ref)
+               (when (and (consp ref) (consp (cdr ref)))
+                 (let ((attr (car ref)) (value (cadr ref)))
+                   (push (cons :properties (cddr ref)) pending)
+                   (if (eq attr inherit)
+                       (unless (eq value unspecified) (visit value))
+                       (unless (editor-face-overlay attrs attr value) (setq valid nil))))))
+             (filtered (ref)
+               ;; No window matches here. Mark a valid parameter so
+               ;; changes to it can invalidate window-dependent faces.
+               (let ((filter (and (consp (cdr ref)) (second ref))))
+                 (cond ((not (and (consp (cdr ref)) (consp (cddr ref)) (null (cdddr ref))))
+                        (setq valid nil))
+                       ((or (null filter) (editor-variable "face-filters-always-match")) (visit (third ref)))
+                       ((and (consp filter) (eq (car filter) (el-intern ":window"))
+                             (consp (cdr filter)) (consp (cddr filter)) (null (cdddr filter)))
+                        (unless (el-get (second filter) (el-intern ":filtered"))
+                          (el-put (second filter) (el-intern ":filtered") t)))
+                       (t (setq valid nil)))))
+             (reference (ref)
+               (let ((first (car ref)))
+                 (cond ((eq first (el-intern ":filtered")) (filtered ref))
+                       ((or (eq first (el-intern "foreground-color")) (eq first (el-intern "background-color")))
+                        (let ((attr (if (eq first (el-intern "foreground-color")) ":foreground" ":background")))
+                          (unless (editor-face-overlay attrs (el-intern attr) (cdr ref)) (setq valid nil))))
+                       ((el-keyword-p first) (properties ref))
+                       (t (visit first) (visit (cdr ref)))))))
+      (loop while pending for task = (pop pending) for ref = (cdr task)
+            do (case (car task)
+                 (:leave (setf (gethash (car ref) active) (cdr ref)))
+                 (:remap
+                  (when valid (editor-overlay-named-face (car ref) attrs))
+                  (setq attrs (car ref) valid (and valid (cdr ref))))
+                 (:overlay
+                  ;; A missing parent does not invalidate its child.
+                  (editor-overlay-named-face attrs (car ref))
+                  (setq valid (cdr ref)))
+                 (t
+                  (cond ((null ref))
+                        ((consp ref)
+                         (when (gethash ref active) (el-signal "circular-list" (list ref)))
+                         (enter ref t)
+                         (if (eq (car task) :properties) (properties ref) (reference ref)))
+                        ((eq (car task) :face) (named ref))))))
+      attrs)))
 
 ;; Parents can be forward references.  Walk known links without recursing
 ;; through the guest, accounting for shared ancestors and editable lists.

@@ -886,7 +886,7 @@
          (check (el-value (el-intern "describe-bindings-check-shadowing-in-ranges")))
          (ignore (eq check (el-intern "ignore-self-insert")))
          (key (vector nil)) (first t))
-    (unless (or table (and (vectorp array) (not (el-string-p array)) (not (bit-vector-p array))))
+    (unless (or table (el-vector-p array))
       (el-wrong-type "vector-or-char-table-p" array))
     (progv (list (el-intern "standard-output")) (list *el-buffer*)
       (labels ((binding (maps code)

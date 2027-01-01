@@ -5,6 +5,42 @@
 (el-defvar (el-intern "syntax-propertize--done") -1)
 (el-make-variable-buffer-local (el-intern "syntax-propertize--done"))
 
+(def-el "internal-describe-syntax-value" (syntax)
+  "Insert a description of the raw syntax descriptor SYNTAX at point."
+  ;; Help must be able to describe even malformed entries.  Read both
+  ;; fields before inserting anything, since insertions run change hooks.
+  (let* ((code (and (consp syntax) (car syntax)))
+         (class (and (typep code 'fixnum) (logand code 255)))
+         (match (and class (cdr syntax)))
+         (names #("whitespace" "punctuation" "word" "symbol" "open" "close" "prefix" "string"
+                  "math" "escape" "charquote" "comment" "endcomment" "inherit"
+                  "comment fence" "string fence")))
+    (cond
+      ((null syntax) (el-insert "default"))
+      ((el-char-table-p syntax) (el-insert "deeper char-table ..."))
+      ((or (null class) (>= class (length names)) (and match (not (el-character-p match))))
+       (el-insert "invalid"))
+      (t
+       (el-insert-char (el-syntax-class-to-char class))
+       (el-insert-char (or match 32))
+       ;; Display c before n even though its bit comes after n.
+       (loop for bit in '(16 17 18 19 20 21 23 22) for flag across "1234pbcn"
+             when (logbitp bit code) do (el-insert-char (char-code flag)))
+       (el-insert (format nil "~Cwhich means: " #\Tab))
+       (el-insert (aref names class))
+       (when match (el-insert ", matches ") (el-insert-char match))
+       (loop for bit from 16 to 19 when (logbitp bit code) do
+         (el-insert (format nil ",~%~C  is the ~A character of a comment-~A sequence"
+                            #\Tab (if (evenp bit) "first" "second") (if (< bit 18) "start" "end"))))
+       (when (logbitp 21 code) (el-insert " (comment style b)"))
+       (when (logbitp 23 code) (el-insert " (comment style c)"))
+       (when (logbitp 22 code) (el-insert " (nestable)"))
+       (when (logbitp 20 code)
+         (el-insert (el-funcall (el-intern "substitute-command-keys")
+                                (format nil ",~%~C  is a prefix character for `backward-prefix-chars'"
+                                        #\Tab)))))))
+  syntax)
+
 (defun el-skip-char-set (s i)
   ;; Unlike a regexp bracket expression, ] is literal and \ quotes the
   ;; next character. Keep ASCII membership constant-time even for ranges.

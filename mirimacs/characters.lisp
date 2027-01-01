@@ -397,6 +397,9 @@
 ;; definition order, independent of later changes to charset priority.
 (defvar *el-charset-ids* (make-hash-table :test 'eq))
 (defvar *el-charsets-by-id* (make-array 0 :adjustable t :fill-pointer 0))
+;; ISO designations belong to the last definition or equivalence, independent
+;; of priority. Keep IDs so an equivalence follows a redefined charset.
+(defvar *el-iso-charsets* (make-hash-table :test 'equal))
 (defvar *el-charset-order* nil)
 (defvar *el-preferred-charsets* nil)
 (defvar *el-temporary-charset-maps* (make-hash-table :test 'eq))
@@ -409,6 +412,19 @@
 
 (defun el-charset (name)
   (aref *el-charsets-by-id* (el-charset-id name)))
+
+(defun editor-iso-96-p (cs)
+  ;; ISO designations distinguish 94 and 96 positions by the width of
+  ;; the first code-space interval. ASCII uses the 94-character form.
+  (let ((space (el-charset-space cs)))
+    (= 96 (1+ (- (aref space 1) (aref space 0))))))
+
+(defun el-iso-charset-id (dimension chars final)
+  (gethash (list dimension chars final) *el-iso-charsets*))
+
+(defun el-set-iso-charset (dimension chars final id)
+  (setf (gethash (list dimension chars final) *el-iso-charsets*) id)
+  nil)
 
 (defun el-register-charset (name charset &optional alias-id)
   (el-check-symbol name)
@@ -423,8 +439,37 @@
     ;; Aliases keep referring to the redefined charset at the same ID.
     (cond (alias-id (setf (gethash name *el-charset-ids*) alias-id))
           (old (setf (aref *el-charsets-by-id* old) charset))
-          (t (setf (gethash name *el-charset-ids*) (vector-push-extend charset *el-charsets-by-id*)))))
+          (t (setf (gethash name *el-charset-ids*) (vector-push-extend charset *el-charsets-by-id*))))
+    (when (and charset (el-charset-final charset))
+      (el-set-iso-charset (el-charset-dimension charset) (if (editor-iso-96-p charset) 96 94)
+                          (el-charset-final charset) (el-charset-id name))))
   nil)
+
+(defun el-check-iso-charset (dimension chars final)
+  (unless (typep dimension 'fixnum) (el-wrong-type "fixnump" dimension))
+  (unless (typep chars 'fixnum) (el-wrong-type "fixnump" chars))
+  (el-check-char-code final)
+  (unless (<= 1 dimension 3)
+    (el-error "Invalid DIMENSION ~D, it should be 1, 2, or 3" dimension))
+  (unless (member chars '(94 96))
+    (el-error "Invalid CHARS ~D, it should be 94 or 96" chars))
+  (unless (<= #x30 final #x7e)
+    (el-signal "error" (list (el-format-message "Invalid FINAL-CHAR `%c', it should be `0'..`~'" final)))))
+
+(def-el "iso-charset" (dimension chars final-char)
+  (el-check-iso-charset dimension chars final-char)
+  (let ((id (el-iso-charset-id dimension chars final-char)))
+    (and id (find id *el-charset-order* :key #'el-charset-id))))
+
+(def-el "get-unused-iso-final-char" (dimension chars)
+  (el-check-iso-charset dimension chars #x30)
+  (loop for final from #x30 to #x3f
+        unless (el-iso-charset-id dimension chars final) return final))
+
+(def-el "declare-equiv-charset" (dimension chars final-char charset)
+  (let ((id (el-charset-id charset)))
+    (el-check-iso-charset dimension chars final-char)
+    (el-set-iso-charset dimension chars final-char id)))
 
 (def-el "charset-priority-list" (&optional highestp)
   (if highestp (car *el-charset-order*) (copy-list *el-charset-order*)))
@@ -441,6 +486,22 @@
     (setq *el-preferred-charsets* (nreverse first)
           *el-charset-order* (append *el-preferred-charsets* order)))
   nil)
+
+(def-el "sort-charsets" (charsets)
+  ;; Validate the entire input before rewriting any cars. Group aliases by
+  ;; ID while keeping the supplied symbols and the original cons cells.
+  (el-list-length charsets)
+  (when charsets
+    (let ((groups (make-array (length *el-charsets-by-id*) :initial-element nil))
+          (tail charsets))
+      (dolist (name charsets)
+        (push name (aref groups (el-charset-id name))))
+      (dolist (name *el-charset-order*)
+        (let ((id (el-charset-id name)))
+          (dolist (item (nreverse (aref groups id)))
+            (setf (car tail) item tail (cdr tail)))
+          (setf (aref groups id) nil)))))
+  charsets)
 
 (defun el-code-point (value)
   ;; Older Emacs sources use (HIGH . LOW) for four-byte code points.
@@ -469,7 +530,11 @@
     code))
 
 (defun el-define-charset (name dimension space minimum maximum final revision id ascii
-                          supplementary invalid offset map subset superset unify-map plist)
+                          supplementary invalid offset map subset superset unify-map plist &rest extra)
+  ;; GNU advertises a variadic subr but checks the exact count in its body.
+  (when extra
+    (el-signal "wrong-number-of-arguments"
+               (cons (el-intern "define-charset-internal") (+ 17 (length extra)))))
   (unless (and (vectorp space) (= (length space) 8)
                (or (null dimension) (typep dimension '(integer 1 4))))
     (el-error "Invalid charset code space"))
@@ -523,7 +588,7 @@
 
 (el-primitives
  ("define-charset-internal" (name dimension space minimum maximum final revision id ascii
-                             supplementary invalid offset map subset superset unify-map plist)
+                             supplementary invalid offset map subset superset unify-map plist &rest extra)
   el-define-charset))
 (def-el "define-charset-alias" (alias charset) (el-register-charset alias nil (el-charset-id charset)))
 (def-el "charset-id-internal" (&optional charset) (el-charset-id charset))

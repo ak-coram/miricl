@@ -436,11 +436,12 @@
   sym)
 
 (defun el-defconst (sym value &optional doc)
-  (let ((target (el-variable-target (el-writable-symbol sym))))
-    (if (get target 'el-forwarded)
-        (el-set-default sym value)
-        (setf (gethash target *el-globals*) value)))
-  (el-defvar sym value doc))
+  (el-mark-special sym)
+  (el-note-load sym)
+  (when doc (el-put sym (el-intern "variable-documentation") doc))
+  (el-set-default sym value)
+  (el-put sym (el-intern "risky-local-variable") t)
+  sym)
 
 (defun el-symbol-function (sym)
   (values (gethash (el-check-symbol sym) *el-functions*)))
@@ -1119,6 +1120,7 @@
  ("functionp" (object) el-function-p)
  ("set" (symbol newval) el-set)
  ("defvar-1" (symbol initvalue &optional docstring) el-defvar)
+ ("defconst-1" (symbol initvalue &optional docstring) el-defconst)
  ("fset" (symbol definition) el-store-function)
  ("error-message-string" (error-descriptor) el-error-message-string)
  ("put" (symbol propname value) el-put)
@@ -1816,6 +1818,13 @@
 (defun el-equal-hash (key)
   (el-hash-part key 0))
 
+(defun el-text-property-hash (plist)
+  ;; EL-SAME-PROPERTIES-P ignores order and compares values with EQUAL.
+  (el-check-property-list plist)
+  (loop with hash = 0 for (key value) on plist by #'cddr
+        do (setq hash (logxor hash (ash (el-equal-hash key) -1) (el-equal-hash value)))
+        finally (return hash)))
+
 (miricl-core:define-hash-table-test (el-intern "eq") #'el-eq #'el-identity-hash)
 (miricl-core:define-hash-table-test (el-intern "equal") #'el-equal #'el-equal-hash)
 
@@ -2123,6 +2132,29 @@
  ("sxhash-eq" (obj) el-identity-hash)
  ("sxhash-eql" (obj) el-identity-hash)
  ("sxhash-equal" (obj) el-equal-hash))
+(def-el "sxhash-equal-including-properties" (obj)
+  ;; Like GNU, only mix in text properties for a string at the top level.
+  ;; Hash changes of properties, so splitting a run into equal parts
+  ;; does not affect a lookup with an equivalent string.
+  (let ((hash (el-equal-hash obj)))
+    (when (el-string-p obj)
+      (loop with end = (length (el-string-data obj)) and previous = 0
+            for (start . plist) in (el-string-runs obj)
+            for current = (el-text-property-hash plist)
+            unless (= current previous)
+              do (setq hash (logxor (ash hash -1) current end))
+            do (setq end start previous current)))
+    hash))
+
+;; GNU keeps these two nominal values for compatibility, even for
+;; tables constructed with explicit :rehash-size or :rehash-threshold.
+(def-el "hash-table-rehash-size" (table)
+  (unless (hash-table-p table) (el-wrong-type "hash-table-p" table))
+  1.5d0)
+(def-el "hash-table-rehash-threshold" (table)
+  (unless (hash-table-p table) (el-wrong-type "hash-table-p" table))
+  0.8125d0)
+
 (def-el "hash-table-size" (table)
   (let ((fixnums (third (el-weak-options table))))
     (+ (hash-table-size table) (if fixnums (hash-table-size fixnums) 0))))

@@ -658,6 +658,10 @@
             names)
         (file-error () (editor-file-error dir "Cannot list directory")))))
 
+(def-el "file-attributes-lessp" (f1 f2)
+  "Compare the file names at the heads of F1 and F2 in case-sensitive order."
+  (el-string-less (car f1) (car f2)))
+
 (defun editor-directory-files (directory full match nosort count attributes id-format)
   (let* ((path (editor-expand-file-name directory))
          (op (el-intern (if attributes "directory-files-and-attributes" "directory-files")))
@@ -683,8 +687,9 @@
                      (when (or (null attributes) attrs)
                        (push (if attributes (cons key attrs) key) files)
                        (when count (decf count)))))))
-             (cond (nosort files)
-                   (attributes (sort files #'string< :key #'car))
+             (cond ((or nosort (null (cdr files))) files)
+                   (attributes (stable-sort (nreverse files)
+                                            (el-function (el-intern "file-attributes-lessp"))))
                    (t (sort files #'string<))))))))
 
 (def-el "directory-files" (directory &optional full match nosort count)

@@ -325,12 +325,6 @@
             (incf pos)))
         (editor-decoded-character cs (el-decode-charset cs code) (- pos index) tables)))))
 
-(defun editor-iso-96-p (cs)
-  ;; ISO designations distinguish 94 and 96 positions by the width of
-  ;; the first code-space interval. ASCII uses the 94-character form.
-  (let ((space (el-charset-space cs)))
-    (= 96 (1+ (- (aref space 1) (aref space 0))))))
-
 (defun editor-iso-7-designation (source index)
   ;; G0: ESC ( F or ESC , F, preceded by $ for two-byte charsets.
   ;; Finals @, A and B also have the short form ESC $ F.
@@ -352,14 +346,11 @@
                (final (cond ((member kind '(#x28 #x2c)) (next))
                             ((and (= dim 2) (<= #x40 kind #x42)) kind))))
           (when final
-            ;; As in charset.c, the last definition owns a designation
-            ;; even when the user changes the priority for encoding.
-            (values (find-if (lambda (cs)
-                               (and (eql (el-charset-final cs) final)
-                                    (= (el-charset-dimension cs) dim)
-                                    (eq (editor-iso-96-p cs) (= kind #x2c))))
-                             *el-charsets-by-id* :from-end t)
-                    (- pos index))))))))
+            ;; An equivalence can designate any charset, but the ISO 2022
+            ;; coding system only accepts those with their own ISO final.
+            (let* ((id (el-iso-charset-id dim (if (= kind #x2c) 96 94) final))
+                   (cs (and id (aref *el-charsets-by-id* id))))
+              (values (and cs (el-charset-final cs) cs) (- pos index)))))))))
 
 (defun editor-iso-7-decoder (ascii tables)
   (let ((g0 ascii))

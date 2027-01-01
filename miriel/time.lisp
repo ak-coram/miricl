@@ -32,7 +32,7 @@
            (values ticks hz)))
         (t (el-error "Invalid time specification"))))
 
-(defun el-time-convert (time form)
+(defun el-time-convert (time &optional form)
   (multiple-value-bind (ticks hz) (el-time-pair time)
     (cond ((or (eq form t) (and (null form) (not (el-value (el-intern "current-time-list")))))
            (cons ticks hz))
@@ -44,7 +44,7 @@
           ((and (integerp form) (plusp form)) (cons (floor (* ticks form) hz) form))
           (t (el-signal "error" (list "Invalid time frequency" form))))))
 
-(el-primitives ("time-convert" (time form) el-time-convert))
+(el-primitives ("time-convert" (time &optional form) el-time-convert))
 (def-el "current-time" () (el-time-convert nil nil))
 (def-el "float-time" (&optional time)
   (multiple-value-bind (ticks hz) (el-time-pair time)

@@ -4,6 +4,18 @@
 (defalias 'miriel-test-add #'+)
 (define-error 'miriel-test-error "Test failure")
 
+(let* ((name (make-symbol "constant")) (value (list 'a 1)))
+  (unless (and (eq name (defconst-1 name value "A constant."))
+               (eq (default-value name) value)
+               (special-variable-p name)
+               (get name 'risky-local-variable)
+               (equal (get name 'variable-documentation) "A constant.")
+               (eq name (defconst-1 name 2))
+               (eq (symbol-value name) 2)
+               (condition-case err (defconst-1 1 nil)
+                 (wrong-type-argument (equal err '(wrong-type-argument symbolp 1)))))
+    (error "defconst-1 lost a value or variable declaration")))
+
 (list
  (list (eq 'A 'a) (eq :key (intern ":key")) (eq 'nil nil)
        (eq (make-symbol "x") (intern "x")))
