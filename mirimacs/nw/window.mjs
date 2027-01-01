@@ -20,7 +20,7 @@ try {
   surface = startSurface({
     desktop: true, draw,
     dispatch(data, receive) {
-      send ??= attach({receive, webHost, external: url => nw.Shell.openExternal(url)});
+      send ??= attach({receive, webHost, clipboard: nw.Clipboard.get(), external: url => nw.Shell.openExternal(url)});
       send(data);
     },
     close() {

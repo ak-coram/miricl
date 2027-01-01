@@ -7,7 +7,10 @@
 (defvar *el-local-specials* nil)
 (def-el "internal-make-var-non-special" (symbol)
   ;; startup.el uses this for argument-processing variables like argv.
-  (remhash (el-check-symbol symbol) *el-specials*)
+  (setq symbol (el-check-symbol symbol))
+  (if (el-constant-symbol-p symbol)
+      (setf (gethash symbol *el-specials*) nil)
+      (remhash symbol *el-specials*))
   (setq *el-local-specials* (remove symbol *el-local-specials*))
   nil)
 (defvar *el-eval-bindings* nil)

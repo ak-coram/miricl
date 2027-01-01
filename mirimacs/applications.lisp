@@ -12,7 +12,7 @@
              (el-finish-definitions)))
       (dolist (library '("cl-extra" "time-date" "ls-lisp" "dunnet" "ielm" "eshell" "esh-mode" "image"))
         (install library))
-      ;; Both displays list the mounted filesystem via directory-files-and-attributes.
+      ;; Use the mounted filesystem until a standalone launcher can select host ls.
       (editor-set "ls-lisp-use-insert-directory-program" nil)
       ;; Keep GNU's autoloads until first use of the native library.
       (el-funcall (el-intern "eval-after-load") (el-intern "dired") #'editor-install-dired-commands)

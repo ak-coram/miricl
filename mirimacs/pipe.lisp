@@ -1,10 +1,6 @@
 ;;;; Buffer associations for miriel's subprocesses, sockets and pipes.
 (in-package #:miriel)
 
-;; The distribution does not ship a hexl executable. The nil program of
-;; start-process requests a connection without running an external tool.
-(el-defvar (el-intern "hexl-program-name") nil)
-
 (defun editor-attach-process (process target)
   (let* ((buffer (when target
                    (if (el-string-p target) (el-create-buffer target)

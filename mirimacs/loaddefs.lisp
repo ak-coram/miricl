@@ -25,6 +25,11 @@
   ;; before the generator scans the backends, without starting TRAMP.
   (el-library-definitions (editor-expand "net/tramp.el" *editor-root*)
                           '("tramp--startup-hook") '("progn"))
+  ;; GNU loaddefs-gen tests for subdirs.el to decide which directory
+  ;; components to omit. editor-enable-libraries has already added the
+  ;; top-level directories to load-path. Expose that fact only in this
+  ;; disposable generator so e.g. TRAMP can qualify its own autoloads.
+  (setf (gethash (editor-expand "subdirs.el" *editor-root*) *el-library-files*) :data)
   ;; Prefixes belong to the main loaddefs file. Follow the Emacs build's
   ;; package-data path, including any local redirects in each source.
   (progv (mapcar #'el-intern '("autoload-compute-prefixes" "noninteractive")) (list nil t)

@@ -790,6 +790,9 @@
                      (set-file-times "src/" dir-stamp 'nofollow)
                      (file-newer-than-file-p "src" file))
           (error "Could not set both access and modification times"))
+        ;; Libraries compare installed data against older system copies.
+        (unless (file-newer-than-file-p (expand-file-name "HELLO" data-directory) file)
+          (error "Installed data lost its modification time"))
         (copy-directory "src" "dest" t)
         (unless (and (equal (mirimacs-test-written copy) text)
                      (time-equal-p (file-attribute-modification-time (file-attributes copy)) stamp)

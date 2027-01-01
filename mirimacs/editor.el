@@ -109,6 +109,20 @@
 (with-eval-after-load 'quail
   (advice-add 'quail-update-current-translations :around #'mirimacs--quail-fit-page))
 
+(defun mirimacs--ielm-process (mode)
+  ;; IELM uses hexl only to keep a Comint process alive.  Use an
+  ;; in-memory pipe for the bundled default and restore the program
+  ;; name before running mode hooks, which might load hexl.el.
+  (if (equal hexl-program-name "hexl")
+      (progn
+        (delay-mode-hooks
+          (let ((hexl-program-name nil)) (funcall mode)))
+        (run-mode-hooks))
+    (funcall mode)))
+
+(with-eval-after-load 'ielm
+  (advice-add 'inferior-emacs-lisp-mode :around #'mirimacs--ielm-process))
+
 (defun mirimacs--palette-face-p (face)
   (or (string-prefix-p "font-lock-" (symbol-name face))
       (memq face '(error warning success shadow link))))
@@ -271,6 +285,18 @@
 (defvar mirimacs--completion-window nil)
 (defvar completion-show-help)
 (defvar completions-highlight-face)
+
+(defun mirimacs--prompt-backward-kill-word (label text cursor previous)
+  ;; Callback prompts store only their input string and cursor.  Run
+  ;; the ordinary kill command on the editable text, keeping consecutive
+  ;; kills together without changing the enclosing command's state.
+  (let ((last-command previous) (this-command 'backward-kill-word) (deactivate-mark nil))
+    (with-temp-buffer
+      (insert text)
+      (goto-char (1+ cursor))
+      (backward-kill-word 1)
+      (mirimacs--minibuffer-view label (buffer-string) (1- (point)))
+      this-command)))
 
 (defun mirimacs--hide-completions ()
   (let ((window mirimacs--completion-window))

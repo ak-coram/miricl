@@ -42,6 +42,9 @@
     (car slot)))
 
 (el-defvar (el-intern "window-persistent-parameters") (list (cons (el-intern "clone-of") t)))
+;; GNU loadup.el uses boundp here to install scroll-bar-mode even on
+;; displays without toolkit scroll bars.
+(el-defvar (el-intern "x-toolkit-scroll-bars") nil)
 (dolist (name '("default-frame-alist" "default-frame-scroll-bars" "default-minibuffer-frame"
                 "other-window-scroll-buffer" "track-mouse"
                 "window-combination-resize" "window-resize-pixelwise"
@@ -372,14 +375,46 @@
 ;; The host delivers decoded input. Keep the keyboard settings used by
 ;; mule.el separate from unread-command-events, which are already events.
 (defvar *editor-keyboard-coding* (el-intern "utf-8-unix"))
+(defvar *editor-input-interrupt* t)
+(defvar *editor-input-flow* nil)
 (defvar *editor-input-meta* 0)
+(defvar *editor-quit-char* 7)
+
+(defun editor-input-tty-p ()
+  (not (or (editor-initial-frame-p) (editor-variable "mirimacs--canvas"))))
+
 (def-el "current-input-mode" ()
-  (list t nil (if (editor-initial-frame-p) t *editor-input-meta*) 7))
-(def-el "set-input-meta-mode" (meta &optional terminal)
+  (let ((tty (editor-input-tty-p)))
+    (list *editor-input-interrupt* (and tty *editor-input-flow*)
+          (if tty *editor-input-meta* t) *editor-quit-char*)))
+
+(defun editor-set-input-meta-mode (meta &optional terminal)
   (editor-terminal terminal)
-  (unless (editor-initial-frame-p)
+  (when (editor-input-tty-p)
     (setq *editor-input-meta* (if (or (null meta) (eq meta t) (eq meta (el-intern "encoded"))) meta 0)))
   nil)
+
+(defun editor-set-quit-char (quit)
+  ;; GNU checks for a controlling tty before it even validates QUIT.
+  ;; Like keyboard.c, accept through octal 0400 and mask the result.
+  (when (editor-input-tty-p)
+    (unless (typep quit '(integer 0 #o400)) (el-error "QUIT must be an ASCII character"))
+    (setq *editor-quit-char* (logand quit (if *editor-input-meta* #xff #x7f))))
+  nil)
+
+(el-primitives
+ ("set-input-meta-mode" (meta &optional terminal) editor-set-input-meta-mode)
+ ("set-quit-char" (quit) editor-set-quit-char
+  "Set the character used to interrupt commands on the controlling tty."))
+
+(def-el "set-input-mode" (interrupt flow meta &optional quit)
+  ;; The optional quit character uses the new Meta mode.  A nil QUIT
+  ;; leaves the previous character intact.
+  (setq *editor-input-interrupt* (or (editor-variable "mirimacs--canvas") (not (null interrupt))))
+  (when (editor-input-tty-p) (setq *editor-input-flow* (not (null flow))))
+  (editor-set-input-meta-mode meta)
+  (when quit (editor-set-quit-char quit)))
+
 (def-el "set-keyboard-coding-system-internal" (coding-system &optional terminal)
   (editor-terminal terminal)
   (setq coding-system (or (el-check-symbol coding-system) (el-intern "no-conversion")))

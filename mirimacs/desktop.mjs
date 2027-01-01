@@ -15,14 +15,14 @@ async function pageAssets(runtime, first) {
 // separately from Chromium switches. GNU startup gets them exactly once.
 export function desktop({args, program}) {
   let session;
-  return ({receive, webHost, external}) => {
+  return ({receive, webHost, external, clipboard}) => {
     if (session) throw Error('The editor already has a display.');
     const servers = serverServices(loadMiricl);
     session = graphicalSession({
       receive, external,
       webHost: webHost && (options => webHost({...options, pageAssets, pageListener})),
       open({columns, rows}) {
-        return openEditor({target: 'node', canvas: true, columns, rows, servers,
+        return openEditor({target: 'node', canvas: true, clipboard, columns, rows, servers,
           image: new URL('./mirimacs-node.wasm', import.meta.url)});
       },
       async start(editor, {columns, rows}) {

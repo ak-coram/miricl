@@ -343,17 +343,30 @@ export function startNetwork(directory, requests, ready, host, port, family, ser
     function writable() {
       return listening || !stream.writable ? null : !stream.writableNeedDrain;
     }
+    // Keep input in Node's bounded read buffer until Lisp polls. A single
+    // read can cover several writes that arrived during the last filter.
+    function buffered() {
+      return !listening && stream.readableLength && requests.has(handle);
+    }
     const handle = {
-      pending() {return events.length;},
+      pending() {return events.length + (buffered() ? 1 : 0);},
       take(read) {
         const event = events[0];
+        // Opening precedes input, and input precedes EOF or an error.
+        if (!event?.open && buffered()) {
+          if (!read) return null;
+          // Node 26 reads one chunk per call. Drain what's ready without
+          // asking the stream to grow its high water mark.
+          let output = '', chunk;
+          while ((chunk = stream.read()) !== null) output += chunk.toString('latin1');
+          return {output};
+        }
         if (!event || (!read && (event.client || event.output !== undefined))) return null;
         events.shift();
         if (event.client) {
           --pendingAccepts;
           event.client.resume();
         }
-        if (event.output) stream.resume();
         return event;
       },
       dispose() {
@@ -363,7 +376,12 @@ export function startNetwork(directory, requests, ready, host, port, family, ser
         if (listening) stream.close();
         else stream.destroy();
       },
-      resume() {stream.resume();},
+      resume() {
+        stream.on('readable', () => {
+          if (stream.readableLength) notify();
+          else stream.read(0); // EOF without data.
+        });
+      },
       writable,
       write(bytes) {return writable() === null ? null : stream.write(bytes, 'latin1');},
       end() {
@@ -397,10 +415,9 @@ export function startNetwork(directory, requests, ready, host, port, family, ser
       });
     } else {
       let error, finished = false;
-      stream.on('connect', () => enqueue({open: true, ...contact(stream)}));
-      stream.on('data', chunk => {
-        stream.pause();
-        enqueue({output: chunk.toString('latin1')});
+      stream.on('connect', () => {
+        enqueue({open: true, ...contact(stream)});
+        handle.resume();
       });
       stream.on('drain', notify);
       stream.on('error', cause => {error = cause;});

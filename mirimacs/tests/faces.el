@@ -61,6 +61,14 @@
              (eq (face-attribute 'mirimacs-parent :inherit) 'unspecified))
   (error "Frame defaults, copying or cycle rejection failed"))
 
+(set-face-attribute 'mirimacs-copy (selected-frame) :foreground "red" :background "white")
+(set-face-attribute 'mirimacs-copy t :foreground "blue" :extend 'unspecified)
+(internal-merge-in-global-face 'mirimacs-copy (selected-frame))
+(unless (and (equal (face-foreground 'mirimacs-copy) "blue")
+             (equal (face-background 'mirimacs-copy) "white")
+             (eq (face-attribute 'mirimacs-copy :extend) 'unspecified))
+  (error "New-frame face defaults failed to override the local specification"))
+
 (set-face-attribute 'mirimacs-copy t :slant 'italic :weight 'bold)
 (unless (and (equal (face-font 'mirimacs-copy t) '(italic bold))
              (null (face-font 'default (selected-frame) ?x))

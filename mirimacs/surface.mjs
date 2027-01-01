@@ -81,6 +81,7 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
           else {
             span.textContent = screen[height].slice(runs[i], runs[i + 1]);
             span.style.width = cells(span.textContent) + 'ch';
+            span.style.color = 'var(--' + face + '-text, var(--text))';
             span.style.backgroundColor = 'var(--' + face + ')';
           }
           mode.append(span);
@@ -148,8 +149,11 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
       hostError = undefined;
     if (kind !== 'redisplay') schedule(frame);
     if (frame.colors) {
-      for (const [face, color] of Object.entries(frame.colors))
-        if (color) byId('editor').style.setProperty('--' + face, color);
+      const style = byId('editor').style;
+      for (const [face, color] of Object.entries(frame.colors)) {
+        if (color) style.setProperty('--' + face, color);
+        else style.removeProperty('--' + face);
+      }
       canvas.redraw();
     }
     if (frame.bell) mode.animate([{filter: 'invert(1)'}, {filter: 'none'}], 160);

@@ -313,4 +313,4 @@
    '("cl--lambda-list-keywords" "cl--bind-block" "cl--bind-defs" "cl--bind-enquote"
      "cl--bind-lets" "cl--bind-forms" "cl--do-&aux" "cl--do-arglist" "cl--arglist-args"
      "cl-destructuring-bind" "cl-typecase" "cl-etypecase"))
-  (el-load "/miriel/struct.el"))
+  (el-load "/miriel/struct.el" nil t))

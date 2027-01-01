@@ -976,23 +976,26 @@
 
 (defun editor-entry-attributes (path library source codes target links)
   (let* ((dir (and (not target) (editor-directory-p path)))
+         (kind (and library (gethash path *el-library-files*)))
+         ;; Installed data and themes have a saved file and modification
+         ;; time in the VM.  Only the external archive lacks a file date.
+         (mounted (and (not dir) (or (not library) (member kind '(:data :embedded)))))
          (size (cond (target (el-string-bytes target))
                      (dir 0)
-                     ((and library (not (eq (gethash path *el-library-files*) :data)))
-                      (when (gethash path *el-library-files*)
-                        ;; A visit already has the source. Its size must describe
-                        ;; the same read, even if the archive goes offline.
-                        (multiple-value-bind (text codes)
-                            (if source (values source codes) (el-read-library path))
-                          ;; Each out-of-Unicode code replaces a three-byte U+FFFD.
-                          (+ (el-string-bytes text)
-                             (if codes (loop for code being the hash-values of codes
-                                             sum (- (el-char-bytes code) 3)) 0)))))
-                     (t (let ((stream (editor-open-input path)))
-                          (when stream (with-open-stream (in stream) (file-length in))))))))
+                     (mounted (let ((stream (editor-open-input path)))
+                                (when stream (with-open-stream (in stream) (file-length in)))))
+                     (kind
+                      ;; A visit already has the source. Its size must describe
+                      ;; the same read, even if the archive goes offline.
+                      (multiple-value-bind (text codes)
+                          (if source (values source codes) (el-read-library path))
+                        ;; Each out-of-Unicode code replaces a three-byte U+FFFD.
+                        (+ (el-string-bytes text)
+                           (if codes (loop for code being the hash-values of codes
+                                           sum (- (el-char-bytes code) 3)) 0)))))))
     (when size
       (let* ((entry (editor-virtual-entry path dir library))
-             (stamp (el-time-convert (cons (editor-virtual-timestamp path entry (or library dir)) 1000000000) nil))
+             (stamp (el-time-convert (cons (editor-virtual-timestamp path entry (not mounted)) 1000000000) nil))
              (desc (if library (if dir "dr-xr-xr-x" "-r--r--r--")
                        (el-funcall (el-intern "file-modes-number-to-symbolic")
                                    (editor-entry-modes entry)
@@ -1184,7 +1187,7 @@
          (el-with-thread-buffer (work)
            (setf (gethash (el-intern "enable-multibyte-characters") *el-locals*) nil)
            ;; Devices have no seekable prefix to inspect for coding cookies.
-           (when bytes (el-buffer-reset (el-string bytes)))
+           (when bytes (el-buffer-reset bytes))
            (or (and bytes detect (plusp (length bytes)) (el-funcall detect path (length bytes)))
                (car (el-funcall (el-intern "find-operation-coding-system")
                                 (el-intern "insert-file-contents") path visit beg end replace))))
@@ -1272,11 +1275,26 @@
            (progv (list name) (list (el-binding-value name nil))
              (editor-replace-file-text text point))))
         (point (editor-replace-file-text text point))
-        (t (let ((start (el-point)))
+        (t (let* ((start (el-point)) (gap (el-current-text))
+                  (next (1+ (el-text-tick gap)))
+                  ;; Only refresh a previous search in this text. The
+                  ;; decoder's private CL string also suits the Lisp reader.
+                  (slice (and (not visit) (stringp text) (not (el-string-runs text))
+                              (gethash gap *el-search-cache*))))
              (if visit
                  (let ((inhibit (el-intern "inhibit-modification-hooks")))
                    (progv (list inhibit) (list (el-binding-value inhibit t)) (el-insert text)))
                  (el-insert text))
+             ;; Require a single edit filling the whole buffer. A hook
+             ;; changing the representation can preserve the tick but
+             ;; always discards the old slice.
+             (when slice
+               (miricl-threads:without-interrupts
+                 (when (and (eq gap (el-current-text)) (= next (el-text-chars-tick gap))
+                            (= (length text) (el-text-size gap))
+                            (eq slice (gethash gap *el-search-cache*))
+                            (el-value (el-intern "enable-multibyte-characters")))
+                   (setf (gethash gap *el-search-cache*) (list next 0 text)))))
              (el-goto start)
              (length text)))))
 
@@ -1314,7 +1332,7 @@
 (defun editor-read-buffer-file (path visit &optional beg end replace (multibyte t))
   ;; A source read returns decoded text and optional Emacs character
   ;; codes. Never look for an unregistered private name on the host.
-  (if (and (editor-private-path-p path) (not (eq (gethash path *el-library-files*) :data)))
+  (if (and (editor-private-path-p path) (not (member (gethash path *el-library-files*) '(:data :embedded))))
       (when (gethash path *el-library-files*)
         (when (or beg end) (editor-file-error path "Expected a complete library"))
         (el-read-library path))

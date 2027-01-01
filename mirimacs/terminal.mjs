@@ -11,7 +11,7 @@ const names = new Map(Object.entries({
   backspace: 'DEL', tab: 'TAB', return: 'RET', enter: 'RET', pageup: 'prior', pagedown: 'next',
 }));
 
-function decode(send, mouse) {
+function decode(send, mouse, interrupt) {
   let paste, fields, basic;
   return (_, key) => {
     const {name, sequence, meta, ctrl, code} = key;
@@ -64,6 +64,9 @@ function decode(send, mouse) {
     }
     if (name === 'paste-start') {paste = ''; return;}
     if (name === 'paste-end' || name === 'undefined') return;
+    // Lisp can change the quit character during a running command. Ask
+    // before normalizing the key, keeping paste and mouse reports literal.
+    if (sequence.length === 1 && interrupt(sequence.charCodeAt(0))) return;
     if (name === 'escape') {send('key', 'escape'); return;}
     let value = names.get(name) ?? (code ? name : sequence.slice(meta ? 1 : 0));
     const named = namedKey(value, ctrl, meta, key.shift);
@@ -137,6 +140,7 @@ export async function terminal(editor, input = process.stdin, output = process.s
   const raw = !!input.isRaw;
   const {promise, resolve, reject} = Promise.withResolvers();
   let pending = Promise.resolve(), stopped = false, previous, latest, scheduled, draining = false;
+  let dispatching = false;
   const stop = error => {
     stopped = true;
     if (error) reject(error);
@@ -161,7 +165,6 @@ export async function terminal(editor, input = process.stdin, output = process.s
     catch (error) {stop(error);}
   };
   const send = (kind, value) => {
-    if (kind === 'key' && value === 'C-g' && editor.interrupt()) return;
     const {columns, rows} = geometry(output);
     pending = pending.then(async () => {
       if (stopped) return;
@@ -170,7 +173,9 @@ export async function terminal(editor, input = process.stdin, output = process.s
         clearImmediate(scheduled);
         if (!draining) flush();
       };
+      dispatching = true;
       const frame = await editor.dispatch(kind, value, columns, rows);
+      dispatching = false;
       if (stopped) return;
       if (frame.quit) return stop();
       schedule(frame);
@@ -213,7 +218,7 @@ export async function terminal(editor, input = process.stdin, output = process.s
     } else if (control && button === (control.button | 32)) control.update(column, row);
     else if (button === 32) drag?.(column, row);
     else if (button === 64 || button === 65) send('wheel', button === 64 ? '-1' : '1');
-  });
+  }, code => dispatching && editor.interrupt(code));
   const restore = () => {
     input.pause();
     input.setRawMode(raw);

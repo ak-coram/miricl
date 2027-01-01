@@ -247,7 +247,8 @@
                        (nreverse seq))))
       (values program (min highest 255) syntax
               (if (or syntax context) 0 (el-regexp-minimum program))
-              (el-regexp-leading-test (car program))))))
+              (or (el-regexp-leading-test (car program))
+                  (el-regexp-required-literal (car program)))))))
 
 (defun el-regexp-syntax (i code table properties)
   (let ((entry (and properties (funcall properties i))))
@@ -428,6 +429,51 @@
               (setq pc (first choice) cont (second choice) i (fourth choice))
               (if (> i (fifth choice)) (decf (fourth choice)) (pop choices)))))))))
 
+(defun el-regexp-branch-literal (branch)
+  ;; Only direct literals are mandatory. Walk nested groups and repeats
+  ;; to stop before any access to a live table or text property, even
+  ;; on an optional path. Missing text must never hide an error there.
+  (let (pending best run (width 0) (size 0))
+    (loop while (or branch pending)
+          for nested = pending
+          for item = (if nested (pop pending) (pop branch))
+          do (cond ((integerp item)
+                    (unless nested
+                      (push item run)
+                      (when (> (incf width) size)
+                        (setq best run size width))))
+                   (t
+                    (setq run nil width 0)
+                    (cond ((member item '(:any :bol :eol :start :end :point)))
+                          ((not (consp item)) (return))
+                          ((and (eq (car item) :set) (null (fourth item))))
+                          ((eq (car item) :repeat) (push (second item) pending))
+                          ((eq (car item) :group)
+                           (dolist (part (third item))
+                             (dolist (op part) (push op pending))))
+                          (t (return))))))
+    (and best (coerce (nreverse best) 'vector))))
+
+(defun el-regexp-required-literal (item)
+  ;; Alternatives with different starts may still require the same
+  ;; substring. Look for a common part of their longest literal runs.
+  ;; Do not expand groups or counted repetitions.
+  (when (and (consp item) (eq (car item) :group))
+    (let (shortest runs)
+      (dolist (branch (third item))
+        (let ((run (el-regexp-branch-literal branch)))
+          (unless run (return-from el-regexp-required-literal nil))
+          (when (or (not shortest) (< (length run) (length shortest)))
+            (setq shortest run))
+          (push run runs)))
+      ;; SEARCH on vectors compares one candidate at a time. A prefix
+      ;; whose first character never recurs cannot have overlapping
+      ;; partial matches, even on highly repetitive text.
+      (let ((repeat (and shortest (position (aref shortest 0) shortest :start 1))))
+        (when repeat (setq shortest (subseq shortest 0 repeat))))
+      (when (every (lambda (run) (or (eq run shortest) (search shortest run))) runs)
+        shortest))))
+
 (defun el-regexp-leading-test (item)
   ;; Each alternative must begin with one common literal or an anchor.
   ;; Never skip an empty branch, an optional item or a syntax assertion.
@@ -454,6 +500,39 @@
     (el-match-regexp-program program groups syntax minimum leading
                              (and (el-value (el-intern-literal "case-fold-search")) (el-current-cases))
                              string start backward low high point longest properties)))
+
+(defun el-regexp-hit-end (required string start high)
+  ;; Try starts through the last character of this occurrence. This
+  ;; includes overlapping hits without searching the same text again.
+  (let ((at (search required string :start2 start :end2 high)))
+    (and at (+ at (length required) -1))))
+
+(defun el-regexp-start-cursors (group string)
+  ;; A cursor records the next possible start for one literal or ^.
+  ;; Keep it local to this search, never in the cached regexp.
+  (let (cursors)
+    (dolist (branch (third group) cursors)
+      (let ((head (car branch)))
+        (cond ((eq head :bol) (push (cons nil -1) cursors))
+              ((integerp head)
+               (unless (and (stringp string) (el-nonscalar-p head))
+                 (push (cons (if (stringp string) (code-char head) head) -1) cursors)))
+              (t (return nil)))))))
+
+(defun el-regexp-next-start (cursors string pos end)
+  ;; Scan only up to the earliest candidate seen so far. The matcher
+  ;; tries every branch there, even those whose cursors stopped short.
+  (let ((best end))
+    (dolist (cursor cursors best)
+      (when (= best pos) (return pos))
+      (when (< (cdr cursor) pos)
+        (setf (cdr cursor)
+              (cond ((car cursor) (or (position (car cursor) string :start pos :end best) best))
+                    ((zerop pos) 0)
+                    (t (1+ (or (position (if (stringp string) #\Newline 10) string
+                                         :start (1- pos) :end (1- best))
+                                (1- best)))))))
+      (setq best (min best (cdr cursor))))))
 
 (defun el-match-regexp-program (program groups syntax minimum leading fold
                                 string start backward low high point longest properties)
@@ -483,8 +562,19 @@
          ;; still need to record captures and alternatives at the start.
          (advance (and code (integerp (car program))))
          (program (if advance (cdr program) program))
-         (newline (and (eq code :bol) (if (stringp string) #\Newline 10))))
+         (newline (and (eq code :bol) (if (stringp string) #\Newline 10)))
+         required hit cursors)
     (unless in-bounds (return-from el-match-regexp-program nil))
+    ;; Never scan from LOW for a reverse search. Repeated matches
+    ;; near point would keep revisiting the entire prefix.
+    ;; Folded and unibyte comparisons need the matcher's conversion.
+    (when (and (not backward) (not fold) (vectorp code) (not (el-byte-string-p string)))
+      (setq required (if (stringp string)
+                         (and (notany #'el-nonscalar-p code) (map 'string #'code-char code))
+                         code)
+            hit (and required (el-regexp-hit-end required string low high)))
+      (unless hit (return-from el-match-regexp-program nil))
+      (setq cursors (el-regexp-start-cursors (car program) string)))
     (when (eq code :start)
       (return-from el-match-regexp-program
         (and (zerop (if backward low start))
@@ -493,6 +583,15 @@
     ;; HIGH limits consumption, but assertions can inspect either side.
     (loop for pos = start then (+ pos step)
           do (cond
+               (cursors
+                ;; Search only as far as the next required substring.
+                ;; A match may span several hits. Leave HIGH and
+                ;; alternative selection to the normal matcher.
+                (when (> pos hit)
+                  (setq hit (el-regexp-hit-end required string pos high))
+                  (unless hit (return nil)))
+                (when (< pos hit)
+                  (setq pos (el-regexp-next-start cursors string pos (min hit last)))))
                (literal
                 (setq pos (if backward
                               (position literal string :start low :end (min high (1+ pos)) :from-end t)

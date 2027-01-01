@@ -38,6 +38,13 @@ function paint(view, previous, scale = 2) {
 }
 
 {
+  const pane = {...frame, region: null, x: 0, y: 0, width: columns, height: 2};
+  const split = next({...pane, windows: [{...pane, y: 2, height: 3}]});
+  assert.ok(paint(split).text.some(([piece,, color]) =>
+    piece.includes(frame.mode) && color === 'mode-line-text'));
+}
+
+{
   const scale = 1.25, width = Math.floor(columns / 2);
   const pane = {...frame, region: null, x: 0, y: 0, row: 0, column: 0, width, height: rows + 1,
     lines: ['界'.repeat(width), 'two']};

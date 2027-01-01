@@ -298,6 +298,7 @@ for (const [event, value] of [
   [{key: 'ArrowUp', ctrlKey: true}, 'C-<up>'], [{key: 'PageDown', shiftKey: true}, 'S-<next>'],
   [{key: 'End', shiftKey: true}, 'S-<end>'], [{key: 'F', ctrlKey: true, shiftKey: true}, 'C-S-f'],
   [{key: 'ArrowLeft'}, 'left'], [{key: 'Enter'}, 'RET'], [{key: 'Backspace'}, 'DEL'],
+  [{key: 'Backspace', altKey: true}, 'M-DEL'],
   [{key: 'C', ctrlKey: true, shiftKey: true}, 'C-S-c'], [{key: 'X', ctrlKey: true, shiftKey: true}, 'C-S-x'],
   [{key: 'v', ctrlKey: true, shiftKey: true}], [{key: 'a', isComposing: true}],
   [{key: 'Tab', shiftKey: true}], [{key: '@', getModifierState: name => name === 'AltGraph'}],
@@ -318,15 +319,15 @@ function tty() {
   return {input, output, signals, writes};
 }
 
-// A busy command cannot finish until C-g reaches it. Once idle, the
-// same key goes to the ordinary command reader, in order with other keys.
-{
+// The quit character interrupts a busy command but remains an ordinary
+// key at a prompt.  Quoted paste data must never interrupt a command.
+for (const [quit, key] of [['\x07', 'C-g'], ['\x1d', 'C-]']]) {
   const {input, output, signals} = tty(), events = [];
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
   let busy = false;
   const active = terminal({frame,
-    interrupt() {
-      if (!busy) return false;
+    interrupt(code) {
+      if (!busy || code !== quit.charCodeAt(0)) return false;
       busy = false;
       release.resolve();
       return true;
@@ -343,11 +344,13 @@ function tty() {
   }, input, output, signals);
   input.write('x');
   await entered.promise;
-  input.write('\x07');
-  assert.ok(!busy, 'The terminal queued C-g behind the command it should quit');
-  input.end('y\x07');
+  input.write('\x1b[200~' + quit + '\x1b[201~');
+  assert.ok(busy, 'Bracketed paste interrupted the command');
+  input.write(quit);
+  assert.ok(!busy, 'The terminal queued ' + key + ' behind the command it should quit');
+  input.end('y' + quit);
   await active;
-  assert.deepEqual(events, [['key', 'x'], ['key', 'y'], ['key', 'C-g']]);
+  assert.deepEqual(events, [['key', 'x'], ['text', quit], ['key', 'y'], ['key', key]]);
 }
 
 // Readline reports SS3 and CSI function and motion keys with normalized modifiers.

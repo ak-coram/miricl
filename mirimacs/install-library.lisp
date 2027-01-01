@@ -5,7 +5,7 @@
   (delete-file "/mirimacs/library.wasm")
   (destructuring-bind (path lexical shorthands) (aref entries 0)
     (unless *el-native-libraries* (setq *el-native-libraries* (make-hash-table :test 'equal)))
-    (unless (and (eq (gethash path *el-library-files*) :external)
+    (unless (and (member (gethash path *el-library-files*) '(:external :embedded))
                  (not (gethash path *el-native-libraries*)))
       (error "Unexpected native library ~A" path))
     (setf (gethash path *el-native-libraries*)

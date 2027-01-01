@@ -43,8 +43,7 @@
 (el-defvar (el-intern "shell-file-name") "/bin/sh")
 ;; Lisp libraries consult these names when defining their defaults, even
 ;; on hosts without a subprocess service. Resolve executables at call time.
-;; mirimacs supplies hexl-program-name with its in-memory pipe service.
-(dolist (name '("ctags" "etags" "emacsclient" "movemail" "ebrowse" "rcs2log"))
+(dolist (name '("ctags" "etags" "hexl" "emacsclient" "movemail" "ebrowse" "rcs2log"))
   (el-defvar (el-intern (concatenate 'string name "-program-name")) name))
 (el-defvar (el-intern "user-login-name") "unknown")
 (el-defvar (el-intern "user-real-login-name") "unknown")

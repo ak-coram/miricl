@@ -49,7 +49,8 @@ export function graphicalSession({open, start, prepare, project, external, recei
       editor.vm.onProcessReady = () => enqueue(() => dispatch({kind: 'timer', columns, rows}));
       editor.vm.elispFunction('mirimacs--web-connect')(web);
       frame = start ? await start(editor, {columns, rows}) : editor.frame;
-      if (!frame.quit) frame.colors = editor.vm.elispFunction('mirimacs--display-colors')();
+      // Desktop startup can consume earlier frames before the window is ready.
+      if (!frame.quit) frame.colors ??= editor.vm.elispFunction('mirimacs--display-colors')();
       ready = true;
     } else {
       if (prepare && (kind === 'import' || kind === 'mcp')) {

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync} from 'node:fs';
+import {closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, symlinkSync} from 'node:fs';
 import {rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
@@ -14,7 +14,7 @@ const [site, index, total] = process.argv.slice(2);
 const {files, suites} = inventory();
 const shard = shardFiles(suites, Number(index), Number(total));
 assert(shard.length, 'Empty Node ERT shard');
-const launcher = resolve(site, 'node.mjs');
+const entry = resolve(site, 'node.mjs');
 const setup = join(import.meta.dirname, 'ert-suite.el');
 const reports = resolve('build', 'mirimacs-node-ert-' + index);
 
@@ -31,6 +31,14 @@ await runShard(shard, async file => {
   const log = join(reports, file + '.log');
   console.log(file);
   try {
+    // Match npm's POSIX launcher. GNU tests can strip the executable
+    // suffix before reinvoking the editor, turning node.mjs into node.
+    let launcher = entry;
+    if (process.platform !== 'win32') {
+      launcher = join(directory, 'bin', 'mirimacs');
+      mkdirSync(dirname(launcher));
+      symlinkSync(entry, launcher);
+    }
     // Some tests write next to the file being loaded. Give each invocation
     // a fresh copy of its fixtures.
     for (const name of fixtures(file)) {

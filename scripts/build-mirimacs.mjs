@@ -159,9 +159,14 @@ try {
   await Promise.allSettled([...workers.values()].map(worker => worker.terminate()));
   throw error;
 }
-// Both images install the same bundles in archive order. CI transfers
-// the checkpoints and the complete generated corpus to the compile jobs.
+// The themes and their supporting libraries live under data-directory.
+// Compile them at their installed paths, keeping their source in the
+// images and their directory off load-path, as required by require-theme.
 const files = [...sources.keys()].sort().map((name, index) => ({name, index, size: sources.get(name).length}));
+for (const [name, bytes] of data) {
+  if (name.startsWith('themes/') && name.endsWith('.el'))
+    files.push({name: dataRoot + name, index: files.length, size: bytes.length});
+}
 const inputs = {checkpoints: new Map(checkpoints), files, dataRoot, data, component,
   peak: process.resourceUsage().maxRSS * 1024};
 if (staging) {

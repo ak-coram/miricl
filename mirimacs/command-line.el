@@ -75,6 +75,13 @@
         arg)))
 
 (defvar mirimacs--exit-function nil)
+(defvar mirimacs--batch-sigint nil)
+
+(defun mirimacs--remove-sigint-handler ()
+  (when mirimacs--batch-sigint
+    (js-invoke (js-global "process") "off" "SIGINT" mirimacs--batch-sigint)
+    (setq mirimacs--batch-sigint nil)))
+
 (defun kill-emacs (&optional exit-data restart)
   (interactive)
   (when restart (error "Restarting the editor is unavailable"))
@@ -92,6 +99,7 @@
                            (and (local-variable-p 'kill-emacs-hook)
                                 (consp kill-emacs-hook) (memq fn kill-emacs-hook)))))
          nil))))
+  (mirimacs--remove-sigint-handler)
   (if mirimacs--exit-function
       ;; Exiting the process ends execution here.  Throwing to the
       ;; launcher would run unwind-protect cleanups after kill-emacs.
@@ -149,6 +157,27 @@
      (if (and dotfile (file-regular-p dotfile)) dotfile (expand-file-name "init.el" dir)))
     (setq after-init-time (current-time))
     (run-hooks 'after-init-hook 'delayed-warnings-hook)))
+
+(defun mirimacs--list-library-directory (_operation file switches wildcard full)
+  (ls-lisp--insert-directory file switches wildcard full))
+
+(put 'mirimacs--list-library-directory 'operations '(insert-directory))
+
+(defun mirimacs--dired-library-directory ()
+  ;; Dired probes --dired before calling insert-directory.
+  (when (eq (find-file-name-handler default-directory 'insert-directory)
+            #'mirimacs--list-library-directory)
+    (setq-local ls-lisp-use-insert-directory-program nil)))
+
+(defun mirimacs--initialize-listings ()
+  ;; The standalone POSIX launcher uses host paths.  Its read-only library
+  ;; catalog is still inside the image, so only Lisp can list that tree.
+  (when (and (equal path-separator ":") insert-directory-program
+             (executable-find insert-directory-program))
+    (setq ls-lisp-use-insert-directory-program t)
+    (add-to-list 'file-name-handler-alist
+                 '("\\`/\\.mirimacs\\(?:/\\|\\'\\)" . mirimacs--list-library-directory))
+    (add-hook 'dired-before-readin-hook #'mirimacs--dired-library-directory)))
 
 (defun mirimacs--startup (args tty graphical configure)
   (let (batch directory init-dir no-init script kill actions servers lsp stdio pid other)
@@ -231,6 +260,7 @@
     (when init-dir
       (setq user-emacs-directory (file-name-as-directory (expand-file-name init-dir)))
       (mirimacs--initialize-paths))
+    (mirimacs--initialize-listings)
     (setq noninteractive batch
           mirimacs--tty-type (and tty (not batch) (getenv "TERM"))
           mirimacs--batch-output batch
@@ -242,8 +272,13 @@
     (unless (or batch no-init) (mirimacs--initialize-user init-dir))
     (let ((inhibit-startup-buffer-menu t))
       (if batch
-          (handler-bind ((error #'mirimacs--batch-error))
-            (command-line-1 (cdr command-line-args)))
+          (let ((mirimacs--batch-sigint (mirimacs--sigint-handler)))
+            (unwind-protect
+                (progn
+                  (js-invoke (js-global "process") "on" "SIGINT" mirimacs--batch-sigint)
+                  (handler-bind ((error #'mirimacs--batch-error))
+                    (command-line-1 (cdr command-line-args))))
+              (mirimacs--remove-sigint-handler)))
         (command-line-1 (cdr command-line-args))))
     (if batch (kill-emacs 0)
       (run-hooks 'emacs-startup-hook 'window-setup-hook)

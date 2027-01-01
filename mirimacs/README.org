@@ -43,15 +43,6 @@ from the matching npm package. Pass the compressed file's URL as =image=
 to [[file:host.mjs][openEditor]] with =target= set to ="browser"= or ="node"= respectively.
 The host supplies the editor imports and decodes the image.
 
-Use =C-s= and =C-r= for GNU incremental search in text buffers,
-including the hosted web reader. The
-=isearch= face marks the current match. Other visible matches use
-=lazy-highlight= after a pause. Repeat to move between matches, use
-=M-p= and =M-n= for search history, or start a regexp search with
-=C-M-s= or =C-M-r=. Use =RET= to accept. On a failed search =C-g=
-removes the failing part first. On a successful search it returns
-to the starting point.
-
 The desktop uses a dedicated Mirimacs profile. On Linux the directories
 are =mirimacs/browser= under the XDG data, config, state and cache
 roots. On macOS data lives in =~/Library/Application Support/mirimacs/Browser=
@@ -92,7 +83,6 @@ creates a new buffer. Otherwise a web buffer can be reused.
 
 | Key | Action |
 |-----+--------|
-| =C-s=, =C-r= | Search incrementally forward or backward. Repeat to move to another match, =RET= to accept, =C-g= to return |
 | =C-c C-b=, =C-c C-f= | Go back or forward |
 | =C-c C-l=, =C-c C-r= | Visit a URL or reload |
 | =C-c C-w= | Copy the current URL |
@@ -177,17 +167,15 @@ for session information, =C-c C-s w= for the session browser and
 to return to the previous setup. Sessions are independent of project
 directories. The editor image stays available until Mirimacs exits.
 
-In a Common Lisp file, =C-c C-z= or =M-x run-lisp= opens the default
-inferior Lisp in =*miricl*=. Use =C-M-x= for a definition, =C-x C-e=
-for the preceding expression and =C-c C-r= for a region. This is the
-running editor VM. Evaluations can change the editor itself. The REPL
-has its own current package, readtable and history.
+The default inferior Lisp in =*miricl*= runs in the editor VM.
+Evaluations can change the editor itself. The REPL has its own
+current package, readtable and history.
 
 Use =M-x miricl= to select the embedded Lisp explicitly. The default
 =inferior-lisp-program= selector is =:miricl=. A normal command name
 such as =sbcl= or =miricl= selects an external program on Node.
-=C-u M-x run-lisp= lets you enter a command. An existing external
-inferior Lisp stays available. SLY and SLIME remain optional clients.
+An existing external inferior Lisp stays available. SLY and SLIME
+remain optional clients.
 
 To connect external clients to the running Node editor, start the
 desired listeners explicitly.
@@ -365,29 +353,14 @@ clipboard, including alternatives for keys reserved by the browser.
 For example, use =<f2> w= to send =C-w= without closing the tab.
 The *s-* button applies Super to the next key, as in =s-x=.
 
-Drag the vertical divider between windows to change their widths.
-Drag an interior mode line up or down to change window heights.
-The browser pointer shows the resize direction. In either display,
-click the mode line to select its window, middle-click to keep only
-that window, or right-click to close it. Control-middle-click splits
-the window at the clicked column.
-
-The two status characters at the start of the mode line toggle
-read-only and modified state respectively. Click the buffer name to
-visit the previous buffer or right-click it for the next one. Hover
-over these fields in the browser to see their actions.
-
-In buffers such as =M-x ibuffer=, hover over a name to highlight
-it and see the available mouse actions. The browser reads =mouse-face=
-and =pointer= from text and overlays. It uses a common highlight on
+The browser reads =mouse-face= and =pointer= from text and overlays.
+It uses a common highlight on
 the current row and asks Lisp for =help-echo= only when the pointer
 pauses. The browser displays the result as a tooltip.
 
 Arrows in the browser and =$= signs in the terminal mark truncated
-lines. Set =indicate-buffer-boundaries= to =left= or =right= to show
-buffer ends and scroll arrows. Set =indicate-empty-lines= to =t= to
-mark unused rows below the buffer. Both displays use text cells for
-fringe indicators and keep them out of the buffer and selection.
+lines. Both displays use text cells for fringe indicators and keep
+them out of the buffer and selection.
 
 Use a terminal with SGR mouse reporting. Many terminals let you
 hold Shift while dragging to use their own text selection. The
@@ -416,10 +389,9 @@ On Node, =garbage-collect= requests collection through a local inspector
 session when available. Browsers decide when to collect. Neither host
 provides Emacs's per-type heap statistics, so the function returns =nil=.
 
-Recursive reads use a separate minibuffer at each depth when
-=enable-recursive-minibuffers= is set. Text yanked from the system
-clipboard bypasses input methods. Japanese kana input works,
-but Kanji conversion needs an additional dictionary.
+Text yanked from the system clipboard bypasses input methods.
+Japanese kana input works, but Kanji conversion needs an additional
+dictionary.
 
 On Node, Eshell supports pipelines and background jobs for programs
 visible in the editor's file mount. Standalone foreground commands can

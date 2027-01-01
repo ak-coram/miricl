@@ -174,7 +174,7 @@ export function editorImports({
 }
 
 export async function openEditor({target, image, directory, file = '', columns = 80, rows = 22, onOutput,
-  jsBundle, moduleDirectory, canvas = false, servers}) {
+  jsBundle, moduleDirectory, canvas = false, clipboard, servers}) {
   let files, redisplay, cwd = '/', home = '/';
   const vm = await loadMiricl(image, {
     onOutput: servers?.output ?? onOutput, jsBundle, moduleDirectory,
@@ -217,7 +217,7 @@ export async function openEditor({target, image, directory, file = '', columns =
     } else if (target !== 'browser') throw Error('Expected node or browser.');
     const root = files && directory === undefined && process.platform === 'win32' ? files.root : false;
     const send = vm.elispFunction('mirimacs--connect')(target, root, directory !== undefined);
-    if (canvas) vm.elispFunction('mirimacs--attach-canvas')();
+    if (canvas) vm.elispFunction('mirimacs--attach-canvas')(clipboard ?? false);
     let lines = [], faces, hover, overflow, top = 0;
     async function dispatch(kind, value = '', width = columns, height = rows, name = '') {
       if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0)

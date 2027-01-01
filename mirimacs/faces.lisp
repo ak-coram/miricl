@@ -87,10 +87,13 @@
                   (ash (* (- #x2ffff mean) b b) -16))
                -16)))))
 
+(defvar *editor-faces-changed* t)
+
 (def-el "clear-face-cache" (&optional thoroughly)
   ;; The host owns the fonts. Drop the rendered view on our single frame.
   (declare (ignore thoroughly))
-  (el-reset-viewport))
+  (setq *editor-faces-changed* t)
+  nil)
 (def-el "display-supports-face-attributes-p" (attributes &optional display)
   (declare (ignore attributes))
   (editor-frame-for display)
@@ -148,10 +151,17 @@
   (let ((face (gethash (el-intern "default") *editor-frame-faces*))
         (background (eq key (el-intern "background-color"))))
     (when face
-      (when background (el-funcall (el-intern "frame-set-background-mode") *editor-frame*))
+      ;; faces.el resets text frames to the terminal's own colors. On
+      ;; the canvas we know those colors, including after disable-theme.
+      (when (editor-variable "mirimacs--canvas")
+        (cond ((equal value "unspecified-bg") (setq value "white"))
+              ((equal value "unspecified-fg") (setq value "black"))))
+      (setf (cdr (assoc key *editor-frame-parameters*)) value)
       (setf (aref face (editor-face-index (el-intern (if background ":background" ":foreground"))))
             (if (el-string-p value) value (el-intern "unspecified")))
-      (el-reset-viewport))))
+      (setq *editor-faces-changed* t)
+      (when (and background (el-fboundp (el-intern "frame-set-background-mode")))
+        (el-funcall (el-intern "frame-set-background-mode") *editor-frame*)))))
 
 (defun editor-face-name (face)
   (when (el-string-p face) (setq face (el-intern (copy-seq (el-string face)))))
@@ -190,7 +200,8 @@
                   (el-value (el-intern-literal "face--new-frame-defaults")))
       (incf *editor-next-face-id*))
     (if frame
-        (setf (gethash name *editor-frame-faces*) (editor-empty-face))
+        (setf *editor-faces-changed* t
+              (gethash name *editor-frame-faces*) (editor-empty-face))
         (fill global (el-intern-literal "unspecified") :start 1))))
 
 (def-el "internal-lisp-face-p" (face &optional frame)
@@ -582,6 +593,20 @@
            (el-signal "error" (list "Invalid face attribute" attr value)))
           (t value))))
 
+(defun editor-set-local-attribute (name local index new)
+  (let ((old (aref local index)))
+    (setf (aref local index) new)
+    (unless (el-equal old new)
+      (setq *editor-faces-changed* t)
+      ;; Reflect a theme's default face in the frame before choosing
+      ;; the light/dark variants of the remaining faces.
+      (when (and (eq name (el-intern "default")) (el-string-p new))
+        (let ((attr (aref *editor-face-attributes* index)))
+          (cond ((eq attr (el-intern ":background"))
+                 (editor-frame-color (el-intern "background-color") new))
+                ((eq attr (el-intern ":foreground"))
+                 (editor-frame-color (el-intern "foreground-color") new))))))))
+
 (def-el "internal-set-lisp-face-attribute" (face attr value &optional frame)
   ;; set-face-attribute translates an omitted frame to 0, updating both
   ;; existing frames and the defaults.  An explicit frame only changes it.
@@ -602,13 +627,29 @@
     (when global
       (setf (aref global index)
             (if (eq new (el-intern-literal "unspecified")) (el-intern-literal ":ignore-defface") new)))
-    (when local (setf (aref local index) new))
+    (when local (editor-set-local-attribute name local index new))
     name))
+
+(def-el "internal-merge-in-global-face" (face frame)
+  ;; face-set-after-frame-default reapplies explicit new-frame settings
+  ;; after choosing the face spec for the display.
+  (unless (eq frame *editor-frame*) (el-wrong-type "frame-live-p" frame))
+  (let* ((name (editor-face-name face))
+         (global (editor-face name t))
+         (local (or (editor-face name frame t)
+                    (setf (gethash name *editor-frame-faces*) (editor-empty-face))))
+         (unspecified (el-intern "unspecified")))
+    (loop for i from 1 below (length global) for value = (aref global i)
+          unless (eq value unspecified)
+            do (editor-set-local-attribute
+                name local i (if (eq value (el-intern ":ignore-defface")) unspecified value))))
+  nil)
 
 (def-el "internal-copy-lisp-face" (from to frame new-frame)
   (let ((source (editor-face (editor-face-name from) frame))
         (target (editor-face (editor-face-name to) (or new-frame frame))))
     (replace target source)
+    (unless (eq (or new-frame frame) t) (setq *editor-faces-changed* t))
     to))
 
 (def-el "internal-lisp-face-equal-p" (left right &optional frame)

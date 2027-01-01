@@ -28,7 +28,8 @@
           for path = (editor-expand name *editor-root*)
           for unit = (gethash path *el-native-libraries*) do
       (incf files)
-      (unless (eq :external (gethash path *el-library-files*))
+      (unless (eq (if (editor-absolute-p name) :embedded :external)
+                  (gethash path *el-library-files*))
         (push (format nil "Unregistered library ~A" path) gaps))
       ;; Even a file with no executable forms has a header.
       (if (and (consp unit) (consp (cdr unit)))
@@ -37,6 +38,15 @@
             (unless (test-mirimacs-native-p init)
               (push (format nil "Non-native initializer ~D in ~A" index path) gaps)))
           (push (format nil "Missing native library ~A" path) gaps))))
+  ;; Check the embedded catalog independently of the compiler's input
+  ;; list, including support files that aren't themselves themes.
+  (maphash
+   (lambda (path kind)
+     (when (eq kind :embedded)
+       (let ((unit (gethash path *el-native-libraries*)))
+         (unless (and unit (eq unit (nth-value 1 (el-library-candidate path))))
+           (push (format nil "Missing embedded library ~A" path) gaps)))))
+   *el-library-files*)
   ;; Check the callable behind each installed function, alias and macro.
   ;; A native frame wrapper alone could still enter HIR or force a body.
   (maphash
@@ -87,6 +97,18 @@
     (error "Native coverage failed for ~D entries~%~{~A~%~}" (length gaps) (nreverse gaps)))
   (unless (and (plusp files) (plusp initializers)) (error "Empty library inventory"))
   (format t "Restored ~D native initializers for ~D libraries~%" initializers files))
+
+;; The detached editor has no user theme directory yet. Search only
+;; the built-in directory and load its settings without changing faces.
+(let ((*el-allow-compilation* nil) (*el-evaluation-mode* :native)
+      (theme (el-intern "wombat")))
+  (progv (list (el-intern "custom-theme-load-path")) (list (list t))
+    (assert (and (not (el-funcall (el-intern "custom-theme-p") theme))
+                 (member theme (el-funcall (el-intern "custom-available-themes")))
+                 (el-funcall (el-intern "load-theme") theme nil t)
+                 (el-feature-p (el-intern "wombat-theme"))
+                 (el-get theme (el-intern "theme-settings"))
+                 (not (el-funcall (el-intern "custom-theme-enabled-p") theme))))))
 
 ;; A help-echo value can be a fresh expression over live bindings.
 ;; Both the direct choice and its use inside a call need native entries.

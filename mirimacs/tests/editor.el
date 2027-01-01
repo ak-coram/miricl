@@ -297,16 +297,18 @@
 ;; without another host call, the running command must see the request.
 (defun mirimacs-test-quit ()
   (interactive)
-  (let (pending cleaned)
+  (let ((saved (nth 3 (current-input-mode))) pending cleaned)
     (condition-case err
         (unwind-protect
             (progn
               (let ((inhibit-quit t))
+                (set-quit-char ?\C-k)
                 (message "Waiting for quit")
                 (redisplay)
                 (while (not quit-flag))
                 (setq pending t))
               (error "Quit not delivered"))
+          (set-quit-char saved)
           (setq cleaned t))
       (error (message "Unexpected error: %S" err))
       (quit

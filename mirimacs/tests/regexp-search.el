@@ -39,6 +39,22 @@
 
 (let ((case-fold-search nil))
   (with-temp-buffer
+    (insert "xxaλbλ")
+    (goto-char 3)
+    (let ((pattern "aλ\\|[b]+λ"))
+      (unless (and (not (re-search-forward pattern 4 t))
+                   (= (re-search-forward pattern 7 t 2) 7)
+                   (not (re-search-backward pattern 6 t))
+                   (= (re-search-backward pattern 3 t 2) 3))
+        (error "A literal in adjacent alternatives lost a search bound"))))
+  (when (eq system-type 'mirimacs)
+    (with-temp-buffer
+      (set-category-table (make-category-table))
+      (aset (category-table) ?x 'invalid)
+      (unless (condition-case nil (progn (string-match "\\(?:\\cx\\)?name\\|name" "x") nil)
+                (wrong-type-argument t))
+        (error "An absent literal hid a malformed category lookup"))))
+  (with-temp-buffer
     (insert "pre\nababZ\nabZ\nZ")
     (let ((pattern "^\\(ab\\)+Z"))
       (goto-char 10)

@@ -8,6 +8,7 @@
     (el-set features (list (el-intern "emacs")))))
 (el-defvar (el-intern "load-file-name") nil)
 (el-defvar (el-intern "load-in-progress") nil)
+(el-defvar (el-intern "force-load-messages") nil)
 (el-defvar (el-intern "current-load-list") nil)
 (el-defvar (el-intern "load-history") nil)
 (el-defvar (el-intern "coding-system-for-read") nil)
@@ -131,7 +132,9 @@
          (let ((kind (gethash path *el-library-files*)))
            (when kind
              (values path
-                     (when (and *el-native-libraries* (eq kind :external))
+                     ;; The source location only affects explicit reads.
+                     ;; LOAD requires installed code for either kind.
+                     (when (and *el-native-libraries* (member kind '(:external :embedded)))
                        (or (gethash path *el-native-libraries*)
                            (el-error "Missing native library ~A" path)))))))
         ((funcall *el-source-file-p* path) path)
@@ -292,16 +295,28 @@
            (source (unless library
                      (multiple-value-bind (text codes) (el-read-library path t)
                        (when codes (setq *el-source-codes* (cons text codes)))
-                       text))))
+                       text)))
+           (source-el (and source (>= (length path) 3)
+                           (string= ".el" path :start2 (- (length path) 3))))
+           (announce (or (not nomessage) (el-value (el-intern "force-load-messages")))))
       (unless (or library source)
         (if missing-ok (return-from el-load nil) (el-signal "file-missing" (list "Cannot open load file" file))))
       (when (> (count path *el-loading* :test #'equal) 3)
         (el-error "Recursive load of ~A" path))
-      (let* ((*el-loading* (cons path *el-loading*))
-             (*el-cl-load-frame* (and (el-private-library-p path)
-                                      (rassoc path *el-cl-library-files* :test #'equal)
-                                      *el-loading*))
-             (unescaped (el-intern "lread--unescaped-character-literals")))
+      (let ((*el-loading* (cons path *el-loading*))
+            (*el-cl-load-frame* nil)
+            (unescaped (el-intern "lread--unescaped-character-literals")))
+        ;; A message handler can load more files. Apply the recursion
+        ;; guard before calling it, but reserve native installation for
+        ;; the file's own initializer.
+        (when announce
+          (progv (list (el-intern "load-in-progress") (el-intern "current-load-list"))
+                 (list (or (not library) (el-value (el-intern "load-in-progress"))) nil)
+            (el-funcall (el-intern "message")
+                        (if source-el "Loading %s (source)..." "Loading %s...")
+                        (if source path file))))
+        (when (and (el-private-library-p path) (rassoc path *el-cl-library-files* :test #'equal))
+          (setq *el-cl-load-frame* *el-loading*))
         (progv (list (el-intern "load-file-name") (el-intern "load-in-progress")
                      (el-intern "current-load-list") unescaped)
                (list path t (list path) (el-binding-value unescaped nil))
@@ -324,6 +339,11 @@
                           (remove path (el-value history) :key #'car :test #'equal))))))
       (when (el-symbol-function (el-intern "do-after-load-evaluation"))
         (el-funcall (el-intern "do-after-load-evaluation") path))
+      (when (and (null (el-cell (el-intern "noninteractive")))
+                 (if source announce (or (not nomessage) (el-value (el-intern "force-load-messages")))))
+        (el-funcall (el-intern "message")
+                    (if source-el "Loading %s (source)...done" "Loading %s...done")
+                    (if source path file)))
       t)))
 
 (defun el-undo-load ()
@@ -595,9 +615,9 @@
   (install-standalone-codings)
   (install-standalone-processes)
   (el-bootstrap-libraries)
-  (el-load "/miriel/target.el")
-  (el-load "/miriel/boot.el")
-  (when interop (el-load "/miriel/interop.el"))
+  (el-load "/miriel/target.el" nil t)
+  (el-load "/miriel/boot.el" nil t)
+  (when interop (el-load "/miriel/interop.el" nil t))
   (el-bootstrap-extensions)
   (el-require (el-intern "cl-seq"))
   (dolist (item (el-cl-library-files "/miriel/upstream/lisp/emacs-lisp/"))

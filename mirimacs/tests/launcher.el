@@ -48,6 +48,18 @@
   (mirimacs-test-launch-check user-emacs-directory (expand-file-name "conf/"))
   (mirimacs-test-launch-check temporary-file-directory (expand-file-name "./"))
   (mirimacs-test-launch-check command-line-default-directory default-directory)
+  ;; The host's ls cannot see installed files.  Check a direct listing
+  ;; and Dired's first lookup before it has probed for --dired support.
+  (let* ((file (locate-library "dired"))
+         (name (file-name-nondirectory file)))
+    (with-temp-buffer
+      (insert-directory file "-l")
+      (unless (search-backward name nil t) (error "Listing missed %s" file)))
+    (let ((buffer (dired-noselect (list (file-name-directory file) name))))
+      (unwind-protect
+          (with-current-buffer buffer
+            (unless (dired-goto-file file) (error "Dired missed %s" file)))
+        (kill-buffer buffer))))
   (let ((process-environment '("HOME=conf"))
         (default-directory "/"))
     (mirimacs-test-launch-check (expand-file-name "~/") user-emacs-directory))

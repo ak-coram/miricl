@@ -1,4 +1,19 @@
 ;;; Deliberately omit the binding declaration to test the file default.
+;; Special declarations belong to the symbol, independent of the
+;; current obarray and of any private symbol with the same spelling.
+(let ((key (intern ":miriel-scope-key")))
+  (let ((obarray (obarray-make)))
+    (unless (and (special-variable-p t) (special-variable-p nil)
+                 (special-variable-p key)
+                 (not (special-variable-p (intern ":miriel-scope-key")))
+                 (not (special-variable-p (make-symbol "t"))))
+      (error "Incorrect special declaration for a constant")))
+  (unintern key obarray)
+  (unless (and (not (keywordp key)) (special-variable-p key)
+               (eq key (symbol-value key))
+               (condition-case nil (progn (set key nil) nil) (setting-constant t)))
+    (error "Uninterning lost the constant's declaration or value")))
+
 ;; A declaration in a call argument reaches later bindings in this scope.
 ;; Skipped forms and earlier lexical scopes must not affect those bindings.
 (let ((dynamic (not lexical-binding)))

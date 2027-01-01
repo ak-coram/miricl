@@ -143,15 +143,17 @@
     (setf (el-text-gap text) offset (el-text-byte-gap text) byte)))
 
 (defun el-text-insert (text offset string)
-  (let* ((bytes (if (stringp string) (miricl-utf8:encode string)
-                    (el-utf8-encode string :internal)))
+  (let* ((bytes (cond ((stringp string) (miricl-utf8:encode string))
+                      ((and (el-byte-string-p string) (loop for c across string always (< c 128))) string)
+                      (t (el-utf8-encode string :internal))))
+         (ascii (= (length string) (length bytes)))
          (byte (el-byte-offset text offset)))
     (el-move-gap text offset byte (length bytes))
     (replace (el-text-data text) bytes :start1 byte)
     (loop with b = 0 and c = 0
           for nl = (position (if (stringp string) #\Newline 10) string :start c)
           while nl do
-            (setf c (1+ nl) b (1+ (position 10 bytes :start b)))
+            (setf c (1+ nl) b (if ascii c (1+ (position 10 bytes :start b))))
             (vector-push-extend (cons (+ offset c) (+ byte b)) (el-text-left text)))
     (incf (el-text-size text) (length string))
     (incf (el-text-bytes text) (length bytes))
@@ -1251,6 +1253,8 @@
   (el-register-special op 0 #'el-lower-excursion))
 
 ;;; Text modification
+(defvar *el-search-cache* (js:make-weak-hash-table :test 'eq :weakness :key :size 1))
+
 (defun el-buffer-reset (string &optional file)
   ;; For a fresh visit, start with a clean buffer and no undo records.
   ;; Visiting an empty file in a new buffer changes no characters.
@@ -1259,6 +1263,10 @@
          (tick (+ (el-text-tick old) (if changed 1 0)))
          (text (make-el-text :tick tick :chars-tick (if changed tick (el-text-chars-tick old)))))
     (el-text-insert text 0 string)
+    ;; A byte vector here is the private unibyte input for Mule's
+    ;; coding probe. Seed its search slice before publishing the gap.
+    (when (el-byte-string-p string)
+      (setf (gethash text *el-search-cache*) (list (el-text-chars-tick text) 0 string)))
     (when (and *el-view* (eq old (el-view-text *el-view*))) (el-reset-viewport))
     (setf (el-text-buffers text) (el-text-buffers old)
           (el-text-markers text) (el-text-markers old)
@@ -1289,7 +1297,6 @@
 ;; independent narrowing. The entire slice must still be accessible.
 ;; LOW and HIGH bound consumption in zero-based characters. Assertions
 ;; can inspect one neighbor on either side, even at a zero-width match.
-(defvar *el-search-cache* (js:make-weak-hash-table :test 'eq :weakness :key :size 1))
 (defun el-search-buffer-string (low high)
   (let* ((text (el-current-text)) (tick (el-text-chars-tick text))
          (first (1- (el-point-min))) (last (1- (el-point-max)))

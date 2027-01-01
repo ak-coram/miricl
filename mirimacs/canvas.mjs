@@ -64,6 +64,7 @@ function paintRow(ctx, grid, view, row) {
           }
           else if (name === 'mode-line' || name === 'mode-line-inactive') {
             mode = true;
+            color = face(name + '-text');
             fill = face(name);
           }
           else color = face(name);
@@ -142,12 +143,12 @@ export function canvasDisplay(surface) {
     const color = key => style.getPropertyValue('--' + key).trim();
     const palette = new Map();
     grid = {scale, cell, forced: contrast.matches, background: color('background'), text: color('text'),
-      region: color('region'), selected: color('selected'),
+      region: color('region'), selected: color('selected') || color('text'),
       face(name) {
-        if (contrast.matches)
-          return name === 'mode-line' || name === 'mode-line-inactive' ? grid.background : grid.text;
+        const fallback = name === 'mode-line' || name === 'mode-line-inactive' ? grid.background : grid.text;
+        if (contrast.matches) return fallback;
         if (rgb(name)) return name;
-        if (!palette.has(name)) palette.set(name, color(name) || grid.text);
+        if (!palette.has(name)) palette.set(name, color(name) || fallback);
         return palette.get(name);
       }};
     const font = style.fontSize + ' ' + style.fontFamily;

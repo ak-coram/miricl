@@ -272,6 +272,28 @@
         (wrong-type-argument (equal err '(wrong-type-argument terminal-live-p invalid)))))
  'invalid-terminal)
 
+(let ((saved (current-input-mode)))
+  (unwind-protect
+      (if (frame-initial-p)
+          (mirimacs-window-check
+           (and (null (set-quit-char ?\C-k))
+                (null (set-quit-char nil))
+                (equal saved (current-input-mode)))
+           'batch-quit-character)
+        (mirimacs-window-check
+         (and (null (set-quit-char ?\C-k))
+              (= (nth 3 (current-input-mode)) ?\C-k)
+              (condition-case err (progn (set-quit-char ?λ) nil)
+                (error (equal err '(error "QUIT must be an ASCII character"))))
+              (null (set-input-mode nil t 'encoded))
+              (equal (current-input-mode) '(nil t encoded ?\C-k))
+              (null (set-input-mode t nil nil #x83))
+              (= (nth 3 (current-input-mode)) ?\C-c)
+              (null (set-input-mode t nil 0 #x83))
+              (= (nth 3 (current-input-mode)) #x83))
+         'tty-quit-character))
+    (apply #'set-input-mode saved)))
+
 (let ((coding (keyboard-coding-system)))
   (unwind-protect
       (mirimacs-window-check

@@ -643,7 +643,10 @@
     (with-open-file (in "/mirimacs/data")
       (loop for name = (read-line in nil) while name
             for path = (concatenate 'string root name)
-            do (setf (gethash path *el-library-files*) :data)
+            do (setf (gethash path *el-library-files*)
+                     (if (and (el-completion-prefix-p "themes/" name)
+                              (string= ".el" name :start2 (- (length name) 3)))
+                         :embedded :data))
                (loop for end = (position #\/ path :from-end t)
                        then (position #\/ path :from-end t :end end)
                      while (and end (>= end (1- (length root))))

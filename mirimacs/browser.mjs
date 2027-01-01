@@ -9,6 +9,8 @@ const worker = new Worker(new URL('./worker.mjs', import.meta.url), {type: 'modu
 const lines = [], hover = [];
 let faces, control;
 
+document.querySelector('header').hidden = false;
+
 const surface = startSurface({
   dispatch(data) {
     worker.postMessage(data, data.kind === 'mcp' ? [data.value.port] : []);

@@ -56,8 +56,11 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     const startedQuit = Promise.withResolvers();
     editor.onRedisplay = view => {if (view.echo === 'Waiting for quit') startedQuit.resolve(true);};
     const running = send('C-c', 'q');
-    check(await Promise.race([startedQuit.promise, running]) && editor.interrupt() && editor.interrupt(),
-      'Request a quit twice before the command resumes');
+    // The command sets C-k as the quit character on a controlling
+    // terminal. The browser keeps C-g.
+    const [quit, ordinary] = target === 'node' ? [11, 7] : [7, 11];
+    check(await Promise.race([startedQuit.promise, running]) && !editor.interrupt(ordinary) &&
+      editor.interrupt(quit) && editor.interrupt(), 'Request a quit twice before the command resumes');
     await running;
     editor.onRedisplay = undefined;
     check(frame.echo === 'Caught deferred quit' && !editor.interrupt(), 'Unwind before handling a deferred quit');
@@ -76,7 +79,10 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(!frame.faces?.[0]?.length && !frame.hover?.[0]?.length &&
       frame.lines[0] === 'λ' && frame.column === beforeHelp,
       'Retain the key prefix and redraw after removing overlays');
-    await send('M-x', {text: 'emacs-vers'}, 'TAB');
+    await send('M-x', {text: 'emacs-twø/one--v'}, 'left', 'M-DEL', 'M-DEL');
+    check(frame.echo === 'M-x emacs-v' && frame.column === 'M-x emacs-'.length && frame.lines[0] === 'λ',
+      'Kill words before point in a callback prompt');
+    await send('C-e', {text: 'ers'}, 'TAB');
     check(frame.echo === 'M-x emacs-version', 'Complete an installed command');
     await send('RET');
     check(frame.echo.includes('GNU Emacs 31.1') && frame.echo.includes(target), 'Version command');

@@ -78,13 +78,18 @@
                  (list (list (el-intern "symbolp") (el-intern "symbol-with-pos-p")) object)))
     (el-check-symbol sym)))
 
+(defun el-constant-symbol-p (sym)
+  ;; GNU lread.c marks nil, t and initial-obarray keywords both
+  ;; self-valued and special. Uninterning leaves these attributes intact.
+  (or (null sym) (eq sym t) (el-keyword-p sym)
+      (and (null (symbol-package sym)) (get sym 'el-former-keyword))))
+
 (defun el-writable-symbol (sym &optional value)
   (setq sym (el-check-symbol sym))
   ;; Setting a keyword to itself succeeds without changing its cell.
-  (when (el-keyword-p sym)
-    (if (el-eq value sym) (return-from el-writable-symbol nil)
-        (el-signal "setting-constant" (list sym))))
-  (when (or (null sym) (eq sym t) (member sym *el-constants*))
+  (when (or (el-constant-symbol-p sym) (member sym *el-constants*))
+    (when (and (el-keyword-p sym) (el-eq value sym))
+      (return-from el-writable-symbol nil))
     (el-signal "setting-constant" (list sym)))
   sym)
 
@@ -257,7 +262,7 @@
 
 (defun el-cell (sym)
   (setq sym (el-variable-target sym))
-  (cond ((el-keyword-p sym) sym)
+  (cond ((el-constant-symbol-p sym) sym)
         ((el-local-p sym)
          (let ((cell (and (boundp sym) (el-dynamic-cell sym *el-locals*))))
            (if (el-local-binding-p cell) (el-local-binding-value cell)
@@ -333,9 +338,11 @@
     (when (and value (not (eq value *el-void*))
                (not (el-cell (el-intern-literal "inhibit-quit"))))
       (el-store-variable flag nil)
-      (if (el-eq value (el-cell (el-intern-literal "throw-on-input")))
-          (el-throw value t)
-          (el-signal "quit")))))
+      (cond ((and (eq value (el-intern-literal "kill-emacs")) (el-fboundp value))
+             (el-funcall value))
+            ((el-eq value (el-cell (el-intern-literal "throw-on-input")))
+             (el-throw value t))
+            (t (el-signal "quit"))))))
 
 (defmacro el-with-inhibited-quit (&body body)
   (let ((inhibit (gensym)))
@@ -394,7 +401,7 @@
 
 (defun el-toplevel-boundp (sym)
   (setq sym (el-variable-target sym))
-  (or (null sym) (eq sym t) (el-keyword-p sym) (nth-value 1 (gethash sym *el-globals*))))
+  (or (el-constant-symbol-p sym) (nth-value 1 (gethash sym *el-globals*))))
 
 (defun el-default-boundp (sym)
   (not (eq (el-cell sym) *el-void*)))
@@ -404,7 +411,8 @@
   sym)
 
 (defun el-special-p (sym)
-  (gethash sym *el-specials*))
+  (multiple-value-bind (special declared) (gethash sym *el-specials*)
+    (if declared special (el-constant-symbol-p sym))))
 
 (defun el-localizable-variable (sym)
   (let ((target (el-variable-target (el-writable-symbol sym))))
@@ -1279,7 +1287,7 @@
 
 (def-el-direct "default-toplevel-value" (symbol)
   (let ((name (el-check-symbol symbol)))
-    (cond ((or (null name) (eq name t) (el-keyword-p name)) name)
+    (cond ((el-constant-symbol-p name) name)
           ((el-default-let-p name)
            (unless (el-toplevel-boundp name) (el-signal "void-variable" (list symbol)))
            (values (gethash name *el-globals*)))
@@ -2341,6 +2349,7 @@
   (let* ((table (el-obarray obarray))
          (symbol (el-remove-pos (el-lookup-symbol name table))))
     (when symbol
+      (when (el-keyword-p symbol) (setf (get symbol 'el-former-keyword) t))
       (if (eq table *el-standard-obarray*)
           (unintern symbol table)
           (remhash (el-symbol-name symbol) table)))))

@@ -171,7 +171,7 @@
                       (t (format nil "~A~@[ ~A~]" label (when (cdr data) (print-elisp (cdr data)))))))))
   nil)
 
-(defstruct editor-prompt label callback complete (input "") (cursor 0))
+(defstruct editor-prompt label callback complete (input "") (cursor 0) last-command)
 
 (defun editor-set-prompt (prompt depth)
   ;; Both resumable prompts and recursive reads activate the minibuffer.
@@ -250,7 +250,9 @@
 
 (defun editor-prompt-key (prompt key &optional paste)
   (editor-hide-completions)
-  (let ((input (editor-prompt-input prompt)) (cursor (editor-prompt-cursor prompt)))
+  (let ((input (editor-prompt-input prompt)) (cursor (editor-prompt-cursor prompt))
+        (previous (editor-prompt-last-command prompt)))
+    (setf (editor-prompt-last-command prompt) nil)
     (flet ((replace-text (a b text)
              (setf (editor-prompt-input prompt)
                    (concatenate 'string (subseq input 0 a) text (subseq input b))
@@ -265,6 +267,10 @@
              (when (editor-prompt-callback prompt)
                (editor-call-with-input (lambda () (funcall (editor-prompt-callback prompt) input)))))
             ((equal key "DEL") (when (plusp cursor) (replace-text (1- cursor) cursor "")))
+            ((equal key "M-DEL")
+             (setf (editor-prompt-last-command prompt)
+                   (el-funcall (el-intern "mirimacs--prompt-backward-kill-word")
+                               (editor-prompt-label prompt) input cursor previous)))
             ((equal key "delete") (when (< cursor (length input)) (replace-text cursor (1+ cursor) "")))
             ((equal key "C-k") (replace-text cursor (length input) ""))
             ((member key '("C-f" "right") :test #'equal)
@@ -939,13 +945,33 @@
           (el-set flag t nil)
           (check-quit))))))
 
-(def-el "mirimacs--interrupt" ()
+(def-el "mirimacs--interrupt" (&optional character)
   (let ((thread (editor-running-thread)))
-    (when thread
+    (when (and thread (or (null character) (eql character *editor-quit-char*)))
       (unless (eq thread *editor-pending-quit*)
         (miricl-threads:interrupt-thread thread #'editor-request-quit)
         (setq *editor-pending-quit* thread))
       t)))
+
+(el-defvar (el-intern "kill-emacs-on-sigint") t)
+(miricl:target-case
+  (:node
+   (def-el "mirimacs--sigint-handler" ()
+     ;; The host callback has fresh bindings. Choose the action on the
+     ;; batch thread, where inhibit-quit can defer either request.
+     (let ((owner (miricl-threads:current-thread)))
+       (flet ((handle-sigint ()
+                (el-set (el-intern "quit-flag")
+                        (if (or (editor-variable "kill-emacs-on-sigint")
+                                (not (editor-variable "noninteractive")))
+                            (el-intern "kill-emacs") t)
+                        nil)
+                (el-check-quit)))
+         (js:callback
+          (lambda (&rest args)
+            (declare (ignore args))
+            (miricl-threads:interrupt-thread owner #'handle-sigint)))))))
+  (:browser nil))
 
 (defun editor-read-deadline ()
   (let ((wait (and *editor-composing* (editor-input-waiting *editor-composing*))))
@@ -964,9 +990,11 @@
         (el-thread-wait (lambda () (miricl-threads:wait-on-semaphore (editor-input-resume state)))))
       (let ((key (editor-input-key state)))
         (cond ((null key) (el-signal "quit"))
-              ;; read-key-sequence treats C-g as ordinary input. A
-              ;; single-event read can instead quit on this same stack.
-              ((and (eql key 7) (not sequence)) (editor-request-quit) (return key))
+              ;; Check the physical quit character before keyboard
+              ;; translation.  A key sequence still uses ordinary bindings.
+              ((integerp key)
+               (when (and (eql key *editor-quit-char*) (not sequence)) (editor-request-quit))
+               (return (editor-keyboard-event key)))
               ;; A timer, filter or sentinel may throw to a catch around
               ;; read-event. Run it on the suspended command's stack.
               ((eq key *editor-timer-event*)
@@ -1490,11 +1518,13 @@
 (defun editor-key (key)
   (editor-set "input-method-previous-message" (when (plusp (length *editor-echo*)) *editor-echo*))
   (setq *editor-echo* "")
-  (let* ((raw (editor-event key)) (event (editor-keyboard-event raw))
-         (method (and (not *editor-prompt*) (zerop (length *editor-keys*)) (editor-input-method event))))
-    (unless *editor-composing* (editor-record-key event))
-    (if (or *editor-composing* method) (editor-send-input event (unless *editor-composing* method))
-        (editor-handle-key event (if (el-eq raw event) key (el-single-key-description event))))))
+  (let ((raw (editor-event key)))
+    (when *editor-composing* (return-from editor-key (editor-send-input raw)))
+    (let* ((event (editor-keyboard-event raw))
+           (method (and (not *editor-prompt*) (zerop (length *editor-keys*)) (editor-input-method event))))
+      (editor-record-key event)
+      (if method (editor-send-input event method)
+          (editor-handle-key event (if (el-eq raw event) key (el-single-key-description event)))))))
 
 (defun editor-handle-key (event key)
   (when (equal key "C-g") (editor-cancel))
@@ -2053,6 +2083,9 @@
 
 (defun editor-frame (export &optional prepare)
   (el-set-buffer (editor-window-buffer))
+  ;; Named faces can also be inherited by arbitrary inline face runs.
+  ;; Recompute those runs even when the text itself has not changed.
+  (when *editor-faces-changed* (el-reset-viewport))
   (let* ((*editor-redisplaying* t)
          (selected (editor-window))
          (frame (editor-window-frame selected t export prepare)))
@@ -2061,6 +2094,10 @@
        frame "windows" (apply #'js:array
                               (loop for win in (editor-leaves) unless (eq win selected)
                                     collect (editor-inactive-frame win prepare)))))
+    (when *editor-faces-changed*
+      (when (editor-variable "mirimacs--canvas")
+        (js:define-data-property frame "colors" (el-funcall (el-intern "mirimacs--display-colors"))))
+      (setq *editor-faces-changed* nil))
     frame))
 
 (el-defvar (el-intern "inhibit-redisplay") nil)

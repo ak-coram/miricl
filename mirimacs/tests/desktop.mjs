@@ -68,10 +68,15 @@ async function testAdapter() {
   const file = path.join(directory, 'notes.txt');
   await writeFile(file, 'original');
   const attach = desktop({args: ['--chdir', directory, 'notes.txt'], program: path.join(site, 'node.mjs')});
-  let frame, error;
-  const send = attach({receive(data) {
+  let frame, error, colors, copied = '';
+  const clipboard = {
+    set(text, type) {assert.equal(type, 'text'); copied = text;},
+    get(type) {assert.equal(type, 'text'); return copied;},
+  };
+  const send = attach({clipboard, receive(data) {
     if (data.error) error = data.error;
     if (data.frame) frame = data.frame;
+    if (data.frame?.colors) colors = data.frame.colors;
   }});
   async function input(kind, value = '') {
     await send({kind, value, columns: 84, rows: 24});
@@ -81,6 +86,14 @@ async function testAdapter() {
   assert.equal(await readFile(trace, 'utf8'), initTrace('.mirimacs.d'));
   assert.match(frame.mode, /notes\.txt/u);
   assert.equal(frame.lines[0], 'original');
+  const initial = colors;
+  assert.equal(colors.text, '#000000');
+  assert.equal(colors.background, '#ffffff');
+  assert.equal(colors['font-lock-comment-face'], '#b22222'); // GNU's light, true-color Firebrick.
+  for (const face of ['mode-line', 'mode-line-inactive']) {
+    assert.ok(colors[face] && colors[face + '-text']);
+    assert.notEqual(colors[face], colors[face + '-text']);
+  }
   await input('key', 'C-s');
   await input('text', 'gin');
   assert.deepEqual(frame.faces[0].slice(0, 2), [3, 6]);
@@ -94,12 +107,42 @@ async function testAdapter() {
   await input('key', 'RET');
   assert.equal(frame.lines.join('\n'), ';; Die Grenzen meiner Sprache bedeuten die Grenzen meiner Welt.\n\n');
   assert.equal(frame.row, 2);
+  async function theme(command) {
+    await input('key', 'M-x');
+    await input('text', command);
+    await input('key', 'RET');
+    await input('text', 'wombat');
+    await input('key', 'RET');
+  }
+  await theme('load-theme');
+  assert.equal(colors.background, '#242424', frame.echo);
+  assert.equal(colors.text, '#f6f3e8');
+  assert.notEqual(colors['font-lock-comment-face'], initial['font-lock-comment-face']);
+  await theme('disable-theme');
+  for (const key of ['text', 'background', 'font-lock-comment-face', 'mode-line', 'mode-line-text'])
+    assert.equal(colors[key], initial[key], key);
+  for (const key of ['C-h', 'k', 'M-w']) await input('key', key);
+  assert.match(frame.mode, /\*scratch\*/u);
+  const help = frame.windows?.find(win => win.mode.includes('*Help*'));
+  assert.ok(help, frame.echo);
+  assert.match(help.lines.join('\n'), /M-w.*kill-ring-save/u);
+  for (const face of ['mode-line', 'mode-line-inactive'])
+    assert.notEqual(colors[face], colors[face + '-text']);
+  await input('key', 'C-x');
+  await input('key', '1');
   await input('key', 'C-x');
   await input('key', 'b');
   await input('text', 'notes.txt');
   await input('key', 'RET');
   await input('key', 'x');
   assert.equal(frame.lines[0], 'xoriginal');
+  await input('key', 'C-SPC');
+  await input('key', 'C-e');
+  await input('key', 'M-w');
+  assert.equal(copied, 'original');
+  copied = ' λ';
+  await input('key', 'C-y');
+  assert.equal(frame.lines[0], 'xoriginal λ');
   await input('close');
   assert.match(frame.echo, /unsaved/iu);
   await input('text', 'yes');
@@ -189,6 +232,9 @@ async function exerciseWindow(url, result, timeout, root) {
   }
   try {
     await wait('editor', () => document.body.dataset.state === 'ready');
+    if (document.querySelector('header').getClientRects().length ||
+        document.getElementById('editor').getBoundingClientRect().top !== 0)
+      throw Error('The desktop editor should fill the window without browser controls');
     command('browse-url');
     await wait('URL prompt', () => /URL/iu.test(echo()));
     ctrl('a');

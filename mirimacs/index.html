@@ -7,15 +7,15 @@
   <link rel="stylesheet" href="./style.css">
 </head>
 <body data-state="starting">
-  <header>
+  <header hidden>
     <button id="ctrl" aria-pressed="false" title="Prefix the next key with C- (&lt;f2&gt;)">C-</button>
     <button id="meta" aria-pressed="false" title="Prefix the next key with M- (&lt;f2&gt; &lt;f2&gt;)">M-</button>
     <button id="super" aria-label="Super" aria-pressed="false" title="Prefix the next key with s- (Super)">s-</button>
     <input id="file" type="file" hidden>
-    <button id="open" class="browser-only" disabled title="Import a UTF-8 text file">
+    <button id="open" disabled title="Import a UTF-8 text file">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19V5h7l2 3h8v3M3 19l3-8h16l-3 8z"/></svg>Open
     </button>
-    <button id="download" class="browser-only" disabled title="Download the current buffer">
+    <button id="download" disabled title="Download the current buffer">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Download
     </button>
     <button id="keys" aria-haspopup="dialog">

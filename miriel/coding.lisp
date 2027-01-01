@@ -370,31 +370,34 @@
 
 (defun el-utf8-encode (string &optional emacs)
   (setq string (el-string-data string))
-  (cond ((el-byte-string-p string) (copy-seq string))
-        ((and (el-wide-string-p string) (some #'el-nonscalar-p string))
+  (cond ((and (el-byte-string-p string) (not (eq emacs :internal))) (copy-seq string))
+        ((or (el-wide-string-p string) (el-byte-string-p string))
+         ;; Encode the character codes directly. Scalar runs use the
+         ;; same lead and continuation bytes as extended characters.
+         ;; A unibyte buffer uses one character per octet, 0 through 255.
          ;; A raw byte is emitted directly to a file. Inside an Emacs
          ;; multibyte string it uses a two-byte C0/C1 escape instead.
-         ;; The UTF-8 coding systems in coding.c share an extended decoder.
-         (let* ((size (loop for c across string
-                            sum (cond ((>= c #x3fff80) (if (eq emacs :internal) 2 1))
-                                      ((and (el-nonscalar-p c) (or emacs (<= c #xffff))) (el-char-bytes c))
-                                      (t (miricl-utf8:width (el-character c))))))
+         (let* ((internal (eq emacs :internal))
+                (size (loop for c across string
+                            sum (if (or (< c 128) (and (not internal) (>= c #x3fff80)))
+                                    1 (el-char-bytes c))))
                 (bytes (make-array size :element-type '(unsigned-byte 8))) (out 0))
-           (loop for start = 0 then (1+ end)
-                 for end = (position-if #'el-nonscalar-p string :start start)
-                 for part = (miricl-utf8:encode (el-string (subseq string start end)))
-                 do (replace bytes part :start1 out) (incf out (length part))
-                 while end do
-                   (let ((c (aref string end)))
-                     (if (and (>= c #x3fff80) (not (eq emacs :internal)))
-                         (progn (setf (aref bytes out) (- c #x3fff00)) (incf out))
-                         (let ((width (el-char-bytes c)))
-                           (when (= width 2) (setq c (logand c #x7f)))
-                           (loop for i downfrom (1- width) to 1 do
-                             (setf (aref bytes (+ out i)) (logior #x80 (logand c #x3f)))
-                             (setq c (ash c -6)))
-                           (setf (aref bytes out) (logior (ecase width (2 #xc0) (3 #xe0) (4 #xf0) (5 #xf8)) c))
-                           (incf out width)))))
+           (loop for c across string do
+             ;; Only Emacs encodings accept extended character codes.
+             ;; Check the actual value being written, even after sizing.
+             (when (> c #x10ffff)
+               (if (or emacs (>= c #x3fff80)) (el-check-char-code c) (el-character c)))
+             (cond ((< c 128) (setf (aref bytes out) c) (incf out))
+                   ((and (>= c #x3fff80) (not internal))
+                    (setf (aref bytes out) (- c #x3fff00)) (incf out))
+                   (t (let ((width (el-char-bytes c)))
+                        (when (>= c #x3fff80) (setq c (logand c #x7f)))
+                        (loop for i downfrom (1- width) to 1 do
+                          (setf (aref bytes (+ out i)) (logior #x80 (logand c #x3f)))
+                          (setq c (ash c -6)))
+                        (setf (aref bytes out) (logior (ecase width (2 #xc0) (3 #xe0) (4 #xf0) (5 #xf8)) c))
+                        (incf out width)))))
+           (unless (= size out) (error "Text changed during UTF-8 encoding."))
            bytes))
         (t (miricl-utf8:encode (el-string string)))))
 
@@ -457,9 +460,17 @@
  ("string-as-multibyte" (string) el-as-multibyte)
  ("string-as-unibyte" (string) el-as-unibyte))
 
+(defun el-widen-ascii (bytes)
+  ;; Even empty ASCII text needs multibyte storage after decoding.
+  (replace (make-array (length bytes) :element-type '(unsigned-byte 32)) bytes))
+
 (defun el-utf8-decode (string)
   (cond ((el-byte-string-p string)
-         (el-to-multibyte (el-decode-emacs-utf8 string 0 (length string))))
+         ;; A high byte produces either a non-ASCII character or a
+         ;; raw byte in a wide vector. Both are already multibyte.
+         (if (loop for byte across string always (< byte 128))
+             (el-widen-ascii string)
+             (el-decode-emacs-utf8 string 0 (length string))))
         ((and (el-wide-string-p string) (some (lambda (c) (>= c #x3fff80)) string))
          (el-utf8-decode (el-utf8-encode string)))
         (t (el-to-multibyte (copy-seq string)))))
@@ -675,7 +686,7 @@
   ;; high bytes in the C1 range are not evidence of Latin-1 text.
   (cond ((and (not (el-value (el-intern "inhibit-null-byte-detection"))) (find 0 bytes))
          (list (el-intern "no-conversion")))
-        ((every (lambda (c) (< c 128)) bytes) (list (el-intern "undecided")))
+        ((loop for byte across bytes always (< byte 128)) (list (el-intern "undecided")))
         (t
          (let* ((text (el-decode-emacs-utf8 bytes 0 (length bytes)))
                 (utf8 (or (stringp text) (not (some (lambda (c) (>= c #x3fff80)) text))))
@@ -762,7 +773,7 @@
                     (when (vectorp eol)
                       (setq eol (and (or region prefer-utf-8 (find 13 bytes)) (el-byte-eol bytes))
                             used (el-coding-ending base eol)))
-                    (el-to-multibyte (el-convert-eol (el-string bytes) eol nil))))
+                    (el-widen-ascii (el-convert-unit-eol bytes eol nil))))
                  ((eq type (el-intern "utf-16"))
                   (let* ((little (eq (el-plist-get attrs (el-intern ":endian")) (el-intern "little")))
                          (bom (el-plist-get attrs (el-intern ":bom"))))
@@ -789,8 +800,8 @@
                       (setq eol (el-byte-eol bytes) used (el-coding-ending coding eol)))
                     (setq bytes (el-convert-unit-eol bytes eol encode))
                     (cond ((and raw (not encode))
-                           (if (some (lambda (c) (> c 127)) bytes) (copy-seq bytes)
-                               (el-to-multibyte bytes)))
+                           (if (loop for byte across bytes always (< byte 128))
+                               (el-widen-ascii bytes) (copy-seq bytes)))
                           ((not encode) (el-utf8-decode bytes))
                           (signature (concatenate '(vector (unsigned-byte 8)) #(#xef #xbb #xbf) bytes))
                           (t bytes))))
