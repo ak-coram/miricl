@@ -1,6 +1,6 @@
 ;;;; Resolve a recorded source file in the host filesystem or browser
 ;;;; mount. An embedding without a filesystem still serves open buffers.
-(in-package #:miricl-lsp)
+(in-package #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp)
 
 (js:define-import get-project-provider ("miriclLsp" "project") () :value)
 

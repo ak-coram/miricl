@@ -304,7 +304,10 @@
 (defun el-dispatch-generic (generic arguments)
   (let* ((bounds (el-generic-arity generic)) (n (length arguments))
          (*el-method-arguments* arguments))
-    (unless (and (>= n (car bounds)) (or (not (integerp (cdr bounds))) (<= n (cdr bounds))))
+    ;; Dispatch needs the mandatory arguments. The selected Elisp method
+    ;; checks the rest of the call. GNU jsonrpc-shutdown, for example,
+    ;; accepts CLEANUP only in its process connection method.
+    (when (< n (car bounds))
       (el-signal "wrong-number-of-arguments" (list (el-generic-name generic) n)))
     (let* ((gf (el-generic-function generic))
            (keys (el-generic-keys generic))

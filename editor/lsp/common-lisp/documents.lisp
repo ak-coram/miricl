@@ -1,11 +1,11 @@
 ;;;; Per-connection snapshots. Only the wire boundary uses JS values and
 ;;;; encoded positions. All source spans are half-open CL character offsets.
-(defpackage #:miricl-lsp
+(defpackage #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp
   (:use #:cl)
   (:export #:start-server #:stop-server #:serve-stdio #:connect))
-(in-package #:miricl-lsp)
+(in-package #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp)
 
-(defstruct session provider socket stdio send (state :new) (encoding "utf-16") pull publish-version hierarchy
+(defstruct session provider open-buffers-only socket stdio send (state :new) (encoding "utf-16") pull publish-version hierarchy
   folding-lines folding-limit
   deadline features indexed changed (index (make-hash-table :test 'equal))
   (sources (make-hash-table :test 'equal))

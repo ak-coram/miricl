@@ -25,7 +25,8 @@ function observeCanvas() {
       // Matching parentheses and other face backgrounds fill only part
       // of a row. Only a full-width clear starts a new text record.
       else if (x === 0 && h > height() / 2 && Math.round(w * devicePixelRatio) === this.canvas.width)
-        paint.rows[row] = {text: '', runs: []};
+        paint.rows[row] = {text: '', runs: [], fills: new Map()};
+      else if (h > height() / 2) paint.rows[row]?.fills.set(x, this.fillStyle);
     }
     return fillRect.apply(this, arguments);
   };
@@ -33,7 +34,7 @@ function observeCanvas() {
     if (this.canvas.id === 'buffer') {
       const row = paint.rows[Math.floor(y / height())];
       row.text += text;
-      row.runs.push([text, this.fillStyle]);
+      row.runs.push([text, this.fillStyle, row.fills.get(x)]);
     }
     return fillText.apply(this, arguments);
   };
@@ -69,6 +70,16 @@ try {
   await ready();
   assert.deepEqual(libraryRequests, []);
   const firstFrame = await js('performance.now()');
+  const projection = await js(`(async () => {
+    const {projectDocument} = await import('./web-reader.mjs');
+    return projectDocument('<title>Title</title><p hidden>hidden</p><p onclick="ignored()">ok' +
+      '<a href="next">Next</a><a href="data:,unsafe">Label</a></p>' +
+      '<script>window.unexpected = true</script><form>form</form><iframe>frame</iframe>' +
+      '<style>css</style><img src="/ignored">', 'https://example.org/doc/');
+  })()`);
+  assert.deepEqual(projection, {title: 'Title', tree: ['body', false,
+    ['p', false, 'ok', ['a', 'https://example.org/doc/next', 'Next'], 'Label']]});
+  assert.equal(await js('Boolean(window.unexpected)'), false);
   assert.equal(await js('document.querySelectorAll("#lines > canvas").length'), 1);
   assert.ok(await js('document.querySelector("#buffer").textContent.trim()'));
   await js(`globalThis.editorEvents = [];
@@ -96,7 +107,8 @@ try {
       Math.abs(box('#echo').bottom - innerHeight) < 1;
   })()`), 'Canvas and cursor share an origin and the minibuffer reaches the bottom');
   await mode('*scratch*');
-  await line(0, '');
+  const greeting = ';; Die Grenzen meiner Sprache bedeuten die Grenzen meiner Welt.';
+  await line(0, greeting);
   await checkGeometry();
   assert.equal(await js('document.querySelector("#hint, header h1")'), null);
   assert.equal(await js('getComputedStyle(document.querySelector("#mode")).backgroundColor'), 'rgb(191, 191, 191)');
@@ -248,7 +260,7 @@ try {
   await key('x'); await ctrl('s');
   assert.deepEqual(await js('editorEvents.at(-1)'), ['s', true]);
   await ctrl('x'); await key('b'); await text('*scratch*'); await key('Enter');
-  await mode('*scratch*'); await line(0, '');
+  await mode('*scratch*'); await line(0, greeting);
   await ctrl('x'); await key('k'); await text('note.txt'); await key('Enter');
   await wait('!' + prompt);
   await ctrl('x'); await ctrl('f'); await text('note.txt'); await key('Enter');
@@ -378,13 +390,16 @@ try {
   // process, and the Worker loads the exact public image and adapter.
   const params = {target: 'browser', editorSource: await read('editor.el'),
     expressions: await read('evaluate-expression.el'),
-    nativeSource: await read('native-entry.lisp') + await read('native.lisp') + await read('preload.lisp'),
+    nativeSource: await read('native-entry.lisp') + await read('native.lisp') + await read('preload.lisp') +
+      await read('local-pipe.lisp'),
+    eglotSource: await read('eglot.el'), lspSource: await read('lsp.el'),
+    inferiorLispSource: await read('inferior-lisp.el'),
     directorySource: await read('directories.el'),
     processUnavailable: await read('../../miriel/tests/process.unavailable.el'),
     charsetSource: await read('charset-map.el'), historySource: await read('history.lisp'),
     threadSources: [['miriel/threads.el', await read('../../miriel/tests/threads.el'), 'threads-ok'],
       ['mirimacs/threads.el', await read('threads.el'), 'editor-threads-ok']],
-    facesSource: await read('faces.el'),
+    facesSource: await read('faces.el'), webSource: await read('web.el'),
     languagesSource: await read('languages.el'), oclosureSource: await read('oclosure.el')};
   const result = await runWorker(page, exercise, params);
   assert.ifError(result.error);
@@ -452,6 +467,40 @@ try {
     return canvas.width === Math.round(bounds.width * devicePixelRatio) &&
       canvas.height === Math.round(bounds.height * devicePixelRatio);
   })()`));
+  // The current site is readable without a proxy or framing permission.
+  await commandByName('browse-url');
+  await wait(prompt);
+  await ctrl('a'); await ctrl('k');
+  await text('http://127.0.0.1:' + server.address().port + '/'); await key('Enter');
+  await mode('*web:');
+  await wait('paint.rows.some(row => row.text.includes("Keyboard shortcuts"))');
+  // Reader buffers participate in the ordinary command loop, including
+  // search repeat, direction changes and restoration on quit.
+  const search = label => wait('document.querySelector("#echo").textContent.trim() === ' + JSON.stringify(label));
+  const highlightedHit = `paint.rows.some(row => row.text.includes("Keyboard shortcuts") &&
+    row.runs.some(([text, , fill]) => text === "shortcuts" && fill))`;
+  const start = await js('document.querySelector("#mode").textContent');
+  await ctrl('s'); await text('shortcuts');
+  await search('I-search: shortcuts');
+  await wait(highlightedHit);
+  const firstHit = await js('document.querySelector("#mode").textContent');
+  assert.notEqual(firstHit, start);
+  await ctrl('s');
+  await wait('document.querySelector("#mode").textContent !== ' + JSON.stringify(firstHit));
+  await search('I-search: shortcuts');
+  await ctrl('r');
+  await search('I-search backward: shortcuts');
+  await ctrl('g');
+  await wait('document.querySelector("#mode").textContent === ' + JSON.stringify(start));
+  await wait('!' + highlightedHit);
+  await ctrl('s'); await text('Keyboard'); await key('Enter');
+  await wait('document.querySelector("#mode").textContent !== ' + JSON.stringify(start));
+  await key('&');
+  await wait('document.querySelector("#external").open');
+  assert.equal(await js('document.querySelector("#external-link").href'), await js('location.href'));
+  await ctrl('g');
+  await wait('!document.querySelector("#external").open && document.activeElement.id === "input"');
+  await ctrl('x'); await key('b'); await text('faces'); await key('Enter'); await mode('faces');
   await commandByName('dunnet');
   await mode('*dungeon*');
   await wait(`paint.rows.some(row => row.text === '>')`);

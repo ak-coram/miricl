@@ -1,6 +1,6 @@
 #+title: mirimacs
 
-Mirimacs runs in a Node.js terminal and a browser Worker. Each startup
+Mirimacs runs in an NW.js window, a Node.js terminal or a browser Worker. Each startup
 image contains the Common Lisp editor and the full GNU Emacs Lisp tree
 compiled to native Wasm by the guest compiler in miricl. This includes
 optional, platform-specific and generated libraries. Both images open
@@ -11,17 +11,121 @@ an editable =*scratch*= buffer and retain the compiler for new code.
 Open [[https://ak-coram.github.io/miricl/mirimacs/][mirimacs on GitHub Pages]] to use the browser editor.
 
 For the npm distribution, install Node.js 26 or newer. The package
-contains the terminal editor and its Lisp libraries. It runs offline.
+contains the editor, both desktop displays and the Lisp libraries.
 
 #+begin_src sh
 npm install --global mirimacs
 mirimacs +12:3 notes.txt
+mirimacs -nw notes.txt
+mirimacs --profile-directory ./work-profile
 mirimacs -Q --batch --eval '(princ (+ 40 2))'
 #+end_src
 
 Run =mirimacs --help= for supported Emacs options. The launcher also
 accepts repeated =--node-arg FLAG= arguments before the Emacs options.
-=NODE= selects a different Node executable.
+=NODE= selects a different Node executable. Use =-nw= with Node flags.
+The graphical runtime has its own embedded Node.
+
+On a graphical desktop the first launch downloads NW.js 0.123.0,
+verifies the release checksum and extracts it with the system =tar=.
+Later launches use the cached copy. On Linux without a display the
+launcher uses the terminal. Use =-nw= to select it explicitly. Terminal,
+batch, MCP and standard I/O LSP sessions skip the graphical download.
+
+NW.js loads the same Node image as the terminal. The native window
+calls the editor directly. The hosted page uses the browser image in
+a Worker. Both graphical displays use the same canvas text grid and
+Emacs window splits. Currently each invocation has one top-level frame.
+
+Use =C-s= and =C-r= for GNU incremental search in the terminal, the
+desktop window and the hosted editor, including reader buffers. The
+=isearch= face marks the current match. Other visible matches use
+=lazy-highlight= after a pause. Repeat to move between matches, use
+=M-p= and =M-n= for search history, or start a regexp search with
+=C-M-s= or =C-M-r=. Use =RET= to accept. On a failed search =C-g=
+removes the failing part first. On a successful search it returns
+to the starting point.
+
+The desktop uses a dedicated Mirimacs profile. On Linux the directories
+are =mirimacs/browser= under the XDG data, config, state and cache
+roots. On macOS data lives in =~/Library/Application Support/mirimacs/Browser=
+and the cache in =~/Library/Caches/mirimacs/Browser=. Windows uses
+=%LOCALAPPDATA%/mirimacs/Browser=. Set =--profile-directory DIR= to
+keep =data=, =config=, =state= and =cache= together under one directory.
+Relative paths start at the launch directory, before =--chdir=.
+The NW.js download cache is shared across profiles.
+
+** Web buffers
+
+On either graphical display, use =M-x browse-url= or follow an HTTP(S)
+link to read it in =mirimacs-web-mode=. A custom =browse-url= handler
+still takes precedence. Lisp callers can use
+=(mirimacs-web-browse-url url new-window)=. A non-nil second argument
+creates a new buffer. Otherwise a web buffer can be reused.
+
+| Key | Action |
+|-----+--------|
+| =TAB=, =S-TAB= | Move to the next or previous link |
+| =RET=, =M-RET= | Follow the link here or in a new buffer |
+| =C-s=, =C-r= | Search incrementally forward or backward. Repeat to move to another match, =RET= to accept, =C-g= to return |
+| =C-c C-b=, =C-c C-f= | Go back or forward |
+| =C-c C-l=, =g= | Visit a URL or reload |
+| =C-c C-w= | Copy the current URL |
+| =&= | Open externally |
+
+The reader accepts HTML and plain text, passes text and links to GNU
+SHR and keeps navigation history in the buffer. It omits credentials,
+rejects redirects and skips scripts, forms, frames and media. The
+hosted site also requires the destination to allow cross-origin reads.
+Use =&= for sign-in and interactive sites. Live webviews and native
+multi-frame support are covered in the [[file:PLAN.org][desktop plan]].
+
+** Developing Lisp
+
+Opening an Emacs Lisp or Common Lisp file starts GNU Eglot automatically.
+Each language gets its own server in the editor VM. It sees live
+definitions and the current contents of open files across directories,
+including unsaved edits. No source tree, project setup, external command
+or TCP port is required. Existing Eglot server entries take priority.
+An explicit project finder or project override keeps its own scope.
+To disable automatic startup for either language, remove the corresponding
+hook.
+
+#+begin_src emacs-lisp
+(remove-hook 'emacs-lisp-mode-hook #'mirimacs--eglot-ensure)
+(remove-hook 'lisp-mode-hook #'mirimacs--eglot-ensure)
+#+end_src
+
+In a Common Lisp file, =C-c C-z= or =M-x run-lisp= opens the default
+inferior Lisp in =*miricl*=. Use =C-M-x= for a definition, =C-x C-e=
+for the preceding expression and =C-c C-r= for a region. This is the
+running editor VM. Evaluations can change the editor itself. The REPL
+has its own current package, readtable and history.
+
+Use =M-x miricl= to select the embedded Lisp explicitly. The default
+=inferior-lisp-program= selector is =:miricl=. A normal command name
+such as =sbcl= or =miricl= selects an external program on Node.
+=C-u M-x run-lisp= lets you enter a command. An existing external
+inferior Lisp stays available. SLY and SLIME remain optional clients.
+
+To connect external clients to the running Node editor, start the
+desired listeners explicitly.
+
+#+begin_src sh
+mirimacs --swank-port 4010 --slynk-port 4011 --lsp-port 4012
+#+end_src
+
+Use =M-x slime-connect= on port 4010 or =M-x sly-connect= on port
+4011 at =127.0.0.1=. The short switches =--swank= and =--slynk= ask
+the OS for free ports. The launcher reports them on standard error
+and in the graphical editor's messages. These protocols allow Lisp
+evaluation with the editor's privileges. Enable them only on a trusted
+machine. No listeners start by default.
+
+=--lsp-port= serves Common Lisp on loopback alongside the editor.
+For clients that speak LSP on standard input and output, use
+=mirimacs --lsp= as a dedicated command, optionally with =--stdio=,
+=--clientProcessId PID= and =--chdir DIR=.
 
 ** Interactive development
 
@@ -42,7 +146,9 @@ its buffers and files. See the [[file:../mcp/README.org][MCP guide]] for session
 ** Build from source
 
 Use Node.js 26, the project's installed build tools, GNU Make, awk and
-matching =miricl.wasm= and =miricl-repl.wasm= files in the same directory.
+matching =miricl.wasm=, =miricl-repl.wasm= and =miricl-asdf.wasm= files
+in the same directory. The server builds use the pinned =vendor/slime=
+and =vendor/sly= checkouts and the project's MetaSpec documentation.
 Follow the [[file:../README.org][miricl build instructions]] for the
 toolchain. The build reads the pinned GNU Emacs 31.1 checkout in
 =miriel/upstream= and verifies its revision, Lisp files and charset inputs.

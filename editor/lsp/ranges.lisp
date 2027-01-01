@@ -1,7 +1,7 @@
 ;;;; Structural selections and folds share the synchronized scanner tree.
 ;;;; Each language supplies the roots, including comments and reader
 ;;;; syntax that does not participate in binding resolution.
-(in-package #:miricl-lsp)
+(in-package #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp)
 
 (defun initialize-folding (session text)
   (let ((options (field text "foldingRange")))

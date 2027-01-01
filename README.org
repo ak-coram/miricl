@@ -82,7 +82,7 @@ on.
 Install Node.js 26. For a published npm build, run the following in
 sh or PowerShell. Install =miriclj= the same way for Clojure,
 =miriel= for [[file:miriel/README.org][Emacs Lisp]] or =mirimacs= for the
-[[file:mirimacs/README.org][terminal editor]].
+[[file:mirimacs/README.org][graphical and terminal editor]].
 
 #+begin_src sh
 npm install --global miricl

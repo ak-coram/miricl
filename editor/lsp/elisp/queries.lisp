@@ -1,7 +1,7 @@
 ;;;; Read-only views of the guest obarray and the synchronized source index.
 ;;;; Neither completion nor diagnostics may resolve an autoload or expand
 ;;;; a user macro. Calls and value references occupy different namespaces.
-(in-package #:miricl-lsp)
+(in-package #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp)
 
 (defparameter *server-name* "miriel")
 (defun completion-triggers () (js:array "-" ":"))
@@ -25,7 +25,20 @@
                  (t '("&rest" "forms")))))
     (parameters names)))
 
-(defun live-binding (key)
+(defun installed-documentation (sym)
+  ;; In the editor, documentation-property can evaluate a Lisp form
+  ;; and documentation can run key substitution hooks. The dispatcher
+  ;; only reads literal metadata and the image's verified DOC offsets.
+  (multiple-value-bind (fn owner) (miriel::el-indirect sym)
+    (let ((property (miriel::el-get sym (find-symbol "function-documentation" :miriel-symbols))))
+      (miriel::el-document-text
+       (or (and (or (stringp property) (integerp property)) property)
+           (gethash sym miriel::*el-documents*) (gethash fn miriel::*el-documents*)
+           (and owner (gethash owner miriel::*el-documents*))
+           (getf (miriel::el-lambda-info fn) :doc))
+       t))))
+
+(defun live-binding (session key &optional (documentation t))
   (let* ((space (car key)) (name (cdr key)) (sym (find-symbol name :miriel-symbols))
          (info (gethash key miriel::*el-definitions*)))
     (when sym
@@ -43,7 +56,9 @@
                                    :params (when (and known (ignore-errors (list-length args))
                                                       (every #'symbolp args))
                                              (parameters (mapcar #'miriel::el-symbol-name args)))
-                                   :doc (let ((doc (miriel::el-documentation sym)))
+                                   :doc (let ((doc (if (session-open-buffers-only session)
+                                                       (and documentation (installed-documentation sym))
+                                                       (miriel::el-documentation sym))))
                                           (when (stringp doc) doc)))))))
           (when (and (eq space :variable)
                      (or (miriel::el-default-boundp sym) (miriel::el-special-p sym)))
@@ -57,13 +72,13 @@
         ((every (lambda (item) (member (binding-kind item) '(:generic :method))) matches)
          (or (find :generic matches :key #'binding-kind) (first matches)))))
 
-(defun resolve-binding (index key)
+(defun resolve-binding (session index key &optional (documentation t))
   (if (binding-p key) key
       (let ((matches (gethash key index)))
         (cond (matches (primary-definition matches))
               ((eq (car key) :type)
                (find :class (gethash (cons :function (cdr key)) index) :key #'binding-kind))
-              (t (live-binding key))))))
+              (t (live-binding session key documentation))))))
 
 (defun definition-source (session item)
   (let* ((key (binding-key item)) (info (gethash key miriel::*el-definitions*))
@@ -117,7 +132,7 @@
                   (declaration (eq (occurrence-role site) :declaration)))
              (when (and (binding-p key) (or opaque (not declaration))) (setf (gethash key used) t))
              (unless (or opaque declaration)
-               (let ((item (resolve-binding index key)) (call (occurrence-call site)))
+               (let ((item (resolve-binding session index key nil)) (call (occurrence-call site)))
                  (cond
                    ((and call item)
                     (check-call node call item)
@@ -227,15 +242,15 @@
          prefix (lambda (name symbol)
                   (declare (ignore symbol))
                   (checkpoint)
-                  (let ((item (or (live-binding (cons :function name))
-                                  (unless call (live-binding (cons :variable name))))))
+                  (let ((item (or (live-binding session (cons :function name))
+                                  (unless call (live-binding session (cons :variable name))))))
                     (when item (candidate item)))))))
     (js:object "isIncomplete" nil "items" items)))
 
-(defun signature-help (doc point path index)
+(defun signature-help (session doc point path index)
   (let* ((form (find :list path :key #'node-kind))
          (head (first (parts form))) (key (key-at doc head))
-         (item (and key (resolve-binding index key))) (args (and item (binding-params item))))
+         (item (and key (resolve-binding session index key))) (args (and item (binding-params item))))
     (if args
         (let* ((entry (js:object "label" (signature-label item))) (params (js:array)) (count 0)
                (active (loop for node in (cdr (parts form)) count (< (node-end node) point))))
@@ -261,7 +276,7 @@
       (t js:+null+))))
 
 (defun definition-or-hover (session doc node key index hover)
-  (let ((item (and key (resolve-binding index key))))
+  (let ((item (and key (resolve-binding session index key hover))))
     (cond
       ((not item) js:+null+)
       (hover
@@ -315,7 +330,7 @@
            ((and node (eq (node-kind node) :string) (equal method "textDocument/definition"))
             (js-source session path))
            ((and node (member (node-kind node) '(:comment :quoted))) js:+null+)
-           ((equal method "textDocument/signatureHelp") (signature-help doc point path index))
+           ((equal method "textDocument/signatureHelp") (signature-help session doc point path index))
            ((and node (member (node-kind node) '(:opaque :string))) js:+null+)
            ((equal method "textDocument/completion") (completions session doc point (cons node (rest path)) index))
            (t (definition-or-hover session doc node key index (equal method "textDocument/hover")))))))))

@@ -151,7 +151,8 @@
   ;; Nil means no deadline. Zero polls once, without parking the thread.
   (let ((end (when duration
                (+ (get-internal-real-time) (ceiling (* duration internal-time-units-per-second)))))
-        (gate (when (and *el-process-available* (or (not duration) (plusp duration)))
+        (gate (when (and (or (not duration) (plusp duration))
+                         (or *el-process-available* (some #'el-local-process-p *el-processes*)))
                 (miricl-threads:make-semaphore))))
     (unwind-protect
          (loop

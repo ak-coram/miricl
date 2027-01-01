@@ -22,10 +22,15 @@
         (el-funcall (el-intern "custom-reevaluate-setting") (el-intern "image-load-path")))
       (dolist (module (editor-variable "eshell-modules-list"))
         (install (el-funcall (el-intern "eshell-module--feature-name") module))))))
+(let ((*el-evaluation-mode* :native))
+  (dolist (path '("/mirimacs/graphical.el" "/mirimacs/web.el" "/mirimacs/eglot.el"
+                  "/mirimacs/inferior-lisp.el"))
+    (el-load path)
+    (delete-file path)))
 (miricl:target-case
   (:node
    (delete-file "/mirimacs/leim-list.el")
-   ;; The terminal launcher loads user files from an asynchronous callback
+   ;; The Node launcher loads user files from an asynchronous callback
    ;; outside editor-dispatch. Persist its default in the Node image.
    (setq *el-evaluation-mode* :native)
    (el-load "/mirimacs/command-line.el")

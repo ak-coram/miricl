@@ -1,6 +1,6 @@
 ;;;; Keep text and source positions even for an unfinished expression. The
 ;;;; editor must never intern names or run the program to analyze a buffer.
-(in-package #:miricl-lsp)
+(in-package #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp)
 
 (defun operator-name (node)
   (when (and node (eq (node-kind node) :list))

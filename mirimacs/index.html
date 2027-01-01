@@ -12,10 +12,10 @@
     <button id="meta" aria-pressed="false" title="Prefix the next key with M- (&lt;f2&gt; &lt;f2&gt;)">M-</button>
     <button id="super" aria-label="Super" aria-pressed="false" title="Prefix the next key with s- (Super)">s-</button>
     <input id="file" type="file" hidden>
-    <button id="open" disabled title="Import a UTF-8 text file">
+    <button id="open" class="browser-only" disabled title="Import a UTF-8 text file">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19V5h7l2 3h8v3M3 19l3-8h16l-3 8z"/></svg>Open
     </button>
-    <button id="download" disabled title="Download the current buffer">
+    <button id="download" class="browser-only" disabled title="Download the current buffer">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Download
     </button>
     <button id="keys" aria-haspopup="dialog">
@@ -38,7 +38,7 @@
   </main>
   <dialog id="help" aria-labelledby="heading">
     <div><h2 id="heading">Keyboard shortcuts</h2><button id="dismiss" autofocus>Close</button></div>
-    <p>Your browser may close this tab on <kbd>C-w</kbd>.
+    <p class="browser-only">Your browser may close this tab on <kbd>C-w</kbd>.
       Use <kbd>&lt;f2&gt; w</kbd> to send <kbd>C-w</kbd> to the editor.</p>
     <dl>
       <dt>Apply <kbd>C-</kbd> to the next key</dt><dd><kbd>&lt;f2&gt;</kbd> or the <kbd>C-</kbd> button</dd>
@@ -48,7 +48,7 @@
       <dt>Focus the toolbar</dt><dd><kbd>S-&lt;tab&gt;</kbd></dd>
       <dt>Yank from the system clipboard</dt><dd><kbd>C-S-v</kbd> or <kbd>s-v</kbd> on macOS</dd>
     </dl>
-    <details>
+    <details class="browser-only">
       <summary>Use the usual Emacs shortcuts</summary>
       <p>For a separate Chrome app window, run this command with the address of this editor.</p>
       <code id="app-command"></code>
@@ -56,7 +56,11 @@
         Change or clear conflicting shortcuts such as Close Tab and New Window.
         These settings affect other sites too.</p>
     </details>
-    <p>Files live in this tab until you quit or reload. Use Download to keep a copy on your computer.</p>
+    <p class="browser-only">Files live in this tab until you quit or reload. Use Download to keep a copy on your computer.</p>
+  </dialog>
+  <dialog id="external" aria-labelledby="external-heading">
+    <div><h2 id="external-heading">Open in a new tab</h2><button id="cancel-external" autofocus>Cancel</button></div>
+    <p><a id="external-link" target="_blank" rel="noopener noreferrer" dir="ltr"></a></p>
   </dialog>
   <script type="module" src="./browser.mjs"></script>
 </body>

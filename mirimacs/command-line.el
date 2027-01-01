@@ -1,4 +1,4 @@
-;;; Node terminal startup.  -*- lexical-binding: t; -*-
+;;; Node startup.  -*- lexical-binding: t; -*-
 
 ;; The saved image has already gone through loadup. Handle the relevant
 ;; initial options from emacs.c here and pass actions to GNU startup.el.
@@ -9,6 +9,12 @@
   --help                   display this help and exit
   --version                print the editor and runtime versions
   --mcp                    serve mirimacs Elisp sessions over stdin and stdout
+  --swank, --slynk         serve SLIME or SLY on an OS-assigned loopback port
+  --swank-port PORT        serve SLIME on the specified loopback port
+  --slynk-port PORT        serve SLY on the specified loopback port
+  --lsp-port PORT          serve Common Lisp LSP on the specified loopback port
+  --lsp [--stdio]          serve Common Lisp LSP on stdin/stdout without a display
+                           (optionally with --clientProcessId PID)
   --batch                  run without an interactive display
   --chdir DIR              change working directory before actions
   --init-directory DIR     set user-emacs-directory
@@ -17,6 +23,7 @@
   -Q, --quick              skip initialization (the default)
   -q, --no-init-file       skip personal initialization
   -nw, --no-window-system  use the terminal
+  --profile-directory DIR  keep the desktop browser profile under DIR
   --no-site-file, -nsl, --no-site-lisp, --no-x-resources, --no-splash,
   --no-desktop             skip these startup facilities (already disabled)
 
@@ -38,9 +45,17 @@
   '(("--help" "-h") ("--version") ("--batch") ("--chdir") ("--init-directory")
     ("--quick" "-Q") ("--no-init-file" "-q") ("--no-window-system" "-nw")
     ("--no-site-lisp" "-nsl") ("--no-x-resources") ("--no-site-file")
-    ("--no-splash") ("--no-desktop") ("--script") ("--kill")
+    ("--no-splash") ("--no-desktop") ("--script") ("--kill") ("--profile-directory")
+    ("--swank") ("--slynk") ("--swank-port") ("--slynk-port") ("--lsp-port")
+    ("--lsp") ("--stdio") ("--clientProcessId")
     ("--directory" "-L") ("--load" "-l") ("--funcall" "-f" "-e")
     ("--eval") ("--execute") ("--file") ("--find-file") ("--visit") ("--insert")))
+
+(defconst mirimacs--operands
+  '("--chdir" "--init-directory" "--script" "-x" "--profile-directory"
+    "--swank-port" "--slynk-port" "--lsp-port" "--clientProcessId"
+    "--load" "--eval" "--execute" "--insert" "--funcall"
+    "--directory" "--find-file" "--visit" "--file"))
 
 (defun mirimacs--option (arg)
   (if (string-prefix-p "--" arg)
@@ -94,8 +109,19 @@
                        (debug--early err #'mirimacs--batch-error)))))
         (message "%s" (replace-regexp-in-string "[\x00-\x09\x0b-\x1f\x7f-\u009f]" "?" trace))))))
 
-(defun mirimacs--startup (args tty)
-  (let (batch directory init-dir script kill actions)
+(defun mirimacs--server-option (option value servers)
+  (let ((kind (substring option 2 (and value -5)))
+        (port 0))
+    (when (assoc kind servers) (error "Specify only one server option for %s" kind))
+    (when value
+      (unless (and (string-match-p "\\`[0-9]\\{1,5\\}\\'" value)
+                   (<= 1 (setq port (string-to-number value)) 65535))
+        (error "%s must be an integer from 1 to 65535" option))
+      (when (rassq port servers) (error "Enabled listeners need distinct ports")))
+    (cons (cons kind port) servers)))
+
+(defun mirimacs--startup (args tty graphical configure)
+  (let (batch directory init-dir script kill actions servers lsp stdio pid other)
     ;; Consume option operands together with their switch, so a literal
     ;; filename or Lisp argument that looks like a switch stays intact.
     (while args
@@ -104,14 +130,14 @@
              (switch (if split (substring arg 0 split) arg))
              (option (if (and (string-prefix-p "-" switch) (not (equal switch "--")))
                          (mirimacs--option switch) switch))
-             (takes-value (member option '("--chdir" "--init-directory" "--script" "-x"
-                                            "--load" "--eval" "--execute" "--insert" "--funcall"
-                                            "--directory" "--find-file" "--visit" "--file")))
+             (takes-value (member option mirimacs--operands))
              (value (when takes-value
                       (cond (split (substring arg (1+ split))) (args (pop args))
                             (t (error "Missing argument for %s" switch))))))
         (when (and split (not takes-value) (assoc option mirimacs--options))
           (error "Unexpected argument for %s" switch))
+        (unless (member option '("--lsp" "--stdio" "--clientProcessId" "--chdir"))
+          (setq other t))
         (cond
          ((equal option "--help") (princ mirimacs--usage) (throw 'mirimacs--exit 0))
          ((equal option "--version")
@@ -122,6 +148,23 @@
          ((equal option "--kill") (setq kill t))
          ((equal option "--chdir") (setq directory value))
          ((equal option "--init-directory") (setq init-dir value))
+         ((member option '("--swank" "--slynk" "--swank-port" "--slynk-port" "--lsp-port"))
+          (unless (equal option switch) (error "Spell out %s to enable a listener" option))
+          (setq servers (mirimacs--server-option option value servers)))
+         ((equal option "--lsp")
+          (when lsp (error "Duplicate --lsp"))
+          (setq lsp t))
+         ((equal option "--stdio")
+          (when stdio (error "Duplicate --stdio"))
+          (setq stdio t))
+         ((equal option "--clientProcessId")
+          (when pid (error "Duplicate --clientProcessId"))
+          (unless (and (string-match-p "\\`[1-9][0-9]\\{0,9\\}\\'" value)
+                       (<= (setq pid (string-to-number value)) 2147483647))
+            (error "Expected a positive --clientProcessId")))
+         ((equal option "--profile-directory")
+          ;; Only the desktop host needs this path, before Chromium starts.
+          (when (equal value "") (error "Empty directory for %s" switch)))
          ((member option '("--quick" "--no-init-file" "--no-window-system" "--no-site-lisp"
                            "--no-x-resources" "--no-site-file" "--no-splash" "--no-desktop")))
          ((member option '("--script" "-x"))
@@ -131,12 +174,25 @@
           (while args (push (pop args) actions)))
          (t (push (if takes-value option arg) actions)
             (when takes-value (push value actions))))))
-    (unless (or batch kill tty) (error "mirimacs requires a terminal or --batch"))
+    (when (and (or lsp stdio pid) (or other (not lsp)))
+      (error "Use --lsp [--stdio] [--clientProcessId PID] [--chdir DIR] without other options"))
+    (unless (or batch kill tty graphical lsp) (error "mirimacs requires a terminal or --batch"))
     (when batch (setq baud-rate 0))
     (when directory
       (let ((expanded (file-name-as-directory (expand-file-name directory))))
         (js-invoke (js-global "process") "chdir" directory)
         (setq default-directory expanded)))
+    (when (or servers lsp)
+      ;; Validate all options before granting the VM any listeners.
+      (js-call configure (apply #'js-array (mapcar #'cdr servers)) pid)
+      (when lsp
+        (throw 'mirimacs--exit (mirimacs--start-server "lsp" nil)))
+      (dolist (entry (nreverse servers))
+        (let* ((kind (car entry))
+               (port (mirimacs--start-server kind (cdr entry)))
+               (notice (format "%s listening on 127.0.0.1:%d" kind port)))
+          (js-invoke (js-get (js-global "process") "stderr") "write" (concat notice "\n"))
+          (when graphical (message "%s" notice)))))
     (when init-dir
       (setq user-emacs-directory (file-name-as-directory (expand-file-name init-dir)))
       (mirimacs--initialize-paths))
@@ -148,15 +204,17 @@
           inhibit-startup-screen t
           command-line-args (cons (concat invocation-directory invocation-name)
                                   (append script (nreverse actions) (when kill '("--kill")))))
-    (let ((initial-scratch-message nil)
-          (inhibit-startup-buffer-menu t))
+    (let ((inhibit-startup-buffer-menu t))
       (if batch
           (handler-bind ((error #'mirimacs--batch-error))
             (command-line-1 (cdr command-line-args)))
         (command-line-1 (cdr command-line-args))))
-    (when batch (kill-emacs 0))))
+    (if batch (kill-emacs 0)
+      ;; The first command loop runs deferred mode hooks before it
+      ;; waits for the user's first key.
+      (when buffer-file-name (run-hooks 'post-command-hook)))))
 
-(defun mirimacs--launch (arguments tty exit-function input-function)
+(defun mirimacs--launch (arguments tty exit-function input-function &optional graphical-program configure)
   (condition-case err
       (let ((mirimacs--exit-function exit-function)
             (mirimacs--batch-input
@@ -167,14 +225,16 @@
             args)
         ;; Use the actual launcher for Lisp programs that reinvoke the
         ;; editor. The npm shim restarts in npm-run.mjs for Node flags.
-        (let ((program (js-get (js-get (js-global "process") "argv") 1)))
+        (let ((program (or graphical-program (js-get (js-get (js-global "process") "argv") 1))))
           (setq invocation-directory (file-name-directory program)
                 invocation-name (file-name-nondirectory program))
           (when (equal invocation-name "npm-run.mjs")
             (setq invocation-name "node.mjs")))
         (dotimes (i (js-get arguments "length")) (push (js-get arguments i) args))
-        (let ((status (catch 'mirimacs--exit (mirimacs--startup (nreverse args) tty))))
-          (js-object "terminal" (null status) "status" (or status 0))))
+        (let ((status (catch 'mirimacs--exit
+                        (mirimacs--startup (nreverse args) tty graphical-program configure))))
+          (js-object "terminal" (and (null graphical-program) (null status))
+                     "status" (or status 0))))
     (error (js-object "error" (error-message-string err)))))
 
 (defun mirimacs--launcher ()

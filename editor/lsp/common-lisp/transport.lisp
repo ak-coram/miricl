@@ -1,22 +1,24 @@
 ;;;; Stream peers use Content-Length framing. An in-page peer exchanges
 ;;;; complete JSON messages with the same dispatcher without opening a port.
-(in-package #:miricl-lsp)
+(in-package #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp)
 
 (defun write-all (socket bytes)
   (loop with pos = 0 while (< pos (length bytes))
         do (incf pos (or (miricl-net:write-octets socket bytes pos (length bytes) :timeout 30)
                          (error 'miricl-net:socket-error :format-control "LSP write timed out.")))))
 
+(defun frame-header (body)
+  (miricl-utf8:encode (format nil "Content-Length: ~D~C~C~C~C" (length body)
+                              #\Return #\Linefeed #\Return #\Linefeed)))
+
 (defun send-message (session message)
-  (when (session-send session)
-    (return-from send-message (js:call (session-send session)
-                                      (js:invoke (js:global "JSON") "stringify" message))))
-  (let* ((body (miricl-utf8:encode (js:from-js (js:invoke (js:global "JSON") "stringify" message))))
-         (header (format nil "Content-Length: ~D~C~C~C~C" (length body)
-                         #\Return #\Linefeed #\Return #\Linefeed))
+  (let* ((text (js:invoke (js:global "JSON") "stringify" message))
          (socket (session-socket session)))
-    (write-all socket (miricl-utf8:encode header))
-    (write-all socket body)))
+    (if socket
+        (let ((body (miricl-utf8:encode (js:from-js text))))
+          (write-all socket (frame-header body))
+          (write-all socket body))
+        (funcall (session-send session) text))))
 
 (defun parse-message (body)
   ;; A valid byte count lets us recover after malformed UTF-8 or JSON.
@@ -24,6 +26,25 @@
   (handler-case
       (js:from-js (js:invoke (js:global "JSON") "parse" (miricl-utf8:decode body)))
     (error () :parse-error)))
+
+(defun frame-header-field (line size)
+  (let* ((colon (or (position #\: line) (error "Missing header separator.")))
+         (name (subseq line 0 colon))
+         (value (string-trim '(#\Space #\Tab) (subseq line (1+ colon)))))
+    (cond ((string-equal name "Content-Length")
+           (when (or size (zerop (length value))) (error "Invalid LSP Content-Length."))
+           ;; A local client can supply an arbitrarily long header in
+           ;; pieces. Reject unrealizable lengths before building a bignum.
+           (setf size 0)
+           (loop for ch across value for digit = (digit-char-p ch) do
+             (unless (and digit (< (setf size (+ (* 10 size) digit)) array-dimension-limit))
+               (error "Invalid LSP Content-Length."))))
+          ((string-equal name "Content-Type")
+           (let ((charset (search "charset=" value :test #'char-equal)))
+             (when (and charset (not (member (subseq value (+ charset 8))
+                                            '("utf-8" "utf8") :test #'string-equal)))
+               (error "LSP requires UTF-8.")))))
+    size))
 
 (defun frame-reader (socket)
   (let ((buffer (make-array 16384 :element-type '(unsigned-byte 8))) (pos 0) (end 0))
@@ -44,19 +65,7 @@
                        (write-char (code-char byte) out))
                      (unless (= 10 (next)) (error "Expected CRLF.")))))
           (loop for line = (header-line) until (zerop (length line)) do
-            (let* ((colon (or (position #\: line) (error "Missing header separator.")))
-                   (name (subseq line 0 colon))
-                   (value (string-trim '(#\Space #\Tab) (subseq line (1+ colon)))))
-              (cond ((string-equal name "Content-Length")
-                     (unless (and (not size) (plusp (length value))
-                                  (every #'digit-char-p value)
-                                  (< (setf size (parse-integer value)) array-dimension-limit))
-                       (error "Invalid LSP Content-Length.")))
-                    ((string-equal name "Content-Type")
-                     (let ((charset (search "charset=" value :test #'char-equal)))
-                       (when (and charset (not (member (subseq value (+ charset 8))
-                                                      '("utf-8" "utf8") :test #'string-equal)))
-                         (error "LSP requires UTF-8.")))))))
+            (setf size (frame-header-field line size)))
           (unless size (error "Missing LSP Content-Length."))
           ;; A header alone must not allocate the declared payload.
           (let ((body (make-array (min size (length buffer)) :element-type '(unsigned-byte 8))) (index 0))
@@ -174,26 +183,41 @@
     (when (session-socket session)
       (miricl-net:close-socket (session-socket session)))))
 
+(defun connect-dispatcher (send &key close open-buffers-only)
+  ;; In-process clients enqueue complete messages. The green thread is
+  ;; the sole owner of document state and sends replies outside the writer.
+  (let ((session (make-session :send send :open-buffers-only open-buffers-only))
+        (inbox (make-inbox)) (closed nil))
+    (miricl-threads:make-thread
+     (lambda ()
+       (unwind-protect (process-jobs session inbox)
+         (setf closed t)
+         (when close (funcall close))))
+     :name "LSP dispatcher")
+    (lambda (message size)
+      (when (cond ((eq message :close)
+                   ;; Process deletion can happen inside a filter. Do not join.
+                   (miricl-threads:without-interrupts
+                     (setf (inbox-jobs inbox) nil)
+                     (when (inbox-active inbox) (setf (job-cancelled (inbox-active inbox)) t)))
+                   (not closed))
+                  (closed (error "The LSP connection is closed."))
+                  (t (enqueue inbox message size)))
+        (setf closed t)
+        (miricl-threads:signal-semaphore (inbox-ready inbox))))))
+
 (defun connect (send)
   "Open an in-process session. SEND receives JSON strings. Call the returned
 JavaScript function with one JSON string per message and send exit to close."
   (unless (and (js:valuep send) (equal (js:typeof send) "function"))
     (error "LSP requires a JavaScript send function."))
-  (let ((session (make-session :send send))
-        (inbox (make-inbox)) (closed nil))
-    (miricl-threads:make-thread
-     (lambda ()
-       (unwind-protect (process-jobs session inbox) (setf closed t)))
-     :name "LSP dispatcher")
+  (let ((deliver (connect-dispatcher (lambda (text) (js:call send text)))))
     (js:callback
      (lambda (text)
-       (when closed (error "The LSP connection is closed."))
        (unless (equal (js:typeof text) "string") (error "Expected an LSP JSON string."))
-       (let ((message (handler-case (js:from-js (js:invoke (js:global "JSON") "parse" text))
-                        (error () :parse-error))))
-         (when (enqueue inbox message 0)
-           (setf closed t)
-           (miricl-threads:signal-semaphore (inbox-ready inbox))))
+       (funcall deliver (handler-case (js:from-js (js:invoke (js:global "JSON") "parse" text))
+                          (error () :parse-error))
+                0)
        js:+undefined+))))
 
 (defun serve (socket &optional stdio)

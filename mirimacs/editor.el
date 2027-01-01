@@ -4,6 +4,20 @@
 ;; left-char and right-char consult these before moving point.
 (setq visual-order-cursor-movement nil)
 
+(setq initial-scratch-message ";; Die Grenzen meiner Sprache bedeuten die Grenzen meiner Welt.\n\n")
+
+(defun mirimacs--initialize-scratch ()
+  (funcall initial-major-mode)
+  ;; On Node, GNU command-line-1 inserts the message after processing
+  ;; startup actions. The browser has no command line.
+  (miriel-target-case
+   (:node nil)
+   (:browser
+    (when (and initial-scratch-message (zerop (buffer-size)))
+      (let ((buffer-undo-list t))
+        (insert (substitute-command-keys initial-scratch-message))
+        (set-buffer-modified-p nil))))))
+
 ;; Help can appear in the middle of a command. Let GNU's fallback
 ;; actions reuse or split a window so the command keeps its keymap.
 (defun mirimacs--display-buffer (buffer alist)
@@ -130,39 +144,11 @@
       (run-hook-with-args 'eshell-kill-hook program status)
       (unless (numberp status) (error "%s: external command failed: %s" program status))
       t)))
- (:browser
-  ;; The browser supplies already decoded text only for the current
-  ;; middle click.  Install the methods when select has loaded.
-  (defvar mirimacs--primary-selection nil)
-  (with-eval-after-load 'select
-    (eval '(cl-defmethod gui-backend-get-selection
-               ((_selection (eql 'PRIMARY)) (_type (eql 'STRING)))
-             mirimacs--primary-selection)
-          t))
-
-  ;; Use Emacs's own color names, including X11 names which CSS either
-  ;; doesn't recognize or assigns different RGB values (e.g. Purple).
-  (defun mirimacs--rgb (color)
-    (when color
-      (let ((rgb (tty-color-standard-values (tty-color-canonicalize color))))
-        (when rgb (format "#%06x" (tty-color-24bit rgb))))))
-
-  (defun mirimacs--display-colors ()
-    (let ((colors (js-object
-                   "region" (mirimacs--rgb (face-background 'region))
-                   "mode-line" (mirimacs--rgb (face-background 'mode-line-active nil t))
-                   "mode-line-inactive" (mirimacs--rgb (face-background 'mode-line-inactive nil t)))))
-      (dolist (face (face-list))
-        (when (mirimacs--palette-face-p face)
-          (let ((color (mirimacs--rgb (face-foreground face nil t))))
-            (when color (js-set colors (symbol-name face) color)))))
-      colors))))
+ (:browser nil))
 
 (defun mirimacs--color (color)
   (when (stringp color)
-    (miriel-target-case
-     (:node (tty-color-translate color))
-     (:browser (mirimacs--rgb color)))))
+    (if mirimacs--canvas (mirimacs--rgb color) (tty-color-translate color))))
 
 (defun mirimacs--face-filter-p (filter window)
   (or (null filter) face-filters-always-match
@@ -754,14 +740,6 @@
   (let (select-active-regions) (deactivate-mark))
   (setq defining-kbd-macro nil prefix-arg nil)
   (message "Quit"))
-
-(defun isearch-forward ()
-  (interactive)
-  (mirimacs--search t))
-
-(defun isearch-backward ()
-  (interactive)
-  (mirimacs--search nil))
 
 (defun save-buffers-kill-terminal ()
   (interactive)

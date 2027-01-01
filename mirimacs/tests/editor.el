@@ -1,5 +1,15 @@
 ;;; Check the restored image and load and compile new code.  -*- lexical-binding: t; -*-
 
+(unless (equal initial-scratch-message ";; Die Grenzen meiner Sprache bedeuten die Grenzen meiner Welt.\n\n")
+  (error "Unexpected initial scratch message"))
+(miriel-target-case
+ (:node nil)
+ (:browser
+  (unless (and (equal (buffer-string) initial-scratch-message) (not (buffer-modified-p))
+               (null buffer-undo-list) (= (point) (point-max)))
+    (error "Unexpected browser scratch buffer state"))
+  (let ((buffer-undo-list t)) (erase-buffer) (set-buffer-modified-p nil))))
+
 (let ((kill-emacs-hook (cons #'ignore kill-emacs-hook)))
   (unless (eq (car (symbol-value 'kill-emacs-hook)) #'ignore)
     (error "kill-emacs-hook was not dynamically bound")))

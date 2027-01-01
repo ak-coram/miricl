@@ -1,7 +1,7 @@
 ;;;; A document owns its lexical scopes, declared globals and occurrences.
 ;;;; Resolve global uses at query time so a replacement in another document
 ;;;; or in the REPL takes effect without invalidating the lexical walk.
-(in-package #:miricl-lsp)
+(in-package #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp)
 
 (defstruct occurrence node key role call)
 (defstruct arguments names minimum maximum)

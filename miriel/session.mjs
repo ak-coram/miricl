@@ -15,7 +15,7 @@ Miricl.instantiate = async (image, {dev, imports, processDirectory, ...options} 
   // A detached editor must not inherit standalone miriel's working directory.
   const directory = processDirectory ?? (imports?.mirimacs ? false : options.moduleDirectory ?? '.');
   const requests = new Set();
-  let onReady, scheduled = false;
+  let onReady, scheduled = false, localPending = false;
   function ready(wake) {
     if (vm.closed) return;
     wake?.();
@@ -23,10 +23,16 @@ Miricl.instantiate = async (image, {dev, imports, processDirectory, ...options} 
     scheduled = true;
     queueMicrotask(() => {
       scheduled = false;
-      if (!vm.closed && [...requests].some(handle => handle.pending())) onReady?.();
+      if (!vm.closed && onReady && (localPending || [...requests].some(handle => handle.pending()))) {
+        localPending = false;
+        onReady();
+      }
     });
   }
   const miriel = {
+    // In-image pipes have no host request handle to poll. Defer the
+    // display wakeup until the editor is attached and the VM has yielded.
+    processReady() {localPending = true; ready();},
     processEnvironment: () => processEnvironment(directory),
     runProcess: (...args) => runProcess(directory, ...args),
     startProcess(...args) {

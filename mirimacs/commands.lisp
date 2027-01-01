@@ -171,8 +171,7 @@
                       (t (format nil "~A~@[ ~A~]" label (when (cdr data) (print-elisp (cdr data)))))))))
   nil)
 
-(defstruct editor-prompt label callback complete (input "") (cursor 0)
-  search-start search-origin forward failed)
+(defstruct editor-prompt label callback complete (input "") (cursor 0))
 
 (defun editor-set-prompt (prompt depth)
   ;; Both resumable prompts and recursive reads activate the minibuffer.
@@ -216,10 +215,7 @@
 
 (defun editor-cancel ()
   (editor-hide-completions)
-  (when *editor-prompt*
-    (when (editor-prompt-search-start *editor-prompt*)
-      (el-goto (editor-prompt-search-start *editor-prompt*)))
-    (editor-set-prompt nil 0))
+  (when *editor-prompt* (editor-set-prompt nil 0))
   (setq *editor-keys* #() *editor-raw-keys* #() *editor-single-start* 0 *editor-prefix* "")
   (editor-set "prefix-arg" nil))
 
@@ -246,32 +242,13 @@
 (def-el "mirimacs--prompt" (label callback &optional complete)
   (editor-prompt label (el-function callback) complete))
 
-(def-el "mirimacs--search" (forward)
-  (editor-prompt "" nil)
-  (setf (editor-prompt-search-start *editor-prompt*) (el-point)
-        (editor-prompt-search-origin *editor-prompt*) (el-point)
-        (editor-prompt-forward *editor-prompt*) forward)
-  nil)
-
-(defun editor-search (prompt)
-  (let ((text (editor-prompt-input prompt))
-        (fn (if (editor-prompt-forward prompt) "search-forward" "search-backward"))
-        (old (el-point)))
-    (el-goto (editor-prompt-search-origin prompt))
-    (setf (editor-prompt-failed prompt)
-          (unless (or (equal text "") (el-funcall (el-intern fn) text nil t))
-            (el-goto old)
-            t))))
-
 (defun editor-prompt-key (prompt key &optional paste)
   (editor-hide-completions)
-  (let* ((input (editor-prompt-input prompt)) (cursor (editor-prompt-cursor prompt))
-         (searching (editor-prompt-search-start prompt)))
+  (let ((input (editor-prompt-input prompt)) (cursor (editor-prompt-cursor prompt)))
     (flet ((replace-text (a b text)
              (setf (editor-prompt-input prompt)
                    (concatenate 'string (subseq input 0 a) text (subseq input b))
-                   (editor-prompt-cursor prompt) (+ a (length text)))
-             (when searching (editor-search prompt))))
+                   (editor-prompt-cursor prompt) (+ a (length text)))))
       (cond ((or paste (= 1 (length key))) (replace-text cursor cursor key))
             ((and (editor-prompt-complete prompt)
                   (member key '("TAB" "M-TAB" "C-M-i") :test #'equal))
@@ -281,10 +258,6 @@
              (editor-set-prompt nil 0)
              (when (editor-prompt-callback prompt)
                (editor-call-with-input (lambda () (funcall (editor-prompt-callback prompt) input)))))
-            ((and searching (member key '("C-s" "C-r") :test #'equal))
-             (setf (editor-prompt-forward prompt) (equal key "C-s")
-                   (editor-prompt-search-origin prompt) (el-point))
-             (editor-search prompt))
             ((equal key "DEL") (when (plusp cursor) (replace-text (1- cursor) cursor "")))
             ((equal key "delete") (when (< cursor (length input)) (replace-text cursor (1+ cursor) "")))
             ((equal key "C-k") (replace-text cursor (length input) ""))
@@ -1777,6 +1750,11 @@
 (defun editor-accept (kind value name home)
   (cond ((equal kind "timer")
          (if *editor-composing* (editor-send-input *editor-timer-event*) (el-wait-with-timers 0)))
+        ((equal kind "close")
+         ;; A native window close must reach the same unsaved-buffer
+         ;; check even during a prefix or after rebinding C-x C-c.
+         (editor-cancel)
+         (el-funcall (el-intern "mirimacs--quit")))
         ((equal kind "key") (editor-key value))
         ((member kind *editor-touch-events* :test #'equal) (editor-touch kind value))
         ((equal kind "echo-keys")
@@ -1784,6 +1762,11 @@
            (editor-echo-prefix)))
         ((and (equal kind "text") *editor-prompt* *editor-composing*)
          (editor-send-input value))
+        ((and (equal kind "text") (not *editor-prompt*) (editor-variable "isearch-mode"))
+         ;; Route bracketed paste and committed browser text through the
+         ;; Isearch keymap, just as GNU Emacs does for terminal paste.
+         (when (plusp (length value))
+           (editor-handle-key (list (el-intern "xterm-paste") value) nil)))
         ((equal kind "text")
          (if *editor-prompt* (editor-prompt-key *editor-prompt* value t)
              (when (plusp (length value))
@@ -1826,6 +1809,7 @@
          (editor-cancel)
          (editor-import value name)
          (setq *editor-echo* "")
+         (editor-post-command)
          (editor-set "last-command" nil))
         ((equal kind "start")
          (editor-set "before-init-time" (el-time-convert nil nil))
@@ -1840,10 +1824,12 @@
          (editor-set "user-emacs-directory" (editor-expand "~/.emacs.d/"))
          (el-funcall (el-intern "mirimacs--initialize-paths"))
          (when (el-string-equal (el-buffer-name *el-buffer*) "*scratch*")
-           (el-funcall (editor-variable "initial-major-mode")))
+           (el-funcall (el-intern "mirimacs--initialize-scratch")))
          (editor-note-display *el-buffer*)
          (editor-set "after-init-time" (el-time-convert nil nil))
-         (when (plusp (length name)) (editor-visit name)))
+         (when (plusp (length name))
+           (editor-visit name)
+           (editor-post-command)))
         ((not (member kind '("export" "resize") :test #'equal))
          (el-error "Unknown editor event ~A" kind))))
 
@@ -1902,7 +1888,7 @@
 (defun editor-display-patch (frame lines first top clips win)
   (when (plusp (length lines))
     (let* ((text (el-current-text))
-           (hover (equal *editor-target* "browser"))
+           (hover (editor-variable "mirimacs--canvas"))
            (layers (el-overlay-display-runs (el-line-bound first nil)
                                             (el-line-bound (+ first (length lines) -1) t) win hover)))
       (when (or layers (el-text-properties text))
@@ -1982,11 +1968,7 @@
     (setf (el-window-end-offset win)
           (- (1+ (el-text-size (el-current-text))) (el-line-bound (+ top count) nil)))
     (let* ((prompt (and active *editor-prompt*))
-           (label (when prompt
-                    (if (editor-prompt-search-start prompt)
-                        (concatenate 'string (if (editor-prompt-failed prompt) "Failing " "")
-                                     (if (editor-prompt-forward prompt) "I-search: " "I-search backward: "))
-                        (editor-prompt-label prompt))))
+           (label (when prompt (editor-prompt-label prompt)))
            (name (el-display-string (el-buffer-name *el-buffer*)))
            (mode (editor-variable "mode-name"))
            (frame
@@ -2027,7 +2009,7 @@
                                     collect (js:array (el-to-js (or (second clip) 0))
                                                       (el-to-js (or (third clip) 0)))))))
       (editor-display-patch frame lines (+ top offset) top clips win)
-      (when (equal *editor-target* "browser")
+      (when (editor-variable "mirimacs--canvas")
         (js:define-data-property
          frame "modeFields" (apply #'js:array
                                    (loop for (start end) in (editor-mode-fields name)

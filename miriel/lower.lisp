@@ -1195,6 +1195,7 @@
                                (eq parameters :invalid)))))
            (argument-form (and (consp (cdr interactive)) (not (el-string-p (second interactive)))
                                (second interactive)))
+           (file-command (and interactive (or *el-compiling-library* *el-file-expander*)))
            (info (when (or doc computed defer literal source subr *el-inspect-source* (eq parameters :invalid)
                            positioned
                            ;; The HIR signature alone loses repeated names
@@ -1202,7 +1203,7 @@
                            (and (eq *el-evaluation-mode* :hir)
                                 (loop for tail on parameters thereis (member (car tail) (cdr tail))))
                            (miricl:target-case (:wasi (eq *el-evaluation-mode* :native)) (t nil))
-                           (and *el-compiling-library* interactive)
+                           file-command
                            (and *el-lambda-metadata* (or closed interactive)))
                    (el-lambda-description name arguments doc interactive declarations positioned))))
       (when subr
@@ -1212,7 +1213,7 @@
       (when preserve (pop body))
       ;; Keep the public declaration for interactive-form. A replacement
       ;; installed by the user may still need the original lexical scope.
-      (when (and *el-compiling-library* argument-form)
+      (when (and file-command argument-form)
         (setf (getf info :interactive-spec) argument-form)
         ;; A closed command needs no retained body, but advice can still
         ;; ask for the environment of its argument reader. Reserve the
@@ -1726,7 +1727,7 @@
   ;; A file compiler resolves macros in the build environment. A remaining
   ;; forward reference is a function call, even if its binding is installed
   ;; later. Only interactive code can wait for an unknown macro definition.
-  (when (and (not *el-compiling-library*)
+  (when (and (not (or *el-compiling-library* *el-file-expander*))
              (or (symbolp (car form)) (el-symbol-with-pos-p (car form)))
              (not (eq (el-remove-pos (car form)) *el-current-function*))
              (not candidate)

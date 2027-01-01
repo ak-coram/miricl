@@ -1241,7 +1241,7 @@ jobs:
 
   mirimacs-prepare:
     name: Prepare mirimacs editors and generated libraries
-    needs: runtime
+    needs: [runtime, common-lisp-editors]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -1251,6 +1251,7 @@ jobs:
         with:
           just: 'true'
       - *runtime-images
+      - *common-lisp-tools
       - run: |
           just _js-tools
           node scripts/build-mirimacs.mjs miricl.wasm build/mirimacs build/mirimacs-work
@@ -1371,6 +1372,7 @@ jobs:
             !build/mirimacs/*.html
             !build/mirimacs/*.css
             !build/mirimacs/browser.mjs
+            !build/mirimacs/surface.mjs
             !build/mirimacs/canvas.mjs
             !build/mirimacs/worker.mjs
             !build/mirimacs/mirimacs-browser.wasm
@@ -1384,6 +1386,9 @@ jobs:
             !build/mirimacs/npm-run.mjs
             !build/mirimacs/terminal.mjs
             !build/mirimacs/node-files.mjs
+            !build/mirimacs/servers.mjs
+            !build/mirimacs/desktop*
+            !build/mirimacs/nw/**
             !build/mirimacs/mcp/**
             !build/mirimacs/mirimacs-node.wasm
           if-no-files-found: error

@@ -2,6 +2,18 @@
 (require 'cl-generic)
 (require 'map)
 
+;; Like GNU jsonrpc-shutdown, one method accepts an additional argument.
+(cl-defgeneric miriel-test-cleanup (object))
+(cl-defmethod miriel-test-cleanup ((object integer) &optional cleanup) (list object cleanup))
+(cl-defmethod miriel-test-cleanup ((object string)) object)
+(unless (and (equal (miriel-test-cleanup 2 t) '(2 t))
+             (equal (miriel-test-cleanup 3) '(3 nil))
+             (condition-case nil (progn (miriel-test-cleanup "a" t) nil)
+               (wrong-number-of-arguments t))
+             (condition-case nil (progn (miriel-test-cleanup 2 t t) nil)
+               (wrong-number-of-arguments t)))
+  (error "Method argument checking failed"))
+
 ;; The editor's Help signature keeps &key even though the dispatcher
 ;; receives the keywords as a rest argument.
 (when (fboundp 'cl-generic-p)

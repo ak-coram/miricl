@@ -5,6 +5,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parentPort, workerData} from 'node:worker_threads';
 import {extendImageAdapter} from './build-adapter.mjs';
+import {elispServer} from './build-miriel-editor.mjs';
 import {loadMiricl} from './miricl-loader.mjs';
 
 const {base, site, target, parallel, dictionaries, grammars, outputs, dataRoot, data, globals,
@@ -60,20 +61,34 @@ async function build() {
   }
   try {
     if (vm.evaluateClojure || vm.evaluateElisp) throw Error('Build mirimacs from plain miricl.');
+    for (const kind of ['swank', 'slynk', 'lsp']) {
+      const file = 'miricl-' + kind + '.wasm';
+      const bytes = await readFile(path.join(path.dirname(base), file));
+      abi.update(file).update(bytes);
+      vm.mountFile('/' + file, bytes);
+    }
+    const lsp = [...elispServer, 'mirimacs/lsp.lisp'];
+    vm.mountFile('/mirimacs/lsp-sources', lines(lsp));
     for (const file of [
       ...['packages', 'reader', 'runtime', 'numbers', 'builder', 'lower', 'cl-seq', 'cl-lib', 'library-loader',
         'eieio', 'struct', 'result-types', 'terminal', 'coding', 'ccl', 'json', 'json-reader', 'char-table', 'case-table',
         'category', 'syntax', 'regexp', 'completion', 'threads',
         'process', 'pipe', 'interop', 'time', 'session'].map(name => 'miriel/' + name + '.lisp'),
       'compatibility/utf8.lisp',
+      ...lsp,
+      'mirimacs/inferior-lisp.lisp',
       ...['buffer', 'properties', 'overlay', 'characters', 'charset-map', 'keymap', 'regexp', 'threads', 'motion', 'syntax', 'parse',
         'comments', 'scan', 'platform', 'window', 'configuration', 'bidi', 'elw', 'files', 'process', 'pipe',
         'evaluation', 'faces', 'commands']
         .map(name => 'mirimacs/' + name + '.lisp'),
       'miriel/target.el', 'miriel/interop.el', 'miriel/cl-generic.el', 'miriel/eieio.el',
       'mirimacs/editor.el',
+      'mirimacs/graphical.el',
+      'mirimacs/web.el',
+      'mirimacs/eglot.el',
+      'mirimacs/inferior-lisp.el',
       'mirimacs/cua.el',
-      ...(target === 'node' ? ['mirimacs/command-line.el'] : []),
+      ...(target === 'node' ? ['mirimacs/command-line.el', 'mirimacs/servers.lisp'] : []),
     ]) {
       const bytes = await read(file);
       abi.update(file).update(bytes);

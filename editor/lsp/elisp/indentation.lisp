@@ -1,6 +1,6 @@
 ;;;; The argument count before the body is the Lisp indentation
 ;;;; convention used in lisp-mode.el and in (declare (indent N)).
-(in-package #:miricl-lsp)
+(in-package #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp)
 
 (defun body-start (name doc)
   (cond ((member name '("defun" "defmacro" "defvar" "defconst" "defalias" "defsubst"

@@ -6,12 +6,11 @@
   (miricl-compiler::compiler-primitive 10 1 name))
 
 (defun editor-elw-entry (expanded)
-  ;; Resolve forward calls as in a compiled library. Macros can themselves
-  ;; load files and evaluate new source in the ordinary editor environment.
-  (let* ((*el-compiling-library* t)
-         (*el-file-expander*
+  ;; Preserve source closure metadata for equal, Edebug and subr-type in
+  ;; cached user files. Let macros evaluate new source outside file compilation.
+  (let* ((*el-file-expander*
            (lambda (form)
-             (let ((*el-compiling-library* nil) (*el-file-expander* nil))
+             (let ((*el-file-expander* nil))
                (el-macroexpand form nil t))))
          (unit (el-hir-unit nil
                  (lambda ()

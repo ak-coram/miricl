@@ -1,4 +1,4 @@
-// Each display owns a VM. Transfer keys and strings as values, never source.
+// Each editor owns a VM. Transfer keys and strings as values, never source.
 import {loadMiricl} from './miricl-loader.mjs';
 import {cells} from './display.mjs';
 
@@ -174,12 +174,12 @@ export function editorImports({
 }
 
 export async function openEditor({target, image, directory, file = '', columns = 80, rows = 22, onOutput,
-  jsBundle, moduleDirectory}) {
+  jsBundle, moduleDirectory, canvas = false, servers}) {
   let files, redisplay, cwd = '/', home = '/';
   const vm = await loadMiricl(image, {
-    onOutput, jsBundle, moduleDirectory,
+    onOutput: servers?.output ?? onOutput, jsBundle, moduleDirectory,
     processDirectory: target === 'node' ? name => files.processDirectory(name) : false,
-    imports: editorImports({
+    imports: {...servers?.imports, ...editorImports({
       redisplay: patch => redisplay?.(patch),
       save: (...args) => files.save(...args),
       makeDirectory: (name, modes) => files.makeDirectory(name, modes),
@@ -201,7 +201,7 @@ export async function openEditor({target, image, directory, file = '', columns =
       attributes: (name, follow) => files.attributes(name, follow),
       fileSystemInfo: name => files.fileSystemInfo(name),
       accessibleDirectory: name => files.accessibleDirectory(name),
-    }),
+    })},
   });
   try {
     if (target === 'node') {
@@ -217,6 +217,7 @@ export async function openEditor({target, image, directory, file = '', columns =
     } else if (target !== 'browser') throw Error('Expected node or browser.');
     const root = files && directory === undefined && process.platform === 'win32' ? files.root : false;
     const send = vm.elispFunction('mirimacs--connect')(target, root, directory !== undefined);
+    if (canvas) vm.elispFunction('mirimacs--attach-canvas')();
     let lines = [], faces, hover, overflow, top = 0;
     async function dispatch(kind, value = '', width = columns, height = rows, name = '') {
       if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0)
@@ -266,7 +267,10 @@ export async function openEditor({target, image, directory, file = '', columns =
     // A synchronous callback can request a quit while the command's
     // async callback is suspended at a scheduler checkpoint.
     const interrupt = vm.elispFunction('mirimacs--interrupt');
-    const editor = {dispatch, interrupt, vm, filesystem: files, close: () => vm.close()};
+    const editor = {dispatch, interrupt, vm, filesystem: files, close() {
+      servers?.close();
+      return vm.close();
+    }};
     // Lisp can request a frame in the middle of a command. Consume
     // every patch even when the display hasn't attached yet.
     redisplay = patch => {

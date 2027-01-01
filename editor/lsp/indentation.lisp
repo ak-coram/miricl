@@ -1,7 +1,7 @@
 ;;;; LSP formatting changes leading whitespace only. Walk each line once,
 ;;;; even for overlapping selections. All positions are in the original
 ;;;; snapshot, but alignment reflects earlier edits in the same response.
-(in-package #:miricl-lsp)
+(in-package #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp)
 
 (defun formatting-method-p (method)
   (member method '("textDocument/formatting" "textDocument/rangeFormatting"

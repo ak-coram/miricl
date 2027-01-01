@@ -17,6 +17,14 @@
 (defvar *el-process-output* nil)
 (defvar *el-process-waiters* nil)
 
+;; An in-image peer owns the other end of this pipe. Keep its octets
+;; separate from the editor's filter, which runs only at a wait point.
+(defstruct el-local-stream sender interrupt events tail closed)
+(js:define-import el-host-process-ready ("miriel" "processReady") () :void)
+
+(defun el-local-process-p (process)
+  (el-local-stream-p (el-process-handle process)))
+
 (defun el-process-wake ()
   ;; A synchronous host callback can signal a semaphore, but cannot
   ;; wait or run a filter. Each waiter registers before inspecting the
@@ -26,6 +34,14 @@
       (setq *el-process-waiters* nil)
       (dolist (gate waiters) (miricl-threads:signal-semaphore gate))))
   (values))
+
+(defun el-process-state-changed (process)
+  (el-process-wake)
+  ;; A display can also be idle outside the VM with no pending wait.
+  (let ((handle (el-process-handle process)))
+    (when (and (el-local-stream-p handle) (el-local-stream-events handle)
+               (not (el-process-command process)) (not (eq (el-process-filter process) t)))
+      (el-host-process-ready))))
 
 (setf (gethash 'el-process *el-order-keys*) #'el-process-name)
 
@@ -154,6 +170,36 @@
                 (funcall *el-detach-process* endpoint)))))))
     process))
 
+(defun el-local-pipe (name connect)
+  ;; CONNECT takes a receiver and returns a sender and optional interrupt
+  ;; function. Sender and receiver take octets, with NIL for EOF.
+  (let* ((coding (el-intern "utf-8-emacs-unix"))
+         (contact (list (el-intern ":name") name (el-intern ":coding") coding
+                        (el-intern ":noquery") t (el-intern ":buffer") nil))
+         (handle (make-el-local-stream)))
+    (el-connect-process
+     (el-prepare-process name t nil nil nil nil nil nil coding nil contact) nil nil
+     (lambda (process)
+       (setf (el-process-handle process) handle)
+       (flet ((receive (bytes)
+                (miricl-threads:without-interrupts
+                  (when (and (eq (el-process-handle process) handle)
+                             (not (el-local-stream-closed handle)))
+                    (unless (or (null bytes) (el-byte-string-p bytes))
+                      (el-error "Expected octets from local process ~A" name))
+                    (unless bytes (setf (el-local-stream-closed handle) t))
+                    ;; An empty chunk flushes a split character before
+                    ;; the terminal status, as on host-backed streams.
+                    (let ((cell (if bytes (list bytes) (list "" 0))))
+                      (if (el-local-stream-tail handle)
+                          (setf (cdr (el-local-stream-tail handle)) cell)
+                          (setf (el-local-stream-events handle) cell))
+                      (setf (el-local-stream-tail handle) (last cell)))
+                    (el-process-state-changed process)))))
+         (multiple-value-bind (send interrupt) (funcall connect #'receive)
+           (setf (el-local-stream-sender handle) send
+                 (el-local-stream-interrupt handle) interrupt)))))))
+
 (defun el-open-process (args pipe)
   (unless args (return-from el-open-process nil))
   (when (oddp (length args)) (el-signal "malformed-keyword-arg-list"))
@@ -214,13 +260,29 @@
 
 (defun el-process-control (process operation &optional argument)
   (declare (ignorable process operation argument))
+  (when (el-local-process-p process)
+    (let* ((handle (el-process-handle process))
+           (sender (el-local-stream-sender handle)))
+      (return-from el-process-control
+        (cond ((equal operation "pending") (length (el-local-stream-events handle)))
+              ((or (not sender) (el-local-stream-closed handle))
+               (if (equal operation "write") :closed nil))
+              ((equal operation "write") (funcall sender argument) t)
+              ((or (equal operation "end") (equal operation "dispose"))
+               (setf (el-local-stream-sender handle) nil)
+               (when (equal operation "dispose") (setf (el-local-stream-closed handle) t))
+               (funcall sender nil)
+               t)
+              (t (el-error "Unsupported local process operation ~A" operation))))))
   (miricl:target-case
     (:browser)
     (:wasi)
     (t
      (let* ((handle (or (el-process-handle process) (el-error "Process is closed")))
-            (value (js:from-js (if argument (js:invoke handle operation argument)
-                                   (js:invoke handle operation)))))
+            (value (js:from-js
+                    (cond ((equal operation "write") (js:invoke handle operation (el-string argument)))
+                          (argument (js:invoke handle operation argument))
+                          (t (js:invoke handle operation))))))
        (if (eq value js:+null+) :closed value)))))
 
 (defun el-process-live-p (process)
@@ -252,7 +314,8 @@
               (setq *el-processes* (delete process *el-processes*)))
             (when (el-process-live-p process)
               (when (and (or delete network) (el-process-handle process))
-                (el-process-control process (if pipe "discardStderr" "dispose"))
+                (el-process-control process (if (and pipe (not (el-local-process-p process)))
+                                                "discardStderr" "dispose"))
                 (setq errors (el-process-stderr process)))
               (setf (el-process-handle process) nil (el-process-stderr process) nil
                     (el-process-exit-status process) code
@@ -462,51 +525,54 @@
               (el-set features (remove name (el-value features)))
               (el-put name (el-intern "subfeatures") nil)))))))
 
-(miricl:target-case
-  (:browser)
-  (:wasi)
-  (t
-   (defun el-process-chunk-end (bytes spec)
-     ;; A split CRLF or UTF-8 character belongs to the next read. Keep
-     ;; each descriptor's suffix separate even when filters receive both.
-     (let ((size (length bytes)) (eol (el-coding-eol spec)))
-       (cond ((and (or (vectorp eol) (eql eol 1)) (= (aref bytes (1- size)) 13))
-              (1- size))
-             ((member (el-coding-category spec)
-                      (list (el-intern "coding-category-utf-8") (el-intern "coding-category-undecided")))
-              (loop for i downfrom (1- size) to (max 0 (- size 4))
-                    for byte = (aref bytes i)
-                    unless (<= #x80 byte #xbf)
-                      return (if (and (<= #xc2 byte #xf8) (< (- size i) (el-multibyte-width byte)))
-                                 i size)
-                    finally (return size)))
-             (t size))))
+(defun el-process-chunk-end (bytes spec)
+  ;; A split CRLF or UTF-8 character belongs to the next read. Keep
+  ;; each descriptor's suffix separate even when filters receive both.
+  (let ((size (length bytes)) (eol (el-coding-eol spec)))
+    (cond ((and (or (vectorp eol) (eql eol 1)) (= (aref bytes (1- size)) 13))
+           (1- size))
+          ((member (el-coding-category spec)
+                   (list (el-intern "coding-category-utf-8") (el-intern "coding-category-undecided")))
+           (loop for i downfrom (1- size) to (max 0 (- size 4))
+                 for byte = (aref bytes i)
+                 unless (<= #x80 byte #xbf)
+                   return (if (and (<= #xc2 byte #xf8) (< (- size i) (el-multibyte-width byte)))
+                              i size)
+                 finally (return size)))
+          (t size))))
 
-   (defun el-process-decode (process text stderr)
-     (let* ((coding (el-process-decoding process))
-            (spec (el-coding coding))
-            (pending (if stderr (el-process-pending-error process) (el-process-pending-output process)))
-            (bytes (map '(vector (unsigned-byte 8)) #'char-code text)))
-       (when pending (setq bytes (concatenate '(vector (unsigned-byte 8)) pending bytes)))
-       (let* ((end (if (zerop (length text)) (length bytes) (el-process-chunk-end bytes spec)))
-              (tail (when (< end (length bytes)) (subseq bytes end))))
-         (if stderr (setf (el-process-pending-error process) tail)
-             (setf (el-process-pending-output process) tail))
-         (when (zerop end) (return-from el-process-decode :partial))
-         (when tail (setq bytes (subseq bytes 0 end))))
-       (multiple-value-bind (result used)
-           (if (eq (el-coding-base spec) (el-intern "no-conversion"))
-               (values bytes coding)
-               (el-convert-string bytes coding nil t))
-         (setf (el-process-decoding process) used)
-         (el-set (el-intern "last-coding-system-used") used)
-         (if (eq (el-coding-base spec) (el-intern "raw-text"))
-             (el-utf8-encode result) result))))))
+(defun el-process-decode (process text stderr)
+  (let* ((coding (el-process-decoding process))
+         (spec (el-coding coding))
+         (pending (if stderr (el-process-pending-error process) (el-process-pending-output process)))
+         (bytes (if (stringp text) (map '(vector (unsigned-byte 8)) #'char-code text) text)))
+    (when pending (setq bytes (concatenate '(vector (unsigned-byte 8)) pending bytes)))
+    (let* ((end (if (zerop (length text)) (length bytes) (el-process-chunk-end bytes spec)))
+           (tail (when (< end (length bytes)) (subseq bytes end))))
+      (if stderr (setf (el-process-pending-error process) tail)
+          (setf (el-process-pending-output process) tail))
+      (when (zerop end) (return-from el-process-decode :partial))
+      (when tail (setq bytes (subseq bytes 0 end))))
+    (multiple-value-bind (result used)
+        (if (eq (el-coding-base spec) (el-intern "no-conversion"))
+            (values bytes coding)
+            (el-convert-string bytes coding nil t))
+      (setf (el-process-decoding process) used)
+      (el-set (el-intern "last-coding-system-used") used)
+      (if (eq (el-coding-base spec) (el-intern "raw-text"))
+          (el-utf8-encode result) result))))
 
 (defun el-take-process-event (process)
   ;; Drain pending chunks before terminal status. Network connections
   ;; also report opening and accept events at the same Lisp wait points.
-  (declare (ignorable process))
+  (when (el-local-process-p process)
+    (let* ((handle (el-process-handle process))
+           (event (car (el-local-stream-events handle))))
+      (return-from el-take-process-event
+        (when (and event (not (el-process-command process)) (not (eq (el-process-filter process) t)))
+          (pop (el-local-stream-events handle))
+          (unless (el-local-stream-events handle) (setf (el-local-stream-tail handle) nil))
+          (if (integerp event) event (el-process-decode process event nil))))))
   (miricl:target-case
     (:browser)
     (:wasi)
@@ -610,7 +676,8 @@
     (when stream (el-await-network process))
     (unless (and (el-process-handle process)
                  (or (el-process-pid process)
-                     (and stream (el-process-network-p process) (not (el-process-server-p process)))))
+                     (and stream (or (el-local-process-p process)
+                                     (and (el-process-network-p process) (not (el-process-server-p process)))))))
       (el-error "Process ~A is not running a program" (el-process-name process)))
     process))
 
@@ -619,7 +686,7 @@
   (let* ((process (el-active-child object t))
          (coding (el-coding-ending (or (el-process-encoding process) (el-intern "raw-text")) 0))
          (bytes (el-convert-string string coding t t))
-         (state (el-process-control process "write" (el-string bytes))))
+         (state (el-process-control process "write" bytes)))
     (setf (el-process-encoding process) coding)
     (el-set (el-intern "last-coding-system-used") coding)
     ;; A false result means the host already accepted this chunk. Wait
@@ -646,6 +713,11 @@
 ;; Only signal processes belonging to this session. Pipes lack a
 ;; controlling terminal, so CURRENT-GROUP has no effect.
 (defun el-send-process-signal (object signal)
+  (when (equal signal "SIGINT")
+    (let ((handle (el-process-handle (el-resolve-process object))))
+      (when (and (el-local-stream-p handle) (el-local-stream-interrupt handle))
+        (funcall (el-local-stream-interrupt handle))
+        (return-from el-send-process-signal object))))
   (unless (el-process-control (el-active-child object) "kill" signal)
     (el-error "Cannot send signal ~A to ~A" signal (print-elisp object)))
   object)
@@ -690,7 +762,7 @@
           (unless (el-process-live-p process) (el-error "Process is closed"))
           (setf (el-process-command process) stop
                 (el-process-status process) (el-connection-status process))
-          (el-process-wake))
+          (el-process-state-changed process))
         (el-send-process-signal process (if stop "SIGTSTP" "SIGCONT"))))
   object)
 (def-el "stop-process" (&optional process current-group)
@@ -745,7 +817,7 @@
   (el-check-process process)
   (when thread (el-check-thread thread))
   (setf (el-process-thread process) thread)
-  (el-process-wake)
+  (el-process-state-changed process)
   thread)
 (def-el "process-tty-name" (process &optional stream)
   (declare (ignore stream)) (el-check-process process) nil)
@@ -766,7 +838,7 @@
                (or filter (el-intern "internal-default-process-filter")))
     (when (or (el-process-pipe process) (el-process-network-p process))
       (el-process-contact-put process ":filter" (el-process-filter process)))
-    (el-process-wake)))
+    (el-process-state-changed process)))
 (def-el "process-sentinel" (process) (el-process-sentinel (el-check-process process)))
 (def-el "set-process-sentinel" (process sentinel)
   (prog1 (setf (el-process-sentinel (el-check-process process))

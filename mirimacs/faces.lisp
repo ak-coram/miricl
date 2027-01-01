@@ -15,9 +15,10 @@
 (def-el "display-graphic-p" (&optional display) (editor-frame-for display) nil)
 ;; frame.el takes over display-color-cells during startup.
 (el-defvar (el-intern "tty-defined-color-alist") nil)
+(el-defvar (el-intern "mirimacs--canvas") (miricl:target-case (:node nil) (:browser t)))
 (defun editor-tty-colors (&optional terminal)
   (editor-terminal terminal)
-  (miricl:target-case (:node 8) (:browser 16777216)))
+  (if (editor-variable "mirimacs--canvas") 16777216 8))
 (el-primitives
  ("display-color-cells" (&optional display) editor-tty-colors)
  ("tty-display-color-cells" (&optional terminal) editor-tty-colors))

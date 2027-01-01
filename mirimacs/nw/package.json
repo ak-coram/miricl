@@ -1,0 +1,12 @@
+{
+  "name": "mirimacs",
+  "main": "index.html",
+  "node-main": "main.cjs",
+  "chromium-args": "--enable-features=NWESM",
+  "single-instance": false,
+  "window": {
+    "title": "mirimacs",
+    "width": 1000,
+    "height": 720
+  }
+}

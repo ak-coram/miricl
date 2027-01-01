@@ -18,7 +18,8 @@ header {
 }
 svg { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; width: 17px; height: 17px }
 button { padding: 3px 8px; font: inherit }
-#open { margin-left: auto }
+#open, body[data-desktop] #keys { margin-left: auto }
+body[data-desktop] .browser-only { display: none }
 button[aria-pressed="true"] { color: HighlightText; background: Highlight; border-style: inset }
 #editor {
   --line: 1.25em;
@@ -104,6 +105,7 @@ button[aria-pressed="true"] { color: HighlightText; background: Highlight; borde
 body[data-state="failed"] #echo { color: var(--error, red); white-space: pre-wrap; flex: auto }
 kbd { font: 12px var(--mono); background: ButtonFace; border: 1px solid ButtonBorder; padding: 2px 5px }
 dialog { padding: 18px; border: 1px solid ButtonBorder; max-width: min(94vw, 29rem) }
+#external-link { overflow-wrap: anywhere }
 h2 { font-size: 17px; margin: 0 auto 0 0 }
 dl { display: grid; grid-template-columns: 1fr auto; gap: .75rem; margin-block: 1.5rem }
 dd { margin: 0; text-align: right }

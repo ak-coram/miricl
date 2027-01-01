@@ -5,11 +5,12 @@ import {compileEditor, editorSources, lispServer, lspEditing, runEditorBuild, ut
 import {editorAssets, editorLayout, splitEditors} from './editor-images.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
-const files = [
-  utf8, 'editor/lsp/common-lisp/documents.lisp', 'editor/lsp/common-lisp/syntax.lisp',
+export const elispServer = [
+  'editor/lsp/common-lisp/documents.lisp', 'editor/lsp/common-lisp/syntax.lisp',
   'editor/lsp/elisp/scanner.lisp', ...lspEditing, 'editor/lsp/elisp/indentation.lisp',
   'editor/lsp/elisp/analysis.lisp', 'editor/lsp/elisp/queries.lisp', ...lispServer,
 ];
+const files = [utf8, ...elispServer];
 const layout = editorLayout(['lsp'], () => ({utf8}), () => files);
 
 function build(kind, image = path.join(root, 'build/miriel/site/miriel.wasm'),

@@ -2,7 +2,7 @@
 ;;;; between complete reader objects. All offsets inside it are relative,
 ;;;; including comments and lint findings, so an edit moves a suffix
 ;;;; without walking its trees.
-(in-package #:miricl-lsp)
+(in-package #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp)
 
 (defstruct region start width count forms comments conditionals invalid lint opaque)
 (defstruct node begin finish region kind text children incomplete)

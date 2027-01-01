@@ -63,14 +63,15 @@ for (const [name, description, required] of [
 // in the tested Node site. npm compresses them together in the tarball.
 const name = 'mirimacs';
 const include = ['node.mjs', 'npm-run.mjs', 'terminal.mjs', 'display.mjs', 'host.mjs',
-  'node-files.mjs', 'miricl-loader.mjs', 'mirimacs-node.wasm', 'lisp.tar', 'mcp'];
+  'desktop-launch.mjs', 'desktop-options.json', 'desktop.mjs', 'graphical.mjs', 'web-reader.mjs', 'nw',
+  'node-files.mjs', 'servers.mjs', 'miricl-loader.mjs', 'mirimacs-node.wasm', 'lisp.tar', 'mcp'];
 const destination = path.join('build', 'npm', name);
 await fs.mkdir(destination, {recursive: true});
 for (const file of include)
   await fs.cp(path.join(site, file), path.join(destination, file), {recursive: true});
 const licenses = await Promise.all(['LICENSE', 'DEPENDENCY-LICENSES.txt'].map(file =>
   fs.readFile(path.join(site, file), 'utf8')));
-await metadata(name, 'Terminal editor with MCP and GNU Emacs Lisp compiled to WebAssembly',
+await metadata(name, 'Graphical and terminal editor with MCP and GNU Emacs Lisp compiled to WebAssembly',
   include, 'node.mjs', licenses.join('\n\n'));
 
 async function metadata(name, description, include, bin, notice) {

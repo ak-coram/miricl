@@ -42,6 +42,8 @@ function client(input, output) {
   return {send, request};
 }
 
+export {client as launcherLspClient};
+
 function site(uri, text) {
   const rows = text.split(/\r?\n/u);
   const line = rows.findLastIndex(row => row.includes('transform'));

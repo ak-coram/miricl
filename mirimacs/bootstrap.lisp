@@ -125,8 +125,7 @@
     (el-load path)
     (delete-file path))
   (editor-register-commands)
-  (dolist (source '("files.el" "isearch.el"))
-    (editor-bindings source))
+  (editor-bindings "files.el")
   (format t "Compiling deferred Elisp definitions~%")
   (el-finish-definitions)
   ;; Capture exactly the clean preload. Keep both public GNU closures and

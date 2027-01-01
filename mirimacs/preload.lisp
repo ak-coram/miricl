@@ -6,7 +6,7 @@
        ;; display. Keep the upstream definitions in their function cells.
        (display
          (loop for name in '("execute-extended-command" "eval-expression" "eval-last-sexp"
-                             "isearch-forward" "isearch-backward" "save-buffers-kill-terminal"
+                             "save-buffers-kill-terminal"
                              "keyboard-quit" "next-line" "previous-line" "undo" "write-file"
                              "save-buffer" "find-file" "kill-line" "delete-backward-char"
                              "backward-delete-char-untabify" "set-mark-command")

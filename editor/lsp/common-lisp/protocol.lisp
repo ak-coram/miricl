@@ -1,6 +1,6 @@
 ;;;; LSP 3.18. One serialized dispatcher owns the entire session, including
 ;;;; incremental edits, query snapshots, and all writes to the stream.
-(in-package #:miricl-lsp)
+(in-package #+mirimacs-elisp-lsp #:miriel-lsp #-mirimacs-elisp-lsp #:miricl-lsp)
 
 (js:define-import watch-client ("miriclLsp" "watch") (:i32) :void)
 
@@ -34,7 +34,7 @@
                   "documentOnTypeFormattingProvider" (js:object "firstTriggerCharacter" (string #\Newline))
                   "referencesProvider" t "documentHighlightProvider" t "workspaceSymbolProvider" t
                   "definitionProvider" t "documentSymbolProvider" t)))
-      (initialize-provider session)
+      (unless (session-open-buffers-only session) (initialize-provider session))
       (initialize-folding session text)
       (when pull
         (js:define-data-property reply "diagnosticProvider"

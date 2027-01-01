@@ -29,8 +29,8 @@ editor_node := 'MIRICL_TEST_LAUNCHER=' + quote(build_dir / 'miricl.js') + ' ' + 
 default:
     @just --list
 
-# Build the editors and MCP support from matching miricl.wasm and miricl-repl.wasm.
-build-mirimacs: _js-tools
+# Build the editors and MCP support with matching native server libraries.
+build-mirimacs: _js-tools build-swank build-slynk build-lsp
     {{ quote(node) }} scripts/build-mirimacs.mjs {{ quote(precompiled) }} {{ quote(mirimacs_site) }}
 
 [positional-arguments]
@@ -46,6 +46,7 @@ test-mirimacs: _test-mirimacs-editor _test-mirimacs-ert _test-mirimacs-adapters 
 
 _test-mirimacs-editor:
     {{ quote(node) }} mirimacs/tests/launcher.mjs {{ quote(mirimacs_site / 'node.mjs') }}
+    {{ quote(node) }} mirimacs/tests/servers.mjs {{ quote(mirimacs_site) }}
     {{ quote(node) }} mirimacs/tests/run.mjs {{ quote(mirimacs_site) }}
     {{ quote(node) }} mirimacs/tests/files.mjs {{ quote(mirimacs_site) }}
 
@@ -53,6 +54,9 @@ _test-mirimacs-ert:
     {{ quote(node) }} mirimacs/tests/ert.mjs {{ quote(mirimacs_site / 'mirimacs-node.wasm') }}
 
 _test-mirimacs-adapters:
+    {{ quote(node) }} mirimacs/tests/desktop-launch.mjs
+    {{ quote(node) }} mirimacs/tests/desktop.mjs {{ quote(mirimacs_site) }}
+    {{ quote(node) }} mirimacs/tests/web-reader.mjs
     {{ quote(node) }} mirimacs/tests/display.mjs {{ quote(mirimacs_site) }}
     {{ quote(node) }} mirimacs/tests/canvas.mjs
     {{ quote(node) }} mirimacs/tests/process.mjs {{ quote(mirimacs_site) }}

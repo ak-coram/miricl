@@ -50,11 +50,13 @@ export class DevFilesystem {
       throw new Error('Development file access requires an interpreter with asynchronous filesystem support.');
     // Slot 1 handles HTTPS and JavaScript modules outside development sessions too.
     // In a blob worker, location.href cannot resolve a relative path.
-    this.url = new URL(base === true ? '/' : base,
-      (slot ? null : globalThis.location?.href) ?? 'http://127.0.0.1:8000/');
-    if (!['http:', 'https:'].includes(this.url.protocol))
-      throw new TypeError('The development filesystem URL must use http: or https:.');
-    if (!this.url.pathname.endsWith('/')) this.url.pathname += '/';
+    if (base !== null) {
+      this.url = new URL(base === true ? '/' : base,
+        (slot ? null : globalThis.location?.href) ?? 'http://127.0.0.1:8000/');
+      if (!['http:', 'https:'].includes(this.url.protocol))
+        throw new TypeError('The development filesystem URL must use http: or https:.');
+      if (!this.url.pathname.endsWith('/')) this.url.pathname += '/';
+    }
     this.requests = new Set();
     this.cache = new Map();
     this.decoder = new TextDecoder('utf-8', {fatal: true});

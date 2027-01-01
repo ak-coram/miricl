@@ -1,6 +1,7 @@
 // Runs in Node and inside a fresh Chromium Worker after the page UI exits.
 export async function exercise({base, target, editorSource, nativeSource, charsetSource, directorySource, threadSources, facesSource,
-  languagesSource, oclosureSource, historySource, directory, processUnavailable, expressions}) {
+  languagesSource, oclosureSource, historySource, webSource, eglotSource, lspSource, inferiorLispSource,
+  directory, processUnavailable, expressions}) {
   const {openEditor} = await import(new URL('host.mjs', base));
   const image = new URL('mirimacs-' + target + '.wasm', base);
   const started = performance.now();
@@ -142,12 +143,34 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.region.from === 0 && frame.region.to === 1, 'Visible active region');
     await send('C-w', 'C-y', 'C-y');
     check(!frame.region && frame.lines[0] === 'λλ', 'Mark, kill and yank');
-    await send('RET', {text: 'one two three'}, 'M-b');
+    await send('RET', {text: 'one two three two'}, 'M-b', 'M-b');
     check(frame.column === 8, 'Word motion');
-    await send('C-a', 'C-s', {text: 'two'}, 'RET');
-    check(frame.column === 7, 'Incremental search');
-    await send('C-r', {text: 'one'}, 'C-g');
-    check(frame.column === 7, 'Abort search');
+    // Both displays consume patches painted during Isearch as well as
+    // the lazy highlights produced by its timer.
+    const background = column => {
+      const runs = frame.faces?.[1] ?? [];
+      for (let i = 0; i < runs.length; i += 3)
+        if (runs[i] <= column && column < runs[i + 1] && Array.isArray(runs[i + 2]))
+          return runs[i + 2][1];
+    };
+    await send('C-a', 'C-s', 't', 'w', 'o');
+    const active = background(4);
+    check(active != null && background(6) === active && background(7) == null,
+      'Highlight the current match immediately');
+    frame = await editor.dispatch('timer');
+    const other = background(14);
+    check(other != null && other !== active, 'Distinguish other visible matches');
+    await send('C-s');
+    check(background(4) === other && background(14) === active, 'Move the current Isearch highlight');
+    await send('C-g');
+    check(frame.column === 0 && !frame.faces?.[1]?.length, 'Clear both highlights and return on quit');
+    await send('C-s', {text: 'two'}, 'RET');
+    check(frame.column === 7 && !frame.faces?.[1]?.length && frame.lines[1] === 'one two three two',
+      'Paste into Isearch and accept without editing the buffer');
+    await send('C-r', {text: 'one'});
+    check(background(0) === active, 'Highlight a backward match');
+    await send('C-g');
+    check(frame.column === 7 && !frame.faces?.[1]?.length, 'Abort backward search');
     await send('C-x', 'C-c');
     check(!frame.quit && frame.row > 24, 'Unsaved changes must prompt');
     await send('C-g', 'C-x', 'b', {text: 'lines'}, 'RET');
@@ -196,6 +219,13 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.lines[0] === '', 'CUA kill, yank and undo');
     await send('M-x', {text: 'cua-mode'}, 'RET');
     check(/disabled/iu.test(frame.echo), 'Disable CUA mode');
+    for (const lexical of [false, true]) {
+      for (const [file, source] of [['lsp', lspSource], ['eglot', eglotSource],
+        ['inferior-lisp', inferiorLispSource], ['web', webSource]]) {
+        const test = await editor.vm.evaluateElisp(source, {mode: 'native', lexical, file: '/tests/' + file + '.el'});
+        check(test.value === file + '-ok', 'Failed ' + file + ' with lexical binding ' + lexical);
+      }
+    }
     await send('C-x', 'C-f', {text: 'sample.el'}, 'RET');
     check(frame.mode.includes('sample.el') && frame.mode.includes('Elisp'), 'Automatic Emacs Lisp mode');
     await send({text: '(buffer-substring-no-prop'}, 'M-TAB');
@@ -225,7 +255,9 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.y > 0 && frame.column === 0 && frame.windows[0].column === form.length,
       'Independent window points');
     await send('x', 'C-x', '3');
-    check(frame.windows?.length === 2 && frame.windows.every(win => win.lines[0] === ('x' + form).slice(0, win.width))
+    // Flymake can reserve a column for the diagnostic margin.
+    check(frame.windows?.length === 2 && frame.windows.every(win =>
+      win.lines[0] === ('x' + form).slice(0, win.width - (win.leftMargin ?? 0)))
       && frame.windows.some(win => win.y === frame.y && win.x === frame.width), 'Nested split and shared edit');
     frame = await editor.dispatch('resize', '', 100, 30);
     check(frame.windows.some(win => win.width === 100) &&

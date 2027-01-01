@@ -8,6 +8,11 @@
                   editor-load-user-library editor-read-elw editor-write-elw
                   editor-window-event editor-drag-edge editor-window-click editor-window-indicators
                   editor-help-echo editor-display-patch el-map-display-runs el-overlay-display-runs
+                  el-local-pipe el-read-process-output editor-lsp-writer editor-connect-lsp
+                  miricl-lsp::connect-dispatcher miricl-lsp::process-jobs miricl-lsp::query
+                  miricl-lsp::diagnostics miriel-lsp::connect-dispatcher
+                  miriel-lsp::process-jobs miriel-lsp::query miriel-lsp::diagnostics
+                  swank:create-server slynk:create-server editor-lisp-repl editor-connect-lisp
                   el-native-choice-value))
   (test-mirimacs-native symbol (symbol-function symbol)))
 (dolist (entry '(("backquote" "emacs-lisp/backquote.el") ("key-parse" "keymap.el")
@@ -23,6 +28,12 @@
                  ("cua-mode" "emulation/cua-base.el") ("cua-paste" "emulation/cua-base.el")
                  ("font-lock-fontify-keywords-region" "font-lock.el")
                  ("delete-selection-mode" "delsel.el")
+                 ("mirimacs--attach-canvas") ("mirimacs--display-colors")
+                 ("mirimacs--eglot-ensure") ("mirimacs--eglot-project")
+                 ("mirimacs--initialize-scratch") ("miricl") ("mirimacs--run-lisp")
+                 ("mirimacs--web-connect") ("mirimacs-web-browse-url")
+                 ("mirimacs-web--finish") ("mirimacs-web--render")
+                 ("mirimacs-web--document") ("mirimacs-web-stop")
                  ("mirimacs-test-command" nil)))
   (apply #'test-mirimacs-definition entry))
 ;; The named final stroke needs each captured native GNU body.

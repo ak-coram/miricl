@@ -91,7 +91,8 @@ function mirimacsBrowser(root) {
   return [
     {file: 'mirimacs/', kind: 'application', description: 'Browser editor at startup, including Emacs data files',
       files: ['index.html', 'style.css', 'browser.mjs', 'worker.mjs', 'canvas.mjs', 'display.mjs',
-        'host.mjs', 'miricl-loader.mjs', 'mirimacs-browser.wasm'].map(file => root + file)},
+        'surface.mjs', 'graphical.mjs', 'web-reader.mjs', 'host.mjs', 'miricl-loader.mjs',
+        'mirimacs-browser.wasm'].map(file => root + file)},
     {file: image, kind: 'wasm', description: 'Browser editor image (included in startup total)'},
     {file: root + 'lisp.tar', kind: 'data',
       description: 'Optional Emacs Lisp sources, fetched by byte range on demand'},

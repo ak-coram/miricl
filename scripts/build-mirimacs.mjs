@@ -5,7 +5,7 @@ import {availableParallelism} from 'node:os';
 import path from 'node:path';
 import {serialize} from 'node:v8';
 import {Worker} from 'node:worker_threads';
-import {bundle, loaderSource} from './build-adapter.mjs';
+import {writeDisplays} from './mirimacs-display.mjs';
 import {writeLibraries} from './mirimacs-archive.mjs';
 import {packageCharsets} from './mirimacs-charsets.mjs';
 import {packageDoc} from './mirimacs-doc.mjs';
@@ -44,6 +44,7 @@ const notices = ['GNU Emacs 31.1 (https://git.savannah.gnu.org/git/emacs.git, ' 
 notices.push('Lisp sources are in lisp.tar. The images contain Emacs data files from etc/.');
 notices.push('The DOC file contains primitive documentation from GNU Emacs src/.');
 notices.push(await readFile(path.join(upstream, 'COPYING'), 'utf8'));
+notices.push((await read('editor/NOTICE')).toString('utf8'));
 notices.push('Chinese input methods in lisp.tar retain the CXTERM and CCE notices in leim/quail/.');
 notices.push('Generated parsers in lisp.tar retain the Ecma and Python Software Foundation notices in cedet/semantic/wisent/.');
 notices.push('Unicode 17.0 character and emoji data (https://www.unicode.org/license.txt)');
@@ -79,12 +80,7 @@ for (const name of [...autoloadOutputs, ...indexes]) {
   if (catalog.includes(name) || generated.includes(name)) throw Error('Duplicate Lisp library ' + name);
 }
 catalog.push(...generated);
-for (const name of ['index.html', 'style.css', 'browser.mjs', 'worker.mjs', 'display.mjs', 'canvas.mjs', 'host.mjs', 'terminal.mjs'])
-  await write(name, await read('mirimacs/' + name));
-await write('node.mjs', await read('scripts/npm-bin.mjs'));
-await write('npm-run.mjs', await read('mirimacs/node.mjs'));
-await write('miricl-loader.mjs', await loaderSource());
-await write('node-files.mjs', await bundle('../mirimacs/node-files.mjs', {node: true}));
+await writeDisplays(site);
 await write('LICENSE', await read('LICENSE'));
 await write('DEPENDENCY-LICENSES.txt', notices.join('\n\n'));
 

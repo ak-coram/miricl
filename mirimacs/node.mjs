@@ -5,6 +5,8 @@ import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {openEditor} from './host.mjs';
 import {geometry, terminal} from './terminal.mjs';
+import {launchDesktop} from './desktop-launch.mjs';
+import {serverServices} from './servers.mjs';
 
 const image = path.join(import.meta.dirname, 'mirimacs-node.wasm');
 if (process.argv[2] === '--mcp') {
@@ -18,9 +20,9 @@ if (process.argv[2] === '--mcp') {
     launcher: 'mirimacs',
     open: (bytes, options) => openEditor({...options, target: 'node', image: bytes, directory: process.cwd()}),
   });
-} else {
-  const editor = await openEditor({target: 'node', image, ...geometry(process.stdout),
-    onOutput: text => process.stdout.write(text)});
+} else if (!await launchDesktop(process.argv.slice(2))) {
+  const servers = serverServices();
+  const editor = await openEditor({target: 'node', image, ...geometry(process.stdout), servers});
   // Keep the terminal and MCP streams untouched unless the batch
   // minibuffer requests input. One chunk can contain several replies.
   let input, pending = Buffer.alloc(0);
@@ -52,7 +54,6 @@ if (process.argv[2] === '--mcp') {
     }
   }
   try {
-    const launch = editor.vm.elispFunction('mirimacs--launcher')();
     const exited = Promise.withResolvers();
     function exit(status) {
       // Suspend the guest until the finally block closes its VM. Let Node
@@ -61,7 +62,7 @@ if (process.argv[2] === '--mcp') {
       return new Promise(() => {});
     }
     const tty = !!(process.stdin.isTTY && process.stdout.isTTY);
-    const result = await Promise.race([launch(process.argv.slice(2), tty, exit, readLine), exited.promise]);
+    const result = await Promise.race([servers.launch(editor, process.argv.slice(2), tty, exit, readLine), exited.promise]);
     if (result.error) throw Error(result.error.replace(/[\x00-\x1f\x7f-\x9f]/gu, '?'));
     if (result.terminal) {
       editor.frame = await editor.dispatch('resize');

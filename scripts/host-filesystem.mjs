@@ -15,7 +15,9 @@ function outputBytes(filename, bytes) {
 
 export class HostFilesystem extends DevFilesystem {
   constructor(interpreter, directory = '.', writable = false) {
-    super(interpreter);
+    // This service reads local files. A desktop host can have a non-HTTP
+    // document location, which is unrelated to the filesystem mount.
+    super(interpreter, null);
     this.root = path.resolve(directory);
     if (writable) {
       this.vm['filesystem-services'].set(2, this.serviceFunction);

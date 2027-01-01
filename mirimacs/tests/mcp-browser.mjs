@@ -35,12 +35,12 @@ export async function testBrowserMcp(site, page) {
     assert.match((await evaluate('../../tests/fixtures/mcp/error.el')).error, /mcp-unknown/i);
     const result = await evaluate('mcp-browser.el');
     assert.equal(result.value, '"typed"', JSON.stringify(result));
-    await page.wait('paint.rows[0]?.text === "typed via MCP"');
+    await page.wait('paint.rows[2]?.text === "typed via MCP"');
     const reload = await complete(call, await call('dev_reload', {...target, browserId: browser.id}));
     assert.ok(reload.reloaded, reload.error);
     assert.notEqual(reload.browserId, browser.id);
     assert.equal((await evaluate('mcp-browser.el', reload.browserId)).value, '""');
-    await page.wait('paint.rows[0]?.text === " via MCP"');
+    await page.wait('paint.rows[2]?.text === " via MCP"');
   } finally {
     try {
       if (target.instance) {
