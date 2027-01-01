@@ -387,16 +387,28 @@
           (el-invalid-read (1- i) "?"))))
     (values code i)))
 
-(defun el-byte-string-p (object)
-  (and (vectorp object) (not (stringp object)) (typep object '(vector (unsigned-byte 8)))))
+;; Callers exclude simple vectors and CL strings first. For byte and wide
+;; strings miricl reports (UNSIGNED-BYTE 8) and (UNSIGNED-BYTE 32) even on
+;; adjustable and displaced views. Read the element type once to avoid
+;; upgrading those type specifiers on every TYPEP.
+(defun el-unsigned-vector-width (object)
+  (let ((type (array-element-type object)))
+    (and (consp type) (eq (car type) 'unsigned-byte) (second type))))
 
-;; Only strings containing Emacs-specific codes need integer storage.
-;; Keep ordinary CL characters within Unicode even during printing.
+(defun el-byte-string-p (object)
+  (and (vectorp object) (not (stringp object)) (not (simple-vector-p object))
+       (eql (el-unsigned-vector-width object) 8)))
+
+;; Wide storage preserves Emacs-specific codes and distinguishes multibyte
+;; strings even when they are empty or contain only ASCII.
 (defun el-wide-string-p (object)
-  (and (vectorp object) (not (stringp object)) (typep object '(vector (unsigned-byte 32)))))
+  (and (vectorp object) (not (stringp object)) (not (simple-vector-p object))
+       (eql (el-unsigned-vector-width object) 32)))
 
 (defun el-string-p (object)
-  (or (stringp object) (el-byte-string-p object) (el-wide-string-p object)))
+  (or (stringp object)
+      (and (vectorp object) (not (simple-vector-p object))
+           (case (el-unsigned-vector-width object) ((8 32) t)))))
 
 ;; CLEAR-STRING can change both element type and length. Keep the
 ;; original vector as the guest object, including in EQ tables, and
@@ -913,14 +925,21 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
         (format out "~D" number))))
 
 (defun el-printed-string (value &optional noescape)
-  (let ((out (make-string-output-stream)) extra)
-    (let* ((stack (list (cons :object value))) (active (make-hash-table :test 'eq))
-           (gensyms (el-cell (el-intern "print-gensym")))
-           (characters (el-cell (el-intern "print-integers-as-characters")))
-           (numbers (when (el-cell (el-intern "print-circle")) (el-print-numbers value gensyms)))
-           (quoted (el-cell (el-intern "print-quoted"))) (depth 0)
-           (limit (el-cell (el-intern "print-length")))
-           (max-level (el-cell (el-intern "print-level"))) (level 0))
+  (let* ((gensyms (el-cell (el-intern-literal "print-gensym")))
+         (characters (el-cell (el-intern-literal "print-integers-as-characters")))
+         (circle (el-cell (el-intern-literal "print-circle")))
+         (numbers (when circle (el-print-numbers value gensyms)))
+         (quoted (el-cell (el-intern-literal "print-quoted")))
+         (limit (el-cell (el-intern-literal "print-length")))
+         (max-level (el-cell (el-intern-literal "print-level"))))
+    ;; Without numbering, an unquoted string needs no traversal. Keep a
+    ;; fresh, property-free snapshot for mutable results and function streams.
+    ;; EL-STRING already copies when converting byte or wide storage.
+    (when (and noescape (not circle) (el-string-p value))
+      (let ((data (el-string-data value)))
+        (return-from el-printed-string (if (stringp data) (copy-seq data) (el-string data)))))
+    (let ((out (make-string-output-stream)) extra (depth 0) (level 0)
+          (stack (list (cons :object value))) (active (make-hash-table :test 'eq)))
       (unless (and (typep limit 'fixnum) (>= limit 0)) (setq limit nil))
       (unless (typep max-level 'fixnum) (setq max-level nil))
       (flet ((queue (op x) (push (cons op x) stack))
@@ -1011,8 +1030,8 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                     (when items (queue :fields items))
                     (queue :text " data ("))
                   (queue :fields header)))
-               (t (el-print-unreadable x out noescape))))))))
-    (el-restore-string-codes (get-output-stream-string out) extra)))
+               (t (el-print-unreadable x out noescape)))))))
+      (el-restore-string-codes (get-output-stream-string out) extra))))
 
 (defun print-elisp (value &optional noescape)
   "Render an Elisp value for a host that accepts Unicode text."

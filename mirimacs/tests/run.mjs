@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {loadMiricl} from '../../scripts/miricl-loader.mjs';
+import {mountLibraryCompilerSources} from '../../scripts/mirimacs-libraries.mjs';
 import {testEieioAutoload} from '../../miriel/tests/eieio.mjs';
 import {exercise} from './exercise.mjs';
 import {reportHistory} from './history.mjs';
@@ -94,7 +95,8 @@ try {
   }
   vm.mountFile('/mirimacs/tests/library-functions.el', Buffer.from(await read('library-functions.el')));
   vm.mountFile('/mirimacs/tests/launcher.el', Buffer.from(await read('launcher.el')));
-  for (const file of ['../library-literals.lisp', '../compile-library.lisp', 'native-entry.lisp', 'library-functions.lisp']) {
+  await mountLibraryCompilerSources(vm);
+  for (const file of ['../library-compiler.lisp', 'native-entry.lisp', 'library-functions.lisp']) {
     const result = await vm.evaluateAsync(await read(file), {source: '/mirimacs/tests/' + file, eof: true});
     assert.ok(!result.incomplete && !result.quit, file);
   }

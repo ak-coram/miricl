@@ -124,6 +124,12 @@
 
 ;; GNU chartab.c maps the decoded values of indexed Unicode properties.
 ;; aref and char-table-range still expose their raw indices.
+(defun el-char-property-slots (table)
+  (let ((slots (el-char-table-extras table)))
+    (and (= (length slots) 5)
+         (el-eq (el-char-table-purpose table) (el-intern-literal "char-code-property-table"))
+         slots)))
+
 (defun el-property-values (slots)
   (let ((values (aref slots 4)))
     (unless (and (vectorp values) (not (el-string-p values)) (not (bit-vector-p values)))
@@ -137,12 +143,10 @@
       value))
 
 (defun el-map-char-table (function table)
-  (let* ((slots (el-char-table-extras (el-check-char-table table)))
-         (property (and (= (length slots) 5)
-                        (eq (el-char-table-purpose table) (el-intern "char-code-property-table")))))
+  (let ((slots (el-char-property-slots (el-check-char-table table))))
     (loop for (a b v) in (el-char-spans table 0 #x3fffff)
           do (el-funcall function (if (= (1+ a) b) a (cons a (1- b)))
-                         (if property (el-unicode-value slots v) v))))
+                         (if slots (el-unicode-value slots v) v))))
   nil)
 
 (defun el-char-extras (table n)

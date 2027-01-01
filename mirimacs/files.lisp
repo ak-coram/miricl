@@ -23,6 +23,39 @@
                 "find-file-hook" "before-save-hook" "after-save-hook" "after-insert-file-functions"))
   (el-defvar (el-intern name) nil))
 
+(defun editor-handler-excludes-p (operations operation)
+  ;; Only a proper, nonempty list can rule out this operation. Defer
+  ;; malformed-list errors until the handler would actually be selected.
+  (and (consp operations)
+       (loop repeat (el-list-length operations t)
+             while (consp operations)
+             when (eql (pop operations) operation) return nil
+             finally (return (null operations)))))
+
+(defun editor-handler-position (pattern path ops operation)
+  ;; GNU fast_string_match validates even excluded patterns. A positive
+  ;; minimum rules out syntax, category and case lookups in the matcher
+  ;; when the fold table is explicitly NIL.
+  (multiple-value-bind (program groups syntax minimum leading) (el-regexp-parse pattern)
+    (when (plusp minimum)
+      (when (editor-handler-excludes-p ops operation)
+        (return-from editor-handler-position nil))
+      ;; Check the fixed prefix before scanning for a required delimiter.
+      ;; A bare final literal is mandatory even after alternatives.
+      (when (eq (car program) :start)
+        (let ((tail (cdr program)) (i 0))
+          (loop while (integerp (car tail))
+                do (unless (and (< i (length path)) (= (pop tail) (char-code (char path i))))
+                     (return-from editor-handler-position nil))
+                   (incf i))
+          (unless tail (return-from editor-handler-position 0))
+          (let ((code (car (last tail))))
+            (when (and (integerp code) (not (el-nonscalar-p code))
+                       (not (position (code-char code) path :start i)))
+              (return-from editor-handler-position nil))))))
+    (first (el-match-regexp-program program groups syntax minimum leading nil
+                                    path 0 nil 0 (length path) nil nil nil))))
+
 (defun editor-file-handler (filename operation)
   (unless (el-string-p filename) (el-wrong-type "stringp" filename))
   ;; The latest match start wins. Keep the first handler on ties, and
@@ -34,16 +67,15 @@
     (unless handlers (return-from editor-file-handler nil))
     (el-list-length handlers)
     (el-list-length inhibited)
-    (progv (list (el-intern-literal "case-fold-search")) (list nil)
-      (dolist (entry handlers result)
-        (when (and (consp entry) (el-string-p (car entry)))
-          (let* ((handler (cdr entry))
-                 (ops (and (symbolp handler) (el-get handler (el-intern-literal "operations"))))
-                 (position (first (el-match-string-indices (car entry) path 0))))
-            (when (and position (> position best) (not (member handler inhibited))
-                       (or (null ops) (progn (el-list-length ops) (member operation ops))))
-              (when *editor-catalog-search* (setq *editor-catalog-search* nil))
-              (setq result handler best position))))))))
+    (dolist (entry handlers result)
+      (when (and (consp entry) (el-string-p (car entry)))
+        (let* ((handler (cdr entry))
+               (ops (and (symbolp handler) (el-get handler (el-intern-literal "operations"))))
+               (position (editor-handler-position (car entry) path ops operation)))
+          (when (and position (> position best) (not (member handler inhibited))
+                     (or (null ops) (progn (el-list-length ops) (member operation ops))))
+            (when *editor-catalog-search* (setq *editor-catalog-search* nil))
+            (setq result handler best position)))))))
 
 (defun editor-filename-string (name)
   (unless (el-string-p name) (el-wrong-type "stringp" name))
@@ -431,10 +463,10 @@
             (el-check-property-edit text start end new)
             ;; coding.c deletes first. Point inside the region moves to
             ;; its start, while advancing markers move to its new end.
-            (let ((point (el-point))
-                  (inside (loop for m in (el-text-markers text)
-                                when (and (el-marker-advance m) (< start (el-marker-position m) end))
-                                  collect m)))
+            (let ((point (el-point)) inside)
+              (el-do-text-markers (m text)
+                (when (and (el-marker-advance m) (< start (el-marker-position m) end))
+                  (push m inside)))
               (el-commit-replacement start end new nil)
               (dolist (m inside)
                 (when (el-marker-buffer m) (setf (el-marker-position m) (+ start (length new)))))

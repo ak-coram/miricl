@@ -117,6 +117,33 @@
                (= (next-overlay-change 6) 7))
     (error "Narrowed overlay boundaries, validation or recovery failed")))
 
+;; Property and boundary searches must follow the relocated endpoints
+;; across a change of representation and a move within the same text.
+(with-temp-buffer
+  (insert "äxy")
+  (let ((mark (copy-marker 2)) (ov (make-overlay 2 3)))
+    (overlay-put ov 'payload 'x)
+    (set-buffer-multibyte nil)
+    (unless (and (= 3 (marker-position mark) (next-overlay-change 1))
+                 (= 4 (previous-overlay-change (point-max)))
+                 (eq (cdr (get-char-property-and-overlay 3 'payload)) ov))
+      (error "Lost an overlay while converting to unibyte text"))
+    (let ((view (make-indirect-buffer (current-buffer) (generate-new-buffer-name " *overlay*"))))
+      (unwind-protect
+          (progn
+            (move-overlay ov 3 4 view)
+            (unless (and (null (get-char-property 3 'payload))
+                         (= (next-overlay-change 1) (point-max))
+                         (with-current-buffer view
+                           (let ((span (overlays-at 3)))
+                             (and (eq (car span) ov) (not (cdr span))
+                                  (eq (get-char-property 3 'payload) 'x)
+                                  (= (next-overlay-change 3) 4)))))
+              (error "Moved overlay visible in the wrong buffer")))
+        (kill-buffer view)))
+    (unless (and (not (overlay-buffer ov)) (eq (marker-buffer mark) (current-buffer)))
+      (error "Killing an indirect buffer detached the wrong markers"))))
+
 (with-temp-buffer
   (insert "aü日")
   (let ((a (copy-marker 3)) (b (copy-marker 3 t))

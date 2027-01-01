@@ -59,6 +59,25 @@
   (unless (eq (nth 2 (subr-type (eval form t))) t)
     (error "Applied a predicate to an untested value in %S" form)))
 
+;; A late macro can change the next predicate on every call, even
+;; after its expansion has been installed and its name made void.
+(let ((prepare (make-symbol "prepare")) (check (make-symbol "check")))
+  (fset check (symbol-function 'integerp))
+  (let* ((form `(lambda (x)
+                  (if (and (,prepare ,check) (,check x)) x (error "Rejected"))))
+         (fn (eval form lexical-binding)))
+    (unless (and (eq (nth 2 (subr-type fn)) (if lexical-binding 'integer t))
+                 (condition-case nil (progn (funcall fn 2) nil) (void-function t)))
+      (error "Lost the later predicate or resolved an unknown call early"))
+    (fset prepare (cons 'macro (lambda (target)
+                                (list 'fset (list 'quote target) '(symbol-function 'identity)))))
+    (unless (and (eq (nth 2 (subr-type fn)) t) (equal (funcall fn "first") "first"))
+      (error "Retained the predicate after defining the macro"))
+    (fmakunbound prepare)
+    (fset check (symbol-function 'integerp))
+    (unless (and (eq (nth 2 (subr-type fn)) t) (equal (funcall fn "again") "again"))
+      (error "Ignored a cached macro expansion after fmakunbound"))))
+
 ;; Both the comparisons and the addition justify the reflected interval.
 (let ((sum (make-symbol "sum")) (bound (make-symbol "bound")))
   (fset sum (symbol-function '+))

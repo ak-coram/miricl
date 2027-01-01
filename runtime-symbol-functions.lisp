@@ -65,67 +65,108 @@
 (define-runtime-function $clear-binding-cache () ()
   #@(global.set $binding-cache-environment (ref.null eq))
   #@(global.set $binding-cache-prefix (ref.null eq))
+  #@(global.set $binding-cache-valid (i32.const 0))
   #@(global.set $binding-cache-misses (i32.const 0))
+  #@(global.set $binding-cache-occupied (i32.const 0))
   #@(array.fill $digits (global.get $binding-cache-ids) (i32.const 0) (i32.const -1) (i32.const 32))
   #@(array.fill $objects (global.get $binding-cache-cells) (i32.const 0) (ref.null eq) (i32.const 32)))
 
-(defun dynamic-binding-step-wat (match)
+(defun dynamic-binding-step-wat (match &optional link-id)
   ;; Native records share the immutable parent chain with source bindings
   ;; whose cons links refer to existing lexical cells. Only locations are
   ;; cached. Neither resident value nor bound state is stable across calls.
-  `(if (ref.test (ref $bound-context) (local.get $scan))
-    (then
-      (local.set $binding (local.get $scan))
-      (if (i32.eq (struct.get $bound-context $id (ref.cast (ref $bound-context) (local.get $scan))) (local.get $id))
-        (then ,match))
-      (local.set $scan (struct.get $native-context $variables (ref.cast (ref $bound-context) (local.get $scan)))))
-    (else
-      (local.set $binding (struct.get $cons $car (ref.cast (ref $cons) (local.get $scan))))
-      (if (i32.eq (struct.get $obj $n (ref.cast (ref $obj) (local.get $binding))) (local.get $id))
-        (then ,match))
-      (local.set $scan (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $scan)))))))
+  (flet ((check (id)
+           `(if (i32.eq ,(if link-id `(local.tee ,link-id ,id) id) (local.get $id))
+              (then ,match))))
+    `(if (ref.test (ref $bound-context) (local.get $scan))
+      (then
+        (local.set $binding (local.get $scan))
+        ,(check '(struct.get $bound-context $id (ref.cast (ref $bound-context) (local.get $scan))))
+        (local.set $scan (struct.get $native-context $variables (ref.cast (ref $bound-context) (local.get $scan)))))
+      (else
+        (local.set $binding (struct.get $cons $car (ref.cast (ref $cons) (local.get $scan))))
+        ,(check '(struct.get $obj $n (ref.cast (ref $obj) (local.get $binding))))
+        (local.set $scan (struct.get $cons $cdr (ref.cast (ref $cons) (local.get $scan))))))))
+
+(define-runtime-function $resolve-dynamic-binding (($scan :nullable-object) ($id i32) ($old i32)) (:nullable-object)
+  (:locals ($binding :nullable-object) ($link-id i32) ($occupied i32))
+  ;; A complete walk marks every occupied slot in the cached suffix.
+  ;; The suffix is nonempty, so zero means we have no summary yet.
+  ;; I32.SHL uses the same low five ID bits as the cache index.
+  #@(block $found
+    (block $absent
+      (if (global.get $binding-cache-occupied)
+        (then
+          (br_if $absent (i32.eqz (i32.and (global.get $binding-cache-occupied)
+            (i32.shl (i32.const 1) (local.get $id))))))
+        ;; Collect only on a collision. A reset fills the ID table with
+        ;; -1, so a walk starting in the middle never qualifies.
+        (else
+          (if (i32.ne (local.get $old) (i32.const -1))
+            (then
+              (loop $record
+                ,(dynamic-binding-step-wat '(br $found) '$link-id)
+                (local.set $occupied (i32.or (local.get $occupied) (i32.shl (i32.const 1) (local.get $link-id))))
+                (br_if $record (i32.eqz (ref.is_null (local.get $scan)))))
+              (global.set $binding-cache-occupied (local.get $occupied))
+              (br $absent)))))
+      (loop $seek
+        (br_if $absent (ref.is_null (local.get $scan)))
+        ,(dynamic-binding-step-wat '(br $found))
+        (br $seek)))
+    (return (ref.null eq)))
+  #@(local.get $binding))
 
 (define-runtime-function $dynamic-binding (($id i32)) (:nullable-object)
-  (:locals ($binding :nullable-object) ($slot i32) ($scan :nullable-object))
+  (:locals ($binding :nullable-object) ($slot i32) ($scan :nullable-object) ($old i32)
+           ($count i32) ($bit i32))
   ;; Callers establish a nonempty dynamic chain. Its links are immutable,
   ;; so cache locations and misses, never values or globals. An unbound
   ;; location still hides the global.
+  #@(local.set $scan (global.get $dynamic-variables))
+  #@(local.set $slot (i32.and (local.get $id) (i32.const 31)))
+  #@(local.set $bit (i32.shl (i32.const 1) (local.get $slot)))
+  ;; Once this exact prefix has been checked for the resident ID,
+  ;; repeated reads and writes can reuse its location or absence.
+  #@(if (ref.eq (local.get $scan) (global.get $binding-cache-prefix))
+    (then
+      (if (i32.and (global.get $binding-cache-valid) (local.get $bit))
+        (then
+          (if (i32.eq (array.get $digits (global.get $binding-cache-ids) (local.get $slot)) (local.get $id))
+            (then (return (array.get $objects (global.get $binding-cache-cells) (local.get $slot)))))))))
   ;; Look through short extensions before disturbing the caller's cache.
   ;; Reaching its root after excluding each newer binding permits both
   ;; positive and negative entries. A deeper miss or the end of a
   ;; short unrelated chain resets the cache to the current root.
   ;; Each skipped link excluded exactly this name.
-  #@(local.set $scan (global.get $dynamic-variables))
   #@(block $cached
-    (block $reset (loop $next
-      (br_if $cached (ref.eq (local.get $scan) (global.get $binding-cache-environment)))
-      ,(dynamic-binding-step-wat '(return (local.get $binding)))
-      (br_if $reset (ref.is_null (local.get $scan)))
-      (br_if $next (i32.lt_u (local.tee $slot (i32.add (local.get $slot) (i32.const 1))) (i32.const 4)))))
+    (block $reset
+      (loop $next
+        (br_if $cached (ref.eq (local.get $scan) (global.get $binding-cache-environment)))
+        ,(dynamic-binding-step-wat '(return (local.get $binding)))
+        (br_if $reset (ref.is_null (local.get $scan)))
+        (br_if $next (i32.lt_u (local.tee $count (i32.add (local.get $count) (i32.const 1))) (i32.const 4))))
+      ;; The fourth link may also have led to the cached root.
+      (br_if $cached (ref.eq (local.get $scan) (global.get $binding-cache-environment))))
     (call $clear-binding-cache)
     (global.set $binding-cache-environment (global.get $dynamic-variables)))
-  #@(local.set $slot (i32.and (local.get $id) (i32.const 31)))
-  #@(if (i32.eq (array.get $digits (global.get $binding-cache-ids) (local.get $slot)) (local.get $id))
+  #@(local.set $old (array.get $digits (global.get $binding-cache-ids) (local.get $slot)))
+  #@(if (i32.eq (local.get $old) (local.get $id))
     (then (local.set $binding (array.get $objects (global.get $binding-cache-cells) (local.get $slot))))
     (else
-      (block $found
-        (block $absent (loop $seek
-          (br_if $absent (ref.is_null (local.get $scan)))
-          ,(dynamic-binding-step-wat '(br $found))
-          (br $seek)))
-        (local.set $binding (ref.null eq)))
+      (local.set $binding (call $resolve-dynamic-binding (local.get $scan) (local.get $id) (local.get $old)))
       (array.set $digits (global.get $binding-cache-ids) (local.get $slot) (local.get $id))
       (array.set $objects (global.get $binding-cache-cells) (local.get $slot) (local.get $binding))))
-  ;; A short extension can stay active for many reads and writes.
-  ;; Certify misses only for IDs observed through the entire prefix.
-  ;; Changing an ID in the shared table also replaces its miss bit.
+  ;; Changing the prefix invalidates both masks. Replacing an ID
+  ;; updates its validity and the miss bit used by $unshadowed-cell.
   #@(if (i32.eqz (ref.eq (global.get $binding-cache-prefix) (global.get $dynamic-variables)))
     (then (global.set $binding-cache-prefix (global.get $dynamic-variables))
+          (global.set $binding-cache-valid (i32.const 0))
           (global.set $binding-cache-misses (i32.const 0))))
-  #@(local.set $slot (i32.shl (i32.const 1) (local.get $slot)))
+  #@(global.set $binding-cache-valid (i32.or (global.get $binding-cache-valid) (local.get $bit)))
   #@(global.set $binding-cache-misses
-    (select (i32.or (global.get $binding-cache-misses) (local.get $slot))
-      (i32.and (global.get $binding-cache-misses) (i32.xor (local.get $slot) (i32.const -1)))
+    (select (i32.or (global.get $binding-cache-misses) (local.get $bit))
+      (i32.and (global.get $binding-cache-misses) (i32.xor (local.get $bit) (i32.const -1)))
       (ref.is_null (local.get $binding))))
   #@(local.get $binding))
 
@@ -1144,12 +1185,15 @@
   #@(global $dynamic-variables (mut (ref null eq)) (ref.null eq))
   #@(global $binding-cache-environment (mut (ref null eq)) (ref.null eq))
   #@(global $binding-cache-prefix (mut (ref null eq)) (ref.null eq))
+  #@(global $binding-cache-valid (mut i32) (i32.const 0))
   #@(global $binding-cache-misses (mut i32) (i32.const 0))
+  #@(global $binding-cache-occupied (mut i32) (i32.const 0))
   #@(global $binding-cache-ids (ref $digits) (array.new $digits (i32.const -1) (i32.const 32)))
   #@(global $binding-cache-cells (ref $objects) (array.new_default $objects (i32.const 32)))
   #@(global $unbound-symbol (mut i32) (i32.const 0))
   #@(func (export "unbound-symbol") (result i32) (global.get $unbound-symbol))
-  ($require-symbol) ($check-variable) ($constant-symbol-p) ($install-keyword) ($clear-binding-cache) ($dynamic-binding) ($value-binding) ($unshadowed-cell) ($boundp) ($symbol-value)
+  ($require-symbol) ($check-variable) ($constant-symbol-p) ($install-keyword) ($clear-binding-cache) ($resolve-dynamic-binding)
+  ($dynamic-binding) ($value-binding) ($unshadowed-cell) ($boundp) ($symbol-value)
   ($float-trapped) ($set-symbol-value) ($define-constant) ($makunbound) ($symbol-plist) ($set-symbol-plist) ($property-set-location) ($get-properties-native) ($property-value) ($getf-native) ($property-link-cell) ($property-list-edit) ($property-list-edit-values)
   ($property-cell) ($put-property-box) ($remove-property-box) ($put-property) ($remprop) ($copy-list)
   ($wrapper-source-function) ($function-marker) ($function-name-or-env) ($function-attribute)

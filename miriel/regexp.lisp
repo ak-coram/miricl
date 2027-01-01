@@ -323,11 +323,16 @@
                ((:word :space :punct :nonascii :ascii) (el-skip-class-p class code table))
                (otherwise (and (< code #x110000) (el-skip-class-p class code table))))))))
 
-(defun el-regexp-one (item s i fold table properties)
+(defun el-regexp-literal-p (item s i fold)
+  ;; A malformed mapping can signal. Only a mismatch consults the live
+  ;; table, first for the input character and then for the pattern.
+  (let ((code (el-multibyte-code s i)))
+    (or (= code item)
+        (and fold (= (el-case-fold-code code fold) (el-case-fold-code item fold))))))
+
+(defun el-regexp-class-p (item s i fold table properties)
   (let ((c (el-multibyte-code s i)))
-    (cond ((integerp item) (or (= c item)
-                               (and fold (= (el-case-fold-code c fold) (el-case-fold-code item fold)))))
-          ((eq item :any) (/= c 10))
+    (cond ((eq item :any) (/= c 10))
           (t
            (let ((match
                    (case (car item)
@@ -347,16 +352,19 @@
           when (or pair data) do (push (cdr pair) data) (push (car pair) data))
     (list* start end data)))
 
-(defun el-regexp-at (program captures s start high point fold table properties longest)
+(defun el-regexp-at (pc captures s start i high point fold table properties longest)
   ;; PC is the current sequence. CONT holds the tails to resume after
   ;; nested groups. Each choice saves a cursor into the register undo log,
   ;; so a successful repetition retains earlier captures that it skipped.
-  (let ((pc program) (i start) cont choices log best)
+  (let (cont choices log best)
     (flet ((save (rest pos &optional (minimum pos))
              (push (list rest cont log pos minimum) choices)))
       (loop
         (let* ((item (pop pc)) (op (if (consp item) (car item) item)) failed)
           (cond
+            ((integerp item)
+             (if (and (< i high) (el-regexp-literal-p item s i fold))
+                 (incf i) (setq failed t)))
             ((null item)
              (cond (cont (setq pc (pop cont)))
                    (t
@@ -391,8 +399,10 @@
                  ;; single-character run, even across a large buffer.
                  ((and initial (not lazy) (el-regexp-single-p body))
                   (let ((minimum (+ i min)) (limit (if max (min high (+ i max)) high)))
-                    (loop while (and (< i limit) (el-regexp-one body s i fold table properties))
-                          do (incf i))
+                    (if (integerp body)
+                        (loop while (and (< i limit) (el-regexp-literal-p body s i fold)) do (incf i))
+                        (loop while (and (< i limit) (el-regexp-class-p body s i fold table properties))
+                              do (incf i)))
                     (cond ((< i minimum) (setq failed t))
                           ((> i minimum) (save pc (1- i) minimum)))))
                  ;; A successful empty iteration may set captures. Stop
@@ -406,7 +416,7 @@
                           (lazy (save more i))
                           (t (save pc i) (setq pc more))))))))
             ((el-regexp-single-p item)
-             (if (and (< i high) (el-regexp-one item s i fold table properties))
+             (if (and (< i high) (el-regexp-class-p item s i fold table properties))
                  (incf i) (setq failed t)))
             (t (setq failed (not (el-regexp-assert item s i table properties point)))))
           (when failed
@@ -419,75 +429,93 @@
               (if (> i (fifth choice)) (decf (fourth choice)) (pop choices)))))))))
 
 (defun el-regexp-leading-test (item)
-  ;; Each alternative must begin with the same literal or demand a line
-  ;; start (including the beginning of the string). Never skip an empty
-  ;; branch, an optional item or an assertion that can inspect syntax.
-  (let (test pending)
+  ;; Each alternative must begin with one common literal or an anchor.
+  ;; Never skip an empty branch, an optional item or a syntax assertion.
+  (let (literal anchor pending)
     (loop
-      (cond ((or (integerp item) (eq item :start) (eq item :bol))
-             (cond ((null test) (setq test item))
-                   ((eql item test))
-                   ((or (integerp test) (integerp item)) (return nil))
-                   (t (setq test :bol))))
+      (cond ((integerp item)
+             (when (and literal (/= item literal)) (return nil))
+             (setq literal item))
+            ((eq item :bol) (setq anchor :bol))
+            ((eq item :start) (unless anchor (setq anchor :start)))
             ((and (consp item) (eq (car item) :group))
              (dolist (branch (third item)) (push (car branch) pending)))
             ((and (consp item) (eq (car item) :repeat) (plusp (third item)))
              (push (second item) pending))
             (t (return nil)))
-      (unless pending (return test))
+      (unless pending
+        (return (if (and literal anchor) (cons literal anchor) (or literal anchor))))
       (setq item (pop pending)))))
 
 (defun el-match-string-indices (regexp string start &optional backward (low start)
                                 (high (length string)) point longest properties)
   (unless (el-string-p regexp) (el-wrong-type "stringp" regexp))
   (multiple-value-bind (program groups syntax minimum leading) (el-regexp-parse regexp)
-    (let* ((fold (and (el-value (el-intern-literal "case-fold-search")) (el-current-cases)))
-           ;; Limit candidate starts only. HIGH still bounds consumption.
-           ;; Folded and context-dependent matches may inspect live tables,
-           ;; signal or call a property accessor, so keep all their starts.
-           (last (if fold high (- high minimum)))
-           (start (if backward (min start last) start))
-           (limit (if backward low last)) (step (if backward -1 1))
-           (in-bounds (if backward (<= limit start) (<= start limit)))
-           (table (and syntax (el-syntax-table)))
-           (properties (and (eq syntax :properties)
-                            (el-value (el-intern-literal "parse-sexp-lookup-properties"))
-                            (if point properties
-                                (when (el-string-runs string)
-                                  (lambda (i)
-                                    (el-lookup-char-property (el-string-properties-at i string)
-                                                             (el-intern-literal "syntax-table")))))))
-           (captures (and in-bounds (plusp groups) (make-array (1+ groups) :initial-element nil)))
-           (code (and (/= start limit) leading))
-           (literal (and (not fold) (integerp code) (stringp string)
-                         (< code char-code-limit) (not (<= #xd800 code #xdfff))
-                         (code-char code)))
-           (newline (and (eq code :bol) (if (stringp string) #\Newline 10))))
-      (unless in-bounds (return-from el-match-string-indices nil))
-      (when (eq code :start)
-        (return-from el-match-string-indices
-          (and (zerop (if backward low start))
-               (el-regexp-at program captures string 0 high point fold table properties longest))))
-      ;; A reverse search tries the rightmost possible *start* first.
-      ;; HIGH limits consumption, but assertions can inspect either side.
-      (loop for pos = start then (+ pos step)
-            do (cond
-                 (literal
-                  (setq pos (if backward
-                                (position literal string :start low :end (min high (1+ pos)) :from-end t)
-                                (position literal string :start pos :end (min high (1+ last)))))
-                  (unless pos (return nil)))
-                 ((and newline (plusp pos))
-                  ;; The newline immediately before LOW can start a match
-                  ;; at LOW, and a zero-width match can start at HIGH.
-                  (let ((at (if backward
-                                (position newline string :start (max 0 (1- low)) :end pos :from-end t)
-                                (position newline string :start (1- pos) :end last))))
-                    (cond (at (setq pos (1+ at)))
-                          ((and backward (zerop low)) (setq pos 0))
-                          (t (return nil))))))
-               (let ((data (el-regexp-at program captures string pos high point fold table properties longest)))
-                 (when (or data (= pos limit)) (return data)))))))
+    (el-match-regexp-program program groups syntax minimum leading
+                             (and (el-value (el-intern-literal "case-fold-search")) (el-current-cases))
+                             string start backward low high point longest properties)))
+
+(defun el-match-regexp-program (program groups syntax minimum leading fold
+                                string start backward low high point longest properties)
+  ;; Limit candidate starts only. HIGH still bounds consumption.
+  ;; Folded and context-dependent matches may inspect live tables,
+  ;; signal or call a property accessor, so keep all their starts.
+  (let* ((last (if fold high (- high minimum)))
+         (start (if backward (min start last) start))
+         (limit (if backward low last)) (step (if backward -1 1))
+         (in-bounds (if backward (<= limit start) (<= start limit)))
+         (table (and syntax (el-syntax-table)))
+         (properties (and (eq syntax :properties)
+                          (el-value (el-intern-literal "parse-sexp-lookup-properties"))
+                          (if point properties
+                              (when (el-string-runs string)
+                                (lambda (i)
+                                  (el-lookup-char-property (el-string-properties-at i string)
+                                                           (el-intern-literal "syntax-table")))))))
+         (captures (and in-bounds (plusp groups) (make-array (1+ groups) :initial-element nil)))
+         (code (and (/= start limit) leading))
+         (literal (and (not fold) (integerp code) (stringp string)
+                       (< code char-code-limit) (not (<= #xd800 code #xdfff))
+                       (code-char code)))
+         (anchor (and (consp code) (cdr code)))
+         (check (if anchor (car code) (and (not literal) (integerp code) code)))
+         ;; A direct literal can be consumed here. Groups and repetitions
+         ;; still need to record captures and alternatives at the start.
+         (advance (and code (integerp (car program))))
+         (program (if advance (cdr program) program))
+         (newline (and (eq code :bol) (if (stringp string) #\Newline 10))))
+    (unless in-bounds (return-from el-match-regexp-program nil))
+    (when (eq code :start)
+      (return-from el-match-regexp-program
+        (and (zerop (if backward low start))
+             (el-regexp-at program captures string 0 0 high point fold table properties longest))))
+    ;; A reverse search tries the rightmost possible *start* first.
+    ;; HIGH limits consumption, but assertions can inspect either side.
+    (loop for pos = start then (+ pos step)
+          do (cond
+               (literal
+                (setq pos (if backward
+                              (position literal string :start low :end (min high (1+ pos)) :from-end t)
+                              (position literal string :start pos :end (min high (1+ last)))))
+                (unless pos (return nil)))
+               ((and newline (plusp pos))
+                ;; The newline immediately before LOW can start a match
+                ;; at LOW, and a zero-width match can start at HIGH.
+                (let ((at (if backward
+                              (position newline string :start (max 0 (1- low)) :end pos :from-end t)
+                              (position newline string :start (1- pos) :end last))))
+                  (cond (at (setq pos (1+ at)))
+                        ((and backward (zerop low)) (setq pos 0))
+                        (t (return nil))))))
+             ;; At an anchor let the matcher choose the first branch.
+             ;; Else test the literal against the live case table, only
+             ;; when there is a character left to consume.
+             (let ((data (when (or (not check)
+                                   (and anchor (el-regexp-assert anchor string pos table properties point))
+                                   (and (< pos high) (el-regexp-literal-p check string pos fold)))
+                           (el-regexp-at program captures string pos (if advance (1+ pos) pos)
+                                         high point fold table properties longest))))
+               (when (or data (= pos limit)) (return data))))))
 
 (defvar *el-match-data* nil)
 (defvar *el-match-buffer* nil)

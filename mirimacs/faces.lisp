@@ -155,7 +155,7 @@
 (defun editor-face-name (face)
   (when (el-string-p face) (setq face (el-intern (copy-seq (el-string face)))))
   (loop with name = face with seen = nil
-        for alias = (and name (symbolp name) (el-get name (el-intern "face-alias")))
+        for alias = (and name (symbolp name) (el-get name (el-intern-literal "face-alias")))
         unless (and alias (symbolp alias)) return name
         do (when (member name seen) (el-signal "circular-list" (list face)))
            (push name seen)
@@ -163,18 +163,19 @@
 
 (defun editor-face (name frame &optional missing-ok)
   (let ((attrs (if (eq frame t)
-                   (cdr (el-gethash name (editor-variable "face--new-frame-defaults")))
+                   (cdr (el-gethash name (el-value (el-intern-literal "face--new-frame-defaults"))))
                    (progn (editor-frame-for frame) (gethash name *editor-frame-faces*)))))
     ;; Both hash tables and their contents are visible to Lisp.
     (unless (or (and missing-ok (null attrs))
                 (and (vectorp attrs) (= (length attrs) (length *editor-face-attributes*))
-                     (eq (aref attrs 0) (el-intern "face"))))
+                     (eq (aref attrs 0) (el-intern-literal "face"))))
       (el-signal "error" (list "Invalid face" name)))
     attrs))
 
 (defun editor-empty-face ()
-  (let ((attrs (make-array (length *editor-face-attributes*) :initial-element (el-intern "unspecified"))))
-    (setf (aref attrs 0) (el-intern "face"))
+  (let ((attrs (make-array (length *editor-face-attributes*)
+                           :initial-element (el-intern-literal "unspecified"))))
+    (setf (aref attrs 0) (el-intern-literal "face"))
     attrs))
 
 (def-el "internal-make-lisp-face" (face &optional frame)
@@ -183,12 +184,13 @@
          (global (editor-face name t t)))
     (unless global
       (setq global (editor-empty-face))
-      (el-put name (el-intern "face") *editor-next-face-id*)
-      (el-puthash name (cons *editor-next-face-id* global) (editor-variable "face--new-frame-defaults"))
+      (el-put name (el-intern-literal "face") *editor-next-face-id*)
+      (el-puthash name (cons *editor-next-face-id* global)
+                  (el-value (el-intern-literal "face--new-frame-defaults")))
       (incf *editor-next-face-id*))
     (if frame
         (setf (gethash name *editor-frame-faces*) (editor-empty-face))
-        (fill global (el-intern "unspecified") :start 1))))
+        (fill global (el-intern-literal "unspecified") :start 1))))
 
 (def-el "internal-lisp-face-p" (face &optional frame)
   (when frame (editor-frame-for frame))
@@ -196,7 +198,7 @@
 
 (def-el "internal-get-lisp-face-attribute" (face attr &optional frame)
   (let ((value (aref (editor-face (editor-face-name face) frame) (editor-face-index attr))))
-    (if (eq value (el-intern ":ignore-defface")) (el-intern "unspecified") value)))
+    (if (eq value (el-intern-literal ":ignore-defface")) (el-intern-literal "unspecified") value)))
 
 (def-el "internal-lisp-face-attribute-values" (attr)
   ;; faces.el adds colors on graphical frames and handles font tables
@@ -536,22 +538,22 @@
 ;; through the guest, accounting for shared ancestors and editable lists.
 (defun editor-check-inheritance (name frame value)
   (let ((pending (list value)) (seen (make-hash-table :test 'eq))
-        (index (editor-face-index (el-intern ":inherit"))))
+        (index (editor-face-index (el-intern-literal ":inherit"))))
     (loop while pending for parents = (pop pending)
           do (when (consp parents) (el-list-length parents))
              (dolist (parent (if (consp parents) parents (list parents)))
                (let ((key (editor-face-name (el-check-symbol parent))))
                  (when (eq key name)
                    (el-signal "error" (list "Face inheritance results in inheritance cycle" value)))
-                 (unless (or (null key) (eq key (el-intern "unspecified")) (gethash key seen))
+                 (unless (or (null key) (eq key (el-intern-literal "unspecified")) (gethash key seen))
                    (setf (gethash key seen) t)
                    (let ((attrs (editor-face key frame t)))
                      (when attrs (push (aref attrs index) pending)))))))))
 
 (defun editor-face-value (name attr value)
   (let ((key (el-symbol-name attr)))
-    (cond ((eq value (el-intern "unspecified")) value)
-          ((eq value (el-intern "reset"))
+    (cond ((eq value (el-intern-literal "unspecified")) value)
+          ((eq value (el-intern-literal "reset"))
            (when (eq name (el-intern "default")) (el-error "Cannot reset an attribute of default"))
            value)
           ((and (null value) (member key '(":foreground" ":background" ":distant-foreground") :test #'equal))
@@ -582,7 +584,7 @@
 (def-el "internal-set-lisp-face-attribute" (face attr value &optional frame)
   ;; set-face-attribute translates an omitted frame to 0, updating both
   ;; existing frames and the defaults.  An explicit frame only changes it.
-  (when (or (eq attr (el-intern ":bold")) (eq attr (el-intern ":italic")))
+  (when (or (eq attr (el-intern-literal ":bold")) (eq attr (el-intern-literal ":italic")))
     (let ((bold (eq attr (el-intern ":bold"))))
       (setq attr (el-intern (if bold ":weight" ":slant")))
       (unless (eq value (el-intern "reset"))
@@ -593,12 +595,12 @@
          (all (eql frame 0))
          (global (and (or all (eq frame t)) (editor-face name t)))
          (local (unless (eq frame t) (editor-face name (unless all frame)))))
-    (when (and (eq attr (el-intern ":inherit")) new (not (eq new (el-intern "unspecified"))))
+    (when (and (eq attr (el-intern-literal ":inherit")) new (not (eq new (el-intern-literal "unspecified"))))
       (when global (editor-check-inheritance name t new))
       (when local (editor-check-inheritance name nil new)))
     (when global
       (setf (aref global index)
-            (if (eq new (el-intern "unspecified")) (el-intern ":ignore-defface") new)))
+            (if (eq new (el-intern-literal "unspecified")) (el-intern-literal ":ignore-defface") new)))
     (when local (setf (aref local index) new))
     name))
 

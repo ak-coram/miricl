@@ -149,16 +149,19 @@
                                      (and (equal name "not") (eq fn (el-intern "null")))) nil)
                                 (t (error "Unexpected key parser dependency ~A" name)))))
                (list sym fn info (getf info :entry))))
-           (install (name parse calls)
+           (install (name parse calls &optional sequence-only)
              (let* ((sym (el-intern name)) (info (definition sym (el-symbol-function sym) "keymap.el"))
                     (common '("match-data" "set-match-data" "string-match" "match-end" "substring"
                               "stringp" "not" "null" "car" "cdr" "length" "=" "<" "aref")))
                (unless (equal (getf info :args) (list (el-intern "keys")))
                  (error "Unexpected arguments for ~A" name))
                (el-install-prepared-definition
-                info (el-key-parser-entry (getf info :entry) parse (mapcar #'helper (append common calls)))))))
+                info (el-key-parser-entry (getf info :entry) parse
+                                          (mapcar #'helper (append common calls))
+                                          (mapcar #'helper sequence-only))))))
+    ;; split-string calls max and 1+ only after matching a separator.
     (install "key-valid-p" nil '("string-match-p" "split-string" "cons" "nreverse" "concat"
-                                 "multibyte-string-p" "<="))
+                                 "multibyte-string-p" "<=") '("max" "1+"))
     (install "key-parse" t '("match-beginning" "equal" "assoc" "assq" "number-sequence"
                              "vconcat" "list" "+" "-" "logand" "/=" "mapcar" "append")))
   (editor-autoloads))

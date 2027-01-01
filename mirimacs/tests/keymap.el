@@ -1,6 +1,7 @@
 ;;; Keyboard lookup and remapping using keymap.el  -*- lexical-binding: t; -*-
 ;; The preloaded parsers still read mutable strings and call live helpers.
 (let* ((key (copy-sequence "C-A"))
+       (keys (copy-sequence "C-@ x RET"))
        (parse (symbol-function 'key-parse))
        (split (symbol-function 'split-string))
        (twice (lambda (xs) (append xs xs)))
@@ -12,15 +13,28 @@
   (unwind-protect
       (progn
         (fset 'split-string (lambda (&rest _) (list "bogus")))
-        (when (key-valid-p key) (error "Ignored split-string replacement")))
+        (when (or (key-valid-p key) (key-valid-p keys))
+          (error "Ignored split-string replacement")))
     (fset 'split-string split))
   (unwind-protect
       (progn
         (advice-add 'number-sequence :filter-return twice)
-        (unless (equal (funcall parse key) [2 2]) (error "Ignored number-sequence advice")))
+        (unless (and (equal (funcall parse key) [2 2])
+                     (equal (funcall parse keys) [0 0 120 120 13 13]))
+          (error "Ignored number-sequence advice")))
     (advice-remove 'number-sequence twice))
   (save-match-data
     (set-match-data '(2 3))
+    (let ((events (key-parse keys)))
+      (aset events 0 ?x)
+      (aset keys 4 ?\s)
+      (unless (and (not (key-valid-p keys)) (equal (key-parse keys) [0 13]))
+        (error "Validation and parsing disagreed with the edited whitespace"))
+      (clear-string keys)
+      (dotimes (i (length keys)) (aset keys i (aref "C-a y NUL" i)))
+      (unless (and (key-valid-p keys) (equal (key-parse keys) [1 121 0])
+                   (equal events [120 120 13]))
+        (error "Reused a parse result or read obsolete string storage")))
     (unless (and (let ((inhibit-changing-match-data t))
                    (and (not (key-valid-p key)) (equal (key-parse key) [98])))
                  (key-valid-p key) (equal (key-parse key) [2]) (equal (match-data) '(2 3)))

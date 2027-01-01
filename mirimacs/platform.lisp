@@ -324,16 +324,13 @@
 (defvar *editor-last-library-search* nil)
 (defvar *editor-catalog-search* nil)
 
-(defun editor-search-patterns ()
+(defun editor-search-patterns (probe)
   ;; File handlers see each expansion and candidate. Only reuse a miss
   ;; when each regexp and its applicable operations are unchanged. A
   ;; positive minimum excludes syntax, case and category dependent tests.
-  (let ((handlers (editor-variable "file-name-handler-alist")))
-    (unless handlers (return-from editor-search-patterns nil))
-    (when (or (editor-variable "inhibit-file-name-operation")
-              (editor-variable "search-spaces-regexp")
-              (progv (list (el-intern-literal "case-fold-search")) (list nil)
-                (editor-variable "case-fold-search")))
+  (let ((handlers (el-value (el-intern-literal "file-name-handler-alist"))))
+    (when (or (el-value (el-intern-literal "inhibit-file-name-operation"))
+              (and handlers (el-value (el-intern-literal "search-spaces-regexp"))))
       (return-from editor-search-patterns :unsafe))
     (el-list-length handlers)
     (loop for pair in handlers
@@ -341,24 +338,28 @@
           for handler = (and (consp pair) (cdr pair))
           for ops = (and (symbolp handler) (el-get handler (el-intern-literal "operations")))
           unless (and (stringp pattern) (plusp (nth-value 3 (el-regexp-parse pattern)))
-                      (handler-case (el-list-length ops) (elisp-error () nil)))
+                      (or (null ops) (handler-case (el-list-length ops) (elisp-error () nil))))
             do (return :unsafe)
-          collect (list (copy-seq pattern)
+          collect (list (if probe pattern (copy-seq pattern))
                         (or (null ops) (not (null (member (el-intern-literal "expand-file-name") ops))))
                         (or (null ops) (not (null (member (el-intern-literal "file-exists-p") ops))))))))
 
-(defun editor-library-search-key (filename dirs tails)
+(defun editor-library-search-key (filename dirs tails &optional probe)
   ;; Exclude paths affected by HOME, default-directory or a drive.
-  ;; Copy every spelling because Lisp may mutate any input in place.
-  (when (and *el-library-reader* (not *editor-windows-root*)
+  ;; Compare live spellings only for an immediate probe. Copy every
+  ;; spelling in the retained key because Lisp may mutate inputs in place.
+  (when (and *el-library-reader* *el-library-root* (not *editor-windows-root*)
              (plusp (length filename)) (not (char= (char filename 0) #\~))
              (every (lambda (dir)
                       (and (stringp dir) (eq dir (el-string-data dir))
                            (plusp (length dir)) (char= (char dir 0) #\/))) dirs))
-    (let ((patterns (editor-search-patterns)))
+    (let ((patterns (editor-search-patterns probe)))
       (unless (eq patterns :unsafe)
-        (list (copy-seq filename) (mapcar #'copy-seq dirs) (mapcar #'copy-seq tails)
-              patterns *el-library-files* (hash-table-count *el-library-files*))))))
+        (list (if probe filename (copy-seq filename))
+              (if probe dirs (mapcar #'copy-seq dirs))
+              (if probe tails (mapcar #'copy-seq tails))
+              patterns *el-library-files* (hash-table-count *el-library-files*)
+              (if probe *el-library-root* (copy-seq *el-library-root*)))))))
 
 (defun editor-locate-candidate-p (file predicate)
   ;; GNU openp uses the file-exists-p handler to decide whether the
@@ -389,7 +390,7 @@
         (last *editor-last-library-search*))
     (block found
       (when (and *editor-catalog-search* last (equal filename (caar last))
-                 (equal (car last) (editor-library-search-key filename dirs tails)))
+                 (equal (car last) (editor-library-search-key filename dirs tails t)))
         (return-from found (copy-seq (cdr last))))
       (dolist (dir dirs)
         (let ((base (editor-locate-base filename dir path)))

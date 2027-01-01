@@ -87,9 +87,9 @@
 (defun el-overlapping-overlays (beg end empty &optional window strict-end)
   ;; Indirect buffers share marker storage. Count only the front marker
   ;; in the current buffer, even for an empty overlay with two markers.
-  (loop for marker in (el-text-markers (el-current-text))
+  (loop for marker in (el-text-overlay-markers (el-current-text))
         for overlay = (el-marker-owner marker)
-        when (and overlay (eq marker (el-overlay-front overlay)) (eq *el-buffer* (el-marker-buffer marker))
+        when (and (eq marker (el-overlay-front overlay)) (eq *el-buffer* (el-marker-buffer marker))
                   (let ((a (el-marker-position marker)) (b (el-marker-position (el-overlay-rear overlay))))
                     (if (= a b)
                         (and empty (<= beg a end)
@@ -165,9 +165,9 @@
 (defun el-clone-overlays (source target)
   ;; The two buffers share their text. Walk the original marker list
   ;; while the clone's new endpoints are pushed on the front.
-  (dolist (front (el-text-markers (el-buffer-text source)))
+  (dolist (front (el-text-overlay-markers (el-buffer-text source)))
     (let ((overlay (el-marker-owner front)))
-      (when (and overlay (eq (el-marker-buffer front) source) (eq front (el-overlay-front overlay)))
+      (when (and (eq (el-marker-buffer front) source) (eq front (el-overlay-front overlay)))
         (let* ((rear (el-overlay-rear overlay))
                (copy (el-make-overlay (el-marker-position front) (el-marker-position rear) target
                                       (el-marker-advance front) (el-marker-advance rear))))

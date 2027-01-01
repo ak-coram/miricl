@@ -1,3 +1,40 @@
+;; Five PROGV bindings put the SPECIAL beyond the lookup prefix. Fresh
+;; names displace cached entries without relying on particular symbol IDs.
+;; After the inner miss, four unbound shadows still hide the outer cells.
+(let* ((names (loop repeat 5 collect (make-symbol "BOUND")))
+       (head (car (last names)))
+       (misses (loop repeat 64 collect (make-symbol "PROBE")))
+       (source '(lambda (names head misses)
+                  (let ((*soundness-cache-parent* :outer)
+                        (shadows (cons '*soundness-cache-parent* (cddr names))))
+                    (declare (special *soundness-cache-parent*))
+                    (progv names names
+                      (dolist (probe misses)
+                        (assert (not (boundp probe)))
+                        (assert (and (boundp head) (eq (symbol-value head) head)))
+                        (assert (eq *soundness-cache-parent* :outer))
+                        (progv shadows nil
+                          (assert (not (boundp probe)))
+                          (assert (not (boundp '*soundness-cache-parent*)))
+                          (assert (not (boundp head)))
+                          (setf (symbol-value head) probe)
+                          (assert (eq (symbol-value head) probe)))
+                        (assert (eq (symbol-value head) head))
+                        (makunbound head)
+                        (assert (not (boundp head)))
+                        (setf (symbol-value head) head))
+                      (and (eq (symbol-value head) head)
+                           (eq *soundness-cache-parent* :outer))))))
+       (wire (emit-hir-code (lower-source-to-hir source))))
+  (unwind-protect
+       (progn
+         (setf (symbol-value head) :global)
+         (dolist (worker (list (load-hir-code wire) (compile-native-hir wire)))
+           (assert (funcall worker names head misses))
+           (assert (eq (symbol-value head) :global))))
+    (makunbound head))
+  (values))
+
 ;; Semantic HIR has no delivery flags. A legal packed selector must
 ;; still match its operand count. Check both control families and both
 ;; consumers, then recover with a copied wire program.

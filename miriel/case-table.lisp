@@ -106,11 +106,15 @@
     (if value (el-check-char-code value) code)))
 
 (defun el-case-fold-code (code cases)
-  (cond ((null cases) code)
-        ((and (eq (el-cases-down cases) *el-bootstrap-case-table*) (>= code 128)
-              (not (el-char-ref (el-cases-canon cases) code)))
-         (el-search-code code t))
-        (t (el-case-code (el-cases-canon cases) code))))
+  ;; The bootstrap table can already contain Unicode mappings. Consult
+  ;; the host only when the live canonical table has no mapping.
+  (if cases
+      (let ((value (el-char-ref (el-cases-canon cases) code)))
+        (cond (value (el-check-char-code value))
+              ((and (>= code 128) (eq (el-cases-down cases) *el-bootstrap-case-table*))
+               (el-search-code code t))
+              (t code)))
+      code))
 
 ;; The host case functions accept Unicode scalars only. Other Emacs
 ;; codes still participate in explicit case mappings and regexp ranges.

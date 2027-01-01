@@ -1801,12 +1801,18 @@
 (defvar *el-source-strings* nil)
 
 (defun el-source-string (value)
-  ;; Only self-evaluating literals from this compilation can share storage.
-  ;; The EQL table holds reader identities and integer hash buckets. Earlier
-  ;; forms have run, so check the current text and property values again.
-  (let ((pool *el-source-strings*))
-    (if (and pool (stringp value) (gethash value pool) (eq value (el-string-data value)))
-        (let* ((key (sxhash value)) (runs (el-string-runs value)))
+  ;; Preserve distinct literals in one read, including nested lambdas and
+  ;; macro expansions. SOURCE is either the reader's T for a new literal
+  ;; or its file-wide replacement when a macro emits it again.
+  ;; EVAL and deferred bodies clear the source ranges. Inspected forms
+  ;; can have ranges but must keep their original objects too.
+  (let* ((strings (car *el-source-strings*)) (pool (cdr *el-source-strings*))
+         (source (and pool (stringp value) *el-source-ranges* (not *el-inspect-source*)
+                      (eq value (el-string-data value))
+                      (or (gethash value pool) (eq (gethash value strings) t)))))
+    (if source
+        (let ((key (sxhash value)) (runs (el-string-runs value)))
+          ;; Earlier forms have run. Compare the current text and properties.
           (or (loop for other in (gethash key pool)
                     for props = (el-string-runs other)
                     when (and (eq other (el-string-data other))
@@ -1815,8 +1821,12 @@
                               (loop for a in runs for b in props
                                     always (and (= (car a) (car b))
                                                 (el-same-properties-p (cdr a) (cdr b)))))
-                    return other)
-              (progn (push value (gethash key pool)) value)))
+                    ;; Each earlier representative is available once per read.
+                    return (cond ((eq source other) other)
+                                 ((or (not (eq source t)) (gethash other strings)) value)
+                                 (t (setf (gethash other strings) :used
+                                          (gethash value pool) other))))
+              (progn (when (eq source t) (push value (gethash key pool))) value)))
         value)))
 
 (defun el-lower-expression (form environment &optional (sequence t))
@@ -2420,7 +2430,7 @@ INCLUDE optionally selects raw top-level forms from a mixed library."
     (el-error "Invalid source, mode or source position"))
   (let ((*el-evaluation-mode* mode) (*el-lexical* lexical)
         (*el-source-strings* (and (eq mode :native) (not (equal file "<repl>"))
-                                 (make-hash-table :test 'eql)))
+                                 (cons (make-hash-table :test 'eq) (make-hash-table :test 'eql))))
         (*el-source-file* file) (*el-source-revision* revision)
         (*el-source-base* start) (*el-source-line* line) (*el-source-column* column)
         (*el-source-ranges* (make-hash-table :test 'eq))
@@ -2432,7 +2442,8 @@ INCLUDE optionally selects raw top-level forms from a mixed library."
         (list (el-binding-value (el-intern "lexical-binding") lexical))
       (loop
         (multiple-value-bind (form end eof)
-            (el-read-input source position (length source) nil *el-source-strings*)
+            (el-read-input source position (length source) nil
+                           (when *el-source-strings* (clrhash (car *el-source-strings*))))
           (when eof (return value))
           (setq position end)
           (when (or (not include) (funcall include form))

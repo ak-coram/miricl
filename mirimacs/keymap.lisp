@@ -256,27 +256,30 @@
     ("double" 4 "double") ("triple" 5 "triple") ("up" 0 "up")
     ("down" 1 "down") ("drag" 2 "drag") ("click" 3 nil)))
 
-(defun el-key-character-event (text)
-  ;; One complete character stroke in keymap.el syntax. The six keyboard
-  ;; modifiers appear at most once in the canonical event order.
-  (let ((i 0) (bits 0) (n (length text)))
+(defun el-key-character-event (text start)
+  ;; Return one complete stroke and, after a single space, the start of
+  ;; the next. The six keyboard modifiers occur at most once, in order.
+  (let ((i start) (bits 0) (n (length text)))
     (loop for (name bit prefix) in *el-event-modifiers*
           while (and (>= bit 22) (< (1+ i) n) (= (el-string-code text (1+ i)) 45))
           when (= (el-string-code text i) (char-code (char prefix 0)))
             do (incf i 2) (setq bits (logior bits (ash 1 bit))))
-    (let ((code (case (- n i)
-                  (1 (let ((c (el-string-code text i))) (and (<= 33 c 126) c)))
-                  (3 (cdr (assoc (subseq text i)
-                                 '(("NUL" . 0) ("RET" . 13) ("LFD" . 10) ("TAB" . 9)
-                                   ("ESC" . 27) ("SPC" . 32) ("DEL" . 127))
-                                 :test #'el-string-equal))))))
+    (let* ((single (or (= (1+ i) n) (and (< (1+ i) n) (= (el-string-code text (1+ i)) 32))))
+           (end (+ i (if single 1 3)))
+           (code (cond (single (let ((c (el-string-code text i))) (and (<= 33 c 126) c)))
+                       ((or (= end n) (and (< end n) (= (el-string-code text end) 32)))
+                        (cdr (assoc (subseq text i end)
+                                    '(("NUL" . 0) ("RET" . 13) ("LFD" . 10) ("TAB" . 9)
+                                      ("ESC" . 27) ("SPC" . 32) ("DEL" . 127))
+                                    :test #'el-string-equal))))))
       (when code
         ;; Unlike event-convert-list, key-parse absorbs both cases of an
         ;; ASCII control letter and preserves precisely the written Shift.
         (when (and (logbitp 26 bits) (or (<= 64 code 95) (<= 97 code 122)))
           (decf bits (ash 1 26))
           (setq code (logand code 31)))
-        (logior bits code)))))
+        (let ((event (logior bits code)))
+          (if (= end n) event (values event (1+ end))))))))
 
 (defun el-key-parser-state-p (helpers fold spaces inhibit)
   ;; Inspected calls, buffer markers and watched LETs need the GNU body.
@@ -285,7 +288,7 @@
            (and (eq (symbol-package sym) *el-standard-obarray*)
                 (not (gethash sym *el-aliases*))
                 (not (and (boundp sym) (el-local-binding-p (symbol-value sym)))))))
-    (and (eq (caar *el-frames*) t) (not *el-match-buffer*)
+    (and (eq (caar *el-frames*) t) (not *el-match-buffer*) (not *el-allocation-observer*)
          (ordinary fold) (ordinary spaces) (ordinary inhibit)
          (not (and *el-watchers* (gethash fold *el-watchers*)))
          (not (el-cell spaces)) (not (el-cell inhibit))
@@ -294,20 +297,48 @@
                            (eq (gethash sym *el-functions*) fn)
                            (or (not info) (eq (getf info :entry) entry)))))))
 
-(defun el-key-parser-entry (original parse helpers)
+(defun el-key-character-sequence (text parse helpers fold spaces inhibit)
+  ;; Start over with the caller's interrupt mask. A switch could
+  ;; splice strokes from different mutations of the same string. Read the
+  ;; scheduler epoch before resolving storage and recheck it at publication.
+  (let* ((epoch (miricl-threads::%thread 18))
+         (data (and epoch (el-string-data text))))
+    (when (typep data 'simple-array)
+      (let ((result
+              (loop with start = 0 and events do
+                (multiple-value-bind (event next) (el-key-character-event data start)
+                  (unless (and event (eql epoch (miricl-threads::%thread 18))) (return nil))
+                  (when parse (push event events))
+                  (unless next (return (if parse (coerce (nreverse events) 'vector) t)))
+                  (setq start next)))))
+        (and result
+             (miricl-threads:without-interrupts
+               (and (eq data (el-string-data text)) (not (el-string-runs data))
+                    (el-key-parser-state-p helpers fold spaces inhibit)
+                    (eql epoch (miricl-threads::%thread 18))
+                    result)))))))
+
+(defun el-key-parser-entry (original parse helpers sequence-only)
   (let ((fold (el-intern "case-fold-search")) (spaces (el-intern "search-spaces-regexp"))
-        (inhibit (el-intern "inhibit-changing-match-data")))
+        (inhibit (el-intern "inhibit-changing-match-data"))
+        (sequence-helpers (append sequence-only helpers)))
     (lambda (&rest args)
-      ;; Check mutable input and live definitions together. Only the bounded
-      ;; recognition runs here. Arity errors and all other syntax go through
-      ;; the original native entry with interrupts restored.
-      (let ((text (car args)))
-        (or (and (not (cdr args)) (el-string-p text)
-                 (miricl-threads:without-interrupts
-                   (let ((event (el-key-character-event text)))
-                     (and event (not (el-string-runs text))
-                          (el-key-parser-state-p helpers fold spaces inhibit)
-                          (if parse (vector event) t)))))
+      ;; The common single stroke needs only one bounded observation.
+      ;; Keep the sequence loop and all GNU calls outside this mask.
+      (let* ((text (car args))
+             (first
+               (and (not (cdr args)) (el-string-p text)
+                    (miricl-threads:without-interrupts
+                      (let ((data (el-string-data text)))
+                        (when (typep data 'simple-array)
+                          (multiple-value-bind (event next) (el-key-character-event data 0)
+                            (cond (next :sequence)
+                                  ((and event (not (el-string-runs data))
+                                        (el-key-parser-state-p helpers fold spaces inhibit))
+                                   (if parse (vector event) t))))))))))
+        (or (if (eq first :sequence)
+                (el-key-character-sequence text parse sequence-helpers fold spaces inhibit)
+                first)
             (apply original args))))))
 
 (defun el-event-modifier (name)

@@ -632,6 +632,15 @@
     (then (local.set $old (global.get $thread-mask))
       (global.set $thread-mask (i32.or (local.get $old) (call $natural-count (local.get $a))))
       (return (call $int (local.get $old)))))
+  ;; Read-only observation for otherwise callback-free scans. A pending
+  ;; interrupt can run without advancing the epoch. This grants no credit.
+  #@(if (i32.eq (local.get $operation) (i32.const 18))
+    (then
+      (if (i32.or (global.get $debug-evaluating)
+            (i32.or (i32.eqz (ref.is_null (global.get $thread-pending)))
+                    (i64.eq (global.get $poll-epoch-base) (i64.const ,+poll-epoch-exhausted+))))
+        (then (return (ref.null eq))))
+      (return (call $int64 (global.get $poll-epoch-base)))))
   #@(if (i32.eq (local.get $operation) (i32.const 19))
     (then (return_call $thread-interrupt-scope (local.get $a) (i32.eqz (ref.is_null (local.get $b))) (i32.const 0))))
   #@(if (i32.ge_u (local.get $operation) (i32.const 20))

@@ -45,18 +45,23 @@
 
 (dolist (op '(floor ceiling truncate round))
   (let ((fn (symbol-function op)))
-    (el-register (string-downcase (symbol-name op)) '(number &optional divisor)
-      (lambda (n &optional d)
-        (unless (realp n) (el-wrong-type "numberp" n))
-        (unless (or (null d) (realp d)) (el-wrong-type "numberp" d))
-        (when (and d (zerop d)) (el-signal "arith-error"))
-        (when (or (el-infinite-p n) (el-nan-p n) (el-nan-p d))
-          (el-signal "overflow-error"))
-        ;; Emacs divides the exact binary values, including subnormals.
-        ;; Rounding the quotient as a double first can lose integer bits.
-        (cond ((null d) (funcall fn n))
-              ((el-infinite-p d) 0)
-              (t (funcall fn (rational n) (rational d))))))))
+    (el-guarded-entries
+     (el-register (string-downcase (symbol-name op)) '(number &optional divisor)
+       (lambda (n &optional d)
+         (unless (realp n) (el-wrong-type "numberp" n))
+         (unless (or (null d) (realp d)) (el-wrong-type "numberp" d))
+         (when (and d (zerop d)) (el-signal "arith-error"))
+         (cond ((and (null d) (integerp n)) n)
+               ((or (el-infinite-p n) (el-nan-p n) (el-nan-p d))
+                (el-signal "overflow-error"))
+               ((null d) (funcall fn n))
+               ((el-infinite-p d) 0)
+               ;; Emacs divides the exact binary values, including subnormals.
+               ;; Rounding the quotient as a double first can lose integer bits.
+               (t (funcall fn (rational n) (rational d))))))
+     ((n) :integers n)
+     ((n d) (and (integerp n) (or (null d) (el-nonzero-integer-p d)))
+      (if d (values (funcall fn n d)) n)))))
 
 (dolist (op '(ffloor fceiling ftruncate fround))
   (let ((fn (symbol-function op)))

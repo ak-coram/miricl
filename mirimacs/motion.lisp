@@ -158,7 +158,7 @@
                    (el-line-offset text line t)))
          (width (editor-tab-width)) (arrow (editor-variable "ctl-arrow"))
          (selective (eq t (editor-variable "selective-display")))
-         (properties (or (el-text-properties text) (some #'el-marker-owner (el-text-markers text))))
+         (properties (or (el-text-properties text) (el-text-overlay-markers text)))
          (boundary (if properties pos end)) (column 0) hidden alignment tab before)
     ;; Ordinary column queries can measure the whole prefix in one call.
     (when (and (null goal) (not properties) arrow (not selective))

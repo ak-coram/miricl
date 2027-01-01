@@ -345,24 +345,28 @@
                 "auto-composition-emoji-eligible-codepoints" "current-iso639-language"))
   (el-defvar (el-intern name) nil))
 
+(defun el-unicode-entry (property)
+  ;; As in assq, stop at the first match, even before an improper tail.
+  (el-search-list property (el-value (el-intern-literal "char-code-property-alist")) :eq :car))
+
 (def-el "unicode-property-table-internal" (property)
-  (let ((properties (el-value (el-intern "char-code-property-alist"))))
-    (el-list-length properties)
-    (let ((pair (assoc property properties)))
-      (when (stringp (cdr pair))
-        (let ((*el-match-data* nil) (*el-match-buffer* nil))
-          (declare (special *el-match-data* *el-match-buffer*))
-          (el-load (concatenate 'string "international/" (cdr pair)) t t t t)))
-      (cdr pair))))
+  (let* ((pair (el-unicode-entry property)) (table (cdr pair)))
+    (if (el-string-p table)
+        ;; chartab.c accepts a native table installed in this cell.
+        ;; Otherwise loading may have replaced the alist itself.
+        (let* ((loaded (let ((*el-match-data* nil) (*el-match-buffer* nil))
+                         (declare (special *el-match-data* *el-match-buffer*))
+                         (el-load (el-concat "international/" table) t t t t)))
+               (new (cdr pair))
+               (slots (and loaded (el-char-table-p new) (el-char-property-slots new))))
+          (if (and slots (member (aref slots 1) '(nil 0))) new (cdr (el-unicode-entry property))))
+        table)))
 
 ;; mule-cmds.el handles Lisp callbacks. Native property tables contain
 ;; direct values or indices into the generator's property value vector.
 (defun el-unicode-slots (table)
-  (let ((slots (el-char-table-extras (el-check-char-table table))))
-    (unless (and (eq (el-char-table-purpose table) (el-intern "char-code-property-table"))
-                 (= (length slots) 5))
-      (el-error "Invalid Unicode property table"))
-    slots))
+  (or (el-char-property-slots (el-check-char-table table))
+      (el-error "Invalid Unicode property table")))
 (def-el "get-unicode-property-internal" (table char)
   (el-unicode-value (el-unicode-slots table) (el-char-ref table char)))
 (def-el "put-unicode-property-internal" (table char value)

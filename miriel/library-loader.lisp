@@ -151,7 +151,7 @@
 (defun el-load-candidate (name file lookup)
   ;; As in openp, a handler for file-exists-p supplies the readability
   ;; check even when the file has no local backing.
-  (when (and lookup (el-funcall lookup name (el-intern "file-exists-p")))
+  (when (and lookup (el-funcall lookup name (el-intern-literal "file-exists-p")))
     (unless (el-funcall (el-intern "file-readable-p") name)
       (return-from el-load-candidate nil))
     ;; A newly resolved name is independent of any inhibition of 'load

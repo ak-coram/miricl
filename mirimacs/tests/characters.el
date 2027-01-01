@@ -23,6 +23,21 @@
       (= (char-from-name "HANGUL SYLLABLE GA") #xAC00))
  'unicode-names)
 
+(let* ((key (make-symbol "property"))
+       (table (make-char-table 'char-code-property-table))
+       (entry (cons key table))
+       (char-code-property-alist (cons 'ignore (cons entry 'bad-tail))))
+  (aset table ?a 'first)
+  (mirimacs-character-check
+   (and (eq (get-char-code-property ?a key) 'first)
+        (condition-case nil (progn (unicode-property-table-internal 'missing) nil)
+          (wrong-type-argument t))
+        (progn (setcdr entry (copy-sequence table))
+               (aset (cdr entry) ?a 'second)
+               (eq (get-char-code-property ?a key) 'second))
+        (eq (aref table ?a) 'first))
+   'unicode-property-alist))
+
 (with-temp-buffer
   (mirimacs-character-check
    (and (eq (lookup-key (current-global-map) (kbd "C-x 8 RET")) 'insert-char)

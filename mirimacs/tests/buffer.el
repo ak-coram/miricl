@@ -129,6 +129,19 @@
   (mirimacs-check (eq home (current-buffer)) 'current-restored))
 
 (with-temp-buffer
+  ;; Delete complete lines on both sides of the gap, then type there.
+  (insert "α\nβ\nδ\n界\nz")
+  (goto-char 5)
+  (insert "😀\n")
+  (delete-region 3 9)
+  (insert "x\n")
+  (mirimacs-check
+   (and (equal (buffer-string) "α\nx\n界\nz")
+        (= 3 (line-number-at-pos)) (= 6 (line-end-position))
+        (= 10 (position-bytes 7)) (= 7 (byte-to-position 10)))
+   'delete-across-lines))
+
+(with-temp-buffer
   (insert "0123456789")
   (buffer-enable-undo)
   (set-buffer-modified-p nil)

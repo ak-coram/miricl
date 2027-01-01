@@ -9,6 +9,13 @@ import {isMainThread, parentPort, Worker, workerData} from 'node:worker_threads'
 import {loadMiricl} from './miricl-loader.mjs';
 import {writeLibraries} from './mirimacs-archive.mjs';
 
+export async function mountLibraryCompilerSources(vm) {
+  for (const name of ['library-literals', 'compile-library']) {
+    const file = '/mirimacs/' + name + '.lisp';
+    vm.mountFile(file, await readFile(new URL('..' + file, import.meta.url)));
+  }
+}
+
 export function libraryJobs(files, index, total) {
   // Use the entire archive, including generated files that become visible
   // only after preload. Keep compilation order within a directory independent
@@ -144,8 +151,10 @@ if (!isMainThread) {
   try {
     vm = await loadMiricl(checkpoint, options);
     if (!target) {
-      await stage('library-literals');
-      await stage('compile-library');
+      // Compile the helpers once per directory, inside its disposable editor.
+      phase = 'mount library compiler';
+      await mountLibraryCompilerSources(vm);
+      await stage('library-compiler');
     }
     for (const {name, index} of files) {
       const bundle = path.join(directory, index + '.wasm');

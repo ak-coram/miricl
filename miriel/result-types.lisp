@@ -110,12 +110,21 @@
                       (:predicate (when (= count 1) (el-intern "boolean")))))))))
     (when (or type (member op '(:nonreturning signal))) (cons (list (cons name op)) type))))
 
+(defun el-result-pending-call-p (site)
+  ;; EL-LATE-CALL retains both a mutable guest form and, after its
+  ;; first expansion, a private entry. Unbinding a macro afterwards
+  ;; does not undo that expansion or its access to live lexical cells.
+  (let* ((form (second site)) (name (and (consp form) (car form))))
+    (and (null (car site)) name (symbolp name) (null (gethash name *el-functions*)))))
+
 (defun el-reflected-result-type (description)
   (unless description (return-from el-reflected-result-type t))
   (let ((type (cdr description)) records)
-    (loop for (name . op) in (car description) do
-      (unless (and (equal (el-result-operator name) op)
-                   (or (not (eq op 'record)) (el-result-class type)))
+    (loop for (target . op) in (car description) do
+      (unless (if (eq op :pending)
+                  (el-result-pending-call-p target)
+                  (and (equal (el-result-operator target) op)
+                       (or (not (eq op 'record)) (el-result-class type))))
         (return-from el-reflected-result-type t))
       (when (consp op) (setq records t)))
     ;; Recheck :include here, after the last possible class change.
@@ -667,11 +676,18 @@
                                          (eq (caar test) :predicate))))
                  (unknown))
                test)
-             (connective (ps restricted)
+             (pending-call (v)
+               (let ((invoke (el-hir-call-origin v)))
+                 (when (eq (el-hir-operation invoke) 'el-late-call)
+                   (let ((site (miricl-compiler::hir-primary-constant (first (el-hir-call-args invoke)))))
+                     (when (el-result-pending-call-p site)
+                       (accept invoke)
+                       (push (cons site :pending) guards))))))
+             (connective (ps)
                (dolist (b ps (unknown))
                  (multiple-value-bind (test positive) (el-hir-forwarded-test b)
                    (when test
-                     (return (values (comparison (decode test) restricted)
+                     (return (values test
                                      (arm (if (eq b (car ps)) (second ps) (car ps)))
                                      (if positive :or :and)))))))
              (alternatives (v first &optional restricted)
@@ -679,15 +695,20 @@
                ;; alternatives. No distribution of nested AND over OR.
                (let (kind tests)
                  (loop for ps = (parents v) while ps do
-                   (multiple-value-bind (test more op) (connective ps restricted)
+                   (multiple-value-bind (test more op) (connective ps)
                      (when (and kind (not (eq kind op))) (unknown))
-                     (push test tests)
+                     ;; A true AND must pass the remaining tests. A
+                     ;; pending call contributes no predicate and no
+                     ;; earlier fact about the input crosses that call.
+                     (if (and (eq restricted :input) (eq op :and) (pending-call test))
+                         (setq tests nil)
+                         (push (comparison (decode test) restricted) tests))
                      (setq kind op v more)))
                  (push (comparison (or first (decode v)) restricted) tests)
                  (if (eq kind :or) (mapcar #'list tests) (list tests))))
              (restricted (test id positive)
                (when (and (not positive) (parents test)) (unknown))
-               (el-restricted-input id (alternatives test nil t) positive))
+               (el-restricted-input id (alternatives test nil :input) positive))
              (predicate (test id positive other)
                (when (nonreturning other) (return-from predicate (restricted test id positive)))
                (unless (el-hir-origin other :constant) (unknown))

@@ -106,7 +106,7 @@
       (if (cddr item) (cdr item) (second item)))))
 
 (defun el-overlay-priorities (overlay)
-  (let* ((priority (el-lookup-char-property (el-overlay-plist overlay) (el-intern "priority") nil))
+  (let* ((priority (el-lookup-char-property (el-overlay-plist overlay) (el-intern-literal "priority") nil))
          (primary (if (consp priority) (car priority) priority))
          (secondary (and (consp priority) (cdr priority))))
     (values (if (integerp primary) primary 0) (if (integerp secondary) secondary 0))))
@@ -132,11 +132,11 @@
 (defun el-sticky-source (prop left right)
   ;; A non-nil sticky value on the left wins a tie. Return the source
   ;; plist so inserted text can inherit the property's stickiness too.
-  (let* ((rule (el-assoc prop (el-value (el-intern "text-property-default-nonsticky")) #'el-eq nil))
+  (let* ((rule (el-assoc prop (el-value (el-intern-literal "text-property-default-nonsticky")) #'el-eq nil))
          (rear (and left (not (cdr rule))
-                    (not (el-sticky-p left (el-intern "rear-nonsticky") prop)))))
+                    (not (el-sticky-p left (el-intern-literal "rear-nonsticky") prop)))))
     (cond ((and rear (el-lookup-char-property left prop)) left)
-          ((el-sticky-p right (el-intern "front-sticky") prop) right)
+          ((el-sticky-p right (el-intern-literal "front-sticky") prop) right)
           (rear left))))
 
 (defun el-sticky-property (pos prop buffer)
@@ -151,7 +151,7 @@
   ;; text, take both neighbors outside the old region.
   (let ((left (when (> pos 1) (el-text-properties-at (1- pos))))
         (right (el-text-properties-at end))
-        (front (el-intern "front-sticky")) (rear (el-intern "rear-nonsticky"))
+        (front (el-intern-literal "front-sticky")) (rear (el-intern-literal "rear-nonsticky"))
         inherited fronts rears)
     (dolist (plist (list left right))
       (loop for (prop) on plist by #'cddr
@@ -174,11 +174,11 @@
     (when (el-buffer-p buffer)
       (unless (<= 1 pos (1+ (el-text-size (el-buffer-text (el-live-buffer buffer)))))
         (el-signal "args-out-of-range" (list position)))
-      ;; Indirect buffers share the marker list. Visit each overlay only
+      ;; Indirect buffers share the endpoint list. Visit each overlay only
       ;; at its front marker and only in its own buffer.
-      (dolist (marker (el-text-markers (el-buffer-text buffer)))
+      (dolist (marker (el-text-overlay-markers (el-buffer-text buffer)))
         (let ((overlay (el-marker-owner marker)))
-          (when (and overlay (eq buffer (el-marker-buffer marker))
+          (when (and (eq buffer (el-marker-buffer marker))
                      (eq marker (el-overlay-front overlay))
                      (if (and insertion (el-marker-advance marker))
                          (< (el-marker-position marker) pos)
@@ -223,9 +223,9 @@
 (defun el-invisible-p (pos-or-prop)
   (let ((prop (if (or (el-marker-p pos-or-prop)
                       (and (typep pos-or-prop 'fixnum) (>= pos-or-prop 0)))
-                  (el-get-char-property pos-or-prop (el-intern "invisible"))
+                  (el-get-char-property pos-or-prop (el-intern-literal "invisible"))
                   pos-or-prop))
-        (spec (el-value (el-intern "buffer-invisibility-spec"))))
+        (spec (el-value (el-intern-literal "buffer-invisibility-spec"))))
     (cond ((eq spec t) (not (null prop)))
           ((consp spec)
            ;; Try the whole property first, then its elements in order.
@@ -339,8 +339,8 @@
     (when limit
       (setq limit (el-position limit)
             bound (if backward (max bound limit) (min bound limit))))
-    (dolist (marker (el-text-markers (el-current-text)))
-      (when (and (el-marker-owner marker) (eq *el-buffer* (el-marker-buffer marker)))
+    (dolist (marker (el-text-overlay-markers (el-current-text)))
+      (when (eq *el-buffer* (el-marker-buffer marker))
         (let ((edge (el-marker-position marker)))
           (when (if backward (< bound edge pos) (< pos edge bound))
             (setq bound edge)))))
@@ -385,12 +385,12 @@
 ;;; an edge the inherited property decides which side owns the position.
 (defun el-field-edge (position backward &optional escape limit)
   (let* ((pos (if position (el-position position) (el-point)))
-         (field (el-intern "field"))
+         (field (el-intern-literal "field"))
          (after (el-get-char-property pos field))
          (before (if (> pos 1) (el-get-char-property (1- pos) field) after))
          (side (if backward before after)))
     (if escape
-        (when (eq side (el-intern "boundary"))
+        (when (eq side (el-intern-literal "boundary"))
           (setq pos (el-single-char-change pos field nil limit backward)))
         (let ((inherited (el-get-pos-property pos field)))
           ;; GNU Emacs treats nonsticky prompts as fields even when a
@@ -414,8 +414,8 @@
 
 (defun el-constrain-to-field (new-pos old-pos &optional escape-from-edge only-in-line inhibit-capture-property)
   (let ((new (if new-pos (el-position new-pos) (el-point))) (old (el-position old-pos))
-        (field (el-intern "field")))
-    (unless (or (= old new) (el-value (el-intern "inhibit-field-text-motion")))
+        (field (el-intern-literal "field")))
+    (unless (or (= old new) (el-value (el-intern-literal "inhibit-field-text-motion")))
       (when (and (or (el-get-char-property new field) (el-get-char-property old field)
                      (and (> new 1) (el-get-char-property (1- new) field))
                      (and (> old 1) (el-get-char-property (1- old) field)))
