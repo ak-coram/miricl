@@ -56,7 +56,7 @@
   ;; A short horizontal slice near point may be far from the beginning
   ;; of a multibyte line. Count from the nearer endpoint, including the
   ;; gap itself as an endpoint. Pure ASCII spans need no scan.
-  (cond ((= (el-text-size text) (el-text-bytes text)) offset)
+  (cond ((or (zerop offset) (= (el-text-size text) (el-text-bytes text))) offset)
         ((= offset (el-text-gap text)) (el-text-byte-gap text))
         ((= offset (el-text-size text)) (el-text-bytes text))
         (t
@@ -142,23 +142,34 @@
              do (vector-push-extend (el-flip-line text (vector-pop right)) left))))
     (setf (el-text-gap text) offset (el-text-byte-gap text) byte)))
 
+(defun el-insert-bytes (text offset byte string)
+  ;; For adjacent edits the gap is already at point. Encode directly
+  ;; into unused space and publish only a complete result. If it does
+  ;; not fit, prepare all the bytes before growing or moving the gap.
+  (or (and (stringp string) (= offset (el-text-gap text))
+           (let ((space (el-space-at-gap text)) (size (length string)))
+             (and (<= size space)
+                  (miricl-utf8::encode-into string 0 size (el-text-data text) byte (+ byte space)))))
+      (let ((bytes (cond ((stringp string) (miricl-utf8:encode string))
+                         ((and (el-byte-string-p string) (loop for c across string always (< c 128))) string)
+                         (t (el-utf8-encode string :internal)))))
+        (el-move-gap text offset byte (length bytes))
+        (replace (el-text-data text) bytes :start1 byte)
+        (+ byte (length bytes)))))
+
 (defun el-text-insert (text offset string)
-  (let* ((bytes (cond ((stringp string) (miricl-utf8:encode string))
-                      ((and (el-byte-string-p string) (loop for c across string always (< c 128))) string)
-                      (t (el-utf8-encode string :internal))))
-         (ascii (= (length string) (length bytes)))
-         (byte (el-byte-offset text offset)))
-    (el-move-gap text offset byte (length bytes))
-    (replace (el-text-data text) bytes :start1 byte)
-    (loop with b = 0 and c = 0
+  (let* ((size (length string)) (byte (el-byte-offset text offset))
+         (limit (el-insert-bytes text offset byte string))
+         (ascii (= size (- limit byte))))
+    (loop with b = byte and c = 0
           for nl = (position (if (stringp string) #\Newline 10) string :start c)
           while nl do
-            (setf c (1+ nl) b (if ascii c (1+ (position 10 bytes :start b))))
-            (vector-push-extend (cons (+ offset c) (+ byte b)) (el-text-left text)))
-    (incf (el-text-size text) (length string))
-    (incf (el-text-bytes text) (length bytes))
-    (incf (el-text-gap text) (length string))
-    (incf (el-text-byte-gap text) (length bytes))))
+            (setf c (1+ nl)
+                  b (if ascii (+ byte c) (1+ (position 10 (el-text-data text) :start b :end limit))))
+            (vector-push-extend (cons (+ offset c) b) (el-text-left text)))
+    (incf (el-text-size text) size)
+    (incf (el-text-bytes text) (- limit byte))
+    (setf (el-text-gap text) (+ offset size) (el-text-byte-gap text) limit)))
 
 (defun el-text-delete (text start end &optional extract)
   (let* ((from (el-byte-offset text start)) (to (el-byte-offset text end))
@@ -326,7 +337,7 @@
 (defun el-update-saved-size (size)
   ;; GNU updates this field directly. A watcher must not redirect
   ;; the bookkeeping for a completed write to a different buffer.
-  (el-set (el-intern "buffer-saved-size") size nil))
+  (el-set (el-intern-literal "buffer-saved-size") size nil))
 
 (defun el-check-buffer (buffer)
   (unless (el-buffer-p buffer) (el-wrong-type "bufferp" buffer))

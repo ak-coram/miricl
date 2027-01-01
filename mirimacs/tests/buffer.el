@@ -142,6 +142,23 @@
    'delete-across-lines))
 
 (with-temp-buffer
+  ;; The characters fit at point, but their bytes require more space.
+  ;; Keep a suffix after the gap and check another insertion after growth.
+  (insert "αω")
+  (goto-char 2)
+  (insert "x")
+  (let* ((piece (make-string (gap-size) ?界))
+         (prefix (concat "αx" piece "λ\n"))
+         (end (copy-marker (point) t)))
+    (insert piece "λ\n💻")
+    (mirimacs-check
+     (and (equal (buffer-string) (concat prefix "💻ω"))
+          (= end (point)) (= (line-number-at-pos) 2)
+          (= (line-beginning-position) (1+ (length prefix)))
+          (= (position-bytes (line-beginning-position)) (1+ (string-bytes prefix))))
+     'multibyte-insertion-before-suffix)))
+
+(with-temp-buffer
   (insert "0123456789")
   (buffer-enable-undo)
   (set-buffer-modified-p nil)

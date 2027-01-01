@@ -257,9 +257,9 @@
 
 (def-el "coding-system-p" (name) (or (null name) (not (null (gethash name *el-codings*)))))
 (def-el "check-coding-system" (name) (el-coding name) name)
-(def-el "coding-system-base" (name) (el-coding-base (el-coding name)))
-(def-el "coding-system-plist" (name) (el-coding-plist (el-coding name)))
-(def-el "coding-system-aliases" (name) (el-coding-aliases (el-coding name)))
+(def-el-direct "coding-system-base" (name) (el-coding-base (el-coding name)))
+(def-el-direct "coding-system-plist" (name) (el-coding-plist (el-coding name)))
+(def-el-direct "coding-system-aliases" (name) (el-coding-aliases (el-coding name)))
 (def-el "coding-system-put" (name prop value)
   ;; The plist has a nonempty prefix so el-plist-put updates the shared list.
   (el-plist-put (el-coding-plist (el-coding name)) prop value)

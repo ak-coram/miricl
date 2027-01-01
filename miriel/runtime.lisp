@@ -261,13 +261,22 @@
                      (eq *el-locals* (el-buffer-default-binding-origin binding)))))
 
 (defun el-cell (sym)
-  (setq sym (el-variable-target sym))
-  (cond ((el-constant-symbol-p sym) sym)
-        ((el-local-p sym)
-         (let ((cell (and (boundp sym) (el-dynamic-cell sym *el-locals*))))
-           (if (el-local-binding-p cell) (el-local-binding-value cell)
-               (values (gethash sym *el-locals*)))))
-        ((boundp sym)
+  ;; A bare, unaliased reference still needs its package checked.
+  (setq sym (if (and (symbolp sym) (not (gethash sym *el-aliases*)))
+                (el-check-symbol-package sym)
+                (el-variable-target sym)))
+  (when (el-constant-symbol-p sym) (return-from el-cell sym))
+  (when *el-locals*
+    ;; Both NIL and the void marker can shadow a default binding.
+    (multiple-value-bind (local present) (gethash sym *el-locals*)
+      (when present
+        (unless (boundp sym) (return-from el-cell local))
+        ;; Walking the dynamic bindings can poll. Reread the local on a miss.
+        (let ((cell (el-dynamic-cell sym *el-locals*)))
+          (return-from el-cell
+            (if (el-local-binding-p cell) (el-local-binding-value cell)
+                (values (gethash sym *el-locals*))))))))
+  (cond ((boundp sym)
          (let ((cell (el-dynamic-cell sym nil)))
            (cond ((el-local-binding-p cell) (el-local-binding-value cell))
                  ((and (eq cell *el-void*) (el-local-binding-p (symbol-value sym)))
@@ -1127,7 +1136,6 @@
  ("plist-put" (plist prop val &optional predicate) el-plist-put)
  ("documentation" (function &optional raw) el-documentation)
  ("funcall" (function &rest arguments) el-funcall "Call FUNCTION with ARGUMENTS.")
- ("ash" (integer count) ash)
  ("number-to-string" (number) print-elisp))
 
 (def-el "apply" (function &rest arguments)
@@ -1496,6 +1504,7 @@
 (el-arithmetic logior integers el-integer-or-marker 0)
 (el-arithmetic logxor integers el-integer-or-marker 0)
 
+(el-guarded-entries (el-register "ash" '(integer count) #'ash) ((x y) :integers (ash x y)))
 (el-guarded-entries (el-register "abs" '(number) #'abs) ((x) :integers (abs x)))
 (el-guarded-entries (el-register "lognot" '(integer) #'lognot) ((x) :integers (lognot x)))
 (el-guarded-entries (el-register "logcount" '(integer) #'logcount) ((x) :integers (logcount x)))

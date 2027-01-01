@@ -26,10 +26,15 @@
 (defun editor-handler-excludes-p (operations operation)
   ;; Only a proper, nonempty list can rule out this operation. Defer
   ;; malformed-list errors until the handler would actually be selected.
+  ;; Check for cycles as we search, advancing SLOW every other step.
   (and (consp operations)
-       (loop repeat (el-list-length operations t)
+       (loop with slow = operations with advance = nil
              while (consp operations)
              when (eql (pop operations) operation) return nil
+             do (when advance
+                  (setq slow (cdr slow))
+                  (when (eq slow operations) (return nil)))
+                (setq advance (not advance))
              finally (return (null operations)))))
 
 (defun editor-handler-position (pattern path ops operation)
@@ -66,7 +71,7 @@
         (path (el-string filename)) (best -1) result)
     (unless handlers (return-from editor-file-handler nil))
     (el-list-length handlers)
-    (el-list-length inhibited)
+    (when inhibited (el-list-length inhibited))
     (dolist (entry handlers result)
       (when (and (consp entry) (el-string-p (car entry)))
         (let* ((handler (cdr entry))

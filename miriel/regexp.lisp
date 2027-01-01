@@ -171,9 +171,12 @@
             ((char= c #\[)
              (multiple-value-bind (set after) (el-regexp-bracket source s i)
                (when (fourth set)
-                 ;; Fixed character classes need no live case, syntax
-                 ;; or category table, even inside a repeated set.
-                 (unless (subsetp (fourth set) '(:alnum :digit))
+                 ;; Without folding these classes depend only on the
+                 ;; character code. In particular, :blank is fixed
+                 ;; while :space follows the buffer's syntax table.
+                 (unless (subsetp (fourth set)
+                                  '(:ascii :nonascii :unibyte :multibyte :alpha :alnum
+                                    :digit :xdigit :cntrl :blank :graph :print))
                    (setq context t))
                  (when (and (not syntax) (intersection (fourth set) '(:word :space :punct)))
                    (setq syntax :table)))

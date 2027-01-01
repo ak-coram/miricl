@@ -1236,7 +1236,7 @@
        (dir (directory-file-name (file-name-directory expected)))
        (name (copy-sequence "leim-list"))
        (suffix (copy-sequence ".el"))
-       (pattern (copy-sequence "/zeim-list\\.el\\'"))
+       (pattern (copy-sequence "/z[^[:blank:]]im-list\\.el\\'"))
        (handler (make-symbol "library-handler"))
        (file-name-handler-alist (list (cons pattern handler)))
        (lookup (lambda () (locate-file name (list dir) (list suffix))))

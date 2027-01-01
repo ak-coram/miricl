@@ -23,24 +23,34 @@
         (error "Invalid UTF-8 range ~S to ~S for length ~D." start end (length sequence)))
       end))
 
+  ;; OUT and LIMIT delimit unpublished space. Return the next byte
+  ;; position, or NIL if the caller needs to retry with more space.
+  (defun encode-into (text start end bytes out limit)
+    (loop for i from start below end
+          for c = (char text i) for code = (char-code c) do
+            (cond ((< code #x80)
+                   (when (>= out limit) (return nil))
+                   (setf (aref bytes out) code)
+                   (incf out))
+                  (t
+                   (let ((extra (1- (width c))))
+                     (when (>= (+ out extra) limit) (return nil))
+                     (setf (aref bytes out) (logior (aref #(0 #xc0 #xe0 #xf0) extra)
+                                                   (ash code (* -6 extra))))
+                     (incf out)
+                     (loop for shift from (* -6 (1- extra)) to 0 by 6 do
+                       (setf (aref bytes out) (logior #x80 (logand #x3f (ash code shift))))
+                       (incf out)))))
+          finally (return out)))
+
   (defun encode (text &key (start 0) end)
     "Encode the characters from START up to END in TEXT as UTF-8 octets."
     (check-type text string)
     (let* ((end (checked-end text start end))
            (size (loop for i from start below end sum (width (char text i))))
-           (bytes (make-array size :element-type '(unsigned-byte 8)))
-           (out 0))
-      (loop for i from start below end
-            for c = (char text i)
-            for code = (char-code c)
-            for extra = (1- (width c))
-            do (setf (aref bytes out) (logior (aref #(0 #xc0 #xe0 #xf0) extra)
-                                             (ash code (* -6 extra))))
-               (incf out)
-               (loop for shift from (* -6 (1- extra)) to 0 by 6 do
-                 (setf (aref bytes out) (logior #x80 (logand #x3f (ash code shift))))
-                 (incf out)))
-      (unless (= size out) (error "Text changed during UTF-8 encoding."))
+           (bytes (make-array size :element-type '(unsigned-byte 8))))
+      (unless (eql size (encode-into text start end bytes 0 size))
+        (error "Text changed during UTF-8 encoding."))
       bytes))
 
   (defun decode (octets &key (start 0) end invalid-byte-offset)

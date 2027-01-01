@@ -38,6 +38,12 @@
                      (progn (find-file-name-handler "x" 'file-exists-p) nil)
                    (wrong-type-argument t)))
       (error "Malformed operations should signal only on a matching name"))
+    (setcdr ops ops)
+    (unless (and (not (find-file-name-handler "y" 'file-exists-p))
+                 (condition-case nil
+                     (progn (find-file-name-handler "x" 'file-exists-p) nil)
+                   (circular-list t)))
+      (error "Circular operations should signal only on a matching name"))
     (setcdr ops nil)
     (unless (and (not (find-file-name-handler "x" 'file-exists-p))
                  (progn (setcar ops 'file-exists-p)

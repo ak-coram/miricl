@@ -88,6 +88,7 @@ Bind to NIL to interpret forms, including forms without native lowering.")
 (defvar *wasm-prefer-float-loops* nil)
 (defvar *wasm-loop-aref-hints* nil)
 (defvar *native-import-layout* nil)
+(defvar *wasm-referenced-function-set*)
 (defvar *wasm-referenced-functions*)
 (defvar *wasm-local-cells*)
 (defvar *wasm-live-values*)
@@ -2805,7 +2806,7 @@ exhausted work budgets keep every incoming value group."
           (progn (wasm-get (second inputs)) (wasm-call "native-tail-enter") (wasm-byte #x1a)))
       (emit-native-call-operands inputs)
       (dotimes (i (- (native-worker-width arity) arity)) (wasm-null))
-      (pushnew worker *wasm-referenced-functions*)
+      (setf (gethash worker *wasm-referenced-function-set*) t)
       (wasm-byte #x10)
       (push (list (length *wasm-bytes*) worker)
             (gethash *wasm-current-function* *wasm-function-relocations*))
@@ -2832,7 +2833,7 @@ exhausted work budgets keep every incoming value group."
       (wasm-call "native-poll")
       (emit-native-call-operands inputs)
       (dotimes (i (- (native-worker-width arity) arity)) (wasm-null))
-      (pushnew worker *wasm-referenced-functions*)
+      (setf (gethash worker *wasm-referenced-function-set*) t)
       (wasm-byte #x10)
       (push (list (length *wasm-bytes*) worker)
         (gethash *wasm-current-function* *wasm-function-relocations*))
@@ -2933,7 +2934,7 @@ exhausted work budgets keep every incoming value group."
       (emit-native-call-operands inputs)
       (let ((arity (length (cddr inputs))))
         (dotimes (i (- (native-worker-width arity) arity)) (wasm-null)))
-      (pushnew worker *wasm-referenced-functions*)
+      (setf (gethash worker *wasm-referenced-function-set*) t)
       (wasm-byte #x10)
       (push (list (length *wasm-bytes*) worker)
         (gethash *wasm-current-function* *wasm-function-relocations*))
@@ -6881,7 +6882,7 @@ resolve exact field sources. Commit only after the whole owner is audited."
          (wasm-null)
          (wasm-set output)
          (return-from emit-native-instruction nil))
-       (pushnew (first attributes) *wasm-referenced-functions*)
+       (setf (gethash (first attributes) *wasm-referenced-function-set*) t)
        (wasm-byte #xd2)
        (when *wasm-function-relocations*
          (push (list (length *wasm-bytes*) (first attributes))
@@ -6921,7 +6922,7 @@ resolve exact field sources. Commit only after the whole owner is audited."
                           (or (gethash (first attributes) *wasm-boxed-result-workers*)
                               (gethash (first attributes) *wasm-direct-workers*)))))
          (when worker
-           (pushnew worker *wasm-referenced-functions*)
+           (setf (gethash worker *wasm-referenced-function-set*) t)
            (wasm-byte #xd2)
            (push (list (length *wasm-bytes*) worker) (gethash *wasm-current-function* *wasm-function-relocations*))
            (wasm-u32 (+ (native-import-count) (gethash worker *native-function-indices*)))
@@ -14146,7 +14147,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
                                   (native-reference-value-p group (1- depth)))))))))))
 
 (defun emit-native-reference-edge (worker &optional public-reference)
-  (when public-reference (pushnew worker *wasm-referenced-functions*))
+  (when public-reference (setf (gethash worker *wasm-referenced-function-set*) t))
   (wasm-byte (if public-reference #xd2 #x10))
   (push (list (length *wasm-bytes*) worker) (gethash *wasm-current-function* *wasm-function-relocations*))
   (wasm-u32 (+ (native-import-count) (gethash worker *native-function-indices*))))
@@ -15401,6 +15402,7 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
 
 (defun emit-native-bodies (entries)
   (let* ((*wasm-direct-raw-bodies* (make-hash-table :test 'eq))
+         (*wasm-referenced-function-set* (make-hash-table :test 'eq))
          ;; A single adapter costs more as an import. Sharing becomes useful
          ;; in groups, while debug entries retain their individual listings.
          (*wasm-shared-entries* (and (not *wasm-debug*) (> (hash-table-count *wasm-direct-workers*) 1)))
@@ -15505,6 +15507,13 @@ Lisp uses materialize the number; arithmetic consumers read it directly."
         (signatures (mapcar #'native-result-signature *native-functions*))
         (original-indices *native-function-indices*)
         (*wasm-body-keys* (make-hash-table :test 'eq)))
+    ;; Re-emission and repeated calls need only one record per target.
+    ;; Keep identities through body sharing and pruning. The declarative
+    ;; segment deduplicates and sorts the relocated indices afterward.
+    (maphash (lambda (function present)
+               (declare (ignore present))
+               (push function *wasm-referenced-functions*))
+             *wasm-referenced-function-set*)
     (loop
       (let ((bodies (mapcar (lambda (function body)
                              (native-relocate-body function body original-indices)) *native-functions* original)))
