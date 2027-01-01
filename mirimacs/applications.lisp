@@ -10,8 +10,7 @@
              (format t "Compiling ~A~%" library)
              (el-require (el-intern library))
              (el-finish-definitions)))
-      (dolist (library '("cl-extra" "time-date" "ls-lisp" "dunnet" "ielm" "eshell" "esh-mode" "image"
-                         "sesman" "sesman-browser"))
+      (dolist (library '("cl-extra" "time-date" "ls-lisp" "dunnet" "ielm" "eshell" "esh-mode" "image"))
         (install library))
       ;; Both displays list the mounted filesystem via directory-files-and-attributes.
       (editor-set "ls-lisp-use-insert-directory-program" nil)
@@ -26,7 +25,7 @@
 (let ((*el-evaluation-mode* :native))
   (dolist (path '("/mirimacs/graphical.el" "/mirimacs/web.el"
                   "/mirimacs/web-search.el" "/mirimacs/web-input.el" "/mirimacs/eglot.el"
-                  "/mirimacs/inferior-lisp.el" "/mirimacs/sessions.el"))
+                  "/mirimacs/inferior-lisp.el"))
     (el-load path)
     (delete-file path)))
 (miricl:target-case

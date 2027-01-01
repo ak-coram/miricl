@@ -167,6 +167,7 @@
             "navigate" (lambda (url) (push url seen) nil)
             ;; Bind the guest identity for callbacks in either Lisp dialect.
             "openDevTools" (apply-partially (lambda (page) (setq inspected page) t) notify)
+            "startServer" (lambda (kind port) (if (equal kind "slynk") (or port 4011) -1))
             "back" (apply-partially (lambda (page) (setq back page) t) notify)
             "forward" (apply-partially (lambda (page) (setq forward page) t) notify)
             "reload" (apply-partially (lambda (page) (setq reload page) nil) notify)
@@ -198,6 +199,14 @@
             (switch-to-buffer second)
             (with-current-buffer first
               (call-interactively #'mirimacs-web-devtools)
+              (unless (and (= 4011 (mirimacs-web-start-server "slynk"))
+                           (= 1 (mirimacs-web-start-server "slynk" 1))
+                           (= 65535 (mirimacs-web-start-server "slynk" 65535)))
+                (error "Page server did not receive the requested port"))
+              (dolist (port '(0 -1 65536 3.5 "4011"))
+                (unless (condition-case nil (progn (mirimacs-web-start-server "slynk" port) nil)
+                          (user-error t))
+                  (error "Invalid page port accepted: %S" port)))
               (mirimacs-web-back)
               (mirimacs-web-forward)
               (mirimacs-web-reload))

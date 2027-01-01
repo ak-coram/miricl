@@ -4,8 +4,10 @@ import {spawnSync} from 'node:child_process';
 import {copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {launcherTimeouts} from '../../tests/launcher-fixture.mjs';
 import {complete, connect} from '../../tests/mcp-client.mjs';
+import {waitFor} from '../../tests/repl-bridge-fixture.mjs';
 
 const launcher = path.resolve(process.argv[2] ?? 'build/mirimacs/node.mjs');
 const command = launcher.endsWith('.mjs') ? process.execPath : launcher;
@@ -26,6 +28,44 @@ function run(args, status = 0, input) {
   if (result.error) throw result.error;
   assert.equal(result.status, status, args.join(' ') + '\n' + result.stdout + result.stderr);
   return result;
+}
+
+// Resolve npm's bin symlink and use only the installed images and loader.
+// Each runtime must restore its own adapter and precompiled servers together.
+async function testRuntimes() {
+  const site = path.dirname(await realpath(launcher));
+  const {loadMiricl} = await import(pathToFileURL(path.join(site, 'miricl-loader.mjs')));
+  const source = await readFile(new URL('runtimes.lisp', import.meta.url), 'utf8');
+  for (const name of ['miriel', 'miriclj']) {
+    const vm = await loadMiricl(path.join(site, name + '.wasm.gz'), {processDirectory: false});
+    try {
+      const clj = name === 'miriclj';
+      assert.equal(typeof (clj ? vm.evaluateClojure : vm.evaluateElisp), 'function');
+      await vm.evaluateAsync(source, {source: '/tests/runtimes.lisp', eof: true});
+      const openLsp = clj ? vm.clojureFunction('mirimacs.internal/page-lsp')() :
+        vm.elispFunction('mirimacs--page-lsp')();
+      if (clj) assert.equal(typeof vm.clojureFunction('user/start-nrepl!'), 'function');
+      else {
+        const start = vm.elispFunction('mirimacs--page-server')();
+        await assert.rejects(start('lsp', 0));
+        await assert.rejects(openLsp('clojure', () => {}));
+      }
+      const languages = clj ? {clojure: 'miriclj'} : {'common-lisp': 'miricl', elisp: 'miriel'};
+      for (const [id, server] of Object.entries(languages)) {
+        let reply;
+        const send = text => {
+          const message = JSON.parse(text);
+          if (message.id === id) reply = message;
+        };
+        const peer = await (clj ? openLsp(send) : openLsp(id, send));
+        peer(JSON.stringify({jsonrpc: '2.0', id, method: 'initialize', params: {capabilities: {}}}));
+        await waitFor(() => reply, id + ' LSP', launcherTimeouts.ready);
+        assert.equal(reply.result?.serverInfo?.name, server, JSON.stringify(reply));
+        assert.ok(reply.result.capabilities.hoverProvider);
+        peer(JSON.stringify({jsonrpc: '2.0', method: 'exit'}));
+      }
+    } finally {vm.close();}
+  }
 }
 
 async function testMcp() {
@@ -108,5 +148,6 @@ try {
   assert.match(unknown.stderr, /^  command-line-1\(/mu);
   assert.match(run(['--node-arg', 'invalid'], 1).stderr, /Node flag/u);
   await testMcp();
-  console.log('mirimacs launcher, Node flags, command-line actions, scripts, exit statuses and MCP passed.');
+  await testRuntimes();
+  console.log('mirimacs launcher, Node flags, command-line actions, scripts, exit statuses, MCP and runtimes passed.');
 } finally {await rm(cwd, {recursive: true, force: true, maxRetries: 3});}

@@ -2,7 +2,7 @@
 ;;;; Both language servers use the same framing at the pipe boundary.
 (in-package #:miriel)
 
-(defun editor-lsp-writer (deliver)
+(defun editor-lsp-writer (deliver &optional (decode #'miricl-lsp::parse-message))
   ;; A write can stop anywhere, including inside a UTF-8 scalar, or
   ;; contain several messages. Allocate only as payload bytes arrive.
   (let ((line (make-array 0 :element-type 'character :adjustable t :fill-pointer 0))
@@ -10,7 +10,7 @@
     (labels ((reset ()
                (setf (fill-pointer line) 0 cr nil size nil body nil index 0))
              (finish ()
-               (let ((message (miricl-lsp::parse-message body)) (length size))
+               (let ((message (funcall decode body)) (length size))
                  (reset)
                  (funcall deliver message length)))
              (header (byte)
@@ -45,15 +45,15 @@
                 (reset)
                 (el-error "Cannot send LSP message: ~A" (princ-to-string condition)))))))))
 
+(defun editor-lsp-frame (body)
+  (concatenate '(vector (unsigned-byte 8)) (miricl-lsp::frame-header body) body))
+
 (defun editor-connect-lsp (dispatcher receive)
   ;; Only synchronized buffers and live definitions are visible here.
   ;; An editor's workspace URI never grants the server filesystem access.
   (editor-lsp-writer
    (funcall dispatcher
-    (lambda (text)
-      (let ((body (miricl-utf8:encode (js:from-js text))))
-        (funcall receive (concatenate '(vector (unsigned-byte 8))
-                                      (miricl-lsp::frame-header body) body))))
+    (lambda (text) (funcall receive (editor-lsp-frame (miricl-utf8:encode (js:from-js text)))))
     :close (lambda () (funcall receive nil))
     :open-buffers-only t)))
 
@@ -66,3 +66,26 @@
   "Open an in-memory pipe to a new Common Lisp language server."
   (el-local-pipe "miricl" (lambda (receive)
                             (editor-connect-lsp #'miricl-lsp::connect-dispatcher receive))))
+
+(def-el "mirimacs--page-process" (endpoint lsp)
+  "Open an inferior or language server pipe to one page document."
+  (el-local-pipe
+   (if lsp "page-lsp" "page-repl")
+   (lambda (receive)
+     ;; The private port transports complete JSON messages or REPL text.
+     ;; In either direction false means end of stream.
+     (let* ((callback
+              (js:callback
+               (lambda (value)
+                 (let* ((text (js:from-js value))
+                        (bytes (and text (miricl-utf8:encode text))))
+                   (funcall receive (if (and bytes lsp) (editor-lsp-frame bytes) bytes)))
+                 js:+undefined+)))
+            (send (js:invoke endpoint "connect" (and lsp t) callback)))
+       (if lsp
+           (editor-lsp-writer
+            (lambda (message size)
+              (declare (ignore size))
+              (js:call send (unless (eq message :close) message)))
+            #'miricl-utf8:decode)
+           (lambda (bytes) (js:call send (and bytes (miricl-utf8:decode bytes)))))))))

@@ -150,7 +150,8 @@ export async function terminalImage(image, library, setup) {
   try {
     vm.mountFile('/launcher-library.wasm', library);
     await vm.evaluateAsync(await fs.readFile(libraryLoader, 'utf8'));
-    if (setup) await vm.evaluateAsync(await fs.readFile(setup, 'utf8'), {eof: true});
+    if (typeof setup === 'function') await setup(vm);
+    else if (setup) await vm.evaluateAsync(await fs.readFile(setup, 'utf8'), {eof: true});
     return vm.saveImage();
   } finally { vm.close(); }
 }

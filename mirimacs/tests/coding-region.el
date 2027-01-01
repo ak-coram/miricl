@@ -209,6 +209,34 @@
                (equal (decode-coding-string (unibyte-string #xd6 #xd0) 'euc-cn) "中"))
     (error "EUC decoding lost raw bytes or reused the wrong charset")))
 
+;; The Emacs 21 format has single- and double-byte position codes, with
+;; an extra leading byte for private charset IDs.  Pin the priority for
+;; characters representable in several charsets.
+(let ((order (charset-priority-list))
+      (bytes (unibyte-string 65 #x81 #xe9 #x86 #xeb 88 #x91 #xd7 #xd6
+                             13 10 #x9a #xa1 #xa1 #x9d #xf6 #xa1 #xa4 32)))
+  (unwind-protect
+      (progn
+        (set-charset-priority 'latin-iso8859-1 'greek-iso8859-7 'chinese-gb2312
+                              'ipa 'chinese-cns11643-3)
+        (dolist (input (list bytes (string-to-multibyte bytes)))
+          (let ((text (decode-coding-string input 'emacs-mule)))
+            (unless (and (equal text "AéλX字\nɪ亅 ")
+                         (eq last-coding-system-used 'emacs-mule-dos)
+                         (eq (get-text-property 1 'charset text) 'latin-iso8859-1)
+                         (not (get-text-property 3 'charset text))
+                         (eq (get-text-property 4 'charset text) 'chinese-gb2312)
+                         (eq (get-text-property 6 'charset text) 'ipa)
+                         (eq (get-text-property 7 'charset text) 'chinese-cns11643-3)
+                         (equal bytes (encode-coding-string "AéλX字\nɪ亅😀" 'emacs-mule-dos)))
+              (error "Emacs Mule lost a character, charset or EOL: %S" text)))))
+    (apply #'set-charset-priority order)))
+(let* ((bytes (unibyte-string #x91 #x81 #xe9 65 #x9a #xa1))
+       (text (decode-coding-string bytes 'emacs-mule-unix)))
+  (unless (and (equal text (string #x3fff91 ?é ?A #x3fff9a #x3fffa1))
+               (equal bytes (encode-coding-string text 'emacs-mule)))
+    (error "Malformed Emacs Mule bytes damaged adjacent text: %S" text)))
+
 ;; File lookups preserve match data and pass the original target to a
 ;; coding function, even when it carries the undecoded buffer.
 (with-temp-buffer

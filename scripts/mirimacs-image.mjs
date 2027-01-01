@@ -97,6 +97,7 @@ async function build() {
       abi.update(file).update(bytes);
       vm.mountFile('/' + file, bytes);
     }
+    await stage('build-unit');
     await stage('build');
     if (target === 'node') {
       // The first loadup already needs the case tables. Expand the table
@@ -125,6 +126,7 @@ async function build() {
     }
     vm.mountFile('/mirimacs/elw-abi', Buffer.from(abi.digest('hex')));
     await stage('compile');
+    await stage('build-lsp');
     for (const [file, bytes] of data) vm.mountFile(dataRoot + file, bytes);
     vm.mountFile('/mirimacs/data', lines(data.keys()));
     vm.mountFile('/mirimacs/globals', lines(globals));

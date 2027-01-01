@@ -41,6 +41,13 @@ function guestKeys(channel, {browserKey}) {
   }
 
   port.onMessage.addListener(state => {
+    if (state.runtime) {
+      // The loader and images arrive only on an explicit editor request.
+      // Keep them in this document's isolated world, off the page global.
+      if (state.loader) import(state.loader).then(module => module.attach(port, state))
+        .catch(error => port.postMessage({id: state.id, error: String(error)}));
+      return;
+    }
     if (state.unit) return motion(state.unit, state.count);
     bound = new Set(state.keys);
     quote = state.quote;
@@ -78,27 +85,36 @@ function guestKeys(channel, {browserKey}) {
   }, true);
 }
 
-export function webInput(guest, handle, send, openLink) {
+export function webInput(guest, handle, send, openLink, attach) {
   const input = guest.ownerDocument.getElementById('input');
   // The isolated script and the trusted window share this private port.
   // Each webview gets a different name even when two pages have one URL.
   const channel = crypto.randomUUID();
-  let active = false, port, bindings;
+  let active = false, port, bindings, detach;
 
   function focus() {
     if (active && port && bindings) guest.focus();
     else if (guest.ownerDocument.activeElement === guest) input.focus({preventScroll: true});
   }
 
+  function disconnect() {
+    detach?.();
+    detach = undefined;
+    const previous = port;
+    port = undefined;
+    previous?.disconnect();
+    focus();
+  }
+
   function connect(candidate) {
     if (candidate.name !== channel || candidate.sender?.id !== chrome.runtime.id ||
         candidate.sender.frameId !== 0) return;
-    port?.disconnect();
+    disconnect();
     port = candidate;
+    detach = attach?.(port);
     port.onDisconnect.addListener(() => {
       if (port === candidate) {
-        port = undefined;
-        focus();
+        disconnect();
       }
     });
     port.onMessage.addListener(key => {
@@ -132,8 +148,6 @@ export function webInput(guest, handle, send, openLink) {
   return () => {
     active = false;
     chrome.runtime.onConnect.removeListener(connect);
-    port?.disconnect();
-    port = undefined;
-    focus();
+    disconnect();
   };
 }

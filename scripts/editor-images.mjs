@@ -78,9 +78,11 @@ export async function editorAssets(runtime, language, plan = layout(language)) {
   return {editors, ...images};
 }
 
-export function combineImages(assets, kind) {
-  const keys = JSON.parse(assets.editors)[kind];
-  return Buffer.concat([header, ...keys.map(key => assets[key].subarray(header.length))]);
+export function combineImages(assets, ...kinds) {
+  // Loading two frontends must initialize their shared units only once.
+  const manifest = JSON.parse(assets.editors);
+  const keys = new Set(kinds.flatMap(kind => manifest[kind]));
+  return Buffer.concat([header, ...Array.from(keys, key => assets[key].subarray(header.length))]);
 }
 
 export async function splitEditors(runtime, language, plan) {

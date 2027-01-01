@@ -55,6 +55,27 @@ keep =data=, =config=, =state= and =cache= together under one directory.
 Relative paths start at the launch directory, before =--chdir=.
 The NW.js download cache is shared across profiles.
 
+** Personal configuration
+
+The desktop and terminal share =~/.mirimacs.d/= as
+=user-emacs-directory=. Put your Emacs Lisp in =~/.mirimacs.d/init.el=.
+If you prefer a single =~/.mirimacs= file, it takes precedence over
+=init.el=. Mirimacs leaves GNU Emacs's =~/.emacs= and =~/.emacs.d/=
+alone. Packages installed for Mirimacs live under =~/.mirimacs.d/elpa/=.
+
+At startup Mirimacs reads =early-init.el= from the configuration
+directory, activates packages, then reads the selected init file before
+processing file visits and other actions. Use =--init-directory DIR=
+to select a different directory for both init files, packages and
+caches. This also bypasses =~/.mirimacs=. The browser profile is
+independent of this setting.
+
+Use =-q= or =-Q= to skip personal initialization. Batch jobs, scripts,
+MCP and standard I/O LSP sessions skip it automatically. The hosted
+browser editor uses a virtual home at =/= with an empty =/.emacs.d/=.
+Open a trusted configuration file there and use =M-x eval-buffer= to
+apply it to the current session.
+
 ** Web buffers
 
 On the desktop, use =M-x browse-url= or follow an HTTP(S)
@@ -98,6 +119,33 @@ new tab, =C-u RET= follows the link in the reader, and =g= reloads.
 The reader accepts HTML and plain text from sites that allow cross-origin
 reads. It omits credentials, rejects redirects and skips scripts,
 forms, frames and media.
+
+*** Lisp in a live page
+
+In a desktop web buffer, run =M-x mirimacs-web-el-repl=,
+=M-x mirimacs-web-cl-repl= or =M-x mirimacs-web-clj-repl= for Emacs
+Lisp, Common Lisp or Clojure. Each document loads its runtimes on
+demand. Common Lisp and Emacs Lisp share a VM. Clojure has its own.
+The REPLs run in Chromium's isolated world with access to the page
+DOM. JavaScript variables from the site's own scripts are separate.
+
+Use =C-c C-s b= in a source buffer to select a page session explicitly.
+This sends evaluations and the linked file's contents for Eglot to
+that page. Only link code you trust to share with it. For Clojure
+source files you need your own =clojure-mode=. The page REPL works
+without that package.
+
+For an external client, use =M-x mirimacs-web-start-server= in the web
+buffer and select =slynk=, =swank= or =nrepl=. Connect to =127.0.0.1=
+at the displayed port with =M-x sly-connect=, =M-x slime-connect= or
+=M-x cider-connect-clj= respectively. Use =C-u M-x mirimacs-web-start-server=
+to enter a port, or give a numeric prefix such as =C-u 4013 M-x
+mirimacs-web-start-server=. Without a prefix, the OS chooses a free
+port. Repeating the command reports the running server's port.
+Each server uses the same page VM as its REPL. Local clients can
+evaluate code in the page. A reload,
+navigation to a new document or closing the web buffer disconnects
+clients, releases links and leaves the REPL transcript available.
 
 ** Developing Lisp
 
@@ -149,6 +197,12 @@ and in the graphical editor's messages. These protocols allow Lisp
 evaluation with the editor's privileges. Enable them only on a trusted
 machine. No listeners start by default.
 
+Use =mirimacs --nrepl= for an automatically assigned loopback port or
+=mirimacs --nrepl-port 4013= to choose one. Connect an external nREPL
+client such as CIDER to =127.0.0.1= on that port. This starts the
+bundled miriclj runtime in a separate Wasm instance in the same process.
+The Clojure runtime stays unloaded unless requested.
+
 =--lsp-port= serves Common Lisp on loopback alongside the editor.
 For clients that speak LSP on standard input and output, use
 =mirimacs --lsp= as a dedicated command, optionally with =--stdio=,
@@ -173,9 +227,12 @@ its buffers and files. See the [[file:../mcp/README.org][MCP guide]] for session
 ** Build from source
 
 Use Node.js 26, the project's installed build tools, GNU Make, awk and
-matching =miricl.wasm=, =miricl-repl.wasm= and =miricl-asdf.wasm= files
-in the same directory. The server builds use the pinned =vendor/slime=
-and =vendor/sly= checkouts and the project's MetaSpec documentation.
+matching miricl runtime and ASDF builds in the same directory.
+The server builds use the pinned =vendor/slime= and =vendor/sly=
+checkouts and the project's MetaSpec documentation. The build also
+prepares the Node launcher's separate =miriel.wasm.gz= and
+=miriclj.wasm.gz= images. The [[file:../miriclj/README.org::*Build miriclj from source][miriclj build]] uses SBCL, Quicklisp and
+the pinned =vendor/core.async= and =vendor/clj-kondo= checkouts.
 Follow the [[file:../README.org][miricl build instructions]] for the
 toolchain. The build reads the pinned GNU Emacs 31.1 checkout in
 =miriel/upstream= and verifies its revision, Lisp files and charset inputs.
@@ -188,7 +245,7 @@ Both editor images include native code for =sesman.el= and
 their original sources in =lisp.tar=.
 
 #+begin_src sh
-git submodule update --init --depth 1 -- miriel/upstream vendor/slime vendor/sly vendor/sesman
+git submodule update --init --depth 1 -- miriel/upstream vendor/slime vendor/sly vendor/sesman vendor/core.async vendor/clj-kondo
 just build-mirimacs
 just mirimacs
 #+end_src
@@ -222,13 +279,6 @@ The browser draws text with Canvas 2D and GNU Emacs's light-background
 face colors. Forced colors use the system palette. Both text displays
 clip long lines and scroll horizontally. The mode line has a fixed layout.
 
-The browser's virtual home is =/=. It starts with an empty =/.emacs.d/=
-directory. Both =~/.emacs= and =~/.emacs.d/init.el= are ordinary files.
-Open a trusted configuration file and use =M-x eval-buffer= to apply it.
-Both targets start with user initialization disabled, like =emacs -Q=.
-Node uses the host home. =--init-directory DIR= changes
-=user-emacs-directory= while leaving personal initialization disabled.
-
 When =load= or =require= reads a user =.el= or =.el.gz= library, mirimacs
 can save its compiled Wasm initializers in =elw-cache/= under
 =user-emacs-directory=. A cache hit skips compilation. An explicit
@@ -243,7 +293,7 @@ the entry even when the file timestamp is unchanged. The cache does
 not track changes to macros in other packages. Clear the affected
 entries after updating those macros.
 
-Node normally uses =~/.emacs.d/elw-cache/=. Project mounts skip the
+Node normally uses =~/.mirimacs.d/elw-cache/=. Project mounts skip the
 cache. In a browser the cache lives in the site's Cache Storage and
 can survive a page reload. The source must still be present on each
 load. Unavailable storage, invalid cache entries or literals requiring

@@ -381,6 +381,46 @@
           (lambda (byte source index)
             (editor-decode-euc byte source index registers tables))))))
 
+(defun editor-encode-mule (char sets tables default)
+  ;; Emacs 21 prepends a charset ID to one or two high-bit position
+  ;; bytes.  Private IDs need an extra lead byte indicating the width.
+  (multiple-value-bind (code width cs) (el-encodable-code-p char tables sets t)
+    (unless code
+      (multiple-value-setq (code width cs) (el-encodable-code-p default nil sets t)))
+    (when code
+      (if (null cs) code
+          (let ((id (el-plist-get (el-charset-plist cs) (el-intern ":emacs-mule-id"))))
+            (unless (and (typep id '(integer 129 255)) (<= 1 width 2))
+              (el-error "Invalid Emacs Mule charset ID or dimension: ~S, ~S" id width))
+            (let* ((prefix (cond ((< id #xa0) 0) ((< id #xe0) #x9a) ((< id #xf0) #x9b)
+                                 ((< id #xf5) #x9c) (t #x9d)))
+                   (lead (logior (ash prefix 8) id)))
+              (values (logior (ash lead (* width 8)) (if (= width 1) #x80 #x8080) code)
+                      (+ width (if (zerop prefix) 1 2)))))))))
+
+(defun editor-decode-mule (byte source index ids tables)
+  ;; Unlike ISO-2022 the designation applies to only one character.
+  ;; On an invalid code, keep the lead byte and retry at the next byte.
+  (when (< byte 128) (return-from editor-decode-mule (values byte 1 :ascii)))
+  (when (<= #x81 byte #x9d)
+    (let ((pos (1+ index)) (code 0))
+      (flet ((next ()
+               (when (= pos (length source)) (return-from editor-decode-mule :incomplete))
+               (let ((n (el-data-octet source pos)))
+                 (unless (and n (>= n #xa0)) (return-from editor-decode-mule nil))
+                 (incf pos)
+                 n)))
+        (let* ((id (if (< byte #x9a) byte (next)))
+               (name (el-aref ids id))
+               (cs (and name (el-charset name))))
+          (when cs
+            (let ((dim (el-charset-dimension cs)))
+              (when (if (< byte #x9a) (<= 1 dim 2) (= dim (if (< byte #x9c) 1 2)))
+                (dotimes (i dim)
+                  (setq code (logior (ash code 8) (logand (next) #x7f))))
+                (let ((char (el-decode-charset cs code)))
+                  (when char (editor-decoded-character cs char (- pos index) tables)))))))))))
+
 (defun editor-charset-codec (spec encode)
   (let* ((attrs (el-coding-plist spec))
          (sets (el-encoding-charsets attrs))
@@ -389,6 +429,13 @@
       (el-error "Unsupported string coding system: ~A" (el-symbol-name (el-coding-base spec))))
     (cond ((eq (el-coding-category spec) (el-intern "coding-category-iso-8-2"))
            (editor-euc-codec attrs sets tables encode))
+          ((eq (el-coding-category spec) (el-intern "coding-category-emacs-mule"))
+           (if encode
+               (let ((default (el-check-char-code (or (el-plist-get attrs (el-intern ":default-char")) 32))))
+                 (lambda (c) (editor-encode-mule c sets tables default)))
+               (let ((ids (el-value (el-intern "emacs-mule-charset-table"))))
+                 (lambda (byte source index)
+                   (editor-decode-mule byte source index ids tables)))))
           (encode
            (let ((ascii (el-plist-get attrs (el-intern ":ascii-compatible-p"))))
              (lambda (c) (el-encodable-code-p c tables sets ascii))))
@@ -414,18 +461,54 @@
      t)
     (nreverse entries)))
 
-(defun el-walk-coding-text (string from to skip-ascii visit)
+(defun el-walk-coding-text (string from to skip-ascii visit &optional include-unibyte)
   ;; Scan buffer bytes on either side of the gap without copying text.
-  ;; The three callers disagree on whether narrowing limits the region.
+  ;; The callers disagree on whether narrowing limits the region.
   (let* ((text (unless string (el-current-text)))
          (byte (when text (el-byte-offset text (1- from)))))
-    (unless (cond (string (el-byte-string-p string))
-                  ((not (el-value (el-intern "enable-multibyte-characters"))) t)
-                  (skip-ascii (= (- to from) (- (el-byte-offset text (1- to)) byte))))
+    (unless (or (and (not include-unibyte)
+                     (if string (el-byte-string-p string)
+                         (not (el-value (el-intern "enable-multibyte-characters")))))
+                (and text skip-ascii (= (- to from) (- (el-byte-offset text (1- to)) byte))))
       (loop with code for pos from from below to do
         (if text (multiple-value-setq (code byte) (el-scan-code text byte nil))
             (setq code (el-string-code string pos)))
         (when (or (not skip-ascii) (>= code 128)) (funcall visit pos code))))))
+
+(defun el-find-charsets (string from to table)
+  (let* ((text (unless string (el-current-text)))
+         (gap (when text (1+ (el-text-gap text))))
+         (multi (if string (el-multibyte-string-p string)
+                    (el-value (el-intern "enable-multibyte-characters"))))
+         (ascii (el-intern "ascii")) (raw (el-intern "eight-bit")) names)
+    (labels ((visit (pos code)
+               (declare (ignore pos))
+               (when table (setq code (el-input-translation code table)))
+               (pushnew (cond ((< code 128) ascii)
+                              (multi (el-char-charset code))
+                              (t raw)) names))
+             (scan (a b)
+               ;; GNU charset.c treats each all-ASCII multibyte span,
+               ;; even an empty one, as ASCII without translating it.
+               (if (and multi (= (- b a) (if string (el-string-bytes string)
+                                             (- (el-byte-offset text (1- b))
+                                                (el-byte-offset text (1- a))))))
+                   (pushnew ascii names)
+                   (el-walk-coding-text string a b nil #'visit t))))
+      (if (and gap (< from gap to))
+          (progn (scan from gap) (scan gap to))
+          (scan from to)))
+    ;; Priority selects each character's charset.  Results follow the
+    ;; order of charset definitions, independent of that priority.
+    (sort names #'< :key #'el-charset-id)))
+
+(def-el "find-charset-region" (beg end &optional table)
+  (multiple-value-bind (from to) (el-region-bounds beg end)
+    (el-find-charsets nil from to table)))
+
+(def-el "find-charset-string" (str &optional table)
+  (setq str (el-check-string str))
+  (el-find-charsets str 0 (length str) table))
 
 (defun el-coding-check-text (start end names &optional all exclude)
   ;; find-coding-systems-region-internal and check-coding-systems-region

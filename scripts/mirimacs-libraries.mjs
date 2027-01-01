@@ -196,6 +196,7 @@ if (!isMainThread) {
     if (!target) {
       parentPort.postMessage(files.length);
     } else {
+      await stage('install-sessions');
       phase = 'save';
       const image = vm.saveImage();
       vm.close();

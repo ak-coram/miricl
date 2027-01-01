@@ -1,19 +1,125 @@
 import {webURL} from '../web-reader.mjs';
 
+// A port belongs to one top-level document. Keep it in every endpoint
+// closure so a late send cannot follow the webview across a navigation.
+function pageSession(port, assets, listen) {
+  const pending = new Map(), streams = new Map(), servers = new Map(), images = new Set();
+  let live = true;
+  function check() {
+    if (!live) throw Error('The page session has ended');
+  }
+  function request(data) {
+    check();
+    const id = crypto.randomUUID();
+    const reply = Promise.withResolvers();
+    port.postMessage({...data, id});
+    pending.set(id, reply);
+    return reply.promise;
+  }
+  port.onMessage.addListener(message => {
+    if (!live || typeof message !== 'object' || !message) return;
+    const {id, pipe, text, error, value, action, runtime} = message;
+    if (pending.has(id)) {
+      const {reject, resolve} = pending.get(id);
+      pending.delete(id);
+      if (error !== undefined) reject(Error(error));
+      else resolve(value);
+    } else if (streams.has(pipe) && (typeof text === 'string' || text === false)) {
+      const receive = streams.get(pipe);
+      if (text === false) streams.delete(pipe);
+      receive(text);
+    } else if (action) {
+      for (const [kind, server] of servers) {
+        if (runtime !== server.runtime) continue;
+        if (action === 'stop' && message.peer === server.port) {
+          servers.delete(kind);
+          server.listener.stop();
+        } else server.listener.receive(message);
+      }
+    }
+  });
+  async function load(language) {
+    const runtime = language === 'clojure' ? 'miriclj' : 'miriel';
+    if (!images.has(runtime)) {
+      await request({runtime, ...await assets(runtime, !images.size)});
+      images.add(runtime);
+    }
+    check();
+    return runtime;
+  }
+  return {
+    async runtime(language) {
+      const runtime = await load(language);
+      return {
+        evaluate(text, lexical) {return request({runtime, language, text, lexical});},
+        connect(lsp, receive) {
+          check();
+          const pipe = crypto.randomUUID();
+          port.postMessage({runtime, language, pipe, lsp});
+          streams.set(pipe, receive);
+          return text => {
+            if (!streams.has(pipe)) return;
+            if (text === false) streams.delete(pipe);
+            port.postMessage({runtime, pipe, text});
+          };
+        },
+      };
+    },
+    async start(kind, requested) {
+      if (!['swank', 'slynk', 'nrepl'].includes(kind)) throw Error('Unknown page server');
+      if (servers.has(kind)) {
+        const {port} = servers.get(kind);
+        if (requested && requested !== port) throw Error(kind + ' already runs on port ' + port);
+        return port;
+      }
+      const runtime = await load(kind === 'nrepl' ? 'clojure' : 'common-lisp');
+      const listener = listen((action, peer, data) => {
+        if (live) port.postMessage({runtime, action, peer, data});
+      }, requested);
+      const server = {listener, runtime};
+      servers.set(kind, server);
+      try {
+        server.port = await listener.bound;
+        await request({runtime, server: kind, port: server.port});
+        check();
+        return server.port;
+      } catch (error) {
+        servers.delete(kind);
+        listener.stop();
+        throw error;
+      }
+    },
+    close() {
+      live = false;
+      for (const server of servers.values()) server.listener.stop();
+      for (const request of pending.values()) request.reject(Error('The page session has ended'));
+      for (const receive of streams.values()) receive(false);
+      streams.clear();
+      servers.clear();
+      pending.clear();
+    },
+  };
+}
+
 // Each buffer owns a guest until explicitly disposed, including while hidden.
 // Only the trusted window sees the element. Neither URLs nor process IDs
 // identify a guest, both can be shared or reused.
 export function webViews(document, webInput, send) {
   const views = new Map();
 
-  function webHost({external, enqueue}) {
+  function webHost({external, enqueue, pageAssets, pageListener}) {
     function open(notify) {
       const guest = document.createElement('webview');
       guest.partition = 'persist:mirimacs';
       guest.tabIndex = -1;
       Object.assign(guest.style, {position: 'absolute', display: 'flex', visibility: 'hidden'});
       const searches = new Set();
-      let disposeInput, page, loading, closed = false, revision = 0;
+      let disposeInput, session, page, loading, closed = false, revision = 0;
+
+      function current() {
+        if (closed || loading || !page || !session) throw Error('No live page available');
+        return session;
+      }
 
       function cancelSearches() {
         for (const resolve of searches)
@@ -52,6 +158,8 @@ export function webViews(document, webInput, send) {
       }
 
       const handle = {
+        runtime(language) {return current().runtime(language);},
+        startServer(kind, port) {return current().start(kind, port);},
         navigate(url) {guest.src = webURL(url);},
         back() {if (!guest.canGoBack()) return false; guest.back(); return true;},
         forward() {if (!guest.canGoForward()) return false; guest.forward(); return true;},
@@ -143,6 +251,12 @@ export function webViews(document, webInput, send) {
           try {url = webURL(address);}
           catch {return;}
           report('background', url);
+        }, port => {
+          session = pageSession(port, pageAssets, pageListener);
+          return () => {
+            session.close();
+            session = undefined;
+          };
         });
         views.set(handle, guest);
         return handle;

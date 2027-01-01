@@ -7,6 +7,7 @@
 (defvar eglot-lsp-context)
 (defvar eglot--cached-server)
 (defvar eglot--servers-by-project)
+(defvar eglot-server-programs)
 (defvar-local mirimacs--eglot-page nil
   "Explicitly linked page's (SESSION-TOKEN . LSP-PROCESS-FACTORY).")
 
@@ -26,6 +27,12 @@
 
 (defun mirimacs--eglot-common-lisp (_interactive project)
   (mirimacs--eglot-contact project #'mirimacs--common-lisp-lsp-process))
+
+(defun mirimacs--eglot-clojure (_interactive project)
+  (unless (and mirimacs--eglot-page
+               (equal project (mirimacs--eglot-page-project (car mirimacs--eglot-page))))
+    (user-error "The Clojure page is disconnected"))
+  (mirimacs--eglot-contact project nil))
 
 (defun mirimacs--eglot-track-page (server)
   ;; Eglot indexes a server only after the initialize reply.  The page
@@ -51,8 +58,8 @@
   ;; the editor. Use the existing virtual directory as its shared identity
   ;; so a file at / cannot accidentally match a different transient project.
   (when (and eglot-lsp-context (not project-current-directory-override)
-             (member (cdr (eglot--lookup-mode major-mode))
-                     (mapcar #'cdr mirimacs--eglot-contacts)))
+             (memq (cdr (eglot--lookup-mode major-mode))
+                   '(mirimacs--eglot-elisp mirimacs--eglot-common-lisp mirimacs--eglot-clojure)))
     (if mirimacs--eglot-page
         (mirimacs--eglot-page-project (car mirimacs--eglot-page))
       '(transient . "/.mirimacs/"))))
@@ -60,8 +67,19 @@
 (defun mirimacs--eglot-session (token process-fn)
   "Route this file to TOKEN's LSP process factory PROCESS-FN.
 Use nil for both arguments to return to the editor image."
+  ;; A user-installed Clojure mode has no editor-image server. Only
+  ;; replace GNU's default external contact in an explicitly linked file.
+  (when (and token buffer-file-name (eq major-mode 'clojure-mode))
+    (require 'eglot)
+    (when (and (not (eglot-managed-p))
+               (equal (cdr (eglot--lookup-mode major-mode)) '("clojure-lsp"))
+               (equal project-find-functions '(project-try-vc))
+               (not project-current-directory-override))
+      (setq-local eglot-server-programs
+                  (cons '(clojure-mode . mirimacs--eglot-clojure) eglot-server-programs))
+      (add-hook 'project-find-functions #'mirimacs--eglot-project nil t)))
   (when (and (featurep 'eglot) buffer-file-name
-             (memq major-mode '(emacs-lisp-mode lisp-mode))
+             (memq major-mode '(emacs-lisp-mode lisp-mode clojure-mode))
              (not (eq token (car mirimacs--eglot-page))))
     (let* ((server (and (eglot-managed-p) (eglot-current-server)))
            ;; A manually started server can override the default contact.
@@ -74,13 +92,20 @@ Use nil for both arguments to return to the editor image."
                        (let* ((eglot-lsp-context t)
                               (project (mirimacs--eglot-project default-directory)))
                          (and project (equal project (project-current)))))))
-      (when (or route mirimacs--eglot-page)
+      (when (or route mirimacs--eglot-page
+                (eq (cdar eglot-server-programs) 'mirimacs--eglot-clojure))
         ;; Close only this document.  Other files may use the same server.
         (when (and server ours)
           (eglot--signal-textDocument/didClose)
           (eglot--managed-mode-off))
         (setq mirimacs--eglot-page (and route token (cons token process-fn)))
-        (when route
+        (when (and (eq major-mode 'clojure-mode) (not mirimacs--eglot-page)
+                   (eq (cdar eglot-server-programs) 'mirimacs--eglot-clojure))
+          (pop eglot-server-programs)
+          (when (eq eglot-server-programs (default-value 'eglot-server-programs))
+            (kill-local-variable 'eglot-server-programs))
+          (remove-hook 'project-find-functions #'mirimacs--eglot-project t))
+        (when (and route (or token (not (eq major-mode 'clojure-mode))))
           (setq eglot--cached-server nil)
           (eglot--maybe-activate-editing-mode)
           (unless (eglot-managed-p) (eglot-ensure)))))))

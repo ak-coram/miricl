@@ -227,11 +227,17 @@
           (setq *editor-echo* "Canceled")))))
 
 (defun editor-unsaved-p (buffer)
-  ;; Appending to the read-only message log marks it modified.
-  (and (el-buffer-modified buffer)
-       (or (el-buffer-file buffer)
-           (not (eq (gethash (el-intern "major-mode") (el-buffer-locals buffer))
-                    (el-intern "messages-buffer-mode"))))))
+  ;; Appending to the message log and clearing reusable minibuffers
+  ;; and work buffers can all leave their modified flags set.
+  (cond ((not (el-buffer-modified buffer)) nil)
+        ((el-buffer-file buffer) t)
+        ((eq (gethash (el-intern "major-mode") (el-buffer-locals buffer))
+             (el-intern "messages-buffer-mode")) nil)
+        ((plusp (el-text-size (el-buffer-text buffer))) t)
+        ((member buffer *editor-minibuffers*) nil)
+        (t (let ((pool (el-intern "work-buffer--list")))
+             (not (and (el-default-boundp pool)
+                       (el-search-list buffer (el-value pool) :eq nil)))))))
 
 (def-el "mirimacs--quit" ()
   (if (some #'editor-unsaved-p *el-buffers*)
@@ -1821,7 +1827,10 @@
          ;; A relative HOME is anchored at startup, even when a buffer
          ;; subsequently changes default-directory.
          (editor-set "command-line-default-directory" (editor-variable "default-directory"))
-         (editor-set "user-emacs-directory" (editor-expand "~/.emacs.d/"))
+         (editor-set "user-emacs-directory"
+                     (editor-expand (miricl:target-case
+                                      (:node "~/.mirimacs.d/")
+                                      (:browser "~/.emacs.d/"))))
          (el-funcall (el-intern "mirimacs--initialize-paths"))
          (when (el-string-equal (el-buffer-name *el-buffer*) "*scratch*")
            (el-funcall (el-intern "mirimacs--initialize-scratch")))

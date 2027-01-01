@@ -8,6 +8,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {connectEditor} from '../../tests/editor-wire.mjs';
+import {connect as connectNrepl} from '../../miriclj/tests/nrepl/wire.mjs';
 import {launcherLspClient} from '../../tests/launcher-lsp.mjs';
 import {launcherTimeouts} from '../../tests/launcher-fixture.mjs';
 import {testPorts, waitFor} from '../../tests/repl-bridge-fixture.mjs';
@@ -50,11 +51,8 @@ async function run(flags, check) {
   }
 }
 
-try {
-  await run(['--lsp', '--stdio', '--clientProcessId=' + process.pid],
-    child => lsp(child.stdin, child.stdout, false));
-  const port = testPorts.tcp + 12;
-  await run(['-nw', '--batch', '--swank', '--slynk', '--lsp-port=' + port,
+async function listeners(flags, check) {
+  await run(['-nw', '--batch', ...flags,
     '--load', fileURLToPath(new URL('servers.el', import.meta.url))], async (child, log) => {
     let output = '';
     child.stdout.on('data', chunk => {output += chunk;});
@@ -62,10 +60,34 @@ try {
       assert.equal(child.exitCode, null, output + log());
       return output.includes('servers ready> ');
     }, 'mirimacs listeners', launcherTimeouts.ready);
-    const ports = new Map(Array.from(log().matchAll(/(swank|slynk|lsp) listening on 127\.0\.0\.1:(\d+)/gu),
+    const ports = new Map(Array.from(log().matchAll(/(swank|slynk|lsp|nrepl) listening on 127\.0\.0\.1:(\d+)/gu),
       ([, name, number]) => [name, Number(number)]));
+    assert.equal(new Set(ports.values()).size, ports.size);
+    await check(ports);
+    child.stdin.write('done\n');
+  });
+}
+
+async function nrepl(port) {
+  assert.ok(port > 0);
+  const peer = await connectNrepl(port);
+  try {
+    const [{'new-session': session}] = await peer.request({op: 'clone'});
+    assert.ok(session);
+    const code = await readFile(new URL('servers.clj', import.meta.url), 'utf8');
+    const messages = await peer.request({op: 'eval', session, code});
+    assert.ok(messages.some(message => message.value === '42'), JSON.stringify(messages));
+    await peer.request({op: 'close', session});
+  } finally {peer.close();}
+}
+
+try {
+  await run(['--lsp', '--stdio', '--clientProcessId=' + process.pid],
+    child => lsp(child.stdin, child.stdout, false));
+  const port = testPorts.tcp + 12;
+  await listeners(['--swank', '--slynk', '--nrepl', '--lsp-port=' + port], async ports => {
     assert.equal(ports.get('lsp'), port);
-    assert.equal(new Set(ports.values()).size, 3);
+    await nrepl(ports.get('nrepl'));
     for (const [service, message, reply] of [['swank', define, /mirimacs-server-probe/iu],
       ['slynk', call, /"42/u]]) {
       const peer = await connectEditor(ports.get(service));
@@ -80,9 +102,12 @@ try {
       await lsp(socket, socket, true);
       await once(socket, 'end', {signal: AbortSignal.timeout(10000)});
     } finally {socket.destroy();}
-    child.stdin.write('done\n');
   });
-  console.log('mirimacs Common Lisp stdio, Swank, Slynk and live LSP passed.');
+  await listeners(['--nrepl-port', String(port + 1)], async ports => {
+    assert.deepEqual([...ports], [['nrepl', port + 1]]);
+    await nrepl(port + 1);
+  });
+  console.log('mirimacs Common Lisp stdio, Swank, Slynk, live LSP and Clojure nREPL passed.');
 } finally {
   await rm(cwd, {force: true, recursive: true});
 }

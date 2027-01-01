@@ -14,14 +14,13 @@ export function checkPorts(editorPorts, active = [], automatic = 0) {
   if (new Set(ports).size !== ports.length) throw new Error('Enabled listeners need distinct ports.');
 }
 
-export class HostLoopback {
-  constructor(interpreter, ports, automatic = 0) {
+// A local VM and a page VM use the same Node sockets and flow control.
+export class LoopbackSockets {
+  constructor(ports, automatic) {
     checkPorts(ports, [], automatic);
     this.ports = new Set(ports);
     this.automatic = automatic;
     this.resources = new Map();
-    this.service = new Loopback(interpreter, this);
-    if (!this.service.entry) throw new Error('Editor ports require asynchronous loopback support.');
   }
   listen(handle, port) {
     if (port === 0) {
@@ -88,7 +87,6 @@ export class HostLoopback {
     });
   }
   close(handle) {
-    if (handle === undefined) {this.service.close(); return;}
     const {input, output, server, readable, eof, error} = this.resources.get(handle);
     this.resources.delete(handle);
     if (server) server.close();
@@ -102,6 +100,18 @@ export class HostLoopback {
       input.pause();
       input.unref?.();
     }
+  }
+}
+
+export class HostLoopback extends LoopbackSockets {
+  constructor(interpreter, ports, automatic = 0) {
+    super(ports, automatic);
+    this.service = new Loopback(interpreter, this);
+    if (!this.service.entry) throw new Error('Editor ports require asynchronous loopback support.');
+  }
+  close(handle) {
+    if (handle === undefined) this.service.close();
+    else super.close(handle);
   }
   async wait() {
     // EOF can follow a script that starts a server. Keep driving it until

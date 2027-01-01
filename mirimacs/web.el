@@ -247,6 +247,24 @@ and false for every other tag.  Never intern strings from a page."
   (unless (and mirimacs-web--view (js-invoke mirimacs-web--view "openDevTools"))
     (user-error "DevTools requires a loaded desktop web page")))
 
+(defun mirimacs-web-start-server (server &optional port)
+  "Start SERVER for this document and report its loopback port.
+Choose nrepl for CIDER, slynk for SLY or swank for SLIME.  A local
+client can evaluate code in the page.  With a numeric prefix use
+that PORT.  With \\[universal-argument] prompt for it.  Otherwise choose
+a free port or report the port of the running server."
+  (interactive
+   (list (completing-read "Page server: " '("nrepl" "slynk" "swank") nil t)
+         (cond ((consp current-prefix-arg) (read-number "Loopback port: "))
+               (current-prefix-arg (prefix-numeric-value current-prefix-arg)))))
+  (unless (or (null port) (and (integerp port) (<= 1 port 65535)))
+    (user-error "Expected a port from 1 to 65535, got %S" port))
+  (unless (and mirimacs-web--view (eq mirimacs-web-load-state 'ready))
+    (user-error "Open a live desktop web page and wait for it to load"))
+  (let ((port (js-await (js-invoke mirimacs-web--view "startServer" server port))))
+    (message "Page %s listening on 127.0.0.1:%d" server port)
+    port))
+
 (defun mirimacs-web-stop ()
   "Stop loading the requested page, keeping the previous page."
   (interactive)

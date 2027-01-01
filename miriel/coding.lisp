@@ -634,7 +634,11 @@
           (when runs (push (list out) runs))
           (setq c nil width (- size i)))
         (unless width (setq width 1))
-        ;; A decoder may identify the charset of an unmapped code.
+        ;; An explicit ASCII designation ends the previous charset run.
+        ;; A decoder may also identify the charset of an unmapped code.
+        (when (eq charset :ascii)
+          (when last (push (list out) runs))
+          (setq last nil charset nil))
         (when (and charset (not (eq charset last)))
           (when (and (null runs) (plusp out)) (push (list 0) runs))
           (push (list out (el-intern "charset") charset) runs)
@@ -745,6 +749,7 @@
          (used coding)
          (result
            (cond ((or (eq (el-coding-category spec) (el-intern "coding-category-charset"))
+                      (eq (el-coding-category spec) (el-intern "coding-category-emacs-mule"))
                       (eq (el-coding-category spec) (el-intern "coding-category-iso-8-2")))
                   (return-from el-convert-octets
                     (el-convert-charset-string string coding spec encode eol (eq region :unibyte))))

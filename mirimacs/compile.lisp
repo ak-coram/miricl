@@ -17,11 +17,6 @@
 (dolist (file '("/miricl-swank.wasm" "/miricl-slynk.wasm" "/miricl-lsp.wasm"))
   (unless (load file) (error "Failed to install ~A" file))
   (delete-file file))
-(let ((*features* (cons :mirimacs-elisp-lsp *features*)))
-  (build-editor-unit
-   (with-open-file (in "/mirimacs/lsp-sources")
-     (loop for file = (read-line in nil) while file collect (concatenate 'string "/" file)))))
-(delete-file "/mirimacs/lsp-sources")
 (build-editor-unit '("/mirimacs/inferior-lisp.lisp"))
 (miricl:target-case
   (:node (build-editor-unit '("/mirimacs/servers.lisp")))

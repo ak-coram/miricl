@@ -1,18 +1,19 @@
 // The ordinary adapter test needs no display. The desktop CI job also
 // exercises the packaged launcher and its pinned NW.js in a fresh profile.
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
-import {appendFile, cp, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {appendFile, copyFile, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
-import {tmpdir} from 'node:os';
+import {homedir, tmpdir} from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {launcherTimeouts} from '../../tests/launcher-fixture.mjs';
 
 const site = path.resolve(process.argv[2] ?? 'build/mirimacs');
 const cwd = process.cwd();
-const directory = await mkdtemp(path.join(tmpdir(), 'mirimacs display '));
+const directory = await mkdtemp(path.join(await realpath(tmpdir()), 'mirimacs display '));
+const trace = path.join(directory, 'startup.log');
 try {
   if (process.argv[3] === 'nw') await testWindow();
   else await testAdapter();
@@ -21,7 +22,48 @@ try {
   await rm(directory, {recursive: true, force: true});
 }
 
+function initTrace(dir, file = dir + '/init.el') {
+  return dir + '/early-init.el\nbefore\n' + file + '\n' + dir + '/elpa\nafter\n';
+}
+
+// Use the same private home for the terminal launcher and the desktop adapter.
+// Put a marker in every candidate, including the GNU files we must never run.
+async function testStartup() {
+  process.env.HOME = process.env.USERPROFILE = directory;
+  assert.equal(homedir(), directory);
+  const marker = name => copyFile(new URL('user-init.el', import.meta.url), path.join(directory, name));
+  async function config(name) {
+    await mkdir(path.join(directory, name), {recursive: true});
+    await marker(name + '/early-init.el');
+    await marker(name + '/init.el');
+  }
+  async function check(args, expected = '', status = 0) {
+    await writeFile(trace, '');
+    const result = spawnSync(process.execPath, [path.join(site, 'node.mjs'), '-nw', ...args],
+      {cwd: directory, timeout: launcherTimeouts.exit, encoding: 'utf8'});
+    if (result.error) throw result.error;
+    const report = args.join(' ') + '\n' + result.stdout + result.stderr;
+    assert.equal(result.status, status, report);
+    assert.equal(await readFile(trace, 'utf8'), expected, report);
+  }
+  await marker('.emacs');
+  await config('.emacs.d');
+  await check(['--kill']);
+  await marker('.mirimacs');
+  await config('.mirimacs.d');
+  await config('personal');
+  await check(['--kill'], initTrace('.mirimacs.d', '.mirimacs'));
+  await check(['--init-directory', 'personal', '--kill'], initTrace('personal'));
+  for (const flag of ['-q', '-Q', '--no-init-file', '--quick']) await check([flag, '--kill']);
+  await check(['--batch']);
+  await copyFile(new URL('script.el', import.meta.url), path.join(directory, 'script.el'));
+  await check(['--script', 'script.el', 'argument']);
+  await check(['-x', 'script.el', 'argument'], '', 17);
+  await rm(path.join(directory, '.mirimacs'));
+}
+
 async function testAdapter() {
+  await testStartup();
   const {desktop} = await import(pathToFileURL(path.join(site, 'desktop.mjs')));
   const file = path.join(directory, 'notes.txt');
   await writeFile(file, 'original');
@@ -36,6 +78,7 @@ async function testAdapter() {
     assert.ifError(error);
   }
   await input('start');
+  assert.equal(await readFile(trace, 'utf8'), initTrace('.mirimacs.d'));
   assert.match(frame.mode, /notes\.txt/u);
   assert.equal(frame.lines[0], 'original');
   await input('key', 'C-s');
@@ -63,7 +106,7 @@ async function testAdapter() {
   await input('key', 'RET');
   assert.equal(frame.quit, true);
   assert.equal(await readFile(file, 'utf8'), 'original');
-  console.log('Desktop file visit, scratch, input and close confirmation passed.');
+  console.log('Terminal and desktop startup, file visit, scratch, input and close confirmation passed.');
 }
 
 async function testWindow() {
@@ -94,26 +137,27 @@ async function testWindow() {
     await cp(site, app, {recursive: true});
     const url = 'http://127.0.0.1:' + server.address().port + '/';
     await writeFile(path.join(app, 'nw/check.js'), '(' + exerciseWindow + ')(...' +
-      JSON.stringify([url, result, launcherTimeouts.ready]) + ');');
+      JSON.stringify([url, result, launcherTimeouts.ready, cwd]) + ');');
     await appendFile(path.join(app, 'nw/index.html'), '<script src="./check.js"></script>');
     // Keep an initial runtime download outside the GUI watchdog.
     const {desktopRuntime, desktopPaths} = await import(pathToFileURL(path.join(app, 'desktop-launch.mjs')));
     await desktopRuntime(desktopPaths().cache);
     const child = spawn(process.execPath, [path.join(app, 'node.mjs'),
-      '--profile-directory', path.join(directory, 'profile'), '-Q'],
+      '--profile-directory', path.join(directory, 'profile'), '-Q',
+      '--load', path.resolve('mirimacs/tests/page.el')],
       {cwd: directory, stdio: 'inherit', timeout: launcherTimeouts.exit, killSignal: 'SIGKILL'});
     const [code, signal] = await once(child, 'exit');
     assert.equal(code, 0, 'NW.js exited with ' + (signal ?? code));
     const status = await readFile(result, 'utf8');
     assert.equal(status, 'passed', status);
-    console.log('NW.js live page, links, history, form, Isearch, guest DevTools and teardown passed.');
+    console.log('NW.js live browsing, Isearch, page REPLs, servers, Eglot, DevTools and teardown passed.');
   } finally {
     server.close();
     server.closeAllConnections();
   }
 }
 
-async function exerciseWindow(url, result, timeout) {
+async function exerciseWindow(url, result, timeout, root) {
   const input = document.getElementById('input');
   const mode = () => document.getElementById('mode').textContent;
   const echo = () => document.getElementById('echo').textContent;
@@ -122,7 +166,8 @@ async function exerciseWindow(url, result, timeout) {
   async function wait(label, ready) {
     const end = Date.now() + timeout;
     while (!await ready()) {
-      if (Date.now() > end || document.body.dataset.state === 'failed')
+      if (Date.now() > end || document.body.dataset.state === 'failed' ||
+          /Page Eglot connection failed|Missing page REPL|Active REPL after page reload/u.test(echo()))
         throw Error('Waiting for ' + label + ' in ' + mode() + ' / ' + echo());
       await new Promise(resolve => setTimeout(resolve, 30));
     }
@@ -174,6 +219,49 @@ async function exerciseWindow(url, result, timeout) {
     ctrl('r');
     await wait('reverse search', () => echo().includes('[1/2]'));
     key('Enter');
+    command('mirimacs-test-page-runtimes');
+    await wait('page servers', () => /Page ports \d+ \d+ \d+/u.test(echo()));
+    const [nrepl, swank, slynk] = echo().match(/\d+/gu).map(Number);
+    await wait('three REPLs in the same document', () => run(
+      '["clojure","common-lisp","elisp"].every(key => document.body.getAttribute("data-" + key) === "42")'));
+    const {connect, readForms} = require(root + '/miriclj/tests/nrepl/wire.mjs');
+    const {connectEditor} = require(root + '/tests/editor-wire.mjs');
+    const clj = await connect(nrepl);
+    const code = await readForms('../../../mirimacs/tests/page.clj');
+    const replies = await clj.request({op: 'eval', code: code.client});
+    if (!replies.some(reply => reply.value === '42')) throw Error(JSON.stringify(replies));
+    const calls = require('node:fs').readFileSync(root + '/mirimacs/tests/servers.lisp', 'utf8').split(/\r?\n/u);
+    const peers = [];
+    for (const [index, port] of [swank, slynk].entries()) {
+      const peer = await connectEditor(port);
+      peers.push(peer);
+      peer.send(calls[index]);
+      await peer.read(index ? /^\(:return \(:ok .*"42/u : /^\(:return \(:ok .*mirimacs-server-probe/iu);
+    }
+    page.reload();
+    await wait('page runtime teardown', () => clj.closed && peers.every(peer => peer.socket.destroyed));
+    await wait('fresh document', async () => visible() && !await run('document.body.hasAttribute("data-clojure")'));
+    command('mirimacs-test-page-disconnected');
+    await wait('REPL teardown', () => echo().includes('Page REPLs disconnected'));
+    // Reuse the old page's port. This also proves its listener was released.
+    ctrl('u');
+    command('mirimacs-web-start-server');
+    await wait('server choice', () => echo().includes('Page server'));
+    text('nrepl');
+    key('Enter');
+    await wait('port prompt', () => echo().includes('Loopback port'));
+    text(String(nrepl));
+    key('Enter');
+    await wait('new page listener', () => echo().includes('Page nrepl listening on 127.0.0.1:' + nrepl));
+    for (const digit of String(nrepl)) key(digit, {altKey: true});
+    command('mirimacs-web-start-server');
+    await wait('numeric prefix server choice', () => echo().includes('Page server'));
+    text('nrepl');
+    key('Enter');
+    await wait('existing listener', () => echo().includes('Page nrepl listening on 127.0.0.1:' + nrepl));
+    const fresh = await connect(nrepl);
+    if ((await fresh.request({op: 'eval', code: code.client})).some(reply => reply.value === '42'))
+      throw Error('A definition survived page reload');
     command('mirimacs-web-devtools');
     await wait('guest DevTools', async () => (await tools()).some(win =>
       win.tabs.some(tab => tab.title.includes(new URL(url).host))));
@@ -181,11 +269,16 @@ async function exerciseWindow(url, result, timeout) {
     ctrl('x');
     key('k');
     key('Enter');
-    await wait('guest and DevTools removal', async () => !guest() && !(await tools()).length);
+    await wait('guest, listener and DevTools removal', async () => !guest() && fresh.closed && !(await tools()).length);
     require('node:fs').writeFileSync(result, 'passed');
+    // Closing a clean editor should need no confirmation after browsing.
+    nw.Window.get().close();
+    await wait('window close', () => {
+      if (/unsaved/iu.test(echo())) throw Error(echo());
+      return document.body.dataset.state === 'closed';
+    });
   } catch (error) {
     require('node:fs').writeFileSync(result, error.stack);
-  } finally {
     nw.App.quit();
   }
 }

@@ -1,17 +1,5 @@
-;;;; Run in the precompiled miricl VM with the final target already selected.
+;;;; Compile the base language for the full editor image.
 (in-package #:cl-user)
-(setq miricl-compiler:*compile-evaluations* nil)
-(defun build-editor-unit (files)
-  (multiple-value-bind (hir warnings failed)
-      (compile-file files :block-compile t :output-file "/mirimacs/unit-hir.wasm")
-    (declare (ignore warnings))
-    (unless (and hir (not failed)) (error "Failed to compile ~S" files))
-    (miricl-compiler:compile-native-bundle hir "/mirimacs/unit.wasm")
-    (delete-file hir))
-  (load "/mirimacs/unit.wasm")
-  (delete-file "/mirimacs/unit.wasm")
-  (mapc #'delete-file files)
-  (values))
 
 (build-editor-unit
  (mapcar (lambda (path) (concatenate 'string "/" path ".lisp"))

@@ -59,6 +59,23 @@
 (let ((coding-system-for-write 'utf-8-unix))
   (write-region "😀" nil "/append" t 'silent)
   (write-region "λ" nil "/append-created" t 'silent))
+;; ERC appends regions using emacs-mule, whose bytes are not UTF-8.
+(let ((coding-system-for-write 'emacs-mule))
+  (with-temp-buffer
+    (insert "café\n")
+    (write-region (point-min) (point-max) "/log-mule" t 'nomessage))
+  (write-region "more\n" nil "/log-mule" t 'nomessage)
+  (unless (eq last-coding-system-used 'emacs-mule-unix)
+    (error "Explicit log encoding lost its EOL"))
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally "/log-mule")
+    (unless (equal (buffer-string) (concat "caf" (unibyte-string #x81 #xe9) "\nmore\n"))
+      (error "Incorrect Emacs Mule log bytes")))
+  (with-temp-buffer
+    (let ((coding-system-for-read 'emacs-mule)) (insert-file-contents "/log-mule"))
+    (unless (equal (buffer-string) "café\nmore\n")
+      (error "Emacs Mule log text did not round-trip"))))
 (copy-file "/bad.txt" "/binary-copy")
 (when (file-symlink-p "/alias-copy")
   ;; Reject both external targets and aliases of the source without

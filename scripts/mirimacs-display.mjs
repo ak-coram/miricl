@@ -15,6 +15,7 @@ export async function writeDisplays(site) {
     'desktop-launch.mjs', 'nw/package.json', 'nw/main.cjs']) await copy(name);
   for (const name of ['index.html', 'style.css']) await copy('nw/' + name, name);
   await write('nw/browser.mjs', await bundle('../mirimacs/nw/window.mjs'));
+  await write('nw/runtime.mjs', await bundle('../mirimacs/nw/runtime.mjs'));
   await write('desktop-options.json', JSON.stringify(desktopOptions(await readFile(source('command-line.el'), 'utf8'))));
   await copy('node.mjs', '../scripts/npm-bin.mjs');
   await copy('npm-run.mjs', 'node.mjs');

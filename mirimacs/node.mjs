@@ -4,6 +4,7 @@ import path from 'node:path';
 import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {openEditor} from './host.mjs';
+import {loadMiricl} from './miricl-loader.mjs';
 import {geometry, terminal} from './terminal.mjs';
 import {launchDesktop} from './desktop-launch.mjs';
 import {serverServices} from './servers.mjs';
@@ -21,7 +22,7 @@ if (process.argv[2] === '--mcp') {
     open: (bytes, options) => openEditor({...options, target: 'node', image: bytes, directory: process.cwd()}),
   });
 } else if (!await launchDesktop(process.argv.slice(2))) {
-  const servers = serverServices();
+  const servers = serverServices(loadMiricl);
   const editor = await openEditor({target: 'node', image, ...geometry(process.stdout), servers});
   // Keep the terminal and MCP streams untouched unless the batch
   // minibuffer requests input. One chunk can contain several replies.

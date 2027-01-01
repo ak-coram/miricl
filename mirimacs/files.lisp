@@ -1991,6 +1991,7 @@
   (let* ((spec (el-coding coding)) (category (el-coding-category spec)))
     (if (or (eq category (el-intern "coding-category-raw-text"))
             (eq category (el-intern "coding-category-charset"))
+            (eq category (el-intern "coding-category-emacs-mule"))
             (el-plist-get (el-coding-plist spec) (el-intern ":pre-write-conversion"))
             (eq (el-plist-get (el-coding-plist spec) (el-intern ":coding-type")) (el-intern "iso-2022"))
             ;; An automatically selected UTF-8 coding still writes a

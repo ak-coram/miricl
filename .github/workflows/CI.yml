@@ -1293,7 +1293,7 @@ jobs:
 
   mirimacs-build:
     name: Assemble and verify both mirimacs images
-    needs: mirimacs-libraries
+    needs: [mirimacs-libraries, common-lisp-editors, clojure-editor, miriel]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -1302,6 +1302,13 @@ jobs:
         with:
           just: 'true'
       - *mirimacs-checkpoints
+      - *common-lisp-tools
+      - *clojure-images
+      - &clojure-tools
+        uses: actions/download-artifact@v8
+        with:
+          name: miriclj-editors
+      - *miriel-images
       - uses: actions/download-artifact@v8
         with:
           pattern: mirimacs-libraries-*
@@ -1310,6 +1317,7 @@ jobs:
       - run: |
           just _js-tools
           node scripts/mirimacs-libraries.mjs build/mirimacs build/mirimacs-work install
+          just _package-mirimacs-runtimes
       - uses: actions/upload-artifact@v7
         with:
           name: mirimacs-site
@@ -1396,6 +1404,9 @@ jobs:
             !build/mirimacs/nw/**
             !build/mirimacs/mcp/**
             !build/mirimacs/mirimacs-node.wasm
+            !build/mirimacs/miriclj.wasm.gz
+            !build/mirimacs/miriel.wasm.gz
+            !build/mirimacs/RUNTIME-LICENSES.txt
           if-no-files-found: error
 
   clojure-worksheet:
@@ -1413,10 +1424,7 @@ jobs:
           just: 'true'
       - *runtime-images
       - *common-lisp-tools
-      - &clojure-tools
-        uses: actions/download-artifact@v8
-        with:
-          name: miriclj-editors
+      - *clojure-tools
       - *clojure-images
       - name: Build and test the standalone Clojure worksheet
         run: |

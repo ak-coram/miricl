@@ -29,9 +29,16 @@ editor_node := 'MIRICL_TEST_LAUNCHER=' + quote(build_dir / 'miricl.js') + ' ' + 
 default:
     @just --list
 
-# Build the editors and MCP support with matching native server libraries.
-build-mirimacs: _js-tools build-swank build-slynk build-lsp
+# Build the editors and the Node launcher's on-demand language runtimes.
+build-mirimacs: _js-tools _mirimacs-miriclj build-editors split-editors build-miriel-image && _package-mirimacs-runtimes
     {{ quote(node) }} scripts/build-mirimacs.mjs {{ quote(precompiled) }} {{ quote(mirimacs_site) }}
+
+# Build the portable Clojure image against the same runtime and ASDF as the editor.
+_mirimacs-miriclj: _link-miriclj
+    {{ quote(node) }} scripts/build-miriclj.mjs
+
+_package-mirimacs-runtimes:
+    {{ quote(node) }} scripts/build-mirimacs-runtimes.mjs {{ quote(build_dir) }} {{ quote(mirimacs_site) }} {{ quote(clojure_dir / 'site') }} {{ quote(elisp_site) }}
 
 [positional-arguments]
 mirimacs *args:
@@ -125,7 +132,9 @@ build-miriclj *options: setup-miriclj && build-miriclj-wasi build-miriclj-lsp bu
 build-miriclj-image *options: setup-miriclj && build-miriclj-wasi
     {{ quote(node) }} scripts/build-miriclj.mjs "$@"
 
-setup-miriclj: build asdf-init build-asdf
+setup-miriclj: build asdf-init build-asdf _link-miriclj
+
+_link-miriclj:
     {{ host_sbcl }} --noinform --load {{ quote(quicklisp) }} --script scripts/setup-application.lisp {{ quote(absolute_path("miriclj")) }} miriclj {{ quote(absolute_path(build_dir)) }} {{ quote(node) }}
 
 build-miriclj-wasi:

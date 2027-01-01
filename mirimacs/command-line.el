@@ -12,15 +12,17 @@
   --swank, --slynk         serve SLIME or SLY on an OS-assigned loopback port
   --swank-port PORT        serve SLIME on the specified loopback port
   --slynk-port PORT        serve SLY on the specified loopback port
+  --nrepl                  serve Clojure nREPL on an OS-assigned loopback port
+  --nrepl-port PORT        serve Clojure nREPL on the specified loopback port
   --lsp-port PORT          serve Common Lisp LSP on the specified loopback port
   --lsp [--stdio]          serve Common Lisp LSP on stdin/stdout without a display
                            (optionally with --clientProcessId PID)
   --batch                  run without an interactive display
   --chdir DIR              change working directory before actions
-  --init-directory DIR     set user-emacs-directory
+  --init-directory DIR     use DIR for personal files, including DIR/init.el
   --script FILE            run an Emacs Lisp script in batch mode
   -x FILE                  run a script and exit with its final numeric value
-  -Q, --quick              skip initialization (the default)
+  -Q, --quick              skip personal initialization
   -q, --no-init-file       skip personal initialization
   -nw, --no-window-system  use the terminal
   --profile-directory DIR  keep the desktop browser profile under DIR
@@ -47,13 +49,14 @@
     ("--no-site-lisp" "-nsl") ("--no-x-resources") ("--no-site-file")
     ("--no-splash") ("--no-desktop") ("--script") ("--kill") ("--profile-directory")
     ("--swank") ("--slynk") ("--swank-port") ("--slynk-port") ("--lsp-port")
+    ("--nrepl") ("--nrepl-port")
     ("--lsp") ("--stdio") ("--clientProcessId")
     ("--directory" "-L") ("--load" "-l") ("--funcall" "-f" "-e")
     ("--eval") ("--execute") ("--file") ("--find-file") ("--visit") ("--insert")))
 
 (defconst mirimacs--operands
   '("--chdir" "--init-directory" "--script" "-x" "--profile-directory"
-    "--swank-port" "--slynk-port" "--lsp-port" "--clientProcessId"
+    "--swank-port" "--slynk-port" "--nrepl-port" "--lsp-port" "--clientProcessId"
     "--load" "--eval" "--execute" "--insert" "--funcall"
     "--directory" "--find-file" "--visit" "--file"))
 
@@ -120,8 +123,35 @@
       (when (rassq port servers) (error "Enabled listeners need distinct ports")))
     (cons (cons kind port) servers)))
 
+(defun mirimacs--load-init-file (file)
+  ;; GNU startup relies on the C loader to set this before the first
+  ;; form runs.  Use the exact Mirimacs source path, even for a dotfile.
+  (setq user-init-file file)
+  (condition-case err
+      (when (file-regular-p file) (load file nil t t))
+    (error
+     (setq init-file-had-error t)
+     (display-warning 'initialization
+                      (format "Error loading %s: %s" file (error-message-string err))
+                      :error))))
+
+(defun mirimacs--initialize-user (explicit-directory)
+  (let ((dir user-emacs-directory)
+        (dotfile (unless explicit-directory (expand-file-name "~/.mirimacs"))))
+    (setq init-file-user "" after-init-time nil)
+    (mirimacs--load-init-file (expand-file-name "early-init.el" dir))
+    (setq early-init-file user-init-file)
+    (when (and package-enable-at-startup (not (bound-and-true-p package--activated))
+               (file-directory-p package-user-dir))
+      (package-activate-all))
+    (run-hooks 'before-init-hook)
+    (mirimacs--load-init-file
+     (if (and dotfile (file-regular-p dotfile)) dotfile (expand-file-name "init.el" dir)))
+    (setq after-init-time (current-time))
+    (run-hooks 'after-init-hook 'delayed-warnings-hook)))
+
 (defun mirimacs--startup (args tty graphical configure)
-  (let (batch directory init-dir script kill actions servers lsp stdio pid other)
+  (let (batch directory init-dir no-init script kill actions servers lsp stdio pid other)
     ;; Consume option operands together with their switch, so a literal
     ;; filename or Lisp argument that looks like a switch stays intact.
     (while args
@@ -148,7 +178,8 @@
          ((equal option "--kill") (setq kill t))
          ((equal option "--chdir") (setq directory value))
          ((equal option "--init-directory") (setq init-dir value))
-         ((member option '("--swank" "--slynk" "--swank-port" "--slynk-port" "--lsp-port"))
+         ((member option '("--swank" "--slynk" "--nrepl" "--swank-port" "--slynk-port"
+                           "--nrepl-port" "--lsp-port"))
           (unless (equal option switch) (error "Spell out %s to enable a listener" option))
           (setq servers (mirimacs--server-option option value servers)))
          ((equal option "--lsp")
@@ -165,7 +196,8 @@
          ((equal option "--profile-directory")
           ;; Only the desktop host needs this path, before Chromium starts.
           (when (equal value "") (error "Empty directory for %s" switch)))
-         ((member option '("--quick" "--no-init-file" "--no-window-system" "--no-site-lisp"
+         ((member option '("--quick" "--no-init-file")) (setq no-init t))
+         ((member option '("--no-window-system" "--no-site-lisp"
                            "--no-x-resources" "--no-site-file" "--no-splash" "--no-desktop")))
          ((member option '("--script" "-x"))
           (setq batch t script (list (if (equal option "-x") "-scripteval" "-scriptload") value)))
@@ -184,15 +216,18 @@
         (setq default-directory expanded)))
     (when (or servers lsp)
       ;; Validate all options before granting the VM any listeners.
-      (js-call configure (apply #'js-array (mapcar #'cdr servers)) pid)
-      (when lsp
-        (throw 'mirimacs--exit (mirimacs--start-server "lsp" nil)))
-      (dolist (entry (nreverse servers))
-        (let* ((kind (car entry))
-               (port (mirimacs--start-server kind (cdr entry)))
-               (notice (format "%s listening on 127.0.0.1:%d" kind port)))
-          (js-invoke (js-get (js-global "process") "stderr") "write" (concat notice "\n"))
-          (when graphical (message "%s" notice)))))
+      (let* ((clj (assoc "nrepl" servers))
+             (ports (mapcar #'cdr (remq clj servers)))
+             ;; Give each VM only its own requested listeners.
+             (bound (js-await (js-call configure (apply #'js-array ports) pid (cdr clj)))))
+        (when lsp
+          (throw 'mirimacs--exit (mirimacs--start-server "lsp" nil)))
+        (dolist (entry (nreverse servers))
+          (let* ((kind (car entry))
+                 (port (if (eq entry clj) bound (mirimacs--start-server kind (cdr entry))))
+                 (notice (format "%s listening on 127.0.0.1:%d" kind port)))
+            (js-invoke (js-get (js-global "process") "stderr") "write" (concat notice "\n"))
+            (when graphical (message "%s" notice))))))
     (when init-dir
       (setq user-emacs-directory (file-name-as-directory (expand-file-name init-dir)))
       (mirimacs--initialize-paths))
@@ -204,12 +239,14 @@
           inhibit-startup-screen t
           command-line-args (cons (concat invocation-directory invocation-name)
                                   (append script (nreverse actions) (when kill '("--kill")))))
+    (unless (or batch no-init) (mirimacs--initialize-user init-dir))
     (let ((inhibit-startup-buffer-menu t))
       (if batch
           (handler-bind ((error #'mirimacs--batch-error))
             (command-line-1 (cdr command-line-args)))
         (command-line-1 (cdr command-line-args))))
     (if batch (kill-emacs 0)
+      (run-hooks 'emacs-startup-hook 'window-setup-hook)
       ;; The first command loop runs deferred mode hooks before it
       ;; waits for the user's first key.
       (when buffer-file-name (run-hooks 'post-command-hook)))))

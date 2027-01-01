@@ -8,7 +8,7 @@
                   editor-load-user-library editor-read-elw editor-write-elw
                   editor-window-event editor-drag-edge editor-window-click editor-window-indicators
                   editor-help-echo editor-display-patch el-map-display-runs el-overlay-display-runs
-                  el-local-pipe el-read-process-output editor-lsp-writer editor-connect-lsp
+                  el-local-pipe el-read-process-output editor-lsp-writer editor-lsp-frame editor-connect-lsp
                   miricl-lsp::connect-dispatcher miricl-lsp::process-jobs miricl-lsp::query
                   miricl-lsp::diagnostics miriel-lsp::connect-dispatcher
                   miriel-lsp::process-jobs miriel-lsp::query miriel-lsp::diagnostics
@@ -33,6 +33,8 @@
                  ("sesman-register" "sesman.el") ("sesman-link-with-buffer" "sesman.el")
                  ("sesman-browser" "sesman-browser.el") ("mirimacs--session-setup")
                  ("mirimacs--session-sync") ("mirimacs--register-page-session")
+                 ("mirimacs--start-page-repl") ("mirimacs-web-start-server")
+                 ("mirimacs-web-el-repl") ("mirimacs-web-cl-repl") ("mirimacs-web-clj-repl")
                  ("mirimacs--initialize-scratch") ("miricl") ("mirimacs--run-lisp")
                  ("mirimacs--web-connect") ("mirimacs-web-browse-url")
                  ("mirimacs-web--search") ("mirimacs-web--save-search")
