@@ -822,6 +822,7 @@
 (defvar *editor-display-event* (make-symbol "display-event"))
 (defvar *editor-timer-event* (make-symbol "timer-event"))
 (defvar *editor-idle-start* nil)
+(defvar *editor-switch-frame* nil)
 
 ;; External callbacks run with fresh dynamic bindings. Share the actual
 ;; scheduler handles only while each thread's error handler is installed.
@@ -931,8 +932,16 @@
     (unwind-protect
          (handler-case
              (editor-with-command-thread *editor-input-thread*
-               (if event (setf (editor-input-result state) (editor-input-events function event nil))
-                   (funcall function)))
+               (if event
+                   (setf (editor-input-result state) (editor-input-events function event nil))
+                   (progn
+                     (funcall function)
+                     ;; Run due timers at the next input wait, while a timer's
+                     ;; sit-for can still suspend on this command thread. Waiting
+                     ;; until the next input method reads would hide its prompt.
+                     (unless (or *editor-quit* (editor-pending-queue) *editor-switch-frame*
+                                 (editor-variable "executing-kbd-macro"))
+                       (el-check-timers)))))
            (error (c) (setf (editor-input-failure state) c)))
       (setf (editor-input-done state) t)
       (unless (editor-input-waiting state)
@@ -964,8 +973,6 @@
   (if (or *editor-reading-input* (not *editor-dispatching*))
       (funcall function)
       (editor-send-input nil function)))
-
-(defvar *editor-switch-frame* nil)
 
 (defun editor-input-prompt (prompt)
   (when prompt
