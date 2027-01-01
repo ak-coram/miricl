@@ -571,22 +571,27 @@
         (nreverse result))))
 
 (defun el-emit-lambda (name parameters body environment)
-  ;; Emacs binds repeated names from left to right. Preserve every guest
-  ;; binding below, but give duplicate argument slots distinct HIR names.
-  (el-hir-closure
-   name (loop for tail on parameters for arg = (car tail)
-              collect (if (member arg (cdr tail)) (make-symbol (symbol-name arg)) arg))
-   (lambda ()
-     (let ((index 0) (rest nil) (pairs nil)
-           (*el-open-bindings* *el-open-bindings*))
-       (dolist (parameter parameters)
-         (cond ((eq parameter '&rest) (setq rest t))
-               ((not (eq parameter '&optional))
-                (push (cons parameter (el-hir-argument index rest)) pairs)
-                (incf index))))
-       (el-hir-bind-variables (nreverse pairs) environment
-                              (lambda (local) (el-body (copy-list body) local)) :parameter)))
-   (or *el-lexical* (remove '&rest (remove '&optional parameters)) t)))
+  ;; Preserve repeated guest bindings but give duplicate HIR slots distinct names.
+  ;; Also give the metadata producer the normal body value, excluding
+  ;; the separate arity error path. Do not retain HIR on the closure.
+  (let (result)
+    (values
+     (el-hir-closure
+      name (loop for tail on parameters for arg = (car tail)
+                 collect (if (member arg (cdr tail)) (make-symbol (symbol-name arg)) arg))
+      (lambda ()
+        (let ((index 0) (rest nil) (pairs nil)
+              (*el-open-bindings* *el-open-bindings*))
+          (dolist (parameter parameters)
+            (cond ((eq parameter '&rest) (setq rest t))
+                  ((not (eq parameter '&optional))
+                   (push (cons parameter (el-hir-argument index rest)) pairs)
+                   (incf index))))
+          (setq result
+                (el-hir-bind-variables (nreverse pairs) environment
+                                       (lambda (local) (el-body (copy-list body) local)) :parameter))))
+      (or *el-lexical* (remove '&rest (remove '&optional parameters)) t))
+     result)))
 
 (defun el-load-code (wire)
   (let ((miricl-compiler::*hir-transient-locations* t))
@@ -874,6 +879,9 @@
         (el-hir-constant info))))
 
 (defun el-install-prepared-definition (info entry)
+  ;; A replacement entry need not return the same values.
+  (dolist (key '(:result-description :record-tags))
+    (when (getf info key) (setf (getf info key) nil)))
   (when (getf info :interactive-spec)
     (setf (getf info :interactive-entry) (cdr entry))
     (setq entry (car entry)))
@@ -1116,7 +1124,16 @@
          (frame (and *el-inspect-source* *el-lexical* environment
                      (miricl-compiler::hir-bind-value
                       '%el-frame-environment (el-hir-constant nil) environment nil)))
-         (fn (el-emit-lambda name parameters body (or frame environment)))
+         (fn (multiple-value-bind (entry value)
+                 (el-emit-lambda name parameters body (or frame environment))
+               (when (and value (eq *el-evaluation-mode* :native) (not *el-compiling-library*))
+                 (let ((results (el-hir-result-description value)))
+                   (when results
+                     (setf (getf info :result-description) results)
+                     (when (and *el-lexical* (null (car results)) (eq (cdr results) (el-intern "boolean")))
+                       (let ((tags (el-hir-record-tags value)))
+                         (when tags (setf (getf info :record-tags) tags)))))))
+               entry))
          (context (car *el-source-context*)))
     ;; Compare the actual expansions and special bindings, including
     ;; those in nested lambdas, without invoking macros a second time.
@@ -1781,9 +1798,30 @@
            (el-lower-expression form environment sequence))))
       (el-lower-expression form environment sequence)))
 
+(defvar *el-source-strings* nil)
+
+(defun el-source-string (value)
+  ;; Only self-evaluating literals from this compilation can share storage.
+  ;; The EQL table holds reader identities and integer hash buckets. Earlier
+  ;; forms have run, so check the current text and property values again.
+  (let ((pool *el-source-strings*))
+    (if (and pool (stringp value) (gethash value pool) (eq value (el-string-data value)))
+        (let* ((key (sxhash value)) (runs (el-string-runs value)))
+          (or (loop for other in (gethash key pool)
+                    for props = (el-string-runs other)
+                    when (and (eq other (el-string-data other))
+                              (string= value other)
+                              (= (length runs) (length props))
+                              (loop for a in runs for b in props
+                                    always (and (= (car a) (car b))
+                                                (el-same-properties-p (cdr a) (cdr b)))))
+                    return other)
+              (progn (push value (gethash key pool)) value)))
+        value)))
+
 (defun el-lower-expression (form environment &optional (sequence t))
   (cond
-    ((el-self-evaluating-p form) (el-hir-constant form))
+    ((el-self-evaluating-p form) (el-hir-constant (el-source-string form)))
     ((symbolp form) (el-hir-variable (el-check-symbol form) environment))
     ((atom form)
      (el-hir-branch (el-hir-call 'el-positions-enabled-p)
@@ -1972,13 +2010,8 @@
                (loop for (to . from) in copies do (setf (svref args to) (svref inputs from)))
                (loop for (to . name) in reads do (setf (svref args to) (el-value name)))
                (el-evaluated-call operator fn (coerce args 'list) environment))))
-      (el-native-parameter-entry parameters names #'invoke))))
-
-(defun el-native-constructor-entry (form parameters factory)
-  (when factory
-    (catch 'el-decline-constructor
-      (el-native-parameter-entry parameters (remove '&rest (remove '&optional parameters))
-                                 (third factory) (el-constructor-captures (second factory) form)))))
+      (values (el-native-parameter-entry parameters names #'invoke)
+              (el-call-result-description operator (length template))))))
 
 (defun el-constructor-callback (entry slots environment)
   ;; A nullary lambda over the single lexical temporary. Share its cell
@@ -2170,21 +2203,32 @@
           (multiple-value-bind (body doc interactive declarations) (el-lambda-header forms)
             (when (and (consp body) (null (cdr body))
                        (or (null (second interactive)) (el-string-p (second interactive))))
-              (let ((entry (or (and *el-command-entries* *el-lexical* (null arguments)
-                                    (null doc) (null declarations) interactive (null (cdr interactive))
-                                    (el-saved-command (car body)))
-                               (el-native-call-entry (car body) parameters)
-                               (el-native-constructor-entry (car body) parameters factory)
-                               (and (not *el-lexical*) (null parameters) (consp (car body))
-                                    (loop for item in *el-dynamic-constructors*
-                                          thereis (and (eq (caar body) (car (second item)))
-                                                       (el-native-constructor-entry (car body) nil item))))
-                               (el-native-literal-assignment (car body) parameters)
-                               (and (null parameters) (el-native-command-call (car body))))))
-                (when entry
-                  (el-note-open-lambda entry doc (when *el-lexical* (list t)) body
-                                       (el-lambda-description nil arguments doc interactive declarations
-                                                              (some #'el-symbol-with-pos-p arguments))))))))))))
+              (let ((form (car body)) description)
+                (flet ((constructor (item)
+                         (catch 'el-decline-constructor
+                           (let* ((pattern (second item))
+                                  (slots (el-constructor-captures pattern form)))
+                             (setq description (el-constructor-result-description pattern slots))
+                             (el-native-parameter-entry parameters (remove '&rest (remove '&optional parameters))
+                                                        (third item) slots)))))
+                  (let ((entry (or (and *el-command-entries* *el-lexical* (null arguments)
+                                        (null doc) (null declarations) interactive (null (cdr interactive))
+                                        (el-saved-command form))
+                                   (multiple-value-bind (fn result) (el-native-call-entry form parameters)
+                                     (setq description result)
+                                     fn)
+                                   (and factory (constructor factory))
+                                   (and (not *el-lexical*) (null parameters) (consp form)
+                                        (loop for item in *el-dynamic-constructors*
+                                              thereis (and (eq (car form) (car (second item)))
+                                                           (constructor item))))
+                                   (el-native-literal-assignment form parameters)
+                                   (and (null parameters) (el-native-command-call form)))))
+                    (when entry
+                      (let ((info (el-lambda-description nil arguments doc interactive declarations
+                                                         (some #'el-symbol-with-pos-p arguments))))
+                        (when description (setf (getf info :result-description) description))
+                        (el-note-open-lambda entry doc (when *el-lexical* (list t)) body info)))))))))))))
 
 (defun el-native-call-form (form op factory)
   ;; Only a closed lexical EVAL can use the generated LET* entry.
@@ -2350,8 +2394,8 @@ A cons specifies the lexical environment."
          (info (list :name nil :args args :doc nil :interactive iform
                      :mode *el-evaluation-mode* :lexical (not (null env)) :file *el-source-file*)))
     (let ((original (el-lambda-info fn)))
-      (when (getf original :context)
-        (setf (getf info :context) (getf original :context)))
+      (dolist (key '(:result-description :record-tags :context))
+        (when (getf original key) (setf (getf info key) (getf original key))))
       (when (and compiled (getf original :interactive-entry))
         (setf (getf info :interactive-spec) (getf original :interactive-spec)
               (getf info :interactive-entry) (getf original :interactive-entry))))
@@ -2375,6 +2419,8 @@ INCLUDE optionally selects raw top-level forms from a mixed library."
                (typep column '(integer 1 *)))
     (el-error "Invalid source, mode or source position"))
   (let ((*el-evaluation-mode* mode) (*el-lexical* lexical)
+        (*el-source-strings* (and (eq mode :native) (not (equal file "<repl>"))
+                                 (make-hash-table :test 'eql)))
         (*el-source-file* file) (*el-source-revision* revision)
         (*el-source-base* start) (*el-source-line* line) (*el-source-column* column)
         (*el-source-ranges* (make-hash-table :test 'eq))
@@ -2385,7 +2431,8 @@ INCLUDE optionally selects raw top-level forms from a mixed library."
     (progv (list (el-intern "lexical-binding"))
         (list (el-binding-value (el-intern "lexical-binding") lexical))
       (loop
-        (multiple-value-bind (form end eof) (read-elisp source position)
+        (multiple-value-bind (form end eof)
+            (el-read-input source position (length source) nil *el-source-strings*)
           (when eof (return value))
           (setq position end)
           (when (or (not include) (funcall include form))

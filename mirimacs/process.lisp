@@ -19,5 +19,27 @@
       (if start (el-delete-region start end)
           (progn (el-clear-labels) (el-widen) (el-delete-region 1 (el-point-max)))))))
 
+(miricl:target-case
+  (:node
+   (defun editor-process-file (name &optional role)
+     ;; callproc.c expands INFILE against the local process directory
+     ;; and output names against the calling buffer's default-directory.
+     (let* ((local (when role
+                     (or (el-funcall (el-intern "unhandled-file-name-directory")
+                                     (if (eq role :directory) name (editor-variable "default-directory")))
+                         "~")))
+            (expanded (if (eq role :directory)
+                          (editor-expand-file-name local)
+                          (editor-expand-file-name name (and local (editor-expand-file-name local)))))
+            (path (el-funcall (el-intern "file-name-unquote") expanded t)))
+       (if (eq role :directory)
+           (progn
+             (when (editor-private-path-p path) (editor-file-error path "Reserved editor library"))
+             path)
+           (editor-file-path path))))
+
+   (setq *el-process-file* #'editor-process-file))
+  (:browser nil))
+
 (setq *el-process-receiver* #'editor-process-receiver
       *el-process-region* #'editor-process-region)

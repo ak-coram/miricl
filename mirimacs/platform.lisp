@@ -119,12 +119,13 @@
   (el-defvar (el-intern "gcs-done") 0)
   (el-defvar (el-intern "gc-elapsed") 0d0)
   (editor-set "exec-directory" "/.mirimacs/31.1/libexec/")
-  ;; In-memory pipes do not provide asynchronous child processes.
-  (el-defvar (el-intern "eshell-supports-asynchronous-processes") nil)
   ;; The browser has an in-memory home at /. Only its private filesystem
   ;; belongs to the snapshot. Node resolves the user's home at connection.
   (miricl:target-case
     (:browser
+     ;; Only Node can use Eshell's make-process path. The browser
+     ;; defines make-process for in-memory pipes.
+     (el-defvar (el-intern "eshell-supports-asynchronous-processes") nil)
      (ensure-directories-exist (editor-variable "temporary-file-directory"))
      (ensure-directories-exist (editor-variable "user-emacs-directory")))
     (:node nil))
@@ -525,7 +526,10 @@
 (js:define-import editor-library-source ("mirimacs" "source") (:string) :promise)
 (defun editor-read-library (path)
   (handler-case
-      (let ((data (js:from-js (js:await (editor-library-source (subseq path (1+ (length *editor-root*))))))))
+      (let* ((name (subseq path (1+ (length *editor-root*))))
+             ;; Only the main catalog shares its source with ldefs-boot.
+             (source (if (equal name "loaddefs.el") "ldefs-boot.el" name))
+             (data (js:from-js (js:await (editor-library-source source)))))
         (if (stringp data) data
             (let* ((source (el-from-js (js:property data "text")))
                    (codes (js:property data "codes"))
@@ -758,7 +762,7 @@
         bytes)
     (js:javascript-error () (el-error "Cannot generate ~D random bytes" size))))
 
-(defun editor-digest-octets (array)
+(defun editor-js-octets (array)
   (let* ((count (el-from-js (js:property array "length")))
          (data (make-array count :element-type '(unsigned-byte 8))))
     (dotimes (i count data) (setf (aref data i) (el-from-js (js:property array i))))))
@@ -775,7 +779,7 @@
                          (let ((array (js:new (js:global "Uint8Array") (length content))))
                            (dotimes (i (length content) array)
                              (setf (js:property array i) (aref content i))))))))
-      (editor-digest-octets
+      (editor-js-octets
        (miricl:target-case
          (:node (js:invoke api "hash" name bytes "buffer"))
          (:browser (js:new (js:global "Uint8Array") (js:await-invoke api "digest" name bytes))))))))
@@ -795,6 +799,6 @@
                          (el-digest-input object start end))
                         (t (el-signal "error" (list "Invalid object argument" (or object "nil"))))))
          (data (if digest
-                   (funcall digest (if (js:valuep content) (editor-digest-octets content) content))
+                   (funcall digest (if (js:valuep content) (editor-js-octets content) content))
                    (editor-host-digest algorithm content))))
     (if binary data (el-hash-hex data))))

@@ -1,5 +1,20 @@
 ;;; Editor destinations and upstream process-file dispatch.
 (with-temp-buffer
+  (let ((default-directory (file-name-quote "/work/")))
+    (unless (and (zerop (call-process "node" nil t nil "child.mjs" "0" "/:literal"))
+                 (equal (buffer-string) "out\nerr\n/:literal")
+                 (equal default-directory "/:/work/"))
+      (error "Quoted process directory or literal argument mishandled")))
+  (let ((default-directory "/virtual/")
+        (file-name-handler-alist
+         (list (cons "\\`/virtual/"
+                     (lambda (op &rest args)
+                       (if (eq op 'unhandled-file-name-directory)
+                           "/work/"
+                         (let (file-name-handler-alist) (apply op args))))))))
+    (unless (zerop (call-process "node" nil nil nil "child.mjs" "0" "local"))
+      (error "Process ignored the local directory supplied by a file handler"))))
+(with-temp-buffer
   (unless (equal default-directory "/work/") (error "Expected the visited directory"))
   (insert "[]")
   (goto-char 2)
@@ -60,7 +75,7 @@
                (zerop (buffer-size)))
     (error "Whole-buffer input or deletion before program lookup failed")))
 (with-temp-buffer
-  (setq default-directory "/work/")
+  (setq default-directory (file-name-quote "/work/"))
   (insert "input")
   (let ((child (make-process :name "mirimacs-test" :buffer (current-buffer)
                              :command '("node" "child.mjs" "stdin" "input")
@@ -79,4 +94,20 @@
                        (string-match-p "input" (buffer-string) 5))
             (error "Unexpected asynchronous process insertion %S" (buffer-string))))
       (when (process-live-p child) (delete-process child)))))
+(with-temp-buffer
+  (unless (zerop (call-process-region "λ" nil "node" nil '((:file "/:/work/source") nil)
+                                     nil "child.mjs" "stdin"))
+    (error "Failed to write a quoted output file"))
+  (let ((default-directory "/virtual/")
+        (file-name-handler-alist
+         (list (cons "\\`/virtual/"
+                     (lambda (op &rest args)
+                       (if (eq op 'unhandled-file-name-directory)
+                           "/work/"
+                         (let (file-name-handler-alist) (apply op args))))))))
+    (unless (and (zerop (call-process "node" "source" '(t "/:/work/stderr") nil "child.mjs" "stdin"))
+                 (equal (buffer-string) "out\nout\nλ"))
+      (error "Failed to resolve process input against the local directory")))
+  (unless (zerop (call-process "node" "/:/work/stderr" nil nil "child.mjs" "stdin" "err\n"))
+    (error "Failed to read the redirected stderr file")))
 'editor-process-ok

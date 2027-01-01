@@ -14,6 +14,9 @@
                  (file-error err))))
   (unless (and (eq (car failure) 'file-missing) (equal (nth 3 failure) "git")
                (equal failure (condition-case err
+                                  (call-process "git" "input" '((:file "out") "errors"))
+                                (file-missing err)))
+               (equal failure (condition-case err
                                   (call-process-region "preserved" nil "git" nil nil nil "--version")
                                 (file-missing err))))
     (error "Expected the same disabled service for call-process-region"))

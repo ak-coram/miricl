@@ -6,7 +6,7 @@
        (files (cons "/compatibility/utf8.lisp"
                     (mapcar (lambda (unit) (concatenate 'string "/miriel/" unit ".lisp"))
                       (append '("packages" "reader" "runtime" "numbers" "builder" "lower"
-                                "cl-seq" "cl-lib" "library-loader" "eieio" "struct" "terminal"
+                                "cl-seq" "cl-lib" "library-loader" "eieio" "struct" "result-types" "terminal"
                                 "coding" "ccl" "json" "json-reader"
                                 "char-table" "case-table" "category" "syntax" "regexp"
                                 "completion" "threads" "process" "pipe" "time") terminal)))))

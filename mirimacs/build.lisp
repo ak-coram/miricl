@@ -18,7 +18,7 @@
          '("compatibility/utf8" "miriel/packages" "miriel/reader" "miriel/runtime" "miriel/numbers"
            "miriel/builder" "miriel/lower" "miriel/cl-seq" "miriel/cl-lib"
            "miriel/library-loader" "miriel/eieio"
-           "miriel/struct" "miriel/terminal" "miriel/coding" "miriel/ccl"
+           "miriel/struct" "miriel/result-types" "miriel/terminal" "miriel/coding" "miriel/ccl"
            "miriel/json" "miriel/json-reader" "miriel/char-table"
            "miriel/case-table" "miriel/category" "miriel/syntax" "miriel/regexp"
            "miriel/completion" "miriel/threads"

@@ -26,13 +26,15 @@ export async function testProcessStreams() {
   }
   try {
     // The child waits for input before completing a split UTF-8 character.
-    const prefix = 'out\n';
+    const split = Buffer.from('out\n😀');
+    const prefix = split.subarray(0, -2).toString('latin1');
     let output = '';
     while (output.length < prefix.length) output += (await next()).output;
     assert.equal(output, prefix);
-    const text = 'λ😀'.repeat(250000);
+    const text = Buffer.from('λ😀'.repeat(250000)).toString('latin1') + '\x00\x80\xff';
     assert.notEqual(child.write(text), null);
     while (child.writable() === false) await gate.promise;
+    assert.equal(child.end(), true);
     assert.equal(child.end(), true);
     assert.equal(child.write('closed'), null);
     for (;;) {
@@ -43,7 +45,7 @@ export async function testProcessStreams() {
       }
       output += event.output;
     }
-    assert(output === prefix + '😀' + text);
+    assert(output === split.toString('latin1') + text);
     // A targeted wait for the main child can leave stderr unread.
     let errors = '';
     for (;;) {
@@ -53,6 +55,7 @@ export async function testProcessStreams() {
     }
     assert.equal(errors, 'err\n');
     assert.equal(requests.size, 0);
+    assert.equal(child.end(), false);
   } finally {child.dispose();}
 }
 
@@ -91,6 +94,8 @@ export async function testProcessMount(open, ...extra) {
           }
         }
       }
+      assert.deepEqual(await readFile(path.join(directory, 'work', 'binary')),
+        Buffer.from('out\nerr\n\xff', 'latin1'));
     } finally {vm.close();}
   } finally {await rm(base, {recursive: true, force: true});}
 }

@@ -172,8 +172,10 @@ if (!isMainThread) {
       vm.mountFile('/mirimacs/tests/libraries', Buffer.from(files.map(file => file.name).join('\n') + '\n'));
       await stage('tests/native-entry');
       await stage('tests/libraries');
-      await stage('tests/preload');
+      // Check loadup cleanup before the first Dired lookup in preload
+      // registers its groups in custom-current-group-alist.
       await stage('tests/applications');
+      await stage('tests/preload');
       for (const test of ['languages', 'faces', 'oclosure']) {
         phase = 'tests/' + test;
         const file = '/mirimacs/' + phase + '.el';

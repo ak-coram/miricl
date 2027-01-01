@@ -111,6 +111,31 @@
 (let ((default-directory "/work/")
       (literal "λ😀 ; * \"$HOME\" $(echo hello)")
       observed)
+  ;; Use a mounted file as the next child's stdin. Exercise truncation,
+  ;; separate stderr and recovery without requiring editor buffers.
+  (unless (and (eq (call-process-region literal nil "node" nil '((:file "input") "errors")
+                                        nil "child.mjs" "stdin") 0)
+               (eq (call-process "node" "/work/input" nil nil "child.mjs" "stdin"
+                                 (concat "out\n" literal)) 0)
+               (eq (call-process "node" "errors" nil nil "child.mjs" "stdin" "err\n") 0)
+               (condition-case err (progn (call-process "node" "absent" nil nil "child.mjs") nil)
+                 (file-missing (equal (nth 3 err) "/work/absent")))
+               (condition-case err (progn (call-process "node" "input" '(nil "absent/err")) nil)
+                 (file-missing (equal (nth 3 err) "/work/absent/err")))
+               (condition-case nil (progn (call-process "node" nil '(:file 42)) nil)
+                 (wrong-type-argument t))
+               (let ((cycle (list :file "input")))
+                 (setcdr (cdr cycle) cycle)
+                 (condition-case nil (progn (call-process "node" nil cycle) nil)
+                   (circular-list t)))
+               (condition-case nil (progn (call-process "node" nil '(:file "/escape/out") nil "child.mjs") nil)
+                 (file-error t))
+               (condition-case nil (progn (call-process "node" nil '(:file "input/") nil "child.mjs") nil)
+                 (file-error t))
+               (eq (call-process "node" nil '(:file "binary") nil "child.mjs" "invalid") 0)
+               (eq (call-process "node" nil '(:file "input") nil "child.mjs" "0") 0)
+               (eq (call-process "node" "input" nil nil "child.mjs" "stdin" "out\nerr\n") 0))
+    (error "Process file redirection or recovery failed"))
   (unless (and (eq (call-process "git" nil nil nil "--version") 0)
                (eq (call-process-region literal :ignored "node" nil nil nil
                                         "child.mjs" "stdin" literal) 0)
@@ -180,6 +205,44 @@
                        (null (get-process "miriel-test")))
             (error "Unexpected child output or sentinel %S" events)))
       (when (process-live-p child) (delete-process child))))
+  ;; The stream fixture holds the second half of an emoji until EOF.
+  ;; The binary filter must see both halves as bytes, including any
+  ;; output queued before the process coding system changed.
+  (dolist (binary '(nil t))
+    (let* ((reply "") (wide nil)
+           (input (unibyte-string 0 128 255 13 10))
+           (errors (make-pipe-process :name "errors" :buffer nil :noquery t :filter #'ignore))
+           (child (make-process :name "coding" :command '("node" "child.mjs" "stream")
+                                :coding '(utf-8-unix . binary) :stderr errors :noquery t
+                                :connection-type 'pipe
+                                :filter (lambda (_child text)
+                                          (when (multibyte-string-p text) (setq wide t))
+                                          (setq reply (concat reply text))))))
+      (unwind-protect
+          (progn
+            (unless (and (condition-case nil
+                             (set-process-coding-system child 'binary 'invalid-coding-name)
+                           (coding-system-error t))
+                         (equal (process-coding-system child) '(utf-8-unix . binary)))
+              (error "Failed coding change modified the process"))
+            (when binary (set-process-coding-system child 'binary 'binary))
+            (unless (accept-process-output child 5)
+              (error "Missing process greeting"))
+            (if binary
+                (process-send-string child input)
+              (process-send-string child "λ")
+              ;; One five-byte Emacs character and a truncated one at EOF.
+              (process-send-string child (unibyte-string 248 136 128 128 128 248 136 128)))
+            (process-send-eof child)
+            (while (accept-process-output child 5))
+            (unless (if binary
+                        (and (not wide)
+                             (equal reply (concat "out\n" (unibyte-string 240 159 152 128) input)))
+                      (and wide (equal reply (concat "out\n😀λ"
+                                                     (string #x200000 #x3ffff8 #x3fff88 #x3fff80)))))
+              (error "Process coding mismatch %S %S" binary reply)))
+        (when (process-live-p child) (delete-process child))
+        (when (process-live-p errors) (delete-process errors)))))
   (unless (and (condition-case nil
                    (start-process "missing" nil "miriel-nonexistent-program")
                  (file-missing t))

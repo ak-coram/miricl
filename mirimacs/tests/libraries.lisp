@@ -17,6 +17,12 @@
 ;; The build supplies the actual input names, including generated files.
 ;; Load history only records initialization, so it cannot be the inventory.
 (let ((*el-allow-compilation* nil) (files 0) (initializers 0) (gaps nil))
+  (let* ((main (editor-expand "loaddefs.el" *editor-root*))
+         (boot (editor-expand "ldefs-boot.el" *editor-root*)))
+    (unless (and (eq (gethash main *el-library-files*) :external)
+                 (gethash boot *el-native-libraries*)
+                 (eq (gethash main *el-native-libraries*) (gethash boot *el-native-libraries*)))
+      (push "Missing native main autoload catalog" gaps)))
   (with-open-file (in "/mirimacs/tests/libraries")
     (loop for name = (read-line in nil) while name
           for path = (editor-expand name *editor-root*)

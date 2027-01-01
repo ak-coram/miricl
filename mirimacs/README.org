@@ -176,8 +176,9 @@ Recursive reads use a separate minibuffer at each depth when
 clipboard bypasses input methods. Japanese kana input works,
 but Kanji conversion needs an additional dictionary.
 
-Node can run local programs from Eshell, including executables
-outside the editor's file mount. The
+On Node, Eshell supports pipelines and background jobs for programs
+visible in the editor's file mount. Standalone foreground commands can
+also run programs outside the mount by name. The
 [[file:../miriel/process.lisp][Miriel process service]] runs installed executables with the permissions
 of the Node user.
 The editor supplies =HOME= from the active mount, and starts with
@@ -189,7 +190,7 @@ with pipes, process buffers, filters and sentinels. The terminal
 displays output while waiting for input. See the [[file:../miriel/README.org][miriel guide]].
 The browser signals a Lisp error for external processes. Both hosts
 support commandless pipes and process markers for Lisp-driven buffers.
-External Eshell pipelines, pseudoterminals, TRAMP and Magit are still pending.
+Pseudoterminals, TRAMP and Magit are still pending.
 
 * Verify
 

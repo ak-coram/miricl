@@ -517,7 +517,10 @@ questions without launching competing workloads.
 
 Only the coordinator may create or restart agents. Workers must not spawn
 sub-agents or delegate work to other agents. Keep the team bounded and retire
-roles when their work is complete. Finish worker contexts at the end of each
+roles when their work is complete. Never repurpose a worker for a different
+task. Start a fresh agent with a name that describes the new assignment and
+give it a focused handoff. Resume an existing worker only to continue its
+original assignment. Finish worker contexts at the end of each
 optimization iteration and use fresh contexts for the next, without inherited
 conversation history (fork_turns=none where available). Give replacement workers
 concise task packets and evidence paths rather than the full accumulated

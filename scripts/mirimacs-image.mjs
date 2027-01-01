@@ -57,7 +57,7 @@ async function build() {
     if (vm.evaluateClojure || vm.evaluateElisp) throw Error('Build mirimacs from plain miricl.');
     for (const file of [
       ...['packages', 'reader', 'runtime', 'numbers', 'builder', 'lower', 'cl-seq', 'cl-lib', 'library-loader',
-        'eieio', 'struct', 'terminal', 'coding', 'ccl', 'json', 'json-reader', 'char-table', 'case-table',
+        'eieio', 'struct', 'result-types', 'terminal', 'coding', 'ccl', 'json', 'json-reader', 'char-table', 'case-table',
         'category', 'syntax', 'regexp', 'completion', 'threads',
         'process', 'pipe', 'interop', 'time', 'session'].map(name => 'miriel/' + name + '.lisp'),
       'compatibility/utf8.lisp',

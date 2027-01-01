@@ -8,6 +8,7 @@
 (el-defvar (el-intern "command-line-max-length") 4096)
 (defvar *el-process-receiver* nil)
 (defvar *el-process-region* nil)
+(defvar *el-process-file* nil)
 (defvar *el-process-available* nil)
 
 ;; Lisp runs on a virtual filesystem, including in an image saved on
@@ -153,7 +154,7 @@ Signal an error if the system does not provide load averages."
            ;; environment, independent of Elisp's exec-path and subprocesses.
            (handler-case
                (let* ((result (el-host-process "/" "getent" (js:array "group" (format nil "~D" id))
-                                               t nil (js:array) js:+null+ js:+null+ "" nil))
+                                               t nil (js:array) js:+null+ js:+null+ "" nil js:+null+))
                       (output (js:from-js (js:property result "output")))
                       (end (and (eql (el-from-js (js:property result "status")) 0)
                                 (stringp output) (position #\: output))))
@@ -255,7 +256,7 @@ In an explicit nonempty ENV, return t for a name with no value."
   (t
    (js:define-import el-host-environment ("miriel" "processEnvironment") () :value)
    (js:define-import el-host-process ("miriel" "runProcess")
-     (:string :string :value :boolean :boolean :value :value :value :string :boolean) :value)
+     (:string :string :value :boolean :boolean :value :value :value :string :boolean :value) :value)
    (js:define-import el-host-start-process ("miriel" "startProcess")
      (:string :string :value :value :value :value :value :boolean) :value)
 
@@ -349,16 +350,21 @@ In an explicit nonempty ENV, return t for a name with no value."
         (el-signal (if (zerop (length command)) "file-error" "file-missing")
                    (list "Searching for program" message program))))))
 
-(defun el-run-process (program args &key capture (merge t) (input "") background wake separate)
-  (declare (ignorable program args capture merge input background wake separate))
+(defun el-run-process (program args &key capture (merge t) (input "") background wake separate files)
+  (declare (ignorable program args capture merge input background wake separate files))
   (el-require-process-host program args)
   (miricl:target-case
     (:browser)
     (:wasi)
     (t
-     (let ((directory (el-process-string (el-value (el-intern "default-directory"))))
-           (command (el-process-string program))
-           (argv (mapcar #'el-process-string args)))
+     (let* ((cwd (el-value (el-intern "default-directory")))
+            (directory (el-process-string (if *el-process-file*
+                                              (funcall *el-process-file* cwd :directory)
+                                              cwd)))
+            (name (el-process-string program))
+            (command (if (and (>= (length name) 2) (string= name "/:" :end1 2))
+                         (subseq name 2) name))
+            (argv (mapcar #'el-process-string args)))
        (handler-case
            (let* ((arguments (apply #'js:array argv))
                   (environment (el-process-array "process-environment"))
@@ -368,15 +374,22 @@ In an explicit nonempty ENV, return t for a name with no value."
                               (el-host-start-process directory command arguments environment paths
                                                      suffixes (js:callback wake) separate)
                               (el-host-process directory command arguments capture merge
-                                               environment paths suffixes input background)))
+                                               environment paths suffixes input background
+                                               (if files
+                                                   (apply #'js:array
+                                                          (mapcar (lambda (path) (or path js:+null+)) files))
+                                                   js:+null+))))
+                  (file-error (js:from-js (js:property result "fileError")))
                   (dir-error (js:from-js (js:property result "directoryError")))
                   (program-error (js:from-js (js:property result "programError"))))
-             (when (or (stringp dir-error) (stringp program-error))
+             (when (or (stringp file-error) (stringp dir-error) (stringp program-error))
                (el-signal (if (equal (js:from-js (js:property result "code")) "ENOENT")
                               "file-missing" "file-error")
-                          (if (stringp dir-error)
-                              (list "Setting current directory" dir-error directory)
-                              (list "Searching for program" program-error program))))
+                          (cond ((stringp file-error)
+                                 (list (js:from-js (js:property result "operation")) file-error
+                                       (js:from-js (js:property result "filename"))))
+                                ((stringp dir-error) (list "Setting current directory" dir-error cwd))
+                                (t (list "Searching for program" program-error program)))))
              (cond (wake (values result (el-from-js (js:property result "pid"))))
                    (background nil)
                    (t (values (el-from-js (js:property result "status"))
@@ -386,35 +399,38 @@ In an explicit nonempty ENV, return t for a name with no value."
                       (list (js:from-js (js:property (js:javascript-error-value c) "message"))
                             program))))))))
 
-(defun el-call-process (program input destination args)
-  (let ((merge t))
-    (when (consp destination)
-      (when (eq (car destination) (el-intern ":file"))
-        (el-error "Process output files are unavailable"))
+(defun el-process-filename (name &optional role)
+  (if *el-process-file* (funcall *el-process-file* name role) (el-process-string name)))
+
+(defun el-call-process (program input destination args &optional infile)
+  (let ((merge t) (marker (el-intern ":file")) outfile errfile files)
+    (when (and (consp destination) (not (eq (car destination) marker)))
       (unless (= 2 (el-list-length destination)) (el-error "Expected (stdout stderr)"))
       (setq merge (second destination) destination (first destination))
       (unless (or (null merge) (eq merge t))
-        (unless (el-string-p merge) (el-wrong-type "stringp" merge))
-        (el-error "Process error files are unavailable")))
+        (setq errfile (el-process-filename merge) merge nil)))
+    (when (and (consp destination) (eq (car destination) marker))
+      (let ((file (cdr destination)))
+        (when (consp file) (el-list-length file))
+        (setq outfile (el-process-filename (if (consp file) (car file) file)) destination nil)))
+    (when (or infile outfile errfile)
+      (setq files (list infile outfile errfile)))
     (when (eql destination 0)
-      (return-from el-call-process (el-run-process program args :input input :background t)))
+      (return-from el-call-process (el-run-process program args :input input :files files :background t)))
     (let ((receive (when destination
                      (unless *el-process-receiver* (el-error "Use process-lines without editor buffers"))
                      (funcall *el-process-receiver* destination))))
       (multiple-value-bind (status text)
-          (el-run-process program args :capture (not (null receive)) :merge merge :input input)
+          (el-run-process program args :capture (not (null receive)) :merge merge :input input :files files)
         (when (and receive (plusp (length text))) (funcall receive text))
         status))))
 
 (def-el "call-process" (program &optional infile destination display &rest args)
-  "Run PROGRAM with ARGS and wait for its exit status. Use nil for INFILE.
-Discard output with nil, or insert UTF-8 output in an editor buffer.
+  "Run PROGRAM with ARGS and wait for its exit status. INFILE defaults to the null device.
+Discard output with nil, redirect to (:file NAME), or insert UTF-8 output in a buffer.
 With DESTINATION 0, discard output and return nil immediately."
   (declare (ignore display))
-  (when infile
-    (unless (el-string-p infile) (el-wrong-type "stringp" infile))
-    (el-error "Process input files are unavailable"))
-  (el-call-process program "" destination args))
+  (el-call-process program "" destination args (and infile (el-process-filename infile :input))))
 
 (def-el "call-process-region" (start end program &optional delete destination display &rest args)
   "Send the region, the entire buffer for nil START, or string START to PROGRAM.

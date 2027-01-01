@@ -137,6 +137,7 @@
    (js:define-import editor-host-set-times ("mirimacs" "setFileTimes") (:string :number :i32) :promise)
    (js:define-import editor-host-file-system-info ("mirimacs" "fileSystemInfo") (:string) :value)
    (js:define-import editor-host-list-directory ("mirimacs" "listDirectory") (:string) :promise)
+   (js:define-import editor-host-read-device ("mirimacs" "readDevice") (:string :number) :promise)
    (js:define-import editor-host-accessible-directory-p ("mirimacs" "accessibleDirectory") (:string) :boolean))
   (:browser nil))
 
@@ -715,7 +716,7 @@
                                  ((equal code "EACCES") "permission-denied")
                                  (t "file-error"))
                            (list* (ecase operation
-                                    (:mkdir "Creating directory") (:save "Writing to file")
+                                    (:mkdir "Creating directory") (:save "Writing to file") (:read "Read error")
                                     (:delete "Removing old name") (:rename "Renaming")
                                     (:rmdir "Removing directory") (:copy "Copying file")
                                     (:chmod "Doing chmod") (:utimes "Setting file times")
@@ -1086,8 +1087,9 @@
     (unwind-protect
          (el-with-thread-buffer (work)
            (setf (gethash (el-intern "enable-multibyte-characters") *el-locals*) nil)
-           (el-buffer-reset (el-string bytes))
-           (or (and detect (plusp (length bytes)) (el-funcall detect path (length bytes)))
+           ;; Devices have no seekable prefix to inspect for coding cookies.
+           (when bytes (el-buffer-reset (el-string bytes)))
+           (or (and bytes detect (plusp (length bytes)) (el-funcall detect path (length bytes)))
                (car (el-funcall (el-intern "find-operation-coding-system")
                                 (el-intern "insert-file-contents") path nil beg end replace))))
       (el-kill-buffer work))))
@@ -1216,6 +1218,27 @@
         (el-read-library path))
       (editor-read-file path beg end (not decode))))
 
+(miricl:target-case
+  (:node
+   (defun editor-read-device (path visit beg end replace)
+     (unless (editor-private-path-p path)
+       (let ((info (js:from-js (editor-host-attributes path 1))))
+         (unless (eq info js:+null+)
+           (let ((type (ash (el-from-js (js:property info "mode")) -12)))
+             (unless (= type #o10)
+               (when (or visit (and replace (not (eq replace (el-intern "if-regular")))))
+                 (editor-file-error path "not a regular file"))
+               (when beg
+                 (editor-file-error path "can use a start position only in a regular file"))
+               (unless (= type #o2) (editor-file-error path "Unsupported special file"))
+               (when (and end (>= end array-dimension-limit))
+                 (editor-file-error path "Device read exceeds the maximum byte vector length"))
+               (unless (js:can-await-p) (editor-file-error path "Reading requires an asynchronous callback"))
+               (handler-case
+                   (editor-js-octets (js:await (editor-host-read-device path (or end -1))))
+                 (js:javascript-error (c) (editor-node-file-error c :read path))))))))))
+  (:browser nil))
+
 (defun editor-insert-file (filename &optional visit beg end replace)
   (when (and visit (el-buffer-base *el-buffer*))
     (el-error "Cannot do file visiting in an indirect buffer"))
@@ -1237,37 +1260,45 @@
     (when (and beg end) (setq end (max beg end)))
     (when (editor-directory-p path)
       (el-signal "file-error" (list "Read error" "Is a directory" path)))
-    (multiple-value-bind (source codes) (editor-read-buffer-file path (and visit (not literal)) beg end)
-      (unless source
-        ;; files.el catches this error and keeps the visit for a new file.
-        (when visit
-          (setf (el-buffer-file *el-buffer*) path
-                (el-buffer-visited-text *el-buffer*) nil
-                (el-buffer-visited-date *el-buffer*) :missing))
-        (el-signal "file-missing" (list "Opening input file" path)))
-      (multiple-value-bind (body coding decoded post)
-          (if (el-byte-string-p source)
-              ;; On replacement compare the fully converted text to the
-              ;; old contents. Otherwise run the hook in the destination.
-              (el-convert-string source (editor-insert-coding path source beg end replace)
-                                 nil (if replace t :buffer))
-              (editor-decode-text source codes literal))
-        (let ((text (editor-coded-text body))
-              (point (when replace (el-copy-marker (el-point)))))
-          (unwind-protect
-               (let ((count (editor-insert-file-text text visit point)))
-                 (when post
-                   (setq count (editor-post-read-conversion post (el-point) (or decoded count) t)))
-                 (editor-set "last-coding-system-used" coding)
-                 (when visit
-                   (setf (el-buffer-file *el-buffer*) path
-                         (el-buffer-visited-text *el-buffer*) source
-                         (el-buffer-visited-date *el-buffer*) (editor-visited-date path nil source codes))
-                   (editor-note-saved))
-                 (list path (editor-after-file-read count visit replace)))
-            (when point
-              (when (eq *el-buffer* (el-marker-buffer point)) (el-goto point))
-              (el-set-marker point nil))))))))
+    (multiple-value-bind (regular codes) (editor-read-buffer-file path (and visit (not literal)) beg end)
+      (let ((source (or regular (miricl:target-case
+                                 (:node (editor-read-device path visit beg end replace))
+                                 (:browser nil)))))
+        (unless source
+          ;; files.el catches this error and keeps the visit for a new file.
+          (when visit
+            (setf (el-buffer-file *el-buffer*) path
+                  (el-buffer-visited-text *el-buffer*) nil
+                  (el-buffer-visited-date *el-buffer*) :missing))
+          (el-signal "file-missing" (list "Opening input file" path)))
+        ;; For a device, 'if-regular erases the accessible portion instead
+        ;; of matching common text and preserving markers across the read.
+        (when (and replace (not regular))
+          (el-delete-region (el-point-min) (el-point-max))
+          (setq replace nil))
+        (multiple-value-bind (body coding decoded post)
+            (if (el-byte-string-p source)
+                ;; On replacement compare the fully converted text to the
+                ;; old contents. Otherwise run the hook in the destination.
+                (el-convert-string source (editor-insert-coding path regular beg end replace)
+                                   nil (if replace t :buffer))
+                (editor-decode-text source codes literal))
+          (let ((text (editor-coded-text body))
+                (point (when replace (el-copy-marker (el-point)))))
+            (unwind-protect
+                 (let ((count (editor-insert-file-text text visit point)))
+                   (when post
+                     (setq count (editor-post-read-conversion post (el-point) (or decoded count) t)))
+                   (editor-set "last-coding-system-used" coding)
+                   (when visit
+                     (setf (el-buffer-file *el-buffer*) path
+                           (el-buffer-visited-text *el-buffer*) source
+                           (el-buffer-visited-date *el-buffer*) (editor-visited-date path nil source codes))
+                     (editor-note-saved))
+                   (list path (editor-after-file-read count visit replace)))
+              (when point
+                (when (eq *el-buffer* (el-marker-buffer point)) (el-goto point))
+                (el-set-marker point nil)))))))))
 
 (el-primitives ("insert-file-contents" (filename &optional visit beg end replace) editor-insert-file))
 

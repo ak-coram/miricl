@@ -147,6 +147,8 @@
                (not (locate-library "xterm")))
     (error "Incorrect package search path"))
   ;; These packages use the same basename and provide the same feature.
+  (unless (equal (locate-library "loaddefs") "/.mirimacs/31.1/lisp/loaddefs.el")
+    (error "Missing main autoload catalog"))
   (dolist (library '("ede/loaddefs" "semantic/loaddefs" "srecode/loaddefs"))
     (unless (equal (locate-library library)
                    (concat "/.mirimacs/31.1/lisp/cedet/" library ".el"))

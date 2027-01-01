@@ -63,6 +63,10 @@ try {
   await writeFile(at('bad.txt'), Uint8Array.of(0x61, 0xc3));
   if (process.platform !== 'win32') await symlink(file, at('alias-copy'));
   editor = await openEditor({...options, directory, file});
+  if (process.platform !== 'win32') {
+    await symlink('/dev/null', at('device'));
+    await assert.rejects(editor.filesystem.readDevice('/device', 1), {code: 'EACCES'});
+  }
   const access = editor.vm.elispFunction('file-accessible-directory-p');
   assert.equal(access('/sub'), true);
   assert.equal(access('/sub/one.txt'), false);
@@ -340,6 +344,13 @@ try {
   editor = null;
   process.chdir(at('sub'));
   editor = await openEditor({...options, file: 'copy.txt'});
+  if (process.platform !== 'win32') {
+    assert.equal((await editor.filesystem.readDevice(at('device'), -1)).length, 0);
+    if (editor.filesystem.access('/dev/urandom', 0))
+      await assert.rejects(editor.filesystem.readDevice('/dev/urandom', -1), /end offset/u);
+    await editor.vm.evaluateElisp(await readFile(new URL('devices.el', import.meta.url), 'utf8'),
+      {file: '/tests/devices.el', mode: 'native'});
+  }
   const config = path.join(homedir(), '.emacs');
   assert.equal(editor.vm.elispFunction('expand-file-name')('~/.emacs'),
     '/' + path.relative(path.parse(directory).root, config).split(path.sep).join('/'));

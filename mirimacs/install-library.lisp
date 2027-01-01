@@ -9,7 +9,16 @@
                  (not (gethash path *el-native-libraries*)))
       (error "Unexpected native library ~A" path))
     (setf (gethash path *el-native-libraries*)
-          (list* lexical shorthands (loop for i from 1 below (length entries) collect (aref entries i)))))
+          (list* lexical shorthands (loop for i from 1 below (length entries) collect (aref entries i))))
+    ;; GNU loadup uses the pinned bootstrap catalog. Publish that same
+    ;; native unit under its installed name for library discovery.
+    (when (equal path (editor-expand "ldefs-boot.el" *editor-root*))
+      (let ((main (editor-expand "loaddefs.el" *editor-root*)))
+        (when (or (gethash main *el-library-files*)
+                  (gethash main *el-native-libraries*))
+          (error "Duplicate main autoload catalog ~A" main))
+        (setf (gethash main *el-library-files*) :external
+              (gethash main *el-native-libraries*) (gethash path *el-native-libraries*)))))
   (values))
 (in-package #:cl-user)
 (values)

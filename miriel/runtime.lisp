@@ -981,7 +981,6 @@
 (def-el "subr-type" (object)
   ;; GNU comp-function-type-spec asks about any native function, including
   ;; ones that retain source here. The signature gives the argument shape.
-  ;; Without inferred value types, each argument and result admits T.
   (let ((info (el-native-function-info object)))
     (cond (info
            ;; A source closure exposes its argument list to mutation.
@@ -996,7 +995,7 @@
                                      (&optional (el-intern "&optional"))
                                      (&rest (el-intern "&rest"))
                                      (otherwise t)))
-                   t)))
+                   (el-reflected-result-type (getf info :result-description)))))
           ((gethash object *el-primitives*) nil)
           (t (el-wrong-type "subrp" object)))))
 

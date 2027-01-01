@@ -559,7 +559,7 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
     (el-signal "args-out-of-range" (list origin start end)))
   (el-read-input source start end origin))
 
-(defun el-read-input (source start end origin)
+(defun el-read-input (source start end origin &optional literal-strings)
   ;; An explicit stack keeps reading deeply nested data independent of the
   ;; host stack. Frames contain kind, opener, reversed elements and dot state.
   (let ((i start) (shorthands (el-cell (el-intern "read-symbol-shorthands"))) frames numbers replacements)
@@ -638,7 +638,11 @@ An unfinished form signals INCOMPLETE-INPUT for the interactive reader."
                              (setq item object)))
                           (t (el-invalid-read (1- i) (subseq source from i)))))))
                (t (el-invalid-read (1- i) (subseq source from i))))))
-          (#\" (multiple-value-setq (item i) (el-read-string source i end)))
+          (#\" (multiple-value-setq (item i) (el-read-string source i end))
+               ;; Record provenance only. In particular, do not merge EQ
+               ;; hash keys at read time or split a numbered reference.
+               (when (and literal-strings (not numbers) (stringp item))
+                 (setf (gethash item literal-strings) t)))
           (#\? (multiple-value-setq (item i) (el-read-character source i end)))
           (otherwise
            (if (and (char= ch #\.) (el-dot-tail-p source i end))

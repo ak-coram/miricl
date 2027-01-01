@@ -3,11 +3,13 @@
 (in-package #:miriel)
 
 (defstruct el-process name pipe buffer mark status command query filter sentinel plist
-  pid (exit-status 0) handle stderr (thread *el-thread*) waiter)
+  pid (exit-status 0) handle stderr (thread *el-thread*) waiter
+  decoding encoding pending-output pending-error)
 (setf (gethash 'el-process *el-struct-types*) (el-intern "process"))
 (el-defvar (el-intern "process-connection-type") nil)
 (el-defvar (el-intern "delete-exited-processes") t)
 (el-defvar (el-intern "process-error-pause-time") 1)
+(el-defvar (el-intern "coding-system-for-write") nil)
 (defvar *el-processes* nil)
 (defvar *el-attach-process* nil)
 (defvar *el-detach-process* nil)
@@ -48,13 +50,37 @@
       (and *el-buffer-process* (funcall *el-buffer-process* object))
       (el-error "No process for ~A" (print-elisp object))))
 
-(defun el-prepare-process (name pipe query &optional command stop filter sentinel plist)
-  (make-el-process :name name :pipe pipe :query query
+(defun el-check-process-coding (name)
+  ;; Stateful conversions need their own incremental decoder. Never
+  ;; silently apply a fresh string decoder to every chunk of such a stream.
+  (let ((base (el-coding-base (el-coding name))))
+    (unless (member (el-symbol-name base)
+                    '("no-conversion" "raw-text" "utf-8" "utf-8-emacs"
+                      "undecided" "prefer-utf-8" "iso-latin-1" "iso-latin-5" "iso-latin-9")
+                    :test #'equal)
+      (el-error "Unsupported process coding system: ~A" (print-elisp name))))
+  name)
+
+(defun el-prepare-process (name pipe query &optional command stop filter sentinel plist coding buffer)
+  (let* ((read (if coding (if (consp coding) (car coding) coding)
+                   (el-value (el-intern "coding-system-for-read"))))
+         (write (if coding (if (consp coding) (cdr coding) coding)
+                    (el-value (el-intern "coding-system-for-write"))))
+         (operation (el-intern "find-operation-coding-system"))
+         (defaults (or (and (first command) (or (not read) (not write))
+                            (el-fboundp operation)
+                            (apply #'el-funcall operation (el-intern "start-process") name buffer command))
+                       (el-value (el-intern "default-process-coding-system")))))
+    (when (and (consp defaults) (not (and pipe coding)))
+      (setq read (or read (car defaults)) write (or write (cdr defaults))))
+    (make-el-process :name name :pipe pipe :query query
+                   :decoding (el-check-process-coding read)
+                   :encoding (el-check-process-coding write)
                    :status (el-intern (cond (stop "stop") (pipe "open") (t "run")))
                    :command (if stop t (copy-list command))
                    :filter (or filter (el-intern "internal-default-process-filter"))
                    :sentinel (or sentinel (el-intern "internal-default-process-sentinel"))
-                   :plist (copy-list plist)))
+                   :plist (copy-list plist))))
 
 (defun el-register-process (process)
   (let ((name (el-process-name process)))
@@ -141,7 +167,8 @@
       ;; Omitting :buffer on a pipe differs from explicitly passing nil.
       ;; An ordinary process defaults to nil.
       (el-connect-process
-       (el-prepare-process name pipe query command stop (arg ":filter") (arg ":sentinel") plist)
+       (el-prepare-process name pipe query command stop (arg ":filter") (arg ":sentinel") plist
+                           (arg ":coding") (second buffer))
        (if buffer (second buffer) (and pipe *el-attach-process* name))
        stderr))))
 
@@ -235,6 +262,47 @@
     (and (or (not owner) (eq owner *el-thread*))
          (or (not waiter) (eq waiter *el-thread*)))))
 
+(miricl:target-case
+  (:browser)
+  (:wasi)
+  (t
+   (defun el-process-chunk-end (bytes spec)
+     ;; A split CRLF or UTF-8 character belongs to the next read. Keep
+     ;; each descriptor's suffix separate even when filters receive both.
+     (let ((size (length bytes)) (eol (el-coding-eol spec)))
+       (cond ((and (or (vectorp eol) (eql eol 1)) (= (aref bytes (1- size)) 13))
+              (1- size))
+             ((member (el-coding-category spec)
+                      (list (el-intern "coding-category-utf-8") (el-intern "coding-category-undecided")))
+              (loop for i downfrom (1- size) to (max 0 (- size 4))
+                    for byte = (aref bytes i)
+                    unless (<= #x80 byte #xbf)
+                      return (if (and (<= #xc2 byte #xf8) (< (- size i) (el-multibyte-width byte)))
+                                 i size)
+                    finally (return size)))
+             (t size))))
+
+   (defun el-process-decode (process text stderr)
+     (let* ((coding (el-process-decoding process))
+            (spec (el-coding coding))
+            (pending (if stderr (el-process-pending-error process) (el-process-pending-output process)))
+            (bytes (map '(vector (unsigned-byte 8)) #'char-code text)))
+       (when pending (setq bytes (concatenate '(vector (unsigned-byte 8)) pending bytes)))
+       (let* ((end (if (zerop (length text)) (length bytes) (el-process-chunk-end bytes spec)))
+              (tail (when (< end (length bytes)) (subseq bytes end))))
+         (if stderr (setf (el-process-pending-error process) tail)
+             (setf (el-process-pending-output process) tail))
+         (when (zerop end) (return-from el-process-decode :partial))
+         (when tail (setq bytes (subseq bytes 0 end))))
+       (multiple-value-bind (result used)
+           (if (eq (el-coding-base spec) (el-intern "no-conversion"))
+               (values bytes coding)
+               (el-convert-string bytes coding nil t))
+         (setf (el-process-decoding process) used)
+         (el-set (el-intern "last-coding-system-used") used)
+         (if (eq (el-coding-base spec) (el-intern "raw-text"))
+             (el-utf8-encode result) result))))))
+
 (defun el-take-process-event (process)
   ;; Return a text chunk, a numeric terminal status plus optional signal,
   ;; or nil. The host drains pending chunks before the terminal status.
@@ -251,7 +319,8 @@
                               (unless pipe read) (when pipe read))))
        (unless (eq (js:from-js event) js:+null+)
          (let ((text (js:from-js (js:property event "output"))))
-           (cond ((stringp text) text)
+           (cond ((stringp text) (el-process-decode process text
+                                   (eq t (js:from-js (js:property event "fromError")))))
                  (pipe 0)
                  (t (let ((signal (js:from-js (js:property event "signal"))))
                       (values (el-from-js (js:property event "status"))
@@ -271,7 +340,8 @@
                      while (and (el-process-handle process) (el-process-readable-p process)) do
                  (multiple-value-bind (event signal) (el-take-process-event process)
                    (cond ((null event) (return))
-                         ((stringp event)
+                         ((eq event :partial))
+                         ((el-string-p event)
                           (setq output t)
                           (miricl-threads:with-interrupts
                             (funcall *el-notify-process* process event t)))
@@ -324,8 +394,11 @@
 (defun el-process-send-string (object string)
   (unless (el-string-p string) (el-wrong-type "stringp" string))
   (let* ((process (el-active-child object))
-         (text (el-string (if (el-byte-string-p string) (el-utf8-decode string) string)))
-         (state (el-process-control process "write" text)))
+         (coding (el-coding-ending (or (el-process-encoding process) (el-intern "raw-text")) 0))
+         (bytes (el-convert-string string coding t t))
+         (state (el-process-control process "write" (el-string bytes))))
+    (setf (el-process-encoding process) coding)
+    (el-set (el-intern "last-coding-system-used") coding)
     ;; A false result means the host already accepted this chunk. Wait
     ;; for drain without sending it twice, accepting output in the meantime.
     (unless state
@@ -414,6 +487,16 @@
 (def-el "process-list" () (copy-list *el-processes*))
 (def-el "process-name" (process) (el-process-name (el-check-process process)))
 (def-el "process-buffer" (process) (el-process-buffer (el-check-process process)))
+(def-el "process-coding-system" (process)
+  (el-check-process process)
+  (cons (el-process-decoding process) (el-process-encoding process)))
+(def-el "set-process-coding-system" (process &optional decoding encoding)
+  (el-check-process process)
+  (el-check-process-coding decoding)
+  (el-check-process-coding encoding)
+  (setf (el-process-decoding process) decoding
+        (el-process-encoding process) (el-coding-ending (or encoding (el-intern "raw-text")) 0))
+  nil)
 (def-el "process-type" (process)
   (el-intern (if (el-process-pipe (el-resolve-process process)) "pipe" "real")))
 (def-el "process-status" (process)

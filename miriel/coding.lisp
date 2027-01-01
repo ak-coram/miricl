@@ -198,7 +198,8 @@
 ;;; functions use those identities directly.
 (defstruct el-coding base category plist aliases eol)
 (defvar *el-codings* (make-hash-table :test 'eq))
-(el-defvar (el-intern "default-process-coding-system") nil)
+(el-defvar (el-intern "default-process-coding-system")
+           (cons (el-intern "utf-8-unix") (el-intern "utf-8-unix")))
 (defvar *el-eol-types* (mapcar #'el-intern '("unix" "dos" "mac")))
 (el-defvar (el-intern "coding-system-list") nil)
 (el-defvar (el-intern "coding-system-alist") nil)

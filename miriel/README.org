@@ -236,6 +236,14 @@ and EIEIO]] use the miricl object system and MOP. Try =(require 'eieio)=,
 =defclass=, =cl-defgeneric= and =cl-defmethod=. [[file:struct.el][Structures]] support named
 records, inclusion, generated accessors and list or vector storage.
 
+For functions compiled during native evaluation, =subr-type= can report
+an inferred result in the signature used by GNU Emacs Help. For example,
+a function that returns either 1 or 2 can have the result type
+=(integer 1 2)=. Unknown results use =t=. Miriel checks the current
+bindings of calls that contributed to the estimate. These signatures
+are for inspection only. A numeric comparison can constrain a marker's
+position while the function still returns the marker itself.
+
 [[file:threads.lisp][The Elisp thread API]] uses miricl green threads. Threads share the Lisp
 heap, start with fresh dynamic bindings, and can yield, signal and join.
 Recursive mutexes and condition variables use the same scheduler.
@@ -247,7 +255,10 @@ and handling for a thread whose buffer is killed.
 [[file:process.lisp][Synchronous processes]] use the [[file:process.mjs][Node adapter]] to run an installed
 executable with separate arguments. For example, evaluate
 =(process-lines "git" "--version")=. =call-process= and =process-file=
-can discard output or send it to an editor buffer in mirimacs.
+can read a mounted file as standard input and discard output, overwrite
+a file with =(:file NAME)= or insert output in a mirimacs buffer.
+Use =(DESTINATION ERROR-FILE)= to redirect standard error separately.
+File redirection passes bytes directly between the file and child.
 =call-process-region= can supply a UTF-8 string as standard input.
 In mirimacs it can also send the whole buffer or a region and optionally
 delete the input before launching the program.
@@ -256,7 +267,14 @@ buffers. Destination =0= starts the program in the background and
 discards the output.
 
 On Node, =make-process= and =start-process= create [[file:pipe.lisp][asynchronous processes]]
-with UTF-8 pipes. Use =process-send-string= to write to the child and
+with UTF-8 pipes by default. Pass =:coding 'binary= to =make-process=
+for unibyte filters and byte-preserving input, or give a pair such as
+=:coding '(utf-8-unix . binary)= to decode output and write bytes.
+=process-coding-system= returns the pair and =set-process-coding-system=
+changes it. Command arguments use UTF-8. Stateful stream encodings are
+unsupported.
+
+Use =process-send-string= to write to the child and
 =process-send-eof= to close its input. Filters receive output and the
 sentinel sees the final status. Use =accept-process-output= to wait or
 poll from a Lisp program. Callbacks also run during =sleep-for= and
@@ -264,8 +282,8 @@ while mirimacs waits for input. Editor hooks connect process objects
 to buffers and markers.
 
 The browser and WASI signal an Elisp error for external programs.
-Commandless processes still work without a child. Pseudoterminals,
-input files and output file redirection are unsupported.
+Commandless processes still work without a child. Pseudoterminals
+are unsupported.
 Executables have the permissions of the Node user, including access
 beyond the mounted directory. Only run trusted Lisp.
 

@@ -109,27 +109,15 @@
 (miriel-target-case
  (:node
   ;; A mounted editor may not contain the host's PATH directories.
-  ;; Let Node resolve foreground program names and handle shebangs.
-  ;; Leave subjobs to Eshell so it can record and signal the process.
+  ;; Let Node resolve missing names for standalone foreground commands.
+  ;; Eshell must own the process handles for subjobs and pipelines.
   (defun mirimacs--local-program-p (name _args)
     (not (or (file-name-directory name) (file-remote-p default-directory)
-             (bound-and-true-p eshell-current-subjob-p))))
-
-  (defvar eshell-supports-asynchronous-processes)
-  (defun mirimacs--eshell-command (run command args)
-    (if (and (bound-and-true-p eshell-current-subjob-p)
-             (not (file-remote-p default-directory))
-             (not (file-remote-p command)))
-        (let ((eshell-supports-asynchronous-processes t))
-          (funcall run command args))
-      (funcall run command args)))
-
-  (with-eval-after-load 'esh-ext
-    (advice-add 'eshell-connection-local-command :around #'mirimacs--eshell-command))
+             (bound-and-true-p eshell-current-subjob-p)
+             (bound-and-true-p eshell-in-pipeline-p)
+             (eshell-search-path name))))
 
   (defun mirimacs--run-program (program &rest args)
-    (when (bound-and-true-p eshell-in-pipeline-p)
-      (error "External pipelines are unavailable"))
     (let ((process-environment (eshell-environment-variables))
           (exec-path (eshell-get-path t))
           status output)

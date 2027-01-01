@@ -50,26 +50,27 @@
   (unless (js-invoke (js-get (js-global "process") "execArgv") "includes" "--no-warnings")
     (error "Missing --no-warnings in Node arguments"))
   ;; A mounted volume may not include Node's executable. Where Eshell
-  ;; can see it, a finite child catches synchronous execution of "&"
-  ;; without leaving a blocked launcher on regression.
+  ;; can see it, use finite commands to check that Eshell has process
+  ;; handles for both bare foreground names and explicit subjobs.
   (when (executable-find "node")
     (require 'eshell)
     (require 'esh-mode)
     (defvar eshell-exec-hook)
     (defvar eshell-supports-asynchronous-processes)
-    (with-temp-buffer
-      (eshell-mode)
-      (let* ((async eshell-supports-asynchronous-processes)
-             (started nil)
-             (eshell-exec-hook (list (lambda (process) (setq started process)))))
-        (insert "*node --version &")
-        (eshell-send-input)
-        (unless (processp started)
-          (error "Expected a background process, got %S in %S" started (buffer-string)))
-        (while (accept-process-output started))
-        (mirimacs-test-launch-check (process-status started) 'exit)
-        (mirimacs-test-launch-check (process-exit-status started) 0)
-        (mirimacs-test-launch-check eshell-supports-asynchronous-processes async))))
+    (dolist (command '("node --version" "*node --version &"))
+      (with-temp-buffer
+        (eshell-mode)
+        (let* ((async eshell-supports-asynchronous-processes)
+               (started nil)
+               (eshell-exec-hook (list (lambda (process) (setq started process)))))
+          (insert command)
+          (eshell-send-input)
+          (unless (processp started)
+            (error "Expected a process for %S, got %S in %S" command started (buffer-string)))
+          (while (accept-process-output started))
+          (mirimacs-test-launch-check (process-status started) 'exit)
+          (mirimacs-test-launch-check (process-exit-status started) 0)
+          (mirimacs-test-launch-check eshell-supports-asynchronous-processes async)))))
   (princ "loaded "))
 
 (defun mirimacs-test-batch-input ()

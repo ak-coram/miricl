@@ -1,5 +1,5 @@
 // Loaded with the portable adapter. Only the Node host can start children.
-// The mount maps default-directory. Programs and argv refer to the real host
+// The mount maps default-directory and redirected files. Programs and argv refer to the real host
 // and the child has the user's permissions, independent of that mount.
 
 // Undefined disables the service, null lets standalone miriel use Node
@@ -52,20 +52,23 @@ function findProgram(fs, path, cwd, program, paths, suffixes) {
   }
 }
 
+function mountedPath(directory, name, fs, path) {
+  if (typeof directory === 'function') return directory(name);
+  const root = fs.realpathSync(directory);
+  const file = fs.realpathSync(path.resolve(root, name.replace(/^\//u, '')));
+  const relative = path.relative(root, file);
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
+    throw Object.assign(Error('Path is outside the selected directory.'), {code: 'EACCES'});
+  return file;
+}
+
 function prepare(directory, name, program, environment, paths, suffixes) {
   const builtin = globalThis.process?.getBuiltinModule;
   if (!builtin || directory === false) throw Error('Process execution is unavailable in this session.');
   const fs = builtin('node:fs'), path = builtin('node:path');
   let cwd;
   try {
-    if (typeof directory === 'function') cwd = directory(name);
-    else {
-      const root = fs.realpathSync(directory);
-      cwd = fs.realpathSync(path.resolve(root, name.replace(/^\//u, '')));
-      const relative = path.relative(root, cwd);
-      if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
-        throw Error('Working directory is outside the selected directory.');
-    }
+    cwd = mountedPath(directory, name, fs, path);
     if (!fs.statSync(cwd).isDirectory()) throw Error('Expected a working directory.');
   } catch (error) {
     return {directoryError: error.message, code: error.code};
@@ -106,7 +109,23 @@ function spawn(command, args, stdio) {
   return child;
 }
 
-export function runProcess(directory, name, program, args, capture, merge, environment, paths, suffixes, input, background) {
+function openRedirect(directory, name, write, fs, path) {
+  let file;
+  try {file = mountedPath(directory, name, fs, path);}
+  catch (error) {
+    if (!write || error.code !== 'ENOENT') throw error;
+    // A missing target must have an existing mounted parent. Exclusive
+    // creation also rejects dangling symlinks and racing replacements.
+    const parent = mountedPath(directory, path.posix.dirname(name), fs, path);
+    const base = path.posix.basename(name);
+    if (path.basename(base) !== base) throw error;
+    return fs.openSync(path.join(parent, base), 'wx');
+  }
+  const {O_NOFOLLOW = 0, O_RDONLY, O_WRONLY, O_TRUNC} = fs.constants;
+  return fs.openSync(file, O_NOFOLLOW | (write ? O_WRONLY | O_TRUNC : O_RDONLY));
+}
+
+export function runProcess(directory, name, program, args, capture, merge, environment, paths, suffixes, input, background, files) {
   const command = prepare(directory, name, program, environment, paths, suffixes);
   if (!command.builtin) return command;
   const {builtin, fs, path, executable, cwd, env} = command;
@@ -118,8 +137,26 @@ export function runProcess(directory, name, program, args, capture, merge, envir
   const temp = (capture || input) && fs.mkdtempDisposableSync(path.join(builtin('node:os').tmpdir(), 'miriel-'));
   try {
     const file = capture && path.join(temp.path, 'output');
-    let child, stdin = 'ignore', out = 'ignore';
+    let child, stdin = 'ignore', out = 'ignore', err = 'ignore';
     try {
+      if (files) {
+        let filename, operation;
+        function open(target, action, write) {
+          filename = path.posix.resolve('/', name, target);
+          operation = action;
+          // resolve drops a trailing slash. Never truncate a regular file
+          // when the supplied path requires a directory.
+          if (target.endsWith('/')) throw Error('Expected a file name.');
+          return openRedirect(directory, filename, write, fs, path);
+        }
+        try {
+          if (files[0] !== null) stdin = open(files[0], 'Opening process input file', false);
+          if (files[1] !== null) out = open(files[1], 'Opening process output file', true);
+          if (files[2] !== null) err = open(files[2], 'Cannot redirect stderr', true);
+        } catch (error) {
+          return {fileError: error.message, filename, operation, code: error.code};
+        }
+      }
       if (input) {
         const source = path.join(temp.path, 'input');
         fs.writeFileSync(source, input, {flag: 'wx', mode: 0o600});
@@ -128,18 +165,19 @@ export function runProcess(directory, name, program, args, capture, merge, envir
       if (background) {
         // Destination 0 has no process object or callbacks. The child
         // owns its copy of the input fd and may outlive this session.
-        child = spawn(command, args, [stdin, 'ignore', 'ignore']);
+        child = spawn(command, args, [stdin, 'ignore', err]);
         if (!child.pid) return child;
         child.unref();
         return {status: null, output: ''};
       }
       if (capture) out = fs.openSync(file, 'wx', 0o600);
       child = builtin('node:child_process').spawnSync(executable, args, {
-        cwd, env, shell: false, stdio: [stdin, out, merge ? out : 'ignore'],
+        cwd, env, shell: false, stdio: [stdin, out, merge ? out : err],
       });
     } finally {
       if (stdin !== 'ignore') fs.closeSync(stdin);
       if (out !== 'ignore') fs.closeSync(out);
+      if (err !== 'ignore') fs.closeSync(err);
     }
     if (child.error) return {programError: child.error.message, code: child.error.code};
     const output = capture ? new TextDecoder('utf-8', {fatal: true, ignoreBOM: true})
@@ -173,17 +211,18 @@ export function startProcess(directory, requests, ready, name, program, args, en
   function closeStderr() {
     if (separate && !stderrClosed) {
       stderrClosed = true;
+      enqueue({stderr: true, output: '', fromError: true});
       enqueue({stderr: true, eof: true});
     }
   }
   function listen(stream, errorStream) {
-    // Each pipe has its own incremental decoder. Hold one chunk per
-    // stream until Lisp takes it, letting Node apply read backpressure.
-    stream.setEncoding('utf8');
+    // Keep octets intact until Lisp selects a decoder at the wait point.
+    // Latin1 carries one byte per JS character through the string bridge.
+    // Hold one chunk per stream for read backpressure.
     stream.on('data', output => {
       if (errorStream && stderrClosed) return;
       if (!exited) stream.pause();
-      enqueue({output, stderr: errorStream}, stream);
+      enqueue({output: output.toString('latin1'), stderr: errorStream, fromError: stream === stderr}, stream);
     });
     stream.on('error', () => stream.destroy());
     if (errorStream) stream.on('close', closeStderr);
@@ -194,6 +233,9 @@ export function startProcess(directory, requests, ready, name, program, args, en
   function finish() {
     if (disposed || finished) return;
     closeStderr();
+    // Empty chunks flush incomplete characters before the sentinel.
+    enqueue({output: ''});
+    if (!separate) enqueue({output: '', fromError: true});
     const signal = child.signalCode;
     const status = child.exitCode ?? command.builtin('node:os').constants.signals[signal];
     enqueue({status, signal});
@@ -231,10 +273,12 @@ export function startProcess(directory, requests, ready, name, program, args, en
   const handle = {
     pid, writable, kill, dispose,
     pending() {return events.length;},
-    write(text) {return writable() === null ? null : stdin.write(text);},
+    write(bytes) {return writable() === null ? null : stdin.write(bytes, 'latin1');},
     end() {
-      if (writable() === null) return false;
-      stdin.end();
+      // The child's input can close before Lisp consumes its queued
+      // output and exit. EOF is idempotent until the handle is gone.
+      if (disposed) return false;
+      if (writable() !== null) stdin.end();
       return true;
     },
     discardStderr() {
@@ -257,10 +301,8 @@ export function startProcess(directory, requests, ready, name, program, args, en
         }
         events.splice(i, 1);
         if (finished && !events.length) dispose();
-        if (stream) {
-          if (!exited) stream.resume();
-          if (discard) continue;
-        }
+        if (stream && !exited) stream.resume();
+        if (discard && event.output !== undefined) continue;
         return event;
       }
       return null;

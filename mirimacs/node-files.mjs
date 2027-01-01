@@ -160,6 +160,39 @@ class EditorFilesystem extends HostFilesystem {
     return super.stat(name);
   }
 
+  // The mounted filesystem caches whole regular files. Devices instead
+  // need a fresh descriptor and a byte count independent of stat.size.
+  async readDevice(name, end) {
+    const file = await this.canonical(this.resolve(name));
+    const info = await fs.stat(file, {bigint: true});
+    if (!info.isCharacterDevice()) throw Error('Not a character device.');
+    if (end === -1) {
+      // Only the null device is known to return immediate EOF.
+      const empty = await fs.stat('/dev/null', {bigint: true});
+      if (!empty.isCharacterDevice() || info.rdev !== empty.rdev)
+        throw Error('Reading a character device requires an end offset.');
+      end = 0;
+    }
+    if (!Number.isSafeInteger(end) || end < 0) throw RangeError('Invalid device read size.');
+    const {O_RDONLY, O_NOFOLLOW = 0, O_NOCTTY = 0, O_NONBLOCK = 0} = fs.constants;
+    const input = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NOCTTY | O_NONBLOCK);
+    try {
+      const current = await input.stat({bigint: true});
+      if (!current.isCharacterDevice() || info.dev !== current.dev || info.ino !== current.ino)
+        throw Error('Device changed before reading.');
+      const parts = [];
+      let total = 0;
+      while (total < end) {
+        const chunk = Buffer.allocUnsafe(Math.min(end - total, Number(current.blksize)));
+        const {bytesRead} = await input.read(chunk);
+        if (!bytesRead) break;
+        parts.push(chunk.subarray(0, bytesRead));
+        total += bytesRead;
+      }
+      return Buffer.concat(parts, total);
+    } finally {await input.close();}
+  }
+
   async list(name) {
     if (this.root !== path.parse(this.root).root && !(await this.stat(name))) return null;
     // Unlike the CL file loader, directory-files needs the link itself
