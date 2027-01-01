@@ -238,6 +238,11 @@
     (set-frame-parameter nil 'left-fringe old)))
 
 (let ((old (frame-parameter nil 'foreground-color)))
+  (mirimacs-window-check
+   (and (stringp old) (equal old (face-foreground 'default))
+        (stringp (frame-parameter nil 'background-color))
+        (equal (frame-parameter nil 'background-color) (face-background 'default)))
+   'initial-frame-colors)
   (unwind-protect
       (progn
         (set-frame-parameter nil 'foreground-color "red")

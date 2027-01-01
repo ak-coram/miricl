@@ -93,15 +93,18 @@
       (cond
         (function
          (el-list-length form)
-         ;; GNU eval-and-compile passes macroexp--dynvars to eval. Give
-         ;; lowering's macros the in-scope declarations, without exposing
-         ;; compiler lists to mutation. Explicit Lisp macroexpand calls
-         ;; already have the caller's own binding (e.g. macroexp.el).
+         ;; EVAL's dialect applies during macro expansion only. Explicit
+         ;; macroexpand calls and execution of the expansion see the
+         ;; caller's lexical-binding. Copy declarations for eval-and-compile
+         ;; so macros cannot mutate the compiler's list.
          (return-from el-expand-once
            (values
             (if lowering
-                (let ((vars (el-intern "macroexp--dynvars")))
-                  (progv (list vars) (list (el-binding-value vars (copy-list *el-local-specials*)))
+                (let ((vars (el-intern "macroexp--dynvars"))
+                      (dialect (el-intern-literal "lexical-binding")))
+                  (progv (list vars dialect)
+                      (list (el-binding-value vars (copy-list *el-local-specials*))
+                            (el-binding-value dialect *el-lexical*))
                     (apply #'el-funcall function (cdr form))))
                 (apply #'el-funcall function (cdr form)))
             t)))
@@ -606,7 +609,6 @@
     (:wasi (when (typep function 'el-hir-lambda) (slot-value function 'info)))
     (t (when *el-lambda-metadata* (gethash function *el-lambda-metadata*)))))
 
-(defvar *el-native-parameters* nil)
 (defvar *el-generics*)
 ;; FUNC-ARITY describes the public Elisp arguments. The private CLOS
 ;; lambda list contains just the values needed for method selection.

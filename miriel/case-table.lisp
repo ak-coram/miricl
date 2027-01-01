@@ -112,9 +112,14 @@
          (el-search-code code t))
         (t (el-case-code (el-cases-canon cases) code))))
 
+;; The host case functions accept Unicode scalars only. Other Emacs
+;; codes still participate in explicit case mappings and regexp ranges.
+(defun el-bootstrap-case-char-p (code)
+  (and (>= code 128) (not (el-nonscalar-p code))))
+
 (defun el-case-class (code)
   (let* ((cases (el-current-cases)) (down (el-cases-down cases)))
-    (cond ((and (eq down *el-bootstrap-case-table*) (<= 128 code #x10ffff)
+    (cond ((and (eq down *el-bootstrap-case-table*) (el-bootstrap-case-char-p code)
                 (not (el-char-ref down code)))
            (let ((ch (code-char code)))
              (cond ((upper-case-p ch) :upper) ((lower-case-p ch) :lower))))
@@ -142,7 +147,7 @@
           (and cases (match (el-case-fold-code code cases)))
           (and cases
                (if (and (eq (el-cases-down cases) *el-bootstrap-case-table*)
-                        (<= 128 code #x10ffff) (not (el-char-ref (el-cases-eqv cases) code)))
+                        (el-bootstrap-case-char-p code) (not (el-char-ref (el-cases-eqv cases) code)))
                    (match (char-code (char-upcase (code-char code))))
                    ;; Detect cycles that never return to CODE without a size limit.
                    (let ((eqv (el-cases-eqv cases)) (slow code) (step nil))
@@ -182,7 +187,7 @@
           ;; Standalone Miriel and early loadup have only ASCII entries.
           ;; Preserve an explicitly selected custom table's unmapped codes.
           ((and (eq (el-cases-down cases) *el-bootstrap-case-table*)
-                (<= 128 code #x10ffff) (not (<= #xd800 code #xdfff)))
+                (el-bootstrap-case-char-p code))
            ;; international/characters.el excludes non-ASCII mappings
            ;; into ASCII and supplies a simple uppercase for sharp S.
            (let ((other (cond ((and (not down) (= code #xdf)) #x1e9e)

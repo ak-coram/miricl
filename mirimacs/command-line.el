@@ -57,7 +57,6 @@
         arg)))
 
 (defvar mirimacs--exit-function nil)
-(defvar kill-emacs-hook nil)
 (defun kill-emacs (&optional exit-data restart)
   (interactive)
   (when restart (error "Restarting the editor is unavailable"))
@@ -80,6 +79,20 @@
       ;; launcher would run unwind-protect cleanups after kill-emacs.
       (js-await (js-call mirimacs--exit-function (if (integerp exit-data) exit-data 0)))
     (mirimacs--quit)))
+
+(defvar backtrace-on-error-noninteractive t)
+
+(defun mirimacs--batch-error (err)
+  ;; As in keyboard.c, run the early debugger before unwinding the
+  ;; failing call and its dynamic bindings.  Keep stdout for the script
+  ;; and let the launcher report the original error even if printing fails.
+  (when backtrace-on-error-noninteractive
+    (ignore-errors
+      (let ((inhibit-message nil)
+            (trace (let ((inhibit-message t) (print-circle t))
+                     (with-output-to-string
+                       (debug--early err #'mirimacs--batch-error)))))
+        (message "%s" (replace-regexp-in-string "[\x00-\x09\x0b-\x1f\x7f-\u009f]" "?" trace))))))
 
 (defun mirimacs--startup (args tty)
   (let (batch directory init-dir script kill actions)
@@ -137,7 +150,10 @@
                                   (append script (nreverse actions) (when kill '("--kill")))))
     (let ((initial-scratch-message nil)
           (inhibit-startup-buffer-menu t))
-      (command-line-1 (cdr command-line-args)))
+      (if batch
+          (handler-bind ((error #'mirimacs--batch-error))
+            (command-line-1 (cdr command-line-args)))
+        (command-line-1 (cdr command-line-args))))
     (when batch (kill-emacs 0))))
 
 (defun mirimacs--launch (arguments tty exit-function input-function)

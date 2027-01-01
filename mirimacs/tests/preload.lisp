@@ -27,7 +27,6 @@
                  ("iso-transl-define-keys" "international/iso-transl.el")
                  ("read-multiple-choice" "emacs-lisp/rmc.el")
                  ("date-leap-year-p" "calendar/time-date.el")
-                 ("dired-switches-recursive-p" "dired.el")
                  ("display-warning" "emacs-lisp/warnings.el")
                  ("cl-mapcar" "emacs-lisp/cl-lib.el") ("cl-reduce" "emacs-lisp/cl-seq.el")
                  ("cl-loop" "emacs-lisp/cl-macs.el") ("cl-find-method" "emacs-lisp/cl-generic.el")
@@ -38,6 +37,14 @@
 ;; LOAD in loadup.el must not displace the shared CLOS implementations.
 ;; REQUIRE must leave the same installed macro and method identities.
 (let ((*el-allow-compilation* nil))
+  ;; The first lookup must initialize Dired and both prompt adapters
+  ;; from the installed library, even before a display is connected.
+  (dolist (name '("dired" "dired-other-window"))
+    (let ((fn (el-function (el-intern name))))
+      (test-mirimacs-definition name "dired.el")
+      (assert (eq (gethash fn *editor-display-commands*)
+                  (el-function (el-intern (concatenate 'string "mirimacs--" name)))))))
+  (test-mirimacs-definition "dired-switches-recursive-p" "dired.el")
   (dolist (entry '(("cl-defgeneric" "cl-generic") ("cl-defmethod" "cl-generic")
                    ("defclass" "eieio")))
     (let* ((name (el-intern (first entry)))

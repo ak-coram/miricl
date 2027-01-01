@@ -14,6 +14,29 @@
 (defun mirimacs-test-buffer-handler (_op file)
   (if (equal file "/magic/current") (current-buffer) :missing))
 (put 'mirimacs-test-buffer-handler 'operations '(get-file-buffer))
+
+;; Like a compression handler, keep the on-disk representation out of
+;; the visiting buffer and perform the underlying I/O in a work buffer.
+(defun mirimacs-test-marked-file (op &rest args)
+  (let ((inhibit-file-name-handlers
+         (cons 'mirimacs-test-marked-file
+               (and (eq op inhibit-file-name-operation) inhibit-file-name-handlers)))
+        (inhibit-file-name-operation op))
+    (if (eq op 'insert-file-contents)
+        (let ((file (car args)))
+          (save-excursion
+            (insert (with-temp-buffer (insert-file-contents file) (buffer-substring 2 (point-max)))))
+          (setq buffer-file-name file)
+          (set-visited-file-modtime)
+          (list file (buffer-size)))
+      (let ((text (buffer-string)))
+        (with-temp-buffer
+          (insert "!" text)
+          (write-region nil nil (nth 2 args) nil 'silent))
+        (set-visited-file-modtime)))))
+(put 'mirimacs-test-marked-file 'operations '(insert-file-contents write-region))
+(push '("/display\\.marked\\'" . mirimacs-test-marked-file) file-name-handler-alist)
+
 (let ((file-name-handler-alist '(("^/magic/" . mirimacs-test-buffer-handler))))
   (unless (and (eq (get-file-buffer "/magic/current") (current-buffer))
                (not (get-file-buffer "/magic/other"))

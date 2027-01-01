@@ -557,5 +557,13 @@
     (setf (char pattern 0) #\x)
     (assert (el-load outer))))
 
+;; GNU Help consults the restored build-files list for both kinds of
+;; DOC entry. A symbol with no corresponding entry has no C source.
+(let ((*el-allow-compilation* nil) (*el-evaluation-mode* :native)
+      (lookup (el-intern "help-C-file-name")))
+  (assert (el-equal "src/cmds.c" (el-funcall lookup (el-intern "forward-char") (el-intern "subr"))))
+  (assert (el-equal "src/buffer.c" (el-funcall lookup (el-intern "default-directory") (el-intern "var"))))
+  (assert (null (el-funcall lookup (make-symbol "no-such-primitive") (el-intern "subr")))))
+
 (in-package #:cl-user)
 (values)

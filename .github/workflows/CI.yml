@@ -1272,7 +1272,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       matrix:
-        shard: [0, 1]
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-miricl

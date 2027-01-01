@@ -16,6 +16,15 @@
   (unless (eq (not lexical-binding) (boundp 'miriel-scope-local))
     (error "Local declaration escaped its scope")))
 
+(defmacro miriel-scope-dialect () (list 'quote lexical-binding))
+(let ((form '(list (miriel-scope-dialect) lexical-binding
+                   (macroexpand '(miriel-scope-dialect))))
+      (ambient (list lexical-binding (list 'quote lexical-binding))))
+  (unless (and (equal (eval form nil) (cons nil ambient))
+               (equal (eval form t) (cons t ambient))
+               (equal (eval form '((unused . 1))) (cons t ambient)))
+    (error "EVAL exposed the wrong dialect during or after macro expansion")))
+
 (let ((miriel-test-x 10))
   (let ((bump (lambda () (setq miriel-test-x (1+ miriel-test-x)))))
     (list (let ((miriel-test-x 20)) (funcall bump)) miriel-test-x)))

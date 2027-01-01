@@ -419,6 +419,9 @@
 (defvar *editor-frame-parameters*
   (list (cons (el-intern "tab-bar-lines") 0)
         (cons (el-intern "display-type") (el-intern "color"))
+        ;; Match the default face on a text terminal with unknown colors.
+        (cons (el-intern "foreground-color") "unspecified-fg")
+        (cons (el-intern "background-color") "unspecified-bg")
         (cons (el-intern "background-mode")
               (el-intern (miricl:target-case (:browser "light") (:node "dark"))))))
 

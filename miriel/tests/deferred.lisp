@@ -85,7 +85,9 @@
   (assert (el-compiled-body (el-function (el-intern "deferred-test-early"))))
   (assert (null (el-compiled-body (el-function (el-intern "deferred-test-frozen")))))
   (el-finish-definitions)
-  (let ((body (el-compiled-body (el-function (el-intern "deferred-test-hir")))))
+  (let* ((fn (el-function (el-intern "deferred-test-hir")))
+         (body (el-compiled-body fn)))
+    (assert (not (el-funcall (el-intern "native-comp-function-p") fn)))
     (assert (and body (miricl-compiler::compiler-primitive 44 body))))
   (assert (eq (el-value (el-intern "deferred-test-saved")) (el-function (el-intern "deferred-test-first"))))
   (assert (equal '(2 5 nil nil) (el-funcall (el-intern "deferred-test-caller") 5))))
@@ -121,7 +123,9 @@
     (el-finish-definitions)
     (assert (el-funcall native fn))
     (assert (equal (el-funcall (el-intern "subr-arity") fn) '(1 . 1)))
-    (assert (not (el-funcall native capturing)))))
+    (assert (el-funcall native capturing))
+    (assert (el-funcall (el-intern "closurep") capturing))
+    (assert (el-closure-ref capturing 1))))
 
 ;; An edited body supplied to make-interpreted-closure is new input.
 ;; Even a structurally equal replacement for a quoted object must retain

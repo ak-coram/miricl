@@ -45,6 +45,34 @@
   (push install (alist-get 'bytecomp after-load-alist))
   (when (featurep 'bytecomp) (funcall install)))
 
+(defun mirimacs--native-compile (compiler form &optional output)
+  ;; Only GNU's compiler can write .eln files or expose its pass results.
+  (if (or output (stringp form) (bound-and-true-p comp-post-pass-hooks))
+      (funcall compiler form output)
+    (let* ((byte-compile-debug t)
+           (named (symbolp form))
+           (fn (if named (symbol-function form) form))
+           (compiled
+            (cond
+             ;; A raw lambda stored in a function cell uses dynamic scope.
+             ;; An expression supplied directly uses the caller's dialect.
+             ((eq (car-safe fn) 'lambda)
+              (unless (and (consp (cdr fn)) (proper-list-p fn))
+                (signal 'invalid-function (list fn)))
+              (let ((lexical-binding (and (not named) lexical-binding)))
+                (byte-compile fn)))
+             ;; Check source signatures without losing captured cells.
+             ((interpreted-function-p fn) (byte-compile fn))
+             (t fn))))
+      (unless (native-comp-function-p compiled)
+        (signal 'invalid-function (list form)))
+      (when (and named (not (eq fn compiled)))
+        (fset form compiled))
+      compiled)))
+
+(with-eval-after-load 'comp
+  (advice-add 'native-compile :around #'mirimacs--native-compile))
+
 (defvar quail-current-translations)
 (defvar quail-guidance-translations-starting-column)
 
@@ -81,10 +109,23 @@
 (miriel-target-case
  (:node
   ;; A mounted editor may not contain the host's PATH directories.
-  ;; Let Node resolve local program names and handle shebangs. Keep
-  ;; explicit filenames and remote commands with Eshell's own handlers.
+  ;; Let Node resolve foreground program names and handle shebangs.
+  ;; Leave subjobs to Eshell so it can record and signal the process.
   (defun mirimacs--local-program-p (name _args)
-    (not (or (file-name-directory name) (file-remote-p default-directory))))
+    (not (or (file-name-directory name) (file-remote-p default-directory)
+             (bound-and-true-p eshell-current-subjob-p))))
+
+  (defvar eshell-supports-asynchronous-processes)
+  (defun mirimacs--eshell-command (run command args)
+    (if (and (bound-and-true-p eshell-current-subjob-p)
+             (not (file-remote-p default-directory))
+             (not (file-remote-p command)))
+        (let ((eshell-supports-asynchronous-processes t))
+          (funcall run command args))
+      (funcall run command args)))
+
+  (with-eval-after-load 'esh-ext
+    (advice-add 'eshell-connection-local-command :around #'mirimacs--eshell-command))
 
   (defun mirimacs--run-program (program &rest args)
     (when (bound-and-true-p eshell-in-pipeline-p)
@@ -228,7 +269,7 @@
   ;; Eshell was preloaded before the host's paths were available. Let
   ;; Eshell create its private directory when the user starts a shell.
   (let ((noninteractive t))
-    (dolist (option '(eshell-directory-name eshell-aliases-file
+    (dolist (option '(eshell-directory-name eshell-aliases-file eshell-binary-suffixes
                       eshell-history-file-name eshell-last-dir-ring-file-name
                       eshell-login-script eshell-rc-script eshell-no-grep-available))
       (when (get option 'standard-value)

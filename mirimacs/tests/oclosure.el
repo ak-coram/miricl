@@ -148,4 +148,23 @@
   (let* ((lexical-binding nil) (f (funcall (byte-compile source) 40)))
     (unless (= 7 (eval (list 'let '((x 5)) (list 'funcall f 2)) nil))
       (error "Dynamic compilation captured x"))))
+(require 'comp)
+;; In-memory compilation shares the original live cells.  A malformed
+;; lambda in a function cell must remain repairable after rejection.
+(let* ((name (make-symbol "generated"))
+       (form (list 'lambda '(&rest) '(1+ x)))
+       (cell (cons 'value 40))
+       (counter (eval '(lambda () (setq value (1+ value))) (list cell))))
+  (fset name form)
+  (unless (condition-case nil (progn (native-compile name) nil) (error t))
+    (error "Accepted malformed native function"))
+  (unless (eq form (symbol-function name))
+    (error "Failed native compilation replaced the definition"))
+  (setcar (cdr form) '(x))
+  (let ((fn (native-compile name)))
+    (unless (and (native-comp-function-p fn) (eq fn (symbol-function name))
+                 (= 42 (funcall name 41))
+                 (= 41 (funcall (native-compile counter)))
+                 (= 42 (funcall counter) (cdr cell)))
+      (error "Native function installation or closure reuse failed"))))
 'oclosure-ok

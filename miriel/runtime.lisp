@@ -30,6 +30,7 @@
 (defvar *el-loading* nil)
 (defvar *el-undo-load* nil)
 (defvar *el-lambda-metadata* nil)
+(defvar *el-native-parameters* nil)
 (defvar *el-primitives* (make-hash-table :test 'eq))
 
 (defun el-note-load (item)
@@ -112,6 +113,15 @@
 (defstruct el-live-frame evaluated caller bindings displaced saves)
 (defvar *el-frames* nil)
 (defvar *el-active-frame* nil)
+
+;; The host owns the WasmGC heap. Let an embedding observe successful
+;; bulk allocations without retaining the allocated sequence.
+(defvar *el-allocation-observer* nil)
+(defmacro el-sampled-sequence (name form)
+  (let ((result (gensym)) (observer (gensym)))
+    `(let ((,result ,form) (,observer *el-allocation-observer*))
+       (when ,observer (funcall ,observer ,name ,result))
+       ,result)))
 
 (defun el-frame-caller (stack)
   ;; A primitive such as FUNCALL can invoke another function before
@@ -461,22 +471,47 @@
        (miricl-compiler::compiler-primitive 26 entry)
        (not (miricl-compiler::compiler-primitive 44 entry))))
 
-(defun el-native-subr-info (fn)
+(defun el-native-function-info (fn)
   ;; Look up the callable itself, never a symbol or a macro's expander.
   ;; A factory can exist before its body has been installed. Inspect
   ;; both entries without forcing a pending definition.
-  (when (and *el-lambda-metadata* (functionp fn))
-    (let ((info (gethash fn *el-lambda-metadata*)))
-      (and (getf info :native-arity) (not (getf info :source-body))
-           (el-native-entry-p fn) (el-native-entry-p (getf info :entry)) info))))
+  (when (functionp fn)
+    (let ((info (and *el-lambda-metadata* (gethash fn *el-lambda-metadata*))))
+      (cond (info
+             ;; A positioned-argument guard can itself be native even
+             ;; when the function it guards was built for HIR.
+             (and (eq (getf info :mode) :native)
+                  (el-native-entry-p fn) (el-native-entry-p (getf info :entry)) info))
+            ;; Direct native callbacks have no wrapper or inspectable
+            ;; source. Edebug traverses even these in frame arguments.
+            (*el-native-parameters*
+             (multiple-value-bind (args present) (gethash fn *el-native-parameters*)
+               (when (and present (el-native-entry-p fn))
+                 (list :native-arity (el-argument-arity fn args) :parameters args))))))))
+
+(defun el-native-subr-info (fn)
+  ;; Native execution and the public representation are independent.
+  ;; A source closure still exposes its body and captured cells.
+  (let ((info (el-native-function-info fn)))
+    (and (getf info :native-arity) (not (getf info :source-body)) info)))
+
+(defun el-public-parameters (parameters)
+  (mapcar (lambda (arg)
+            (case arg
+              (&optional (el-intern "&optional"))
+              (&rest (el-intern "&rest"))
+              (otherwise arg)))
+          parameters))
 
 (defun el-native-subr-doc (info)
   ;; Help reads the names of compiled arguments from the usage suffix.
   ;; Build it from the signature on demand instead of storing a second
   ;; copy of every lambda list in the image.
-  (let ((doc (getf info :doc)) (args (getf info :args)))
+  (let ((doc (getf info :doc))
+        (args (if (getf info :lexical) (getf info :args)
+                  (el-public-parameters (getf info :parameters)))))
     ;; Help itself is loaded after the first native definitions.
-    (if (and args (getf info :lexical) (el-fboundp (el-intern "help-add-fundoc-usage")))
+    (if (and args (el-fboundp (el-intern "help-add-fundoc-usage")))
         (let ((*el-match-data* nil) (*el-match-buffer* nil))
           (declare (special *el-match-data* *el-match-buffer*))
           (el-funcall (el-intern "help-add-fundoc-usage") doc args))
@@ -944,10 +979,26 @@
   (copy-seq (or (el-subr-name object) (el-wrong-type "subrp" object))))
 
 (def-el "subr-type" (object)
-  ;; comp-function-type-spec already handles declared types. There is
-  ;; no inferred Elisp function type on the Wasm entry.
-  (unless (el-subr-p object) (el-wrong-type "subrp" object))
-  nil)
+  ;; GNU comp-function-type-spec asks about any native function, including
+  ;; ones that retain source here. The signature gives the argument shape.
+  ;; Without inferred value types, each argument and result admits T.
+  (let ((info (el-native-function-info object)))
+    (cond (info
+           ;; A source closure exposes its argument list to mutation.
+           ;; Revalidate it before walking it. Direct callbacks already
+           ;; carry private, normalized parameters.
+           (let ((args (or (getf info :parameters)
+                           (el-lambda-parameters (getf info :args) nil t))))
+             (list (el-intern "function")
+                   (loop for (arg next) on args
+                         unless (and (eq arg '&optional) (or (null next) (eq next '&rest)))
+                           collect (case arg
+                                     (&optional (el-intern "&optional"))
+                                     (&rest (el-intern "&rest"))
+                                     (otherwise t)))
+                   t)))
+          ((gethash object *el-primitives*) nil)
+          (t (el-wrong-type "subrp" object)))))
 
 (defun el-argument-arity (function args)
   ;; Lambda expressions passed directly to func-arity need not have gone
@@ -1007,7 +1058,7 @@
 
 ;; Wasm file functions are native even without GNU's .eln toolchain.
 (def-el "native-comp-available-p" () nil)
-(def-el "native-comp-function-p" (object) (not (null (el-native-subr-info object))))
+(def-el "native-comp-function-p" (object) (not (null (el-native-function-info object))))
 (def-el "byte-code-function-p" (object) (declare (ignore object)) nil)
 (def-el "module-function-p" (object) (declare (ignore object)) nil)
 
@@ -1061,7 +1112,8 @@
  ((x) (listp x) (cdr x)))
 
 (el-register-list "list" 'objects #'copy-list)
-(el-register-list "vector" 'objects (lambda (objects) (coerce objects 'vector)))
+(el-register-list "vector" 'objects
+                  (lambda (objects) (el-sampled-sequence "vector" (coerce objects 'vector))))
 (def-el "eval" (form &optional lexical) (eval-form form lexical))
 (def-el "documentation-property" (symbol property &optional raw)
   (let* ((value (or (el-get symbol property)
@@ -1245,7 +1297,8 @@
  ("hash-table-p" (table) hash-table-p))
 (def-el "make-bool-vector" (length initial)
   (unless (typep length '(integer 0 *)) (el-wrong-type "wholenump" length))
-  (make-array length :element-type 'bit :initial-element (if initial 1 0)))
+  (el-sampled-sequence "make-bool-vector"
+    (make-array length :element-type 'bit :initial-element (if initial 1 0))))
 (el-register-list "bool-vector" 'objects
                   (lambda (objects) (map 'bit-vector (lambda (item) (if item 1 0)) objects)))
 
@@ -1321,8 +1374,10 @@
 (def-el-direct "cdr-safe" (object) (when (consp object) (cdr object)))
 (def-el "setcar" (cell newcar) (setf (car cell) newcar))
 (def-el "setcdr" (cell newcdr) (setf (cdr cell) newcdr))
-(def-el "make-list" (length init) (make-list length :initial-element init))
-(def-el "make-vector" (length init) (make-array length :initial-element init))
+(def-el "make-list" (length init)
+  (el-sampled-sequence "make-list" (make-list length :initial-element init)))
+(def-el "make-vector" (length init)
+  (el-sampled-sequence "make-vector" (make-array length :initial-element init)))
 
 (defun el-nthcdr (n list)
   (unless (integerp n) (el-wrong-type "integerp" n))
@@ -1739,7 +1794,11 @@
     (el-error "Cannot redefine built-in hash test ~A" (el-symbol-name name)))
   (miricl-core:define-hash-table-test
    name (lambda (x y) (el-hash-callback test-fn x y))
-   (lambda (x) (logand most-positive-fixnum (el-hash-callback hash-fn x))))
+   ;; Like fns.c's hashfn_user_defined, hash non-fixnum results by
+   ;; contents. GNU profiler.el returns a symbol or closure code here.
+   (lambda (x)
+     (let ((hash (el-hash-callback hash-fn x)))
+       (logand most-positive-fixnum (if (typep hash 'fixnum) hash (el-equal-hash hash))))))
   (el-put name (el-intern "hash-table-test") (list test-fn hash-fn)))
 
 (defun el-options (args names)
@@ -2292,15 +2351,9 @@
     ;; source or expose a compiler-private capture vector for other code.
     (case index
       (0 (if info (getf info :args)
-             ;; Anonymous callbacks and generic dispatchers can have a
-             ;; public signature without a retained source body. Keep
-             ;; the private parameter list and CL markers out of Elisp.
-             (mapcar (lambda (arg)
-                       (case arg
-                         (&optional (el-intern "&optional"))
-                         (&rest (el-intern "&rest"))
-                         (otherwise arg)))
-                     (el-function-parameters function))))
+             ;; Generic dispatchers can have a public signature without
+             ;; a retained source body. Keep CL markers out of Elisp.
+             (el-public-parameters (el-function-parameters function))))
       (1 (or (getf info :source-body) (el-error "Closure body unavailable")))
       (2 (let ((env (getf info :env *el-void*)))
            (cond ((eq env *el-void*) (el-error "Closure environment unavailable"))
@@ -2315,6 +2368,8 @@
            (if (cddr form) (vector (second form) (cddr form)) (second form)))))))
 
 (defun el-aref (array index)
+  ;; GNU aref and aset check the index before dispatch, even for non-arrays.
+  (unless (typep index 'fixnum) (el-wrong-type "fixnump" index))
   (cond ((el-record-object-p array) (el-record-aref array index))
         ((el-closure-p array) (el-closure-ref array index))
         ((el-char-table-p array) (values (el-char-ref array index)))
@@ -2329,6 +2384,7 @@
         (t value)))
 
 (defun el-aset (array index value)
+  (unless (typep index 'fixnum) (el-wrong-type "fixnump" index))
   (cond ((el-record-object-p array) (el-record-aset array index value))
         ((el-char-table-p array) (el-char-set array index value))
         (t (setq array (el-array-check array index))
@@ -2440,7 +2496,7 @@
                 (map nil (lambda (n) (write-char (el-character n) out)) (el-sequence seq))))))))
 
 (defun el-concat-sequences (sequences)
-  (let ((result (el-concat-characters sequences)))
+  (let ((result (el-sampled-sequence "concat" (el-concat-characters sequences))))
     (if (and *el-string-properties* (some #'el-string-runs sequences))
         (let ((offset 0) runs previous)
           (dolist (seq sequences)
@@ -2664,7 +2720,7 @@
         (t (el-wrong-type "arrayp" array))))
 (defun el-vconcat (sequences)
   (let* ((parts (mapcar #'el-sequence sequences))
-         (result (make-array (loop for part in parts sum (length part))))
+         (result (el-sampled-sequence "vconcat" (make-array (loop for part in parts sum (length part)))))
          (start 0))
     (dolist (part parts result)
       (replace result part :start1 start)
@@ -2808,11 +2864,12 @@
   (let ((code (el-check-char-code init)))
     ;; ASCII may be either representation. Preserve the choice when
     ;; the caller later writes a byte with aset, including after a copy.
-    (cond ((and (< code 128) (not multibyte))
-           (make-array length :element-type '(unsigned-byte 8) :initial-element code))
-          ((or (< code 128) (zerop length))
-           (make-array length :element-type '(unsigned-byte 32) :initial-element code))
-          (t (el-repeated-character length code)))))
+    (el-sampled-sequence "make-string"
+      (cond ((and (< code 128) (not multibyte))
+             (make-array length :element-type '(unsigned-byte 8) :initial-element code))
+            ((or (< code 128) (zerop length))
+             (make-array length :element-type '(unsigned-byte 32) :initial-element code))
+            (t (el-repeated-character length code))))))
 (def-el "string=" (s1 s2) (el-string-equal s1 s2))
 (def-el "string<" (s1 s2) (el-string-less s1 s2))
 (defun el-compare-ranges (str1 a b str2 x y ignore-case)

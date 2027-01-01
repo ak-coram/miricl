@@ -110,12 +110,17 @@ keeps locks in its private filesystem. Both editors check the lock's
 identity and contents before removing it. They leave stale and foreign
 locks in place. Choosing to take over another lock signals =file-locked=.
 
-Node supports hard and symbolic links. Renames without replacement use
-a hard link followed by unlink, so they cannot move directories or cross
-volumes. Windows enforces its own permission and link restrictions.
-Copies omit ACLs and SELinux labels. An interrupted append or copy can
-leave partial contents. The editor rejects sparse writes and invalid
-UTF-8 in text saves.
+Node supports hard and symbolic links. For renames without replacement,
+Node uses a hard link followed by unlink for files. For directories it
+reserves an empty destination on POSIX before renaming. Another process
+can still change the destination between those operations. Renames cannot
+cross volumes. Windows enforces its own permission and link restrictions.
+Copies omit ACLs and SELinux labels. When a file is write-only or its
+directory prevents temporary file creation, =write-region= can update
+the file in place. A write-only file cannot be compared against earlier
+contents. Interrupted in-place writes, appends and copies can leave
+partial contents. The editor rejects sparse writes and invalid UTF-8
+in text saves.
 
 Lisp code can use =write-region= with =binary= or =raw-text= to write
 arbitrary bytes. Non-visiting =insert-file-contents= and =write-region=
@@ -154,6 +159,17 @@ bundled source. Platform-specific code still depends on host facilities.
 Emacs =.elc= bytecode and =.eln= modules are unsupported. The editor
 compiles Bovine grammar actions to Wasm. GNU's parser recognizes them
 through =compiled-function-p=.
+
+The memory profiler samples bulk allocations on both hosts. It counts
+payload bytes for =make-string=, =make-list=, =make-vector=,
+=make-bool-vector=, =vector=, =concat=, =vconcat= and buffer storage
+growth. Counts use four bytes per reference. WasmGC does not expose
+object headers, padding or total heap allocation. Individual conses,
+other constructors and temporary runtime storage are outside the sample.
+
+On Node, =garbage-collect= requests collection through a local inspector
+session when available. Browsers decide when to collect. Neither host
+provides Emacs's per-type heap statistics, so the function returns =nil=.
 
 Recursive reads use a separate minibuffer at each depth when
 =enable-recursive-minibuffers= is set. Text yanked from the system
@@ -197,8 +213,19 @@ site, use =node mirimacs/tests/ert-suite.mjs build/mirimacs=. Each report in
 names and outcomes, and failures during loading or execution.
 Browser tests still run when they use external programs. Direct errors
 for unavailable subprocesses, network processes and system process
-queries count as expected failures. The report retains the original
-condition. Node uses GNU ERT's own expectations.
+queries count as expected failures. The browser runner also recognizes
+specific errors and failed assertions when GNU tests try to reinvoke
+the editor, use external commands or catch a missing network API.
+The four weak hash table removal tests also count a retained dead key
+or value as an expected browser failure. The browser report retains
+the original condition. Node keeps process and collection failures visible.
+
+Both runners recognize specific failures that require GNU bytecode,
+byte compiler diagnostics or =.elc= and =.eln= files. The tests still run.
+In-memory compilation uses Wasm for both =byte-compile= and =native-compile=.
+=native-comp-function-p= checks the installed code even when a closure
+retains its source. Tests of ordinary Lisp operations and compiler
+inference still report unexpected failures.
 
 Release CI runs the project's editor, application, adapter and launcher
 tests. After CI on =main=, the [[file:../.github/workflows/mirimacs-ert.yml][mirimacs GNU ERT workflow]] checks out
@@ -210,9 +237,11 @@ uploading a log per file. Both upload results even on failure. Publishing
 can proceed independently of these upstream tests.
 
 Both targets run every test file in native mode. The shared
-[[file:tests/ert-suite.mjs][shard selector]] gives the slowest files a dedicated shard on each target.
-It distributes the remaining files round-robin. New files join the
-rotation automatically.
+[[file:tests/ert-suite.mjs][shard selector]] distributes known slow files first, then deals the
+remaining files round-robin in decreasing order of source size. Each
+of the 16 jobs per target runs up to one file per available CPU in CI.
+Workers take the next file as they finish. Each file still has its own
+process, fixtures and timeout. Local runs remain serial.
 
 The Node launcher can access host files and run external programs.
 Run the whole Node suite only on disposable runners. The local

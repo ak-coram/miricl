@@ -518,6 +518,14 @@
   (progv (list (el-intern "current-minibuffer-command")) (list (editor-variable "this-command"))
     (editor-call-command command record keys)))
 
+(defun editor-install-dired-commands ()
+  ;; A user library can also provide Dired. Only adapt the installed commands.
+  (dolist (name '("dired" "dired-other-window"))
+    (let ((fn (el-symbol-function (el-intern name))))
+      (when (equal (getf (el-lambda-info fn) :file) (editor-expand "dired.el" *editor-root*))
+        (setf (gethash fn *editor-display-commands*)
+              (el-function (el-intern (concatenate 'string "mirimacs--" name))))))))
+
 (defun editor-call-command (command record keys)
   (when (and keys (not (vectorp keys))) (el-wrong-type "vectorp" keys))
   (let* ((original (el-function command))
@@ -555,7 +563,8 @@
                (let* ((target (and primitive
                                    (member command (mapcar #'el-intern '("rename-file" "copy-file"
                                                                         "add-name-to-file" "make-symbolic-link")))))
-                      (path (cond (target (editor-rename-target (first args) (second args)))
+                      (path (cond (target (editor-rename-target (first args) (second args)
+                                                                (eq command (el-intern "rename-file"))))
                                   ((and primitive (eq command (el-intern "write-region"))) (third args)))))
                  (if (and path (editor-entry-exists-p path))
                      (editor-confirm (format nil "File ~A already exists, overwrite anyway? (yes or no) " path)
@@ -1719,9 +1728,6 @@
          (editor-set "command-line-default-directory" (editor-variable "default-directory"))
          (editor-set "user-emacs-directory" (editor-expand "~/.emacs.d/"))
          (el-funcall (el-intern "mirimacs--initialize-paths"))
-         ;; Preload runs dired.el before its generated autoloads exist.
-         ;; Complete its require before commands can query the Dired map.
-         (el-require (el-intern "dired-loaddefs"))
          (when (el-string-equal (el-buffer-name *el-buffer*) "*scratch*")
            (el-funcall (editor-variable "initial-major-mode")))
          (editor-note-display *el-buffer*)
@@ -1765,8 +1771,8 @@
   (let* ((width (editor-tab-width))
          (tabs (if (editor-variable "indent-tabs-mode") (- (floor target width) (floor from width)) 0))
          (spaces (if (plusp tabs) (mod target width) (- target from))))
-    (when (plusp tabs) (el-insert-char 9 tabs))
-    (when (plusp spaces) (el-insert-char 32 spaces))
+    (when (plusp tabs) (el-insert-char 9 tabs t))
+    (when (plusp spaces) (el-insert-char 32 spaces t))
     target))
 
 (def-el "indent-to" (column &optional minimum)

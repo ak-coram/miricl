@@ -100,7 +100,10 @@ try {
   assert.match(exit.stderr, /Error in kill-emacs-hook .*Failed exit hook/u);
   run(['--batch', '--chdir', work, '--', '--batch']);
   assert.match(run(['--batch', '--eval'], 1).stderr, /Missing argument/u);
-  assert.match(run(['--batch', '--not-an-option'], 1).stderr, /Unknown option/u);
+  const unknown = run(['--batch', '--not-an-option'], 1);
+  assert.equal(unknown.stdout, '');
+  assert.match(unknown.stderr, /Unknown option/u);
+  assert.match(unknown.stderr, /^  command-line-1\(/mu);
   assert.match(run(['--node-arg', 'invalid'], 1).stderr, /Node flag/u);
   await testMcp();
   console.log('mirimacs launcher, Node flags, command-line actions, scripts, exit statuses and MCP passed.');

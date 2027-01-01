@@ -54,6 +54,8 @@
   (el-defvar (el-intern "report-emacs-bug-address") "bug-gnu-emacs@gnu.org")
   (el-defvar (el-intern "max-mini-window-height") 0.25d0)
   (el-defvar (el-intern "frame-inhibit-implied-resize") (list (el-intern "tab-bar-lines")))
+  ;; tab-bar.el builds icon specifications before selecting text buttons.
+  (el-defvar (el-intern "tab-bar-button-margin") 1)
   (el-defvar (el-intern "iconify-child-frame") (el-intern "iconify-top-level"))
   (el-defvar (el-intern "delete-frame-choose-selected") (el-intern "mru"))
   (el-defvar (el-intern "auto-save-interval") 0)
@@ -83,7 +85,7 @@
                   "this-command" "this-original-command" "real-this-command" "real-last-command"
                   "last-input-event" "use-dialog-box" "tab-bar-mode"
                   "history-delete-duplicates" "pre-command-hook" "post-command-hook" "command-history"
-                  "delayed-warnings-list" "memory-full"
+                  "kill-emacs-hook" "delayed-warnings-list" "memory-full"
                   "window-system" "initial-window-system" "standard-display-table"
                   "source-directory" "installation-directory" "before-init-time" "after-init-time"
                   "command-line-default-directory" "after-load-alist" "executing-kbd-macro"
@@ -110,6 +112,8 @@
   ;; these hints, but the host controls collection of WasmGC objects.
   (el-defvar (el-intern "gc-cons-threshold") 400000)
   (el-defvar (el-intern "gc-cons-percentage") 0.1d0)
+  (el-defvar (el-intern "profiler-max-stack-depth") 16)
+  (el-defvar (el-intern "profiler-log-size") 10000)
   ;; Count editor collections only. The Wasm host does not expose
   ;; its own collection count or elapsed times to the editor.
   (el-defvar (el-intern "gcs-done") 0)
@@ -313,6 +317,48 @@
         ;; quoting prefix used by executable-find for default-directory.
         (subseq base (if (and (> (length base) 2) (string= base "/:" :end1 2)) 2 0))))))
 
+;; Consecutive searches of the read-only library tree can repeat for
+;; every symbol in the editor. Remember only an ordinary, successful
+;; search. Never memoize a host lookup, a handler or a predicate call.
+(defvar *editor-last-library-search* nil)
+(defvar *editor-catalog-search* nil)
+
+(defun editor-search-patterns ()
+  ;; File handlers see each expansion and candidate. Only reuse a miss
+  ;; when each regexp and its applicable operations are unchanged. A
+  ;; positive minimum excludes syntax, case and category dependent tests.
+  (let ((handlers (editor-variable "file-name-handler-alist")))
+    (unless handlers (return-from editor-search-patterns nil))
+    (when (or (editor-variable "inhibit-file-name-operation")
+              (editor-variable "search-spaces-regexp")
+              (progv (list (el-intern-literal "case-fold-search")) (list nil)
+                (editor-variable "case-fold-search")))
+      (return-from editor-search-patterns :unsafe))
+    (el-list-length handlers)
+    (loop for pair in handlers
+          for pattern = (and (consp pair) (el-string-data (car pair)))
+          for handler = (and (consp pair) (cdr pair))
+          for ops = (and (symbolp handler) (el-get handler (el-intern-literal "operations")))
+          unless (and (stringp pattern) (plusp (nth-value 3 (el-regexp-parse pattern)))
+                      (handler-case (el-list-length ops) (elisp-error () nil)))
+            do (return :unsafe)
+          collect (list (copy-seq pattern)
+                        (or (null ops) (not (null (member (el-intern-literal "expand-file-name") ops))))
+                        (or (null ops) (not (null (member (el-intern-literal "file-exists-p") ops))))))))
+
+(defun editor-library-search-key (filename dirs tails)
+  ;; Exclude paths affected by HOME, default-directory or a drive.
+  ;; Copy every spelling because Lisp may mutate any input in place.
+  (when (and *el-library-reader* (not *editor-windows-root*)
+             (plusp (length filename)) (not (char= (char filename 0) #\~))
+             (every (lambda (dir)
+                      (and (stringp dir) (eq dir (el-string-data dir))
+                           (plusp (length dir)) (char= (char dir 0) #\/))) dirs))
+    (let ((patterns (editor-search-patterns)))
+      (unless (eq patterns :unsafe)
+        (list (copy-seq filename) (mapcar #'copy-seq dirs) (mapcar #'copy-seq tails)
+              patterns *el-library-files* (hash-table-count *el-library-files*))))))
+
 (defun editor-locate-candidate-p (file predicate)
   ;; GNU openp uses the file-exists-p handler to decide whether the
   ;; default readability test needs dispatch. Access masks are local.
@@ -326,6 +372,10 @@
           ;; A suffix or handler may introduce directory components.
           ;; Use the canonical name for the catalog and local mode table.
           (t (let ((path (editor-expand file "/" t)))
+               ;; Removing /: may expose a new HOME-relative spelling.
+               (when (and *editor-catalog-search*
+                          (not (and path (editor-absolute-p file) (el-private-library-p path))))
+                 (setq *editor-catalog-search* nil))
                (and path (editor-file-access-p path (or mask 4) t)))))))
 
 (def-el "locate-file-internal" (filename path &optional suffixes predicate)
@@ -333,8 +383,13 @@
   (el-list-length path)
   (el-list-length suffixes)
   (let ((dirs (if (or (null path) (editor-absolute-p filename)) (list (car path)) (copy-list path)))
-        (tails (or (mapcar #'editor-filename-string suffixes) (list ""))))
+        (tails (or (mapcar #'editor-filename-string suffixes) (list "")))
+        (*editor-catalog-search* (not predicate))
+        (last *editor-last-library-search*))
     (block found
+      (when (and *editor-catalog-search* last (equal filename (caar last))
+                 (equal (car last) (editor-library-search-key filename dirs tails)))
+        (return-from found (copy-seq (cdr last))))
       (dolist (dir dirs)
         (let ((base (editor-locate-base filename dir path)))
           (when base
@@ -343,6 +398,10 @@
               ;; have changed a suffix, including the mounted volume.
               (let ((file (editor-guest-name (concatenate 'string base suffix) t)))
                 (when (and file (editor-locate-candidate-p file predicate))
+                  (when *editor-catalog-search*
+                    (let ((key (editor-library-search-key filename dirs tails)))
+                      (when key
+                        (setq *editor-last-library-search* (cons key (copy-seq file))))))
                   (return-from found file))))))))))
 
 (def-el "file-name-absolute-p" (name)
@@ -367,9 +426,99 @@
 (def-el "libxml-available-p" () nil)
 (def-el "treesit-available-p" () nil)
 
-;; The host owns the WasmGC heap. It exposes neither a portable explicit
-;; collection request nor per-Emacs-object free lists to report.
-(def-el "garbage-collect" () nil)
+;; Keep a stopped log until it is read or profiling resumes. Freeze the
+;; dimensions when each log is opened, as in GNU profiler.c.
+(defstruct editor-memory-log table depth capacity (discarded 0))
+(defvar *editor-memory-log* nil)
+
+(defun editor-open-memory-log ()
+  (let ((depth (editor-variable "profiler-max-stack-depth"))
+        (capacity (editor-variable "profiler-log-size")))
+    (unless (and (integerp depth) (< 0 depth array-dimension-limit))
+      (el-signal "args-out-of-range" (list (el-intern "profiler-max-stack-depth") depth)))
+    (unless (and (integerp capacity) (plusp capacity))
+      (el-signal "args-out-of-range" (list (el-intern "profiler-log-size") capacity)))
+    (make-editor-memory-log :depth depth :capacity capacity
+                            :table (el-make-hash-table (el-intern ":test") (el-intern "equal")))))
+
+(defun editor-trim-memory-log (log)
+  ;; Free the least-used half. Preserve their weight in the report.
+  (let ((table (editor-memory-log-table log)) entries)
+    (el-maphash (lambda (k v) (push (cons k v) entries)) table)
+    (loop for (trace . bytes) in (sort entries #'< :key #'cdr)
+          repeat (ceiling (editor-memory-log-capacity log) 2)
+          do (incf (editor-memory-log-discarded log) bytes)
+             (el-remhash trace table))))
+
+(defun editor-record-allocation (name sequence)
+  ;; Count logical payload bytes. References use the editor's 32-bit
+  ;; model. Object headers, host padding and transient copies are unknown.
+  (let* ((n (length sequence))
+         (bytes (cond ((el-byte-string-p sequence) n)
+                      ((bit-vector-p sequence) (ceiling n 8))
+                      ((listp sequence) (* 8 n))
+                      (t (* 4 n)))))
+    (when (plusp bytes)
+      (miricl-threads:without-interrupts
+        ;; A different green thread may have stopped and drained the log
+        ;; since the allocating caller read its observer.
+        (unless *el-allocation-observer* (return-from editor-record-allocation nil))
+        (let* ((log *editor-memory-log*)
+               (table (editor-memory-log-table log))
+               (trace (make-array (editor-memory-log-depth log) :initial-element nil))
+               (stack (if name (el-primitive-frames (list t (el-intern name))) *el-frames*)))
+          (loop for frame in stack for i below (length trace)
+                do (setf (aref trace i) (second frame)))
+          (let ((count (el-gethash trace table)))
+            (when (and (null count) (>= (el-hash-count table) (editor-memory-log-capacity log)))
+              (editor-trim-memory-log log))
+            (el-puthash trace (min most-positive-fixnum (+ (or count 0) bytes)) table)))))))
+
+(def-el "profiler-memory-running-p" () (not (null *el-allocation-observer*)))
+(def-el "profiler-memory-start" ()
+  (miricl-threads:without-interrupts
+    (when *el-allocation-observer* (el-error "Memory profiler is already running"))
+    (unless *editor-memory-log* (setq *editor-memory-log* (editor-open-memory-log)))
+    (setq *el-allocation-observer* #'editor-record-allocation)
+    t))
+(def-el "profiler-memory-stop" ()
+  (miricl-threads:without-interrupts
+    (prog1 (not (null *el-allocation-observer*)) (setq *el-allocation-observer* nil))))
+(def-el "profiler-memory-log" ()
+  (miricl-threads:without-interrupts
+    (when *editor-memory-log*
+      (let* ((log *editor-memory-log*) (table (editor-memory-log-table log))
+             (discarded (editor-memory-log-discarded log)))
+        (setq *editor-memory-log* (and *el-allocation-observer* (editor-open-memory-log)))
+        (when (plusp discarded)
+          (el-puthash (vector (el-intern "Discarded Samples") nil) (min most-positive-fixnum discarded) table))
+        table))))
+
+;; The GNU report combines closures from a common definition. Distinct
+;; opaque functions have no source slot to compare.
+(def-el "function-equal" (f1 f2)
+  (or (el-eq f1 f2)
+      (and (el-closure-p f1) (el-closure-p f2)
+           (let ((body (getf (el-lambda-info f1) :source-body)))
+             (and body (eq body (getf (el-lambda-info f2) :source-body)))))))
+
+;; The host owns the WasmGC heap. Browsers cannot force collection.
+(def-el "garbage-collect" ()
+  (miricl:target-case
+    (:node
+     ;; WeakRef targets stay alive through the current JavaScript job.
+     ;; Request collection in the next turn using a local inspector session.
+     (let* ((process (js:global "process"))
+            (api (js:invoke process "getBuiltinModule" "node:inspector/promises")))
+       (unless (js:strict-equal api js:+undefined+)
+         (js:await-invoke (js:invoke process "getBuiltinModule" "node:timers/promises") "setImmediate")
+         (let ((session (js:new (js:property api "Session"))))
+           (js:invoke session "connect")
+           (unwind-protect (js:await-invoke session "post" "HeapProfiler.collectGarbage")
+             (js:invoke session "disconnect"))))))
+    (:browser nil))
+  ;; The host does not expose Emacs's per-type heap statistics.
+  nil)
 
 ;; Only registered library names can cross this boundary. A private path
 ;; missing from the image never falls back to a file in the user's tree.
@@ -424,9 +573,14 @@
   (delete-file "/mirimacs/libraries")
   (let ((paths (editor-variable "load-path")))
     (dolist (dir (sort (copy-list *editor-directories*) #'string<))
-      (let ((path (editor-expand dir *editor-root*)))
-        (unless (member path paths :test #'equal)
-          (setq paths (append paths (list path))))))
+      ;; Match GNU's SUBDIRS_SUBDIRS and update-subdirs. Keep the full
+      ;; catalog, but resolve CEDET and LEIM children by qualified names
+      ;; so e.g. srecode/dictionary cannot shadow net/dictionary.
+      (unless (or (equal dir "term") (el-completion-prefix-p "cedet/" dir)
+                  (el-completion-prefix-p "leim/" dir))
+        (let ((path (editor-expand dir *editor-root*)))
+          (unless (member path paths :test #'equal)
+            (setq paths (append paths (list path)))))))
     (editor-set "load-path" paths))
   (setq *el-library-reader* #'editor-read-library))
 

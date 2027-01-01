@@ -1,8 +1,8 @@
 // Run the entire GNU ERT inventory, including tests registered by macros.
 import assert from 'node:assert/strict';
 import {execFileSync, fork} from 'node:child_process';
-import {appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {availableParallelism, tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {diagnostic, prepare} from './ert-file.mjs';
 
@@ -23,7 +23,8 @@ export function inventory() {
   files.push('admin/cus-test.el', 'admin/unidata/NormalizationTest.txt', 'lib-src/seccomp-filter.c',
     'lisp/simple.el', 'lisp/subr.el', 'lisp/dired.el', 'lisp/play/tetris.el', 'lisp/emacs-lisp/comp.el',
     'nextstep/GNUstep/Emacs.base/Resources/emacs.tiff',
-    'src/cygw32.c', 'src/alloc.c', 'src/atimer.c', 'src/w32xfns.c', 'src/xdisp.c');
+    'src/cygw32.c', 'src/alloc.c', 'src/atimer.c', 'src/w32xfns.c', 'src/xdisp.c',
+    'src/buffer.c', 'src/cmds.c', 'src/editfns.c');
   return {files, suites};
 }
 
@@ -58,27 +59,42 @@ export function runSuite(site, image, mode, file, report) {
   });
 }
 
-// A single slow file can otherwise hold up a whole shard. Reserve a
-// separate job for each of these files when there is room.
-const isolated = new Set([
-  'test/lisp/files-tests.el',
-  'test/lisp/international/ucs-normalize-tests.el',
-  'test/lisp/minibuffer-tests.el',
+// These exercise large data sets, whole libraries or long-running processes.
+// Spread them across runners and start them while other workers can still
+// drain the queue. Source size alone misses e.g. test-custom-deps.el.
+const slow = new Set([
+  'test/misc/test-custom-deps.el',
+  'test/lisp/eshell/esh-proc-tests.el',
   'test/lisp/progmodes/js-tests.el',
+  'test/lisp/international/ucs-normalize-tests.el',
+  'test/lisp/simple-tests.el',
+  'test/lisp/calendar/icalendar-recur-tests.el',
+  'test/lisp/help-fns-tests.el',
+  'test/lisp/electric-tests.el',
 ]);
 
 export function shardFiles(suites, index, total) {
   assert(Number.isSafeInteger(index) && index >= 0 && Number.isSafeInteger(total) && index < total);
-  // Keep the unsharded invocation in inventory order. Derive the number
-  // of reserved jobs from the current inventory, including on Node.
-  const slow = suites.filter(file => isolated.has(file));
-  if (slow.length < total) {
-    if (index < slow.length) return [slow[index]];
-    suites = suites.filter(file => !isolated.has(file));
-    index -= slow.length;
-    total -= slow.length;
-  }
-  return suites.filter((file, i) => i % total === index);
+  if (total === 1) return suites;
+  const sizes = new Map(suites.map(file => [file, statSync(join('miriel/upstream', file)).size]));
+  return suites.toSorted((a, b) => Number(slow.has(b)) - Number(slow.has(a)) || sizes.get(b) - sizes.get(a))
+    .filter((file, i) => i % total === index);
+}
+
+export async function runShard(files, run) {
+  // Keep the local suite serial. Each CI worker owns one child at a time.
+  const count = process.env.GITHUB_ACTIONS ? Math.min(files.length, availableParallelism()) : 1;
+  console.log('Running', files.length, 'GNU ERT files with', count, 'workers');
+  const queue = files.values();
+  const errors = [];
+  await Promise.all(Array.from({length: count}, async () => {
+    for (const file of queue) {
+      try {await run(file);}
+      catch (error) {errors.push(new Error(file, {cause: error}));}
+    }
+  }));
+  // Finish the inventory before surfacing setup or cleanup failures.
+  if (errors.length) throw new AggregateError(errors, 'GNU ERT worker failures');
 }
 
 async function main(site, index, total) {
@@ -113,7 +129,7 @@ async function main(site, index, total) {
     } catch (error) {
       record({event: 'failure', phase: 'prepare', mode, details: diagnostic(error)});
     }
-    if (!failures) for (const file of shard) await runSuite(site, image, mode, file, record);
+    if (!failures) await runShard(shard, file => runSuite(site, image, mode, file, record));
   } finally {rmSync(directory, {force: true, recursive: true});}
   record({event: 'summary', tests, outcomes, failures});
   console.log(tests, 'ERT results', outcomes, failures, 'failures. Report:', path);

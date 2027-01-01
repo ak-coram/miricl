@@ -145,15 +145,23 @@
                       (cdr link))))
                  initialize)))
         ((hash-table-p object)
-         ;; The reader uses the destination VM's registered equality
-         ;; functions and weak table metadata. A function from the build
-         ;; VM cannot serve as a portable hash table test.
+         ;; A char-table's private entries are read with CL:GETHASH.
+         ;; Recreating them as an ordered Elisp table would return slot
+         ;; indices instead of values. Keep native tables native and let
+         ;; the Elisp reader reconstruct ordered and weak table layouts.
          (multiple-value-bind (description data) (el-hash-description object nil)
-           (setf (gethash object recipes) (list `(el-structure-literal ',description 0)))
-           (when data
-             (push data work)
-             (push `(loop for (key value) on ',data by #'cddr
-                          do (el-puthash key value ',object)) initialize))))
+           (let ((native (and (not (el-hash-layout object))
+                              (member (hash-table-test object) '(eq eql equal equalp)))))
+             (setf (gethash object recipes)
+                   (list (if native
+                             `(make-hash-table :test ',(hash-table-test object))
+                             `(el-structure-literal ',description 0))))
+             (when data
+               (push data work)
+               (push `(loop for (key value) on ',data by #'cddr
+                            do ,(if native
+                                    `(setf (gethash key ',object) value)
+                                    `(el-puthash key value ',object))) initialize)))))
         ((el-char-table-p object)
          (dolist (slot (miricl-mop:class-slots (class-of object)))
            (push (slot-value object (miricl-mop:slot-definition-name slot)) work)))))

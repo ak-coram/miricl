@@ -1,11 +1,14 @@
 // Use only on disposable runners. The terminal launcher has the same
 // access to local files and subprocesses as the user who starts it.
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
-import {closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, rmSync} from 'node:fs';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync} from 'node:fs';
+import {rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
-import {inventory, shardFiles} from './ert-suite.mjs';
+import {inventory, runShard, shardFiles} from './ert-suite.mjs';
+import {pinnedLispFiles} from './history.mjs';
 
 const [site, index, total] = process.argv.slice(2);
 const {files, suites} = inventory();
@@ -14,15 +17,23 @@ assert(shard.length, 'Empty Node ERT shard');
 const launcher = resolve(site, 'node.mjs');
 const setup = join(import.meta.dirname, 'ert-suite.el');
 const reports = resolve('build', 'mirimacs-node-ert-' + index);
+
+function fixtures(file) {
+  // cus-test-get-lisp-files runs find and grep in the source tree.
+  // Only these suites need a complete, host-visible copy of lisp/.
+  if (!/^test\/misc\/test-custom-(?:opts|noloads|libs)\.el$/u.test(file)) return files;
+  return new Set([...files, ...pinnedLispFiles()]);
+}
+
 let failures = 0;
-for (const file of shard) {
+await runShard(shard, async file => {
   const directory = mkdtempSync(join(tmpdir(), 'mirimacs-node-ert-'));
   const log = join(reports, file + '.log');
   console.log(file);
   try {
     // Some tests write next to the file being loaded. Give each invocation
-    // a fresh copy of the exact fixtures mounted by the browser suite.
-    for (const name of files) {
+    // a fresh copy of its fixtures.
+    for (const name of fixtures(file)) {
       const target = join(directory, name);
       mkdirSync(dirname(target), {recursive: true});
       copyFileSync(join('miriel/upstream', name), target);
@@ -30,19 +41,27 @@ for (const file of shard) {
     mkdirSync(dirname(log), {recursive: true});
     const fd = openSync(log, 'w');
     try {
-      const result = spawnSync(process.execPath, [launcher, '-Q', '--batch',
+      const child = spawn(process.execPath, [launcher, '-Q', '--batch',
         '-l', setup, '-l', join(directory, file), '-f', 'ert-run-tests-batch-and-exit'], {
         cwd: join(directory, 'test'),
         env: {PATH: process.env.PATH, HOME: '/nonexistent', TMPDIR: directory, LANG: 'C'},
         stdio: ['ignore', fd, fd],
         timeout: Number(process.env.EMACS_TEST_TIMEOUT ?? 0) * 1000, killSignal: 'SIGKILL',
       });
-      if (result.error || result.status !== 0) {
+      const [code, signal] = await once(child, 'close');
+      if (code !== 0) {
         failures++;
-        console.error(file, result.error?.message ?? result.signal ?? 'exit ' + result.status);
+        console.error(file, child.killed ? 'EMACS_TEST_TIMEOUT exceeded' : signal ?? 'exit ' + code);
       }
+    } catch (error) {
+      failures++;
+      console.error(file, error.message);
     } finally {closeSync(fd);}
-  } finally {rmSync(directory, {force: true, recursive: true});}
-}
+  } finally {
+    // Ispell leaves an empty mode-000 directory. Async rm can remove
+    // it directly, while rmSync tries to read it and fails with EACCES.
+    await rm(directory, {force: true, recursive: true});
+  }
+});
 console.log(shard.length, 'GNU ERT files through the Node launcher,', failures, 'failed. Logs:', reports);
 if (failures) process.exitCode = 1;

@@ -1,11 +1,19 @@
 ;;; Check the restored image and load and compile new code.  -*- lexical-binding: t; -*-
 
+(let ((kill-emacs-hook (cons #'ignore kill-emacs-hook)))
+  (unless (eq (car (symbol-value 'kill-emacs-hook)) #'ignore)
+    (error "kill-emacs-hook was not dynamically bound")))
+
+(unless (autoloadp (symbol-function 'dired))
+  (error "Dired initialized before first use"))
+(require 'dired)
+
 (unless (and (equal emacs-version "31.1")
              (date-leap-year-p 2000) (not (date-leap-year-p 1900))
              (dired-switches-recursive-p "-alR") (not (dired-switches-recursive-p "-alr"))
              (equal (expand-file-name "~/.emacs.d/") user-emacs-directory)
              (eq custom-delayed-init-variables t)
-             (equal package-user-dir (expand-file-name "elpa" user-emacs-directory))
+             (equal (expand-file-name package-user-dir) (expand-file-name "elpa" user-emacs-directory))
              (stringp compile-command)
              global-font-lock-mode
              (miriel-target-case
@@ -129,6 +137,15 @@
 ;; Loading the TRAMP declarations in batch mode avoids creating files
 ;; in the user's home directory during this test.
 (let ((noninteractive t))
+  ;; Custom requires dictionary, while SRecode uses its own namespaced
+  ;; library. Both must resolve without exposing nested directories.
+  (unless (and (equal (locate-library "dictionary") "/.mirimacs/31.1/lisp/net/dictionary.el")
+               (equal (locate-library "srecode/dictionary") "/.mirimacs/31.1/lisp/cedet/srecode/dictionary.el")
+               (equal (locate-library "quail/hangul") "/.mirimacs/31.1/lisp/leim/quail/hangul.el")
+               (equal (locate-library "term/xterm") "/.mirimacs/31.1/lisp/term/xterm.el")
+               (not (locate-library "hangul"))
+               (not (locate-library "xterm")))
+    (error "Incorrect package search path"))
   ;; These packages use the same basename and provide the same feature.
   (dolist (library '("ede/loaddefs" "semantic/loaddefs" "srecode/loaddefs"))
     (unless (equal (locate-library library)

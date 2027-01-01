@@ -10,13 +10,12 @@
              (format t "Compiling ~A~%" library)
              (el-require (el-intern library))
              (el-finish-definitions)))
-      (dolist (library '("cl-extra" "time-date" "dired" "ls-lisp" "dunnet" "ielm" "eshell" "esh-mode" "image"))
+      (dolist (library '("cl-extra" "time-date" "ls-lisp" "dunnet" "ielm" "eshell" "esh-mode" "image"))
         (install library))
       ;; Both displays list the mounted filesystem via directory-files-and-attributes.
       (editor-set "ls-lisp-use-insert-directory-program" nil)
-      (dolist (name '("dired" "dired-other-window"))
-        (setf (gethash (el-function (el-intern name)) *editor-display-commands*)
-              (el-function (el-intern (concatenate 'string "mirimacs--" name)))))
+      ;; Keep GNU's autoloads until first use of the native library.
+      (el-funcall (el-intern "eval-after-load") (el-intern "dired") #'editor-install-dired-commands)
       ;; The text frame skips the graphical startup in loadup.el. Some
       ;; Eshell modules load libraries which need the image search path.
       (unless (el-default-boundp (el-intern "image-load-path"))
@@ -42,11 +41,13 @@
 ;; for symbols already present in the image. An alias must never
 ;; redirect a primitive's entry to an unrelated function.
 (el-defvar (el-intern "internal-doc-file-name") "DOC")
+(el-defvar (el-intern "build-files") nil)
 (setq *editor-doc-path* (concatenate 'string (editor-variable "doc-directory") "DOC"))
 (with-open-file (in *editor-doc-path* :element-type '(unsigned-byte 8))
   (let* ((size (file-length in))
          (bytes (make-array size :element-type '(unsigned-byte 8)))
-         (property (el-intern "variable-documentation")))
+         (property (el-intern "variable-documentation"))
+         (objects nil))
     (unless (= (read-sequence bytes in) size) (error "Incomplete DOC"))
     (loop for i = 0 then end while (< i size)
           for end = (or (position 31 bytes :start (1+ i)) size)
@@ -58,6 +59,9 @@
                    (sym (el-find-symbol name *el-standard-obarray*))
                    (start (1+ line)))
               (unless (member kind '(#\S #\F #\V)) (error "Invalid DOC entry ~S" name))
+              ;; packageDoc writes one section per selected GNU object.
+              ;; help-C-file-name checks this list before accepting a match.
+              (when (char= kind #\S) (push name objects))
               (when (and sym (< start end)
                          (not (equalp (subseq bytes start (min end (+ start 4))) #(83 75 73 80))))
                 (case kind
@@ -70,7 +74,8 @@
                      (when (eq (car (gethash fn *el-primitives*)) sym)
                        (remhash sym *el-documents*)
                        (setf (gethash fn *el-documents*) start
-                             (gethash start *editor-doc-ends*) end)))))))))
+                             (gethash start *editor-doc-ends*) end))))))))
+    (editor-set "build-files" (nreverse objects)))
   (setq *el-documentation-reader* #'editor-documentation-at))
 ;; Resume after GNU's site initialization and DOC scan. Stop when undo
 ;; recording resumes, before the executable and native module dump code.

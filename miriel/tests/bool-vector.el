@@ -38,6 +38,16 @@
                (aref b 64))
     (error "Late destination change or operand alias failed")))
 
+(let ((v (bool-vector t)) (index (1+ most-positive-fixnum)))
+  (unless (and (condition-case err (progn (aref v index) nil)
+                 (wrong-type-argument (equal (cdr err) (list 'fixnump index))))
+               (condition-case err (aset v index nil)
+                 (wrong-type-argument (equal (cdr err) (list 'fixnump index))))
+               (condition-case nil (progn (aref v most-positive-fixnum) nil)
+                 (args-out-of-range t))
+               (aref v 0))
+    (error "Bool-vector index checks failed at the fixnum boundary")))
+
 (let* ((v (bool-vector 7 nil 0))
        (copy (copy-sequence v)))
   (unless (and (bool-vector-p v) (arrayp v) (sequencep v) (not (vectorp v))

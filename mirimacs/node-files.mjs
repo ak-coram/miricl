@@ -162,8 +162,18 @@ class EditorFilesystem extends HostFilesystem {
 
   async list(name) {
     if (this.root !== path.parse(this.root).root && !(await this.stat(name))) return null;
-    // HostFilesystem appends a slash before looking up symbolic links.
-    return super.list(name.endsWith('/') ? name.slice(0, -1) : name);
+    // Unlike the CL file loader, directory-files needs the link itself
+    // even when its target is absent or inaccessible. Only completion's
+    // directory flag depends on the target.
+    try {
+      const entries = await fs.readdir(this.resolve(name), {withFileTypes: true});
+      return entries.map(entry => [entry.name, entry.isSymbolicLink()
+        ? Boolean(this.attributes(path.posix.join(name, entry.name), true)?.isDirectory())
+        : entry.isDirectory()]);
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes(error.code)) return null;
+      throw error;
+    }
   }
 
   defaultFileModes() {
@@ -233,8 +243,37 @@ class EditorFilesystem extends HostFilesystem {
   async renameFile(name, destination, replace) {
     const source = await this.writablePath(name, false);
     const target = await this.writablePath(destination, false);
+    // writablePath strips trailing separators. A directory spelling
+    // must not rename a regular file or a link to a directory.
+    const directory = (!replace || name.endsWith('/')) && (await fs.lstat(source)).isDirectory();
+    if (name.endsWith('/') && !directory)
+      throw Object.assign(Error('Not a directory.'), {code: 'ENOTDIR'});
     if (replace) {
       await fs.rename(source, target);
+      this.refresh();
+    } else if (directory) {
+      // Directories cannot be hard-linked. Reserve the destination
+      // exclusively before replacing the empty directory on POSIX.
+      // Windows already refuses to rename over another directory.
+      if (process.platform === 'win32') {
+        if (lstatSync(target, {throwIfNoEntry: false}))
+          throw Object.assign(Error('File already exists.'), {code: 'EEXIST'});
+        await fs.rename(source, target);
+      } else {
+        await fs.mkdir(target, {mode: 0o700});
+        const reserved = await fs.lstat(target, {bigint: true});
+        try {await fs.rename(source, target);}
+        catch (error) {
+          // Keep the rename error if another writer moved or filled
+          // the reservation. Only clean up our original directory.
+          try {
+            const current = await fs.lstat(target, {bigint: true});
+            if (reserved.dev === current.dev && reserved.ino === current.ino)
+              await fs.rmdir(target);
+          } catch { /* The destination may already be gone. */ }
+          throw error;
+        }
+      }
       this.refresh();
     } else {
       // Node has no RENAME_NOREPLACE. Publish the new name exclusively
@@ -341,23 +380,34 @@ class EditorFilesystem extends HostFilesystem {
     } finally {await source.close();}
   }
 
-  save = async (name, contents, previous, modes, sync, append) => {
-    const replace = typeof previous === 'string' || previous instanceof Uint8Array;
-    if (replace) previous = Buffer.from(previous);
+  save = async (name, contents, previous, modes, sync, operation) => {
+    const append = operation === 1, overwrite = operation === 2;
+    const checked = typeof previous === 'string' || previous instanceof Uint8Array;
+    const replace = checked || overwrite;
+    if (checked) previous = Buffer.from(previous);
     const file = await this.writablePath(name, replace);
-    if (append && replace) {
-      // write-region with APPEND writes through existing links. Check
-      // and append on the same descriptor, preserving ownership and mode.
+    if (replace && (append || overwrite)) {
+      // Appending or writing where we cannot create a temporary file
+      // requires updating the existing file. Check before truncating.
       const bytes = Buffer.from(contents);
-      if (!bytes.subarray(0, previous.length).equals(previous)) throw Error('Invalid append.');
+      if (append && !bytes.subarray(0, previous.length).equals(previous)) throw Error('Invalid append.');
       if (!(await fs.stat(file)).isFile()) throw Error('Not a regular file.');
-      const {O_RDWR, O_APPEND, O_NOFOLLOW = 0} = fs.constants;
-      const out = await fs.open(file, O_RDWR | O_APPEND | O_NOFOLLOW);
+      const {O_WRONLY, O_RDWR, O_APPEND, O_NOFOLLOW = 0} = fs.constants;
+      const out = await fs.open(file, (checked ? O_RDWR : O_WRONLY) | (append ? O_APPEND : 0) | O_NOFOLLOW);
       try {
         if (!(await out.stat()).isFile()) throw Error('Not a regular file.');
-        if (!(await out.readFile()).equals(previous))
+        if (checked && !(await out.readFile()).equals(previous))
           throw Error('File changed on disk. Save to a different file.');
-        await out.appendFile(bytes.subarray(previous.length));
+        if (append) await out.appendFile(bytes.subarray(previous.length));
+        else {
+          // A comparison above may have advanced the descriptor offset.
+          await out.truncate(0);
+          for (let offset = 0; offset < bytes.length;) {
+            const {bytesWritten} = await out.write(bytes, offset, bytes.length - offset, offset);
+            if (!bytesWritten) throw Error('Incomplete file write.');
+            offset += bytesWritten;
+          }
+        }
         if (sync) await out.sync();
       } finally {
         this.refresh();

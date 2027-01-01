@@ -42,6 +42,7 @@
                  (position (first (el-match-string-indices (car entry) path 0))))
             (when (and position (> position best) (not (member handler inhibited))
                        (or (null ops) (progn (el-list-length ops) (member operation ops))))
+              (when *editor-catalog-search* (setq *editor-catalog-search* nil))
               (setq result handler best position))))))))
 
 (defun editor-filename-string (name)
@@ -762,26 +763,28 @@
 
 (el-primitives ("make-directory-internal" (directory) editor-make-directory))
 
-(defun editor-file-path (name &optional visit)
+(defun editor-file-path (name &optional visit directory)
   (let ((path (editor-expand name)))
     (when (and (editor-private-path-p path)
                (not (and visit (gethash path *el-library-files*))))
       (editor-file-error path "Reserved editor library"))
-    (when (equal (editor-basename path) "")
+    (when (and (equal (editor-basename path) "") (or (not directory) (equal path "/")))
       (editor-file-error path "Expected a file name"))
     path))
 
 (defun editor-visit-path (name &optional visit)
-  ;; The host visit bypasses insert-file-contents and the display save
+  ;; Plain visits bypass insert-file-contents and the plain display save
   ;; bypasses write-region. Like file-name-non-special, unquote for I/O
   ;; and keep the expanded, quoted name in the buffer. Check the actual
   ;; mounted path against the private catalog before any read or write.
   (let* ((file (editor-expand name))
          (op (el-intern (if visit "insert-file-contents" "write-region")))
-         (quoted (eq (editor-file-handler file op) (el-intern "file-name-non-special")))
+         (handler (editor-file-handler file op))
+         (quoted (eq handler (el-intern "file-name-non-special")))
          (path (editor-file-path (if quoted (el-funcall (el-intern "file-name-unquote") file t) file)
                                  visit)))
-    (values (if quoted (el-funcall (el-intern "file-name-quote") path t) path) path)))
+    (values (if quoted (el-funcall (el-intern "file-name-quote") path t) path)
+            path (unless quoted handler))))
 
 ;; As in filesystem-library.lisp, open a binary stream on the mounted
 ;; filesystem. An absent input returns NIL. Output creates a new file
@@ -1098,13 +1101,27 @@
           (t (el-coding-ending (el-intern "raw-text") (and coding (el-coding-eol (el-coding coding))))))))
 
 (defun editor-read-source (path &optional loading)
-  ;; load-with-code-conversion always reads into a multibyte buffer,
-  ;; independent of the caller's current buffer.
-  (let ((input (editor-read-file path nil nil loading)))
-    (if (and loading input)
-        (progv (list (el-intern "set-auto-coding-for-load")) (list t)
-          (el-decode-load-source input (editor-insert-coding path input nil nil nil t)))
-        input)))
+  (unless loading (return-from editor-read-source (editor-read-file path)))
+  ;; A representation suffix can select an insertion handler even when
+  ;; openp found an ordinary file. Like Mule's load-with-code-conversion,
+  ;; let that handler decode the source in a separate multibyte buffer.
+  (progv (list (el-intern "set-auto-coding-for-load") (el-intern "inhibit-file-name-operation"))
+         (list t nil)
+    (let ((op (el-intern "insert-file-contents")))
+      (if (editor-file-handler path op)
+          (let ((work (el-create-buffer (el-unique-buffer-name " *load*") t)))
+            (unwind-protect
+                 (el-with-thread-buffer (work)
+                   (setf (gethash (el-intern "enable-multibyte-characters") *el-locals*) t)
+                   (progv (mapcar #'el-intern '("load-in-progress" "load-file-name" "load-true-file-name"))
+                          (list t path path)
+                     (el-funcall op path))
+                   (multiple-value-bind (text codes) (el-reader-source (el-buffer-string))
+                     (values text (cdr codes))))
+              (el-kill-buffer work)))
+          (let ((input (editor-read-file path nil nil t)))
+            (when input
+              (el-decode-load-source input (editor-insert-coding path input nil nil nil t))))))))
 
 (setq *el-source-file-p* #'editor-source-file-p
       *el-source-reader* #'editor-read-source)
@@ -1341,19 +1358,26 @@
          (let ((bytes (js:new (js:global "Uint8Array") (length contents))))
            (dotimes (i (length contents) bytes)
              (setf (js:property bytes i) (aref contents i))))))
-   (defun editor-write-file (path contents previous &optional append)
+   (defun editor-write-file (path contents previous &optional operation)
      (unless (js:can-await-p) (editor-file-error path "Saving requires an asynchronous callback"))
      (handler-case (js:await (editor-host-save path (editor-host-file-value contents)
-                                               (editor-host-file-value previous) (editor-file-modes)
+                                               (editor-host-file-value (unless (eq previous :write-only) previous))
+                                               (editor-file-modes)
                                                (if (editor-variable "write-region-inhibit-fsync") 0 1)
-                                               (if append 1 0)))
+                                               (cond ((eq operation :append) 1)
+                                                     ((or (eq previous :write-only)
+                                                          (and (eq operation :region) previous
+                                                               (not (editor-file-access-p (editor-directory path) 3))))
+                                                      2)
+                                                     (t 0))))
        (js:javascript-error (c) (editor-node-file-error c :save path)))))
   (:browser
-   (defun editor-write-file (path contents previous &optional append)
-     (declare (ignore append))
+   (defun editor-write-file (path contents previous &optional operation)
+     (declare (ignore operation))
      (handler-case
          (let ((bytes (editor-file-bytes contents)))
-           (when (and previous (not (equalp (editor-file-bytes previous) (editor-read-file path nil nil t))))
+           (when (and previous (not (eq previous :write-only))
+                      (not (equalp (editor-file-bytes previous) (editor-read-file path nil nil t))))
              (editor-file-error path "File changed since visited"))
            (editor-require-output path previous)
            (with-open-stream (out (editor-open-output path previous))
@@ -1476,11 +1500,15 @@
          (file-error () (editor-file-error path "Cannot remove directory")))))
     nil))
 
-(defun editor-rename-target (from newname)
-  (let ((to (editor-expand-file-name newname)))
-    (if (equal (editor-basename to) "")
-        (concatenate 'string to (editor-basename from))
-        to)))
+(defun editor-rename-target (from newname &optional rename)
+  ;; Expanding an empty basename in a directory names that directory
+  ;; itself, as when both arguments to make-symbolic-link end in /.
+  ;; Only rename-file strips a directory's trailing separator before
+  ;; resolving the destination. Its interactive prompt needs the same path.
+  (when rename (setq from (el-funcall (el-intern "directory-file-name") from)))
+  (if (el-funcall (el-intern "directory-name-p") newname)
+      (editor-expand-file-name (el-funcall (el-intern "file-name-nondirectory") from) newname)
+      (editor-expand-file-name newname)))
 
 (defun editor-entry-exists-p (path)
   ;; A dangling symlink occupies the name even if its target is absent.
@@ -1552,12 +1580,13 @@
 
 (def-el "rename-file" (file newname &optional ok-if-already-exists)
   (let* ((from (editor-expand-file-name file))
-         (to (editor-rename-target from newname))
+         (to (editor-rename-target from newname t))
          (op (el-intern "rename-file"))
          (handler (or (editor-file-handler from op) (editor-file-handler to op))))
     (if handler
         (el-funcall handler op from to ok-if-already-exists)
-        (let* ((path (editor-file-path from)) (dest (editor-file-path to))
+        (let* ((path (editor-file-path from nil (miricl:target-case (:node t) (:browser nil))))
+               (dest (editor-file-path to))
                (replace (or (and *editor-windows-root* (string-equal path dest))
                             (editor-replace-entry-p dest ok-if-already-exists))))
           (editor-change-entry path dest replace)))))
@@ -1897,6 +1926,10 @@
           (let* ((file (editor-file-path path))
                  (previous (cond ((eq mustbenew (el-intern "excl")) nil)
                                  ((and auto-save visiting) (el-buffer-visited-text *el-buffer*))
+                                 ;; Truncating a writable file needs no read permission.
+                                 ;; Keep a byte snapshot whenever a comparison is possible.
+                                 ((and (null append) (editor-file-access-p file 2)
+                                       (not (editor-file-access-p file 4))) :write-only)
                                  (t (editor-read-file file nil nil t))))
                  coding contents)
             (when (and mustbenew previous) (editor-query-overwrite file))
@@ -1908,7 +1941,8 @@
                      (let* ((text (if (el-string-p from) from (editor-output-region from to annotations)))
                             (encoded (editor-encode-output text coding)))
                        (setq contents (editor-write-at file previous encoded append))
-                       (editor-write-file file contents previous (and append (not (realp append)))))))
+                       (editor-write-file file contents previous
+                                          (if (and append (not (realp append))) :append :region)))))
               (cond ((or (null start) (editor-variable "write-region-post-annotation-function")
                          (and (not (el-string-p start))
                               (or (editor-write-formats auto-save)
@@ -2037,6 +2071,25 @@ If CURRENT-ONLY is non-nil, save only the current buffer."
     (when (and saved (not failed) (not quiet)) (el-funcall (el-intern "message") "Auto-saving...done")))
   nil)
 
+(defun editor-handler-file-bytes (path)
+  ;; Representation handlers can use a temporary buffer for all I/O.
+  ;; Compare the actual mounted file, never the transformed buffer.
+  (when (and (not (editor-private-path-p path))
+             (not (el-funcall (el-intern "file-remote-p") path))
+             (miricl:target-case (:node (editor-host-regular-p path))
+                                 (:browser (eq (editor-file-kind path) :file))))
+    (editor-read-file path nil nil t)))
+
+(defun editor-save-via-handler (buffer path true previous)
+  (let ((current (editor-handler-file-bytes path)))
+    (unless (if (or previous current)
+                (equalp (editor-file-bytes previous) current)
+                (el-funcall (el-intern "verify-visited-file-modtime")))
+      (editor-file-error path "File changed on disk")))
+  (editor-write-region nil nil path nil t true)
+  (el-set-buffer buffer)
+  (editor-handler-file-bytes path))
+
 (defun editor-save (&optional name)
   (let ((buffer (or (el-buffer-base *el-buffer*) *el-buffer*)))
     (el-with-thread-buffer (buffer)
@@ -2044,10 +2097,10 @@ If CURRENT-ONLY is non-nil, save only the current buffer."
              (target (cond ((and name (equal "" (editor-basename name)))
                             (concatenate 'string name (editor-basename (or file (el-buffer-name buffer)))))
                            (name name) (file file) (t (el-error "Buffer is not visiting a file")))))
-        (multiple-value-bind (path storage) (editor-visit-path target)
-          (editor-save-current buffer path storage name))))))
+        (multiple-value-bind (path storage handler) (editor-visit-path target)
+          (editor-save-current buffer path storage name handler))))))
 
-(defun editor-save-current (buffer path storage name)
+(defun editor-save-current (buffer path storage name handler)
   (let* ((file (el-buffer-file buffer))
          (same (equal file path))
          (other (unless same (editor-visiting-path storage)))
@@ -2057,19 +2110,22 @@ If CURRENT-ONLY is non-nil, save only the current buffer."
     (when (or name (null previous) (el-buffer-modified buffer))
       (el-run-hook (el-intern "before-save-hook") nil)
       (el-set-buffer buffer)
-      (let ((recent (and (el-buffer-auto-save-tick buffer)
-                         (editor-variable "buffer-auto-save-file-name")))
-            (true (editor-visit-truename path))
-            (text (if (editor-variable "find-file-literally")
-                      (editor-encode-output (el-buffer-string) (editor-file-coding))
-                      (editor-export-text))))
-        (editor-write-file storage text previous)
+      (let* ((recent (and (el-buffer-auto-save-tick buffer)
+                          (editor-variable "buffer-auto-save-file-name")))
+             (true (editor-visit-truename path))
+             (handled (and handler same (not name) (not (editor-variable "find-file-literally"))
+                           (editor-file-handler path (el-intern "insert-file-contents"))))
+             (text (cond (handled (editor-save-via-handler buffer path true previous))
+                         ((editor-variable "find-file-literally")
+                          (editor-encode-output (el-buffer-string) (editor-file-coding)))
+                         (t (editor-export-text)))))
+        (unless handled (editor-write-file storage text previous))
         ;; Commit the new file identity only after a successful close.
         (unless same
           (setf (el-buffer-file buffer) path)
           (editor-set "default-directory" (editor-directory path)))
-        (editor-record-visit storage true text)
-        (editor-set "last-coding-system-used" (editor-file-coding))
+        (when text (editor-record-visit storage true text))
+        (unless handled (editor-set "last-coding-system-used" (editor-file-coding)))
         ;; Like set-visited-file-name, let rename-buffer update the
         ;; other buffers that shared the old or new basename.
         (unless same
@@ -2124,15 +2180,18 @@ If CURRENT-ONLY is non-nil, save only the current buffer."
     (el-bind-variables (list (el-intern "find-file-wildcards")) '(nil)
       (lambda () (if files (el-map 'list visit files) (el-funcall visit file))) nil)))
 
-(defun editor-literal-visit (file path nowarn)
-  ;; files.el binds no-conversion, inhibits format handlers and sets
-  ;; the mode and permanent local variables for a literal visit.
+(defun editor-visit-via-files-el (file path nowarn rawfile)
+  ;; Let insert-file-contents dispatch to the file name handler before
+  ;; decoding. For literal visits files.el inhibits format conversions.
   (let* ((true (editor-visit-truename file))
          (number (nth-value 1 (editor-visited-date path t)))
+         (original (and (not rawfile) (editor-file-handler file (el-intern "write-region"))
+                        (editor-handler-file-bytes path)))
          (buffer (el-funcall (el-intern "create-file-buffer") file)))
     (handler-case
         (progn
-          (el-funcall (el-intern "find-file-noselect-1") buffer file nowarn t true number)
+          (when original (setf (el-buffer-visited-text buffer) original))
+          (el-funcall (el-intern "find-file-noselect-1") buffer file nowarn rawfile true number)
           (when (editor-private-path-p path)
             (el-with-thread-buffer (buffer) (editor-set "buffer-read-only" t)))
           (el-live-buffer buffer))
@@ -2157,7 +2216,7 @@ If CURRENT-ONLY is non-nil, save only the current buffer."
                     (el-string-match "[[*?]" file nil nil nil))
                (editor-visit-wildcards file))
               (t
-               (multiple-value-bind (name path) (editor-visit-path file t)
+               (multiple-value-bind (name path handler) (editor-visit-path file t)
                  (let ((buffer (editor-existing-visit name path)))
                    (cond (buffer
                           ;; Let files.el ask before changing representation,
@@ -2166,7 +2225,7 @@ If CURRENT-ONLY is non-nil, save only the current buffer."
                                 (eq (null rawfile) (null (editor-variable "find-file-literally"))))
                               buffer
                               (el-funcall gnu-visit name nowarn rawfile)))
-                         (rawfile (editor-literal-visit name path nowarn))
+                         ((or rawfile handler) (editor-visit-via-files-el name path nowarn rawfile))
                          (t (multiple-value-bind (source codes) (editor-read-buffer-file path t)
                               (editor-file-buffer name path source nil codes))))))))))))
 

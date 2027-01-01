@@ -564,6 +564,7 @@
         (calls
          '((write-region ("x" nil "/handle/a" nil silent) ("x" nil "/handle/a" nil silent "/handle/a" nil))
            (rename-file ("/other" "/handle/dir/" t) ("/other" "/handle/dir/other" t))
+           (rename-file ("/other/" "/handle/dir/") ("/other/" "/handle/dir/other" nil))
            (delete-file ("/handle/a" t))
            (copy-file ("/handle/a" "/handle/dir/" nil t nil t) ("/handle/a" "/handle/dir/a" nil t nil t))
            (directory-files-and-attributes ("/handle/a" t "x" t string 1))
@@ -583,6 +584,7 @@
            (set-file-times ("/handle/dir/") ("/handle/dir/" nil nil))
            (add-name-to-file ("/handle/dir/item" "/handle/dir2/") ("/handle/dir/item" "/handle/dir2/item" nil))
            (make-symbolic-link ("~/item" "/handle/dir/" t) ("~/item" "/handle/dir/item" t))
+           (make-symbolic-link ("src/" "/handle/dir/") ("src/" "/handle/dir" nil))
            (make-symbolic-link ("/:~/test" "/handle/dest" 1) ("~/test" "/handle/dest" 1))
            (make-symbolic-link ("./item" "/handle/dir/") ("./item" "/handle/dir/item" nil)))))
     (put 'mirimacs-test-file-handler 'operations
@@ -746,6 +748,8 @@
                      (equal (mirimacs-test-written copy) text))
           (error "Timestamp, overwrite or directory target lost during copy"))
 
+        (unless (condition-case nil (rename-file "src/item/" "other") (file-error t))
+          (error "Renamed a regular file with a trailing slash"))
         (when browser
           ;; The overwrites above kept the same names. Only changes to
           ;; directory entries should invalidate the saved timestamps.
@@ -781,7 +785,28 @@
                            (permission-denied t))
                          (equal (mirimacs-test-written "moved") text))
               (error "Virtual file access bypassed the mode bits")))
-          (set-file-modes "moved" #o600)
+          ;; A writable file in a read-only directory needs an in-place
+          ;; write. If it is readable, retain the usual conflict check.
+          (unwind-protect
+              (progn
+                (set-file-modes "moved" #o200)
+                (set-file-modes root #o500)
+                (write-region "x" nil "moved" nil 'silent)
+                (unless (= (file-modes "moved") #o200)
+                  (error "Overwriting a write-only file changed its permissions"))
+                (set-file-modes "moved" #o600)
+                (unless (equal (mirimacs-test-written "moved") "x")
+                  (error "Overwriting a write-only file left stale bytes"))
+                (when (eq system-type 'mirimacs)
+                  (let ((write-region-annotate-functions
+                         (list (lambda (_from _to)
+                                 (write-region "edit" nil "moved" nil 'silent)
+                                 nil))))
+                    (unless (and (condition-case nil (write-region nil nil "moved" nil 'silent)
+                                   (file-error t))
+                                 (equal (mirimacs-test-written "moved") "edit"))
+                      (error "In-place write lost a concurrent edit")))))
+            (set-file-modes root #o700))
           (unless (and (file-writable-p "moved") (not (file-executable-p "moved"))
                        (not (delete-file "moved"))
                        (not (write-region "new" nil "moved" nil 'silent))
@@ -802,14 +827,29 @@
                        (file-equal-p file copy) (not (delete-file "hard")) (not (delete-file copy))
                        (= (file-attribute-link-number (file-attributes file)) 1))
             (error "Hard link, failed replacement or delete broke file identity"))
+          (unless (and (condition-case nil (rename-file "src/" "dest") (file-already-exists t))
+                       (condition-case nil (rename-file "src" "src/child") (file-error t))
+                       (not (file-exists-p "src/child"))
+                       (not (rename-file "src/" "dest/" 1))
+                       (not (file-exists-p "src"))
+                       (equal (mirimacs-test-written "dest/src/item") text)
+                       (not (rename-file "dest/src" "src")))
+            (error "Directory rename lost entries or left a failed destination behind"))
           (unless (file-name-case-insensitive-p root)
+            (unless (and (not (make-symbolic-link "src/" "alias/"))
+                         (equal (file-symlink-p "alias") "src/")
+                         (condition-case nil (rename-file "src/" "alias") (file-already-exists t))
+                         (file-equal-p "alias/item" file)
+                         (not (delete-file "alias")))
+              (error "Directory link lost its target or was overwritten"))
             (let ((absolute (expand-file-name file)))
               (unless (and (not (make-symbolic-link "../src/item" copy))
                            (equal (file-symlink-p copy) "../src/item") (file-equal-p copy file)
                            (condition-case nil (make-symbolic-link absolute copy) (file-already-exists t))
                            (not (make-symbolic-link "../gone" copy t))
                            (equal (file-attribute-type (file-attributes copy)) "../gone")
-                           (not (file-exists-p copy)) (not (make-symbolic-link absolute "dest/" t))
+                           (not (file-exists-p copy)) (member "item" (directory-files "dest"))
+                           (not (make-symbolic-link absolute "dest/" t))
                            (equal (file-symlink-p copy) absolute) (file-equal-p copy file)
                            (not (add-name-to-file file copy t)) (not (file-symlink-p copy))
                            (file-equal-p copy file))
@@ -822,10 +862,29 @@
           (error "Deleting a non-directory, nonempty or empty directory failed")))
     (delete-directory root t)))
 
-(defun mirimacs-test-visit-handler (op path &rest _args)
+(defun mirimacs-test-visit-handler (op path &optional visit &rest _args)
   (when (eq op 'insert-file-contents)
-    (insert "read") (list path 4)))
+    (insert "read")
+    (when visit (setq buffer-file-name path))
+    (list path 4)))
 (put 'mirimacs-test-visit-handler 'operations '(insert-file-contents write-region))
+;; Dispatch before the host's UTF-8 reader, even for an initial visit.
+(let* ((file (make-temp-file (expand-file-name "handled-")))
+       (coding-system-for-write 'no-conversion)
+       buffer)
+  (unwind-protect
+      (progn
+        (write-region (unibyte-string #xff) nil file nil 'silent)
+        (let ((file-name-handler-alist
+               (list (cons (regexp-quote file) 'mirimacs-test-visit-handler))))
+          (setq buffer (find-file-noselect file))
+          (with-current-buffer buffer
+            (unless (and (equal buffer-file-name file) (equal (buffer-string) "read")
+                         (not (buffer-modified-p)))
+              (error "Initial visit bypassed the file name handler")))))
+    (when (buffer-live-p buffer) (kill-buffer buffer))
+    (delete-file file)))
+
 (let ((file-name-handler-alist '(("^/handle/" . mirimacs-test-visit-handler))))
   (with-temp-buffer
     (unless (and (local-variable-p 'buffer-backed-up)
@@ -901,6 +960,27 @@
                      (equal mirimacs-test-loaded-source '(t "a\nb")))
           (error "Loading UTF-8 source ignored coding, line endings or lexical binding")))
     (delete-file file)))
+
+;; A representation suffix can select an insertion handler without
+;; handling either load or the file lookup itself.
+(defun mirimacs-test-read-source (_op path &rest _args)
+  (insert ";; -*- lexical-binding: t; -*-\n")
+  (prin1 '(setq mirimacs-test-loaded-source load-file-name) (current-buffer))
+  (list path (buffer-size)))
+(put 'mirimacs-test-read-source 'operations '(insert-file-contents))
+(let* ((path (make-temp-file (expand-file-name "mirimacs-load-") nil ".el.encoded"))
+       (load-history load-history)
+       (load-file-rep-suffixes '("" ".encoded"))
+       (file-name-handler-alist '(("\\.el\\.encoded\\'" . mirimacs-test-read-source)))
+       (mirimacs-test-loaded-source nil))
+  (unwind-protect
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (load (file-name-sans-extension (file-name-sans-extension path)) nil t)
+        (unless (and (equal mirimacs-test-loaded-source path)
+                     (zerop (buffer-size)) (not enable-multibyte-characters))
+          (error "Loading bypassed the source handler or modified the caller")))
+    (delete-file path)))
 
 ;; The browser filesystem and POSIX hosts permit literal '*' characters.
 (unless (equal path-separator ";")
@@ -1020,5 +1100,36 @@
                    (equal (locate-file (concat name "-relative") '("/") '("O")) hello))
                  (not (locate-file (concat name "-unresolved") '("/") nil #'identity)))
       (error "Lookup lost the expansion directory or accepted a relative handler result"))))
+
+;; A repeated private lookup must observe mutations to both the search
+;; arguments and the handlers, and return a fresh file name.
+(let* ((expected (locate-library leim-list-file-name))
+       (dir (directory-file-name (file-name-directory expected)))
+       (name (copy-sequence "leim-list"))
+       (suffix (copy-sequence ".el"))
+       (pattern (copy-sequence "/zeim-list\\.el\\'"))
+       (handler (make-symbol "library-handler"))
+       (file-name-handler-alist (list (cons pattern handler)))
+       (lookup (lambda () (locate-file name (list dir) (list suffix))))
+       (calls 0))
+  (fset handler (lambda (op &rest args)
+                  (setq calls (1+ calls))
+                  (let ((file-name-handler-alist nil)) (apply op args))))
+  (aset (funcall lookup) 1 ?x)
+  (unless (equal expected (funcall lookup)) (error "Shared library lookup result"))
+  (dolist (pair (list (cons name 0) (cons dir (1- (length dir))) (cons suffix 1)))
+    (let* ((s (car pair)) (i (cdr pair)) (old (aref s i)))
+      (aset s i ?x)
+      (when (funcall lookup) (error "Library lookup ignored changed input %s" s))
+      (aset s i old)
+      (unless (equal expected (funcall lookup)) (error "Failed to find restored library"))))
+  (aset pattern 1 ?l)
+  (put handler 'operations (list 'write-region 'file-readable-p))
+  (unless (and (equal expected (funcall lookup)) (zerop calls)) (error "Unexpected handler"))
+  (setcar (get handler 'operations) 'file-exists-p)
+  (dotimes (_ 2)
+    (setq calls 0)
+    (unless (and (equal expected (funcall lookup)) (> calls 0))
+      (error "Library lookup bypassed a matching file handler"))))
 
 'directories-ok

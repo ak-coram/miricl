@@ -45,6 +45,15 @@
   (unless (null (get-text-property 6 'tag)) (error "Default nonstickiness ignored")))
 
 (with-temp-buffer
+  (let ((tab-width 4) (indent-tabs-mode t))
+    (insert (propertize "a\nb" 'tag 'value))
+    (goto-char 3)
+    (indent-to 6)
+    (unless (and (equal (buffer-string) "a\n\t  b")
+                 (not (text-property-not-all (point-min) (point-max) 'tag 'value)))
+      (error "Indentation split a multiline text property"))))
+
+(with-temp-buffer
   (insert (propertize "A" 'tag 'old))
   (let ((before-change-functions (list (lambda (a b) (put-text-property 1 2 'tag 'new))))
         seen)

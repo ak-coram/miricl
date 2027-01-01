@@ -315,6 +315,25 @@ try {
   await send('key', 'C-a');
   assert.equal(editor.vm.elispFunction('window-hscroll')(), 0);
 
+  // The display's C-x C-s adapter must preserve the handler's representation
+  // and compare against its previous output on subsequent saves.
+  await writeFile(at('display.marked'), '!abc');
+  await visit('/display.marked');
+  assert.equal(await exported(), 'abc');
+  await send('text', 'd');
+  await save();
+  assert.equal(await disk('display.marked'), '!dabc');
+  assert.equal(modified(), false);
+  assert.equal(visitedIdentity(), true);
+  await send('text', 'e');
+  await writeFile(at('display.marked'), '!abcd');
+  assert.match((await save()).echo, /changed on disk/iu);
+  assert.equal(modified(), true);
+  assert.equal(await disk('display.marked'), '!abcd');
+  await writeFile(at('display.marked'), '!dabc');
+  await save();
+  assert.equal(await disk('display.marked'), '!deabc');
+
   // With native paths the launcher resolves names against the process
   // working directory. Reopen saved data in a fresh image via that mode.
   await editor.close();

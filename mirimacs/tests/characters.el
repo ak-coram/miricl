@@ -138,6 +138,14 @@
       (equal (get-char-code-property ?ﬁ 'special-titlecase) "Fi"))
  'unicode-values)
 
+;; Exercise both the main table and the nested multi-character table
+;; restored from a compiled library literal.
+(require 'char-fold)
+(mirimacs-character-check
+ (and (string-match-p (char-fold-to-regexp "a") "ä")
+      (string-match-p (char-fold-to-regexp "ffl") "ﬄ"))
+ 'char-fold-literal)
+
 (unless (and (equal (find-coding-systems-string "ascii") '(undecided))
              (equal (find-coding-systems-string (unibyte-string 224)) '(undecided))
              (let ((standard-translation-table-for-encode (make-translation-table-from-alist '((?å . ?A)))))

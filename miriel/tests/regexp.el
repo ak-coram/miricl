@@ -1,5 +1,16 @@
 ;;; String regexp and register behavior, usable on GNU Emacs. -*- lexical-binding: t; -*-
 (dolist (case-fold-search '(nil t))
+  (let ((text (string #xd800 #xdfff #x110000 ?a)))
+    (unless (and (= (string-match "[a-z]" text) 3)
+                 (= (string-match "[[:alnum:]]" text) 3)
+                 (= (string-match "[[:alpha:]]" text) 3)
+                 (= (string-match "[[:graph:]]" text) 3)
+                 (= (string-match "[[:print:]]" text) 3)
+                 (= (string-match "[[:lower:]]" text) 3)
+                 (equal (string-match "[[:upper:]]" text) (and case-fold-search 3))
+                 (= (string-match "[\xd800-\xdfff]" text) 0)
+                 (= (string-match "[\xd800-\xdfff]" text 1) 1))
+      (error "Incorrect regexp case handling for non-scalar codes (%S)" case-fold-search)))
   ;; A failed start must not supply a backreference in the next branch,
   ;; even when the previous attempt overwrote the same capture twice.
   (dolist (search '(string-match posix-string-match))

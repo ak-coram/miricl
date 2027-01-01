@@ -113,8 +113,8 @@
       ;; Grow geometrically, keeping room for typing after a large paste.
       (let* ((extra (max 64 (ash (el-text-bytes text) -1)))
              (new-space (+ needed extra))
-             (fresh (make-array (+ (el-text-bytes text) new-space)
-                                :element-type '(unsigned-byte 8))))
+             (fresh (el-sampled-sequence nil
+                      (make-array (+ (el-text-bytes text) new-space) :element-type '(unsigned-byte 8)))))
         (replace fresh data :end1 old :end2 old)
         (replace fresh data :start1 (+ old new-space) :start2 (+ old space))
         (setf (el-text-data text) fresh data fresh space new-space)))

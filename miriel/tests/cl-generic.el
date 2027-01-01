@@ -11,6 +11,17 @@
                  "(miriel-test-signature VALUE &key MODE)")
     (error "Generic documentation lost the original argument list")))
 
+(cl-defgeneric miriel-test-bind (tag options))
+(cl-defmethod miriel-test-bind ((tag integer)
+                                ((&key (size 7 supplied) &allow-other-keys) t))
+  (list tag size supplied))
+(cl-defmethod miriel-test-bind ((tag symbol) (((left right)) cons))
+  (list tag left right))
+(unless (and (equal (miriel-test-bind 1 '(:other t)) '(1 7 nil))
+             (equal (miriel-test-bind 2 '(:size nil :size 3)) '(2 nil t))
+             (equal (miriel-test-bind 'pair '((a b))) '(pair a b)))
+  (error "Required method argument was not destructured"))
+
 (cl-defgeneric miriel-array-kind (value))
 (cl-defmethod miriel-array-kind ((value array)) (list 'array value))
 (cl-defmethod miriel-array-kind ((value string))

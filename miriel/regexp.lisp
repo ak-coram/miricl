@@ -171,7 +171,10 @@
             ((char= c #\[)
              (multiple-value-bind (set after) (el-regexp-bracket source s i)
                (when (fourth set)
-                 (setq context t)
+                 ;; Fixed character classes need no live case, syntax
+                 ;; or category table, even inside a repeated set.
+                 (unless (subsetp (fourth set) '(:alnum :digit))
+                   (setq context t))
                  (when (and (not syntax) (intersection (fourth set) '(:word :space :punct)))
                    (setq syntax :table)))
                (push set seq) (setq i after)))

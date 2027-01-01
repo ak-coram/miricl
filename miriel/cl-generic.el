@@ -39,8 +39,8 @@
        ',name)))
 
 (defun miriel--generic-arguments (args)
-  ;; GNU cl-function binds destructured optionals and keyword arguments
-  ;; in the method body. Dispatch only needs the public arity.
+  ;; GNU cl-function binds destructured arguments and keywords in the
+  ;; method body. Dispatch only needs the public arity.
   (let (parameters)
     (while args
       (let ((arg (pop args)))
@@ -50,7 +50,12 @@
                  (push (make-symbol "keys") parameters))
                (setq args nil))
               ((eq arg '&aux) (setq args nil))
-              (t (push (if (consp arg) (car arg) arg) parameters)))))
+              ((consp arg)
+               (push (if (and (memq '&optional parameters) (symbolp (car arg)))
+                         (car arg)
+                       (make-symbol "arg"))
+                     parameters))
+              (t (push arg parameters)))))
     (nreverse parameters)))
 
 (defun miriel--method-type (type)
@@ -91,10 +96,15 @@
           (push `(list ',(car spec) ,(miriel--method-type (cadr spec))
                        (lambda () ,(car spec))) contexts))))
     (setq params (append (nreverse params) args))
-    (let ((body `(lambda ,params ,@definition)))
-      (when (and (featurep 'cl-macs)
-                 (or (memq '&key args) (memq '&aux args) (consp (cadr args))))
-        (setq body (list 'cl-function body)))
+    (let ((body `(lambda ,params ,@definition))
+          (tail params))
+      ;; A required argument may itself be a recursive argument list.
+      ;; Standalone miriel installs the GNU argument parser via struct.el.
+      (while (and tail (symbolp (car tail))) (pop tail))
+      (when (or tail (memq '&key args) (memq '&aux args))
+        (setq body (if (featurep 'cl-macs)
+                       (list 'cl-function body)
+                     (cons 'lambda (miriel--cl-arguments 'cl-none params nil definition)))))
       `(,(if describe 'miriel--describe-method 'miriel--method)
         ',name ',qualifier ',(miriel--generic-arguments params)
         (list ,@(nreverse types)) ,body (list ,@(nreverse contexts)) ,extra

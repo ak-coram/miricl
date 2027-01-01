@@ -22,7 +22,10 @@ function observeCanvas() {
       if (h > height() + 1) paint.rows = [];
       else if (this.fillStyle === getComputedStyle(this.canvas).getPropertyValue('--region').trim())
         paint.rows[row].selected = true;
-      else paint.rows[row] = {text: '', runs: []};
+      // Matching parentheses and other face backgrounds fill only part
+      // of a row. Only a full-width clear starts a new text record.
+      else if (x === 0 && Math.round(w * devicePixelRatio) === this.canvas.width)
+        paint.rows[row] = {text: '', runs: []};
     }
     return fillRect.apply(this, arguments);
   };
