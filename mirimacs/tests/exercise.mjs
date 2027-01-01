@@ -1,6 +1,6 @@
 // Runs in Node and inside a fresh Chromium Worker after the page UI exits.
 export async function exercise({base, target, editorSource, nativeSource, charsetSource, directorySource, threadSources, facesSource,
-  languagesSource, oclosureSource, historySource, directory, processUnavailable}) {
+  languagesSource, oclosureSource, historySource, directory, processUnavailable, expressions}) {
   const {openEditor} = await import(new URL('host.mjs', base));
   const image = new URL('mirimacs-' + target + '.wasm', base);
   const started = performance.now();
@@ -78,15 +78,18 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     check(frame.echo === 'M-x emacs-version', 'Complete an installed command');
     await send('RET');
     check(frame.echo.includes('GNU Emacs 31.1') && frame.echo.includes(target), 'Version command');
-    await send('M-:', {text: '(+ 40 2)'}, 'RET');
+    const [sum, hideCursor, showCursor, thread] = expressions.trimEnd().split(/\r?\n/u);
+    await send('M-:', {text: sum}, 'RET');
     check(frame.echo === '42', 'Live evaluation');
-    await send('M-:', {text: '(internal-show-cursor nil nil)'}, 'RET');
+    await send('M-:', {text: hideCursor}, 'RET');
     check(frame.cursorHidden, 'Hide the cursor in the selected window');
     await send('M-:');
     check(!frame.cursorHidden, 'Keep the minibuffer cursor visible');
-    await send({text: '(internal-show-cursor nil t)'}, 'RET');
+    await send({text: showCursor}, 'RET');
     check(!frame.cursorHidden && frame.row === 0, 'Restore the cursor in the selected window');
-    await send('M-:', {text: '(eq (current-thr'}, 'TAB', {text: ') main-thread)'}, 'RET');
+    // The tab in the transcript requests minibuffer completion.
+    const [prefixText, suffixText] = thread.split('\t');
+    await send('M-:', {text: prefixText}, 'TAB', {text: suffixText}, 'RET');
     check(frame.echo === 't', 'Main thread identity after editor callbacks');
     await send('C-c', 'y', {text: 'ab'}, 'C-b', 'x', 'RET', 'q', 'RET');
     check(frame.echo.includes('Second: q [No match]'), 'Invalid completion keeps the prompt open');

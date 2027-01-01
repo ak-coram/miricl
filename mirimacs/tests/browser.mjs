@@ -280,8 +280,10 @@ try {
   await mode('note.txt');
   await hover(at(5));
   assert.equal(await pointer(at(5)), 'pointer');
-  assert.ok(await js(`document.querySelector('#mode .mouse-face') && document.querySelector('#mode').title`));
+  assert.ok(await js(`Boolean(document.querySelector('#mode .mouse-face'))`));
+  await wait(`document.querySelector('#mode').title.includes('mouse-3')`);
   await hover(at(0));
+  await wait(`document.querySelector('#mode').title.includes('writable')`);
   for (const type of ['mousePressed', 'mouseReleased']) await mouse(type, at(0));
   await wait(`document.querySelector('#mode').textContent.startsWith('%')`);
   for (const type of ['mousePressed', 'mouseReleased']) await mouse(type, at(0));
@@ -375,6 +377,7 @@ try {
   // Test another instance without the UI. The harness is passed from this
   // process, and the Worker loads the exact public image and adapter.
   const params = {target: 'browser', editorSource: await read('editor.el'),
+    expressions: await read('evaluate-expression.el'),
     nativeSource: await read('native-entry.lisp') + await read('native.lisp') + await read('preload.lisp'),
     directorySource: await read('directories.el'),
     processUnavailable: await read('../../miriel/tests/process.unavailable.el'),

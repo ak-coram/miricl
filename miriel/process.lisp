@@ -151,16 +151,10 @@ Signal an error if the system does not provide load averages."
         (t
          (when (and *el-process-available*
                     (equal (js:typeof (js:property (js:global "process") "getgid")) "function"))
-           ;; Node has no getgrgid. Use the system search path and an empty
-           ;; environment, independent of Elisp's exec-path and subprocesses.
-           (handler-case
-               (let* ((result (el-host-process "/" "getent" (js:array "group" (format nil "~D" id))
-                                               t nil (js:array) js:+null+ js:+null+ "" nil js:+null+ nil))
-                      (output (js:from-js (js:property result "output")))
-                      (end (and (eql (el-from-js (js:property result "status")) 0)
-                                (stringp output) (position #\: output))))
-                 (when (and end (plusp end)) (subseq output 0 end)))
-             (js:javascript-error () nil))))))))
+           ;; Node has no getgrgid.
+           (let* ((output (el-system-command "getent" (js:array "group" (format nil "~D" id))))
+                  (end (and output (position #\: output))))
+             (when (and end (plusp end)) (subseq output 0 end)))))))))
 
 (def-el "user-real-login-name" () (el-value (el-intern "user-real-login-name")))
 ;; The host supplies the current login, without an account enumeration
@@ -257,9 +251,24 @@ In an explicit nonempty ENV, return t for a name with no value."
   (t
    (js:define-import el-host-environment ("miriel" "processEnvironment") () :value)
    (js:define-import el-host-process ("miriel" "runProcess")
-     (:string :string :value :boolean :boolean :value :value :value :string :boolean :value :boolean) :value)
+     (:string :string :value :boolean :boolean :value :value :value :string :boolean :value) :value)
    (js:define-import el-host-start-process ("miriel" "startProcess")
      (:string :string :value :value :value :value :value :boolean) :value)
+
+   (defun el-process-bytes (result)
+     ;; As with pipes the host carries each byte in one Latin-1 character.
+     (map '(vector (unsigned-byte 8)) #'char-code (js:from-js (js:property result "output"))))
+
+   (defun el-system-command (program arguments)
+     ;; Use the system search path, an empty environment and strict UTF-8
+     ;; independently of the caller's Elisp subprocess settings.
+     (handler-case
+         (let ((result (el-host-process "/" program arguments t nil (js:array)
+                                        js:+null+ js:+null+ "" nil js:+null+)))
+           (when (eql (el-from-js (js:property result "status")) 0)
+             (let ((text (miricl-utf8:decode (el-process-bytes result) :invalid-byte-offset #x3fff00)))
+               (when (stringp text) text))))
+       (js:javascript-error () nil)))
 
    (defun el-process-array (name)
      ;; Standalone miriel still inherits the Node process defaults.
@@ -377,14 +386,8 @@ In an explicit nonempty ENV, return t for a name with no value."
      ;; per session, independently of the guest's exec-path and environment.
      (or *el-process-clock-rate*
          (setq *el-process-clock-rate*
-               (or (handler-case
-                       (let* ((result (el-host-process "/" "getconf" (js:array "CLK_TCK")
-                                                       t nil (js:array) js:+null+ js:+null+ "" nil js:+null+ nil))
-                              (output (js:from-js (js:property result "output"))))
-                         (when (and (eql (el-from-js (js:property result "status")) 0) (stringp output))
-                           (parse-integer output :junk-allowed t)))
-                     (js:javascript-error () nil))
-                   0))))
+               (let ((output (el-system-command "getconf" (js:array "CLK_TCK"))))
+                 (or (and output (parse-integer output :junk-allowed t)) 0)))))
 
    (defun el-proc-command-line (text command)
      ;; As in GNU sysdep.c, discard trailing NULs, separate arguments by
@@ -518,9 +521,9 @@ In an explicit nonempty ENV, return t for a name with no value."
                   ;; Local processes use the buffer's exec-path, but
                   ;; connection-local suffixes describe remote executables.
                   (suffixes (let ((*el-locals* nil)) (el-process-array "exec-suffixes")))
-                  (coding (and capture (el-value (el-intern "coding-system-for-read"))))
-                  (raw (and coding (eq (el-coding-category (el-coding coding))
-                                       (el-intern "coding-category-raw-text"))))
+                  (coding (and capture (or (el-value (el-intern "coding-system-for-read"))
+                                           (el-intern "utf-8-unix"))))
+                  (spec (and coding (el-coding coding)))
                   (result (if wake
                               (el-host-start-process directory command arguments environment paths
                                                      suffixes (js:callback wake) separate)
@@ -529,8 +532,7 @@ In an explicit nonempty ENV, return t for a name with no value."
                                                (if files
                                                    (apply #'js:array
                                                           (mapcar (lambda (path) (or path js:+null+)) files))
-                                                   js:+null+)
-                                               raw)))
+                                                   js:+null+))))
                   (file-error (js:from-js (js:property result "fileError")))
                   (dir-error (js:from-js (js:property result "directoryError")))
                   (program-error (js:from-js (js:property result "programError"))))
@@ -544,16 +546,17 @@ In an explicit nonempty ENV, return t for a name with no value."
                                 (t (list "Searching for program" program-error program)))))
              (cond (wake (values result (el-from-js (js:property result "pid"))))
                    (background nil)
-                   (t (let ((output (js:from-js (js:property result "output"))))
-                        ;; As with pipes the host carries raw bytes in Latin-1.
-                        ;; Leave character and EOL conversion to the guest.
-                        (multiple-value-bind (text used)
-                            (if raw
-                                (el-convert-string (map '(vector (unsigned-byte 8)) #'char-code output)
-                                                   coding nil t)
-                                (values output (el-intern "utf-8-unix")))
-                          (when capture (el-set (el-intern "last-coding-system-used") used))
-                          (values (el-from-js (js:property result "status")) text))))))
+                   (t (values (el-from-js (js:property result "status"))
+                              (when capture
+                                (multiple-value-bind (text used)
+                                    (el-convert-string (el-process-bytes result) coding nil t)
+                                  ;; UTF-8 captures are strict. The string decoder
+                                  ;; preserves bad bytes as non-Unicode characters.
+                                  (when (and (eq (el-coding-base spec) (el-intern "utf-8"))
+                                             (el-wide-string-p text) (some #'el-nonscalar-p text))
+                                    (el-signal "file-error" (list "Invalid UTF-8 process output" program)))
+                                  (el-set (el-intern "last-coding-system-used") used)
+                                  text))))))
          (js:javascript-error (c)
            (el-signal "file-error"
                       (list (js:from-js (js:property (js:javascript-error-value c) "message"))

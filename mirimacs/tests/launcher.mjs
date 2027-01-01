@@ -14,7 +14,7 @@ const prefix = launcher.endsWith('.mjs') ? [launcher] : [];
 const cwd = await mkdtemp(path.join(await realpath(tmpdir()), 'mirimacs-launch-'));
 const work = path.join(cwd, 'editor project');
 const at = name => path.join(work, name);
-const env = {...process.env, TMPDIR: work, TEMP: work, TMP: work, TERM: 'xterm-256color'};
+const env = {...process.env, HOME: cwd, USERPROFILE: cwd, TMPDIR: work, TEMP: work, TMP: work, TERM: 'xterm-256color'};
 if (process.platform === 'win32') {
   // An npm prefix can be on a different volume from the working directory.
   const key = Object.keys(env).find(name => name.toUpperCase() === 'PATH') ?? 'PATH';
@@ -70,11 +70,13 @@ try {
   await copyFile(new URL('script.el', import.meta.url), at('script.el'));
   await writeFile(at('one.txt'), 'a\r\nαbc');
   await writeFile(at('--batch'), 'literal');
+  const [printBuffer, diagnostic, requireRadixTree, visit, done] =
+    (await readFile(new URL('launcher-eval.el', import.meta.url), 'utf8')).trimEnd().split(/\r?\n/u);
   const result = run(['--node-arg', '--no-warnings', '--node-arg=--trace-warnings',
     '-Q', '-nw', '--batch', '--chdir', work, '--init-directory=conf',
     '-L', 'lib one', '--directory=lib two', '-L', path.delimiter + 'last', '--load=mirimacs-test-launch',
-    '-f', 'mirimacs-test-launch', '--insert', 'one.txt', '--execute', '(princ (buffer-string))',
-    '--eval=(message "diagnostic")', '--eval', "(require 'radix-tree)"]);
+    '-f', 'mirimacs-test-launch', '--insert', 'one.txt', '--execute', printBuffer,
+    '--eval=' + diagnostic, '--eval', requireRadixTree]);
   assert.equal(result.stdout, 'loaded a\nαbc');
   assert.match(result.stderr, /diagnostic/u);
   assert.match(result.stderr, /stderr λ!\r?\n/u);
@@ -84,17 +86,16 @@ try {
     '("αβ" 42 3 "end" (end-of-file "Error reading from stdin") (unchanged))');
   assert.doesNotMatch(batch.stderr, /xyz/u);
   assert.equal(run(['-batch', '--chdir=' + work, '--file', '--batch', '+2:3', '--visit=one.txt',
-    '--eval', '(prin1 (list (buffer-name) (point) (buffer-live-p (get-buffer "--batch"))))']).stdout,
-    '("one.txt" 5 t)');
+    '--eval', visit]).stdout, '("one.txt" 5 t)');
   assert.equal(run(['--chdir', work, '--script', 'script.el', 'script argument']).stdout, 'script argument');
   assert.equal(run(['-x', at('script.el'), 'return status'], 17).stdout, 'return status');
-  assert.equal(run(['--batch', at('one.txt'), '--eval', '(princ (buffer-string))']).stdout, 'a\nαbc');
+  assert.equal(run(['--batch', at('one.txt'), '--eval', printBuffer]).stdout, 'a\nαbc');
   if (process.platform === 'win32') {
     const forward = at('one.txt').replaceAll('\\', '/');
-    assert.equal(run(['--batch', '--visit=' + forward, '--eval', '(princ (buffer-string))']).stdout, 'a\nαbc');
-    assert.equal(run(['--batch', 'editor project\\one.txt', '--eval', '(princ (buffer-string))']).stdout, 'a\nαbc');
+    assert.equal(run(['--batch', '--visit=' + forward, '--eval', printBuffer]).stdout, 'a\nαbc');
+    assert.equal(run(['--batch', 'editor project\\one.txt', '--eval', printBuffer]).stdout, 'a\nαbc');
   }
-  assert.equal(run(['--kill', '--eval', '(princ "done")']).stdout, 'done');
+  assert.equal(run(['--kill', '--eval', done]).stdout, 'done');
   await copyFile(new URL('exit.el', import.meta.url), at('exit.el'));
   const exit = run(['--batch', '-l', at('exit.el')], 18);
   assert.equal(exit.stdout, 'hook');

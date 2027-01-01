@@ -125,7 +125,7 @@ function openRedirect(directory, name, write, fs, path) {
   return fs.openSync(file, O_NOFOLLOW | (write ? O_WRONLY | O_TRUNC : O_RDONLY));
 }
 
-export function runProcess(directory, name, program, args, capture, merge, environment, paths, suffixes, input, background, files, raw) {
+export function runProcess(directory, name, program, args, capture, merge, environment, paths, suffixes, input, background, files) {
   const command = prepare(directory, name, program, environment, paths, suffixes);
   if (!command.builtin) return command;
   const {builtin, fs, path, executable, cwd, env} = command;
@@ -180,8 +180,7 @@ export function runProcess(directory, name, program, args, capture, merge, envir
       if (err !== 'ignore') fs.closeSync(err);
     }
     if (child.error) return {programError: child.error.message, code: child.error.code};
-    const output = !capture ? '' : raw ? fs.readFileSync(file, 'latin1')
-      : new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(fs.readFileSync(file));
+    const output = capture ? fs.readFileSync(file, 'latin1') : '';
     return {status: child.status ?? child.signal, output};
   } finally {
     if (temp) temp.remove();

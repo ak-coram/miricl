@@ -21,6 +21,8 @@ function frame(method, params = {}, id) {
   const data = JSON.stringify({jsonrpc: '2.0', method, id, params});
   return 'Content-Length: ' + Buffer.byteLength(data) + '\r\n\r\n' + data;
 }
+const read = file => readFile(new URL(file, import.meta.url), 'utf8');
+const inputs = async file => (await read(file)).trimEnd().split(/\r?\n/u);
 async function checkModules() {
   const project = at('js application');
   const file = name => path.join(project, name);
@@ -31,7 +33,7 @@ async function checkModules() {
   await mkdir(file('src'), {recursive: true});
   await copyFile(fixture, file('local.mjs'));
   await writeFile(manifest, useEntry);
-  const get = '(js-invoke (js-module "./local.mjs") "answer")';
+  const [get, unloaded, ignored, projectAnswer] = await inputs('launcher-modules.el');
   assert.match(run(command('--prepare-deps')).stdout, /@entries-modules\.js\.gz/u);
   assert.equal(run(command('-e', get)).stdout.trim(), '42');
   assert.match(run(command('--prepare-deps', '--update-deps'), '', 1).stderr, /only one/u);
@@ -50,13 +52,13 @@ async function checkModules() {
   await writeFile(file('src/broken.el'), '(js-module');
   assert.match(run(command('--prepare-deps'), '', 1).stderr, /broken\.el.*end-of-file/u);
   await rm(file('src/broken.el'));
-  await writeFile(file('src/unloaded.el'), '(error "Preparation must not evaluate user files")');
-  await writeFile(file('deps/ignored.el'), '(js-module "./ignored.mjs")');
+  await writeFile(file('src/unloaded.el'), unloaded);
+  await writeFile(file('deps/ignored.el'), ignored);
   await copyFile(new URL('js-project.el', import.meta.url), file('src/project.el'));
   assert.match(run(command('--prepare-deps')).stdout, /No JavaScript modules selected/u);
   for (const suffix of ['modules.js.gz', 'sources.json'])
     await assert.rejects(readFile(file('deps/@entries-' + suffix)), {code: 'ENOENT'});
-  const app = ['-l', 'src/project.el', '-e', '(project-answer)'];
+  const app = ['-l', 'src/project.el', '-e', projectAnswer];
   for (const [target, module] of [['node', './node.mjs'], ['browser', './web.mjs']]) {
     await copyFile(fixture, file(module));
     run(command('--target', target, '--prepare-deps'));
@@ -81,15 +83,15 @@ try {
     assert(!/evaluateClojure|clojureFunction/u.test(source), key + ' includes the Clojure adapter');
   }
   await checkModules();
-  const repl = run(['--hir'], "(* 6\n 7)\n(1+ *)\n(setq side t) 2\n(list * ** (boundp 'side))\n");
+  const repl = run(['--hir'], await read('launcher-repl.el'));
   assert.deepEqual(repl.stdout.trim().split(/\r?\n/u), ['42', '43', '(43 42 nil)']);
   assert.match(repl.stderr, /More than one/u);
   const saved = 'work.wasm.gz';
-  const load = run(['--native', '-l', 'launcher.el', '-e', '(list miriel-origin load-in-progress)',
-    '--eval', '(funcall miriel-add 40)', '--save-image', saved]);
+  const [origin, add40, add41, urlProbe, requireLauncher] = await inputs('launcher-image.el');
+  const load = run(['--native', '-l', 'launcher.el', '-e', origin, '--eval', add40, '--save-image', saved]);
   assert.equal(load.stdout.trim(), '(("launcher.el" t t) nil)\n42');
   assert(WebAssembly.validate(gunzipSync(await readFile(at(saved)))));
-  assert.equal(run(['--image', saved, '--hir', '--eval', '(funcall miriel-add 41)']).stdout.trim(), '43');
+  assert.equal(run(['--image', saved, '--hir', '--eval', add41]).stdout.trim(), '43');
   await copyFile(new URL('url.el', import.meta.url), at('url.el'));
   const targets = ['browser', 'node', 'wasi'];
   for (const target of targets) {
@@ -99,22 +101,22 @@ try {
     await copyFile(new URL(lib, import.meta.url), at(lib));
     run(['--target', target, '-l', 'url.el', '--save-image', image]);
     await rm(at(lib));
-    const markers = targets.map(key => `(intern-soft "${key}-response")`).join(' ');
-    assert.equal(run(['--image', image, '-e',
-      `(list (miriel-build-target) (miriel-host-kind) (test-url "/") ${markers})`]).stdout.trim(),
-    `(:${target} :node (${target}-response "/") ${targets.map(t => t === target ? t + '-response' : 'nil').join(' ')})`);
+    assert.equal(run(['--image', image, '-e', urlProbe]).stdout.trim(),
+      `(:${target} :node (${target}-response "/") ${targets.map(t => t === target ? t + '-response' : 'nil').join(' ')})`);
   }
+  const [answer, script, loaded, quit, typeError] = await inputs('launcher-eval.el');
   for (const name of ['bad', 'all,node', 'browser,browser', 'browser,', 'node,portable'])
-    assert.match(run(['--target', name, '-e', '42'], '', 1).stderr, /--target/u);
+    assert.match(run(['--target', name, '-e', answer], '', 1).stderr, /--target/u);
   assert.match(run(['--target', 'browser', '--target', 'node'], '', 1).stderr, /--target/u);
-  assert.equal(run(['-e', "(require 'launcher)", '-e', '(funcall miriel-add 40)']).stdout.trim(), 'launcher\n42');
-  assert.equal(run(['--script', '-', '-e', 'loaded'], '(setq loaded (list lexical-binding 42))').stdout.trim(), '(nil 42)');
-  run(['--eval', '(miriel-quit 7)'], '', 7);
-  run(['--eval', '(car 1)'], '', 1);
-  await writeFile(at('warn.el'), '(unknown-function)\n');
-  await writeFile(at('arity.el'), '(car)\n');
+  assert.equal(run(['-e', requireLauncher, '-e', add40]).stdout.trim(), 'launcher\n42');
+  assert.equal(run(['--script', '-', '-e', loaded], script).stdout.trim(), '(nil 42)');
+  run(['--eval', quit], '', 7);
+  run(['--eval', typeError], '', 1);
+  const [warn, arity, clean] = await inputs('launcher-lint.el');
+  await writeFile(at('warn.el'), warn + '\n');
+  await writeFile(at('arity.el'), arity + '\n');
   await writeFile(at('broken.el'), ')\n');
-  await writeFile(at('clean.el'), '(car (list 42))\n');
+  await writeFile(at('clean.el'), clean + '\n');
   run(['--lint', 'clean.el']);
   assert.match(run(['--lint', 'warn.el'], '', 2).stdout, /unknown-function/u);
   assert.match(run(['--lint', 'arity.el'], '', 3).stdout, /invalid-arity/u);

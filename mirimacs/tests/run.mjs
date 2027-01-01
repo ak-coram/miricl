@@ -31,6 +31,7 @@ const directory = await mkdtemp(path.join(tmpdir(), 'mirimacs-test-'));
 try {
   const result = await exercise({base: pathToFileURL(site + path.sep), target: 'node', directory,
     editorSource: await read('editor.el'),
+    expressions: await read('evaluate-expression.el'),
     nativeSource: await read('native-entry.lisp') + await read('native.lisp') + await read('preload.lisp'),
     historySource: await read('history.lisp'),
     charsetSource: await read('charset-map.el'), directorySource: await read('directories.el'),

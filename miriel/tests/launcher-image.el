@@ -1,0 +1,5 @@
+(list miriel-origin load-in-progress)
+(funcall miriel-add 40)
+(funcall miriel-add 41)
+(list (miriel-build-target) (miriel-host-kind) (test-url "/") (intern-soft "browser-response") (intern-soft "node-response") (intern-soft "wasi-response"))
+(require 'launcher)

@@ -1,0 +1,5 @@
+(+ 2 3)
+(+ * 4)
+(error "test failure")
+(+ 40 2)
+(car (process-lines "git" "--version"))

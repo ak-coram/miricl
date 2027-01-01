@@ -148,7 +148,7 @@
                        ;; exceed NAME_MAX. Both hashes cover the full inputs.
                        (if (and (plusp end) (<= (+ end 1 (length suffix)) 255))
                            (concatenate 'string
-                             (substitute-if-not (code-char 95)
+                             (substitute-if-not #\_
                                (lambda (c) (and (< (char-code c) 128) (or (alphanumericp c) (char= c #\-))))
                                (subseq name 0 end)) "-")
                            "")
@@ -231,7 +231,11 @@
                     (el-initialize-library file
                       (list* (source-lexical-p source nil) (editor-variable "read-symbol-shorthands") (cdr hit))))
                    ((editor-write-elw file source temp identity)
-                    (ignore-errors (editor-elw-store home identity (editor-read-file temp nil nil t))))))
+                    ;; This is a private compiler file. Its stream is local
+                    ;; to the VM and has no user-facing buffer or modes.
+                    (ignore-errors
+                      (with-open-file (in temp :element-type '(unsigned-byte 8))
+                        (editor-elw-store home identity (editor-read-octets in temp)))))))
         (ignore-errors (delete-file temp))))))
 
 (in-package #:cl-user)

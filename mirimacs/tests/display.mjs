@@ -98,7 +98,8 @@ assert.equal(echo.screen[0], 'abc');
 {
   const split = {...frame, x: 8, y: 0, width: 10, height: 3, column: 1, row: 0,
     lines: ['right'], faces: [[0, 5, 'font-lock-keyword-face']], region: {fromRow: 0, toRow: 0, from: 0, to: 5},
-    windows: [{...frame, x: 0, y: 0, width: 8, height: 3, column: 0, row: 0, lines: ['界']}]};
+    windows: [{...frame, x: 0, y: 0, width: 8, height: 3, column: 0, row: 0, lines: ['界'],
+      modeFields: [[1, 4]]}]};
   const view = layout(split, 18, 2);
   assert.equal(view.screen[0], '界     |right     ');
   assert.equal(view.column, 9);
@@ -112,6 +113,8 @@ assert.equal(echo.screen[0], 'abc');
   assert.equal(prompt.column, 14);
   assert.equal(windowTarget(prompt, 7, 0), undefined);
   assert.equal(windowTarget(view, 8, 0), undefined);
+  assert.deepEqual(windowTarget(view, 2, 2).highlight, {left: 1, width: 3, row: 2});
+  assert.equal(windowTarget(view, 10, 2).help, '2,2,8');
   const events = [], send = (...args) => events.push(args);
   const drag = startWindowDrag(windowTarget(view, 7.8, 1), send, 'mouse-1');
   drag(8.7, 1);
@@ -145,19 +148,26 @@ assert.equal(echo.screen[0], 'abc');
   const scrolled = layout({...marked, top: 1, fringe: {first: 'right', last: 'left'}}, 6, 4, view);
   assert.deepEqual(scrolled.screen.slice(0, 2), [' abc ↑', '↓xyz']);
   assert.equal(layout(exact, 6, 4, scrolled).screen[3].trim(), '');
-  const mode = layout({...frame, mode: '--  界abc', modeNameEnd: 8}, 20, 3);
-  assert.deepEqual(windowTarget(mode, 5, 3).highlight, {left: 4, width: 5, row: 3});
+  const mode = layout({...frame, mode: '--  界abc', modeFields: [[1, 2], [4, 7]]}, 20, 3);
+  assert.equal(windowTarget(mode, 0, 3).highlight, undefined);
+  assert.equal(windowTarget(mode, 1, 3).highlight.width, 1);
+  assert.deepEqual(windowTarget(mode, 5, 3).highlight, {left: 4, width: 4, row: 3});
+  assert.equal(windowTarget(mode, 5, 3).help, '3,4,0');
+  assert.equal(windowTarget(mode, 8, 3).highlight, undefined);
   assert.equal(windowTarget(mode, 9, 3).highlight, undefined);
+  const quiet = windowTarget({...mode, noHighlight: true}, 5, 3);
+  assert.equal(quiet.highlight, undefined);
+  assert.equal(quiet.help, '3,4,0');
   // Point can suppress the truncation sign, leaving a blank cell where
   // a wide glyph would not fit. Only painted glyphs have mouse actions.
-  const narrow = layout({...frame, mode: '--  a界', modeNameEnd: 6, lines: ['abcde界'],
+  const narrow = layout({...frame, mode: '--  a界', modeFields: [[4, 6]], lines: ['abcde界'],
     row: 0, column: 5, hover: [[0, 6, 0, false, true]]}, 6, 1);
   assert.equal(bufferTarget(narrow, 4, 0).highlight.width, 5);
   assert.equal(bufferTarget(narrow, 5, 0), undefined);
   assert.equal(windowTarget(narrow, 4, 1).highlight.width, 1);
   const blank = windowTarget(narrow, 5, 1);
   assert.equal(blank.highlight, undefined);
-  assert.ok(blank.index >= narrow.modeNameEnd);
+  assert.ok(blank.index >= narrow.modeFields[0][1]);
 }
 const edited = {...frame, lines: frame.lines.slice()};
 const original = layout(edited, 20, 3);
@@ -496,6 +506,8 @@ function tty() {
   await active;
 }
 
+const basic = (button, x, y) => '\x1b[M' + String.fromCharCode(button + 32, x + 32, y + 32);
+
 // SGR reports can share a read with keys or span any number of reads.
 // Drag backwards out of an inactive window, across a tab and a wide glyph.
 {
@@ -528,6 +540,7 @@ function tty() {
   input.write('\x1b[<0;9;1M\x1b[<32;13;');
   input.write('6M\x1b[<32;13;4M\x1b[<0;9;1m\x1b[<0;12;3M\x1b[<0;2;4m');
   input.write('\x1b[<17;20;7M\x1b[<17;20;7m');
+  input.write(basic(17, 12, 3) + basic(19, 12, 3));
   input.write('\x1b[<0;9;1M');
   output.emit('resize');
   input.write('\x1b[<0;11;1m');
@@ -539,7 +552,8 @@ function tty() {
     ['wheel', '-1'], ['wheel', '1'], ['mouse-3', '0,2,9'], ['echo-area', ''],
     ['window-click', '8,0,0,mouse-1'], ['window-click', '11,2,2,mouse-1'],
     ['window-width', '0,0,13'], ['window-width', '0,0,9'], ['window-height', '9,0,4'],
-    ['window-click', '19,6,9,C-mouse-2'], ['resize', ''], ['key', 'right'],
+    ['window-click', '19,6,9,C-mouse-2'], ['window-click', '11,2,2,C-mouse-2'],
+    ['resize', ''], ['key', 'right'],
     ['text', '\x1b[<0;2;1M\x1b[<0;2;1m'], ['key', 'b'],
   ]);
 }
@@ -553,7 +567,6 @@ function tty() {
     events.push([kind, value]);
     return prompt;
   }}, input, output, signals);
-  const basic = (button, x, y) => '\x1b[M' + String.fromCharCode(button + 32, x + 32, y + 32);
   input.write('\x1b' + basic(0, 1, 1) + basic(32, 3, 1) + basic(3, 3, 1));
   input.write(basic(2, 1, 1) + basic(3, 1, 1));
   input.end('\x1b[<0;11;24M\x1b[<0;11;24m\x1b[<0;245;1M\x1b[<0;245;1m');

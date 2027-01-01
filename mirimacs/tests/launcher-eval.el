@@ -1,0 +1,5 @@
+(princ (buffer-string))
+(message "diagnostic")
+(require 'radix-tree)
+(prin1 (list (buffer-name) (point) (buffer-live-p (get-buffer "--batch"))))
+(princ "done")

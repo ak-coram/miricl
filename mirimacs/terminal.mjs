@@ -43,7 +43,10 @@ function decode(send, mouse) {
         if (sequence.length === 1 && sequence.charCodeAt(0) >= 32) {
           fields.push(sequence === '\ufffd' ? NaN : sequence.charCodeAt(0) - 32);
           if (fields.length < 3) return;
-          release = fields[0] === 3;
+          // A basic release can retain Shift, Meta or Control. The
+          // original press already captured the button and modifiers.
+          release = (fields[0] & ~(4 | 8 | 16)) === 3;
+          if (release) fields[0] = 3;
         }
       } else if (/^\d$/u.test(sequence)) {
         fields[fields.length - 1] = (fields.at(-1) ?? 0) * 10 + Number(sequence);

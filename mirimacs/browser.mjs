@@ -237,14 +237,19 @@ function showTarget(target, moved) {
   // resting on a glyph. A redraw under a stationary pointer can clear
   // old help, but should never start a new callback by itself.
   const location = !drag && target?.help;
-  const retry = tooltip?.retry && tooltip.location === location && tooltip.runs === target?.runs;
+  // Mode lines and inactive windows cross the Worker boundary afresh on
+  // every frame. Keep an existing dwell at the same location, but never
+  // reuse a completed reply when the underlying help may have changed.
+  const pending = tooltip && tooltip.location === location && tooltip.title === undefined;
+  if (pending && tooltip.timer !== undefined) tooltip.runs = target.runs;
   if (tooltip && (tooltip.retry || tooltip.location !== location || tooltip.runs !== target?.runs)) {
     clearTimeout(tooltip.timer);
     tooltip = undefined;
   }
-  if (location && !tooltip && (moved || retry)) {
+  if (location && !tooltip && (moved || pending)) {
     const id = ++nextId;
     tooltip = {id, location, runs: target.runs, timer: setTimeout(() => {
+      tooltip.timer = undefined;
       send('help-echo', {id, location, revision});
     }, 120)};
   }

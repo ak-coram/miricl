@@ -841,6 +841,16 @@
                               2 (if replace 4 0) 2 '(unsigned-byte 8) 1 nil)
          (el-signal "file-already-exists" (list "File already exists" path))))))
 
+(defun editor-read-octets (in path &optional start end)
+  (let* ((size (file-length in))
+         (from (min (or start 0) size))
+         (to (min (or end size) size))
+         (bytes (make-array (max 0 (- to from)) :element-type '(unsigned-byte 8))))
+    (when (plusp from) (file-position in from))
+    (unless (= (read-sequence bytes in) (length bytes))
+      (editor-file-error path "Incomplete file read"))
+    bytes))
+
 (defun editor-read-file (path &optional start end octets)
   ;; A missing file and a file of length zero are distinct. Decode before
   ;; creating a buffer, so an invalid file cannot leave a partial visit.
@@ -849,13 +859,7 @@
     (:browser (when (editor-file-kind path) (editor-require-file-access path 4))))
   (handler-case
       (with-open-stream (in (or (editor-open-input path) (return-from editor-read-file nil)))
-        (let* ((size (file-length in))
-               (from (min (or start 0) size))
-               (to (min (or end size) size))
-               (bytes (make-array (max 0 (- to from)) :element-type '(unsigned-byte 8))))
-          (when (plusp from) (file-position in from))
-          (unless (= (read-sequence bytes in) (length bytes))
-            (editor-file-error path "Incomplete file read"))
+        (let ((bytes (editor-read-octets in path start end)))
           (if octets bytes (editor-file-text path bytes))))
     (file-error ()
       (when (editor-file-access-p path 0) (editor-require-file-access path 4))

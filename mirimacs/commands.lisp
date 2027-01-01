@@ -1559,17 +1559,21 @@
         while event unless (eq event *editor-display-event*)
         do (editor-handle-key event (el-single-key-description event))))
 
-(defun editor-mouse-position (coordinates)
+(defun editor-mouse-position (coordinates &optional help)
   (let* ((separator (or (position #\, coordinates) (el-error "Missing column")))
          (edge (position #\, coordinates :start (1+ separator)))
          (row (parse-integer coordinates :end separator))
          (column (parse-integer coordinates :start (1+ separator) :end edge))
          (x (if edge (parse-integer coordinates :start (1+ edge)) 0))
          (win (find-if (lambda (w) (and (= x (el-window-x w))
-                                         (<= 0 (- row (el-window-y w)) (1- (editor-body-height w)))))
+                                         (<= 0 (- row (el-window-y w))
+                                             (1- (if help (el-window-height w) (editor-body-height w))))))
                        (editor-leaves))))
     (unless (and win (<= 0 column))
       (el-error "Outside the viewport"))
+    (when (= (- row (el-window-y win)) (editor-body-height win))
+      (return-from editor-mouse-position
+        (editor-position-list win nil column (- row (el-window-y win)) 0 (el-intern "mode-line"))))
     (el-with-thread-buffer ((editor-window-buffer win))
       (let* ((y (- row (el-window-y win)))
              (top (editor-window-top win))
@@ -1579,26 +1583,53 @@
                        (+ (el-line-bound line nil) (or (first clip) 0) column))))
         (editor-position-list win pos column y (get-internal-real-time))))))
 
+(defun editor-mode-fields (name)
+  ;; Fixed display ranges, with the corresponding GNU mode-line construct
+  ;; and character offset within its expansion. Format only on demand.
+  (list '(0 1 "mode-line-modified" 0)
+        '(1 2 "mode-line-modified" 1)
+        (list 4 (+ 4 (length name)) "mode-line-buffer-identification" 0)))
+
+(defun editor-mode-hit (win index)
+  (el-with-thread-buffer ((editor-window-buffer win))
+    (loop for (start end field base) in (editor-mode-fields (el-buffer-name *el-buffer*))
+          when (and (<= start index) (< index end)) do
+            (let ((text (editor-format-mode-line (el-intern field) nil win))
+                  (at (+ base (- index start))))
+              (when (< at (length text)) (return (cons text at)))))))
+
+(defun editor-position-help (position)
+  (let* ((win (first position)) (pos (second position))
+         (mode (eq pos (el-intern "mode-line")))
+         (hit (when mode (editor-mode-hit win (car (third position)))))
+         (index (if mode (cdr hit) pos))
+         (entry (when index
+                  (el-get-char-property index (el-intern "help-echo") (or (car hit) win) nil t)))
+         (help (car entry)))
+    (cond ((el-string-p help) help)
+          ((el-function-p help)
+           (el-funcall help win (or (car hit) (cdr entry) *el-buffer*) index))
+          (help (eval-form help t))
+          (mode
+           (let ((default (editor-variable "mode-line-default-help-echo")))
+             (if (el-function-p default) (el-funcall default win) default))))))
+
 (defun editor-help-echo (coordinates)
   ;; Query only the hovered character. Like keyboard.c:show_help_echo,
-  ;; pass the actual overlay or buffer and evaluate forms lexically.
-  (let* ((position (editor-mouse-position coordinates))
-         (win (first position)) (pos (second position))
+  ;; pass the actual string, overlay or buffer and evaluate forms lexically.
+  (let* ((position (editor-mouse-position coordinates t))
+         (win (first position))
          (*editor-dispatching* nil) (*editor-redisplaying* t) (*editor-echo* *editor-echo*)
          (*el-match-data* *el-match-data*) (*el-match-buffer* *el-match-buffer*))
     (el-with-thread-buffer ((editor-window-buffer win))
-      (let* ((entry (el-get-char-property pos (el-intern "help-echo") win nil t))
-             (help (car entry)) (buffer *el-buffer*) (goal (el-buffer-goal buffer))
+      (let* ((buffer *el-buffer*) (goal (el-buffer-goal buffer))
              (scroll (el-intern "point-before-scroll")))
         ;; Both the callback and restoring point can end a scroll series
         ;; or reset the preferred column for vertical motion.
         (progv (list scroll) (list (el-binding-value scroll (el-value scroll)))
           (let ((saved (el-copy-marker (el-point))))
             (unwind-protect
-                 (let ((text (cond ((el-string-p help) help)
-                                   ((el-function-p help)
-                                    (el-funcall help win (or (cdr entry) buffer) pos))
-                                   (help (eval-form help t)))))
+                 (let ((text (editor-position-help position)))
                    (when (and (el-string-p text) (plusp (el-length text)))
                      (el-display-string
                       (if (el-get-text-property 0 (el-intern "help-echo-inhibit-substitution") text)
@@ -1637,18 +1668,6 @@
         ;; A further move against an already reached minimum is normal.
         (elisp-error (c)
           (unless (eq (el-error-symbol c) (el-intern "user-error")) (error c)))))))
-
-(defun editor-mode-hit (win index)
-  ;; Only a click needs the propertized string. The normal key reader
-  ;; consults its local map before looking up the global mode-line keys.
-  (el-with-thread-buffer ((editor-window-buffer win))
-    (let* ((end (+ 4 (length (el-buffer-name *el-buffer*))))
-           (field (cond ((< index 2) "mode-line-modified")
-                        ((<= 4 index (1- end)) "mode-line-buffer-identification"))))
-      (when field
-        (let ((text (editor-format-mode-line (el-intern field) nil win))
-              (at (if (< index 2) index (- index 4))))
-          (when (< at (length text)) (cons text at)))))))
 
 (defun editor-window-click (win x y index button)
   (let* ((col (- x (el-window-x win))) (row (- y (el-window-y win)))
@@ -1978,7 +1997,6 @@
               "row" (if prompt (el-window-height win) row)
               "column" (if prompt (+ (length label) (editor-prompt-cursor prompt)) col)
               "region" (and active (editor-region row col clips top))
-              "modeNameEnd" (+ 4 (length name))
               "mode" (format nil "~A~A  ~A    L~D C~D    (~A)"
                              (editor-mode-field #\* win) (editor-mode-field #\+ win)
                              name line (+ left col) (if (consp mode) (car mode) mode))
@@ -2009,8 +2027,13 @@
                                     collect (js:array (el-to-js (or (second clip) 0))
                                                       (el-to-js (or (third clip) 0)))))))
       (editor-display-patch frame lines (+ top offset) top clips win)
-      (when (and (equal *editor-target* "browser") (not (editor-variable "mouse-highlight")))
-        (js:define-data-property frame "noHighlight" (el-to-js t)))
+      (when (equal *editor-target* "browser")
+        (js:define-data-property
+         frame "modeFields" (apply #'js:array
+                                   (loop for (start end) in (editor-mode-fields name)
+                                         collect (js:array (el-to-js start) (el-to-js end)))))
+        (unless (editor-variable "mouse-highlight")
+          (js:define-data-property frame "noHighlight" (el-to-js t))))
       (when export
         (js:define-data-property frame "name" (el-to-js name))
         (js:define-data-property frame "text" (el-to-js (editor-export-text))))

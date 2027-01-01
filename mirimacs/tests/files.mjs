@@ -361,6 +361,8 @@ try {
   editor = null;
   process.chdir(at('sub'));
   editor = await openEditor({...options, file: 'copy.txt'});
+  await editor.vm.evaluateAsync(await readFile(new URL('elw.lisp', import.meta.url), 'utf8'),
+    {source: '/tests/elw.lisp', eof: true});
   if (process.platform !== 'win32') {
     // The same link now resolves inside the mount. Only an explicit
     // replacement may copy a regular file to the null device.

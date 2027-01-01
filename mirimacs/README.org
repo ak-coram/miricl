@@ -91,13 +91,34 @@ Both targets start with user initialization disabled, like =emacs -Q=.
 Node uses the host home. =--init-directory DIR= changes
 =user-emacs-directory= while leaving personal initialization disabled.
 
+When =load= or =require= reads a user =.el= or =.el.gz= library, mirimacs
+can save its compiled Wasm initializers in =elw-cache/= under
+=user-emacs-directory=. A cache hit skips compilation. An explicit
+=load= still runs the initializers. A repeated =require= of a feature
+already provided does neither. Evaluating a buffer or a selection
+does not populate this cache.
+
+Each compiler and editor build uses a cache directory keyed by its
+target, runtime and editor inputs. Filenames include SHA-256 hashes
+of the selected path and decoded source. Editing the source invalidates
+the entry even when the file timestamp is unchanged. The cache does
+not track changes to macros in other packages. Clear the affected
+entries after updating those macros.
+
+Node normally uses =~/.emacs.d/elw-cache/=. Project mounts skip the
+cache. In a browser the cache lives in the site's Cache Storage and
+can survive a page reload. The source must still be present on each
+load. Unavailable storage, invalid cache entries or literals requiring
+live objects leave the source usable. Only use a trusted cache directory.
+
 To use another compiler build, set =MIRICL_BUILD_DIR= to its directory.
 Node resolves relative names from the current directory. On Windows,
 paths can use backslashes or forward slashes on the current volume.
 Evaluated Lisp has access
-to the JavaScript host, so only evaluate trusted code. Interactive saving writes
-UTF-8, preserves a BOM and the detected line ending convention, checks
-the last visited contents and preserves ordinary file mode bits.
+to the JavaScript host, so only evaluate trusted code. Interactive text
+saves use UTF-8 and preserve the BOM and detected line endings. Raw
+binary visits preserve their bytes. Saving checks the last visited
+contents and preserves ordinary file mode bits.
 A conflicting disk edit leaves the buffer modified. Use =C-x C-w= with
 an unused name. A simultaneous change between the check and rename is
 still possible. Replacing a file can break hard links or lose extended

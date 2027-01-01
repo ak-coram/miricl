@@ -9,7 +9,7 @@ import {serve} from '../serve.mjs';
 import {reportHistory} from './history.mjs';
 import {runWorker} from './worker.mjs';
 
-async function exerciseApps({base, target, directory, historySource, nativeSource, hostSource, orgSource}) {
+async function exerciseApps({base, target, directory, historySource, nativeSource, hostSource, orgSource, inputs}) {
   const {openEditor} = await import(new URL('host.mjs', base));
   const image = new URL('mirimacs-' + target + '.wasm', base);
   const started = performance.now();
@@ -42,14 +42,15 @@ async function exerciseApps({base, target, directory, historySource, nativeSourc
     await run('ielm');
     const prompt = () => frame.lines.at(-1) === 'ELISP> ';
     check(!frame.echo && frame.mode.includes('*ielm*') && prompt(), 'Start IELM');
-    await submit('(+ 2 3)');
+    const [sum, previous, failure, recovery, gitVersion] = inputs;
+    await submit(sum);
     check(frame.lines.includes('5') && prompt(), 'Evaluate in IELM');
-    await submit('(+ * 4)');
+    await submit(previous);
     check(frame.lines.includes('9') && prompt(), 'Previous value in IELM');
-    await submit('(error "test failure")');
+    await submit(failure);
     check(frame.lines.some(line => line.includes('test failure') && !line.includes('(error')) && prompt(),
       'Report error in IELM');
-    await submit('(+ 40 2)');
+    await submit(recovery);
     check(frame.lines.includes('42') && prompt(), 'Recover in IELM');
     await run('dunnet');
     const atPrompt = () => frame.row === frame.lines.length - 1 &&
@@ -63,12 +64,12 @@ async function exerciseApps({base, target, directory, historySource, nativeSourc
     check(frame.mode.includes('*eshell*') && !/error|void-/iu.test(frame.echo), 'Start Eshell');
     await submit('echo mirimacs');
     check(frame.lines.includes('mirimacs'), 'Echo in Eshell');
-    await submit('echo (+ 40 2)');
+    await submit('echo ' + recovery);
     check(frame.lines.includes('42'), 'Evaluate in Eshell');
     await submit('echo $HOME');
     check(frame.lines.at(-2) === '/', 'Eshell home in an isolated editor');
     if (target === 'node') {
-      await submit('echo (car (process-lines "git" "--version"))');
+      await submit('echo ' + gitVersion);
       check(frame.lines.at(-2)?.startsWith('git version '), 'Synchronous process output in Eshell');
       await submit('git --version');
       check(frame.lines.at(-2)?.startsWith('git version '), 'External command in Eshell');
@@ -108,6 +109,7 @@ async function exerciseApps({base, target, directory, historySource, nativeSourc
 const site = path.resolve(process.argv[2] ?? 'build/mirimacs');
 const read = file => readFile(new URL(file, import.meta.url), 'utf8');
 const sources = {historySource: await read('history.lisp'), hostSource: await read('host.el'),
+  inputs: (await read('applications.el')).trimEnd().split(/\r?\n/u),
   orgSource: await read('org-commands.lisp'),
   nativeSource: await read('native-entry.lisp') + await read('applications.lisp')};
 for (const target of process.argv[3] ? [process.argv[3]] : ['node', 'browser']) {

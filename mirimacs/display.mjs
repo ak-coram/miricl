@@ -55,16 +55,15 @@ export function windowTarget(view, column, row) {
   // last blank cell as ordinary mode line, including on click.
   const index = column - x < win.modeColumns ? characterAt(win.mode, column - x, 8, 0, true) : win.mode.length;
   const axis = row < bottom ? 'row' : undefined;
-  let title = 'Select window · Middle click to maximize · Right click to close', highlight;
-  if (index < 2) {
-    title = index === 0 ? 'Toggle read-only' : 'Toggle buffer modification state';
-    highlight = {row, left: column, width: 1};
-  } else if (index >= 4 && index < win.modeNameEnd) {
-    title = 'Left click for previous buffer · Right click for next buffer';
-    highlight = {row, left: x + 4, width: Math.min(win.modeColumns, cells(win.mode, win.modeNameEnd)) - 4};
+  const field = !win.noHighlight && win.modeFields?.find(([start, end]) => start <= index && index < end);
+  let highlight;
+  if (field) {
+    const left = cells(win.mode, field[0]);
+    const right = Math.min(win.modeColumns, cells(win.mode, field[1]));
+    highlight = {row, left: x + left, width: right - left};
   }
   return {x, y, column, row, index, axis, highlight, limit: bottom + 1,
-    title: axis ? title + ' · Drag to resize' : title};
+    help: [row, index, x].join(','), runs: win.modeFields};
 }
 
 // Keep the pane under the original press. Send absolute edges, so a
@@ -414,7 +413,7 @@ function layoutWindow(frame, columns, rows, previous, active = true) {
     }
   }
   return {screen, ranges, faces: styles, rawFaces: faces?.slice(), row, rows,
-    mode, modeColumns: cells(screen[rows]), modeNameEnd: frame.modeNameEnd,
+    mode, modeColumns: cells(screen[rows]), modeFields: frame.modeFields,
     hover: frame.hover?.slice(), noHighlight: frame.noHighlight,
     trim, fringe, emptyLines, overflow, atRight, column: row < rows ? leftMargin + caret : caret,
     start, clips, raw: lines.slice(), columns, leftMargin, textColumns, top, scroll, tabWidth};
@@ -431,7 +430,7 @@ function layoutWindows(frame, columns, rows, previous) {
     const body = Math.max(1, height - 1);
     const view = layoutWindow(pane, width - Number(border), body, undefined, pane === frame);
     windows.push({x, y, width, height, columns: view.columns, rows: body, mode: pane.mode,
-      modeColumns: view.modeColumns, modeNameEnd: pane.modeNameEnd, start: view.start, clips: view.clips,
+      modeColumns: view.modeColumns, modeFields: pane.modeFields, start: view.start, clips: view.clips,
       trim: view.trim, emptyLines: view.emptyLines, hover: view.hover, noHighlight: view.noHighlight,
       leftMargin: view.leftMargin, textColumns: view.textColumns,
       raw: view.raw, tabWidth: view.tabWidth});
