@@ -203,6 +203,38 @@
              (unless (js:strict-equal hit js:+undefined+)
                (editor-js-octets (js:new (js:global "Uint8Array") (js:await-invoke hit "arrayBuffer"))))))))))
 
+;; During desktop startup this is t, or the enclosing compilation notice
+;; while a file initializer loads another library.
+(el-defvar (el-intern "mirimacs--compilation-progress") nil)
+
+(defun editor-compile-user-file (file compile-file)
+  (let* ((progress (el-intern "mirimacs--compilation-progress"))
+         (outer (el-value progress)))
+    (unless (and outer (eq *el-evaluation-mode* :native)
+                 (not (or *editor-prompt* (editor-variable "noninteractive")
+                          (editor-variable "inhibit-message"))))
+      (return-from editor-compile-user-file (funcall compile-file)))
+    (let* ((message (el-intern "message"))
+           (current (el-intern "current-message"))
+           (redisplay (el-intern "redisplay"))
+           ;; A warning may already have replaced the enclosing notice.
+           (previous (and (el-string-p outer) (el-funcall current)))
+           (notice (el-funcall message "Compiling %s..." file))
+           (done nil))
+      (progv (list progress) (list notice)
+        (unwind-protect
+             (progn
+               (el-funcall redisplay)
+               (multiple-value-prog1 (funcall compile-file) (setq done t)))
+          ;; Leave any newer message from the initializer or debugger alone.
+          (when (el-equal notice (el-funcall current))
+            (cond (previous
+                   (progv (list (el-intern "message-log-max")) (list nil)
+                     (el-funcall message "%s" previous)))
+                  (done (el-funcall message "%sdone" notice))
+                  (t (el-funcall message nil)))
+            (el-funcall redisplay)))))))
+
 (defun editor-load-user-library (key file source include)
   (declare (ignore key))
   (let* ((home (and *editor-elw-abi* (eq *el-evaluation-mode* :native)
@@ -213,7 +245,8 @@
                         (ignore-errors (editor-elw-identity file source)))))
     (unless identity
       (return-from editor-load-user-library
-        (eval-source source :file file :mode *el-evaluation-mode* :include include)))
+        (editor-compile-user-file file
+          (lambda () (eval-source source :file file :mode *el-evaluation-mode* :include include)))))
     ;; The FASL reader and writer use a private virtual file. Do not retain
     ;; data in the VM between loads or expose partially written entries.
     (let ((temp (concatenate 'string "/.mirimacs/" (editor-temp-token) ".elw")))
@@ -229,7 +262,7 @@
              (cond (hit
                     (el-initialize-library file
                       (list* (source-lexical-p source nil) (editor-variable "read-symbol-shorthands") (cdr hit))))
-                   ((editor-write-elw file source temp identity)
+                   ((editor-compile-user-file file (lambda () (editor-write-elw file source temp identity)))
                     ;; This is a private compiler file. Its stream is local
                     ;; to the VM and has no user-facing buffer or modes.
                     (ignore-errors

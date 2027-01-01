@@ -9,11 +9,18 @@
        (argument (el-intern "argument"))
        (closure (list (el-intern "lambda") (list argument) (list (el-intern "list") argument))))
   (assert *editor-elw-abi*)
-  (progv (list (el-intern "user-emacs-directory") count (el-intern "load-history"))
-      (list home 0 (editor-variable "load-history"))
+  (progv (list (el-intern "user-emacs-directory") count (el-intern "load-history")
+               (el-intern "mirimacs--compilation-progress") (el-intern "inhibit-redisplay")
+               (el-intern "message-log-max"))
+      (list home 0 (editor-variable "load-history") t t nil)
     (loop for lexical in '(nil t) for result in '(41 42) for n from 0 by 4 do
       (flet ((check (initializations &optional *el-allow-compilation*)
-               (el-load file nil t t)
+               ;; Cold and repaired entries announce compilation. Loading an
+               ;; existing initializer leaves the echo area alone.
+               (let ((*editor-echo* ""))
+                 (el-load file nil t t)
+                 (let ((notice (el-funcall (el-intern "current-message"))))
+                   (if *el-allow-compilation* (assert (search file notice)) (assert (null notice)))))
                (assert (= initializations (el-value count)))
                ;; The interactive reader and forward call must be native on
                ;; first use, even though anonymous closures retain their source.

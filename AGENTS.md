@@ -14,11 +14,13 @@
 
 ## Before accessing or changing anything
 
-- **Get explicit Git approval** for each local state change (including staging)
-  and every remote operation (including submodule updates). Implementation,
+- **Get explicit approval** for each local Git state change (including staging)
+  and each remote Git operation (including submodule updates). Implementation,
   integration, publication or deployment requests confer no Git approval.
-  Read-only local inspection and clean clones of the requested remote inside
-  this workspace are allowed, including for requested submodule additions.
+  Read-only GitHub queries via `gh` (including CI logs and artifact downloads)
+  are not remote Git operations. Use them without asking. Read-only local
+  inspection and clean clones of requested remotes inside this workspace are
+  also allowed, including for requested submodule additions.
 - Stay in the workspace and task-created temporary directories. Other
   folders, including the user's home and other projects, require explicit
   permission. Exclude submodules from discovery by default. Use specific

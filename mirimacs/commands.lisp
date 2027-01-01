@@ -1,4 +1,4 @@
-;;;; One text frame and a resumable single-line prompt. Both hosts
+;;;; One text frame and a resumable minibuffer. Both hosts
 ;;;; deliver the same event stream. No terminal reads in the command loop.
 (in-package #:miriel)
 
@@ -167,28 +167,19 @@
                 (cond ((and (member label '("error" "user-error") :test #'equal)
                             (el-string-p (second data)))
                        (second data))
-                      ((eq (car data) (el-intern "quit")) "Quit")
+                      ((el-condition-p (car data) (el-intern "quit")) (el-error-message-string data))
                       (t (format nil "~A~@[ ~A~]" label (when (cdr data) (print-elisp (cdr data)))))))))
   nil)
 
-(defstruct editor-prompt label callback complete (input "") (cursor 0) last-command)
+(defstruct editor-prompt label (input "") (cursor 0))
 
 (defun editor-set-prompt (prompt depth)
-  ;; Both resumable prompts and recursive reads activate the minibuffer.
-  ;; Keep its window and depth in sync while the display awaits input.
+  ;; Keep the minibuffer window and depth in sync while awaiting input.
   (let ((window (el-frame-minibuffer *editor-frame*))
         (buffer (editor-minibuffer depth)))
     (setf *editor-prompt* prompt *editor-minibuffer-depth* depth
           (el-window-contents window) buffer)
     (editor-remember-point window)))
-
-(defun editor-prompt (label callback &optional complete)
-  (unless (el-string-p label) (el-wrong-type "stringp" label))
-  (when *editor-prompt*
-    (el-signal "user-error" (list "Command attempted to use minibuffer while in minibuffer")))
-  (editor-set-prompt (make-editor-prompt :label (el-display-string label)
-                                        :callback callback :complete complete) 1)
-  nil)
 
 (def-el "mirimacs--read-in-minibuffer" (prompt text pos map default inherit)
   ;; The host takes its display snapshot on another thread. Publish the
@@ -203,36 +194,33 @@
 ;; Only the display snapshot lives here. The minibuffer holds the actual
 ;; text, properties and point while the command awaits another event.
 (def-el "mirimacs--minibuffer-view" (label text position)
-  (unless *editor-prompt* (editor-prompt label nil))
+  (unless *editor-prompt* (editor-set-prompt (make-editor-prompt) 1))
   (setf (editor-prompt-label *editor-prompt*) (el-display-string label)
         (editor-prompt-input *editor-prompt*) (el-display-string text)
         (editor-prompt-cursor *editor-prompt*) position)
   nil)
 
-(defun editor-hide-completions ()
-  (when (and *editor-prompt* (editor-variable "mirimacs--completion-window"))
-    (el-funcall (el-intern "mirimacs--hide-completions"))))
-
 (defun editor-cancel ()
-  (editor-hide-completions)
   (when *editor-prompt* (editor-set-prompt nil 0))
   (setq *editor-keys* #() *editor-raw-keys* #() *editor-single-start* 0 *editor-prefix* "")
   (editor-set "prefix-arg" nil))
 
-(defun editor-confirm (message callback)
-  (editor-prompt message
-    (lambda (answer)
-      (if (member answer '("y" "yes") :test #'string-equal)
-          (funcall callback)
-          (setq *editor-echo* "Canceled")))))
+(defun editor-confirm (message)
+  ;; Display confirmations also accept a single y followed by RET.
+  (let ((answer (el-funcall (el-intern "read-string") message nil (el-intern "yes-or-no-p-history"))))
+    (cond ((member (el-string answer) '("y" "yes") :test #'string-equal) t)
+          (t (setq *editor-echo* "Canceled") nil))))
 
 (defun editor-unsaved-p (buffer)
-  ;; Appending to the message log and clearing reusable minibuffers
-  ;; and work buffers can all leave their modified flags set.
+  ;; The log and the read-only completion list change as the editor
+  ;; generates output. Clearing reusable buffers also marks them modified.
   (cond ((not (el-buffer-modified buffer)) nil)
         ((el-buffer-file buffer) t)
-        ((eq (gethash (el-intern "major-mode") (el-buffer-locals buffer))
-             (el-intern "messages-buffer-mode")) nil)
+        ((let* ((locals (el-buffer-locals buffer))
+                (mode (gethash (el-intern "major-mode") locals)))
+           (or (eq mode (el-intern "messages-buffer-mode"))
+               (and (eq mode (el-intern "completion-list-mode"))
+                    (gethash (el-intern "buffer-read-only") locals)))) nil)
         ((plusp (el-text-size (el-buffer-text buffer))) t)
         ((member buffer *editor-minibuffers*) nil)
         (t (let ((pool (el-intern "work-buffer--list")))
@@ -240,46 +228,9 @@
                        (el-search-list buffer (el-value pool) :eq nil)))))))
 
 (def-el "mirimacs--quit" ()
-  (if (some #'editor-unsaved-p *el-buffers*)
-      (editor-confirm "Discard unsaved changes and quit? (yes or no) "
-                      (lambda () (setq *editor-quit* t)))
-      (setq *editor-quit* t)))
-
-(def-el "mirimacs--prompt" (label callback &optional complete)
-  (editor-prompt label (el-function callback) complete))
-
-(defun editor-prompt-key (prompt key &optional paste)
-  (editor-hide-completions)
-  (let ((input (editor-prompt-input prompt)) (cursor (editor-prompt-cursor prompt))
-        (previous (editor-prompt-last-command prompt)))
-    (setf (editor-prompt-last-command prompt) nil)
-    (flet ((replace-text (a b text)
-             (setf (editor-prompt-input prompt)
-                   (concatenate 'string (subseq input 0 a) text (subseq input b))
-                   (editor-prompt-cursor prompt) (+ a (length text)))))
-      (cond ((or paste (= 1 (length key))) (replace-text cursor cursor key))
-            ((and (editor-prompt-complete prompt)
-                  (member key '("TAB" "M-TAB" "C-M-i") :test #'equal))
-             (let ((result (el-funcall (editor-prompt-complete prompt) (subseq input 0 cursor))))
-               (when (el-string-p result) (replace-text 0 cursor (el-display-string result)))))
-            ((equal key "RET")
-             (editor-set-prompt nil 0)
-             (when (editor-prompt-callback prompt)
-               (editor-call-with-input (lambda () (funcall (editor-prompt-callback prompt) input)))))
-            ((equal key "DEL") (when (plusp cursor) (replace-text (1- cursor) cursor "")))
-            ((equal key "M-DEL")
-             (setf (editor-prompt-last-command prompt)
-                   (el-funcall (el-intern "mirimacs--prompt-backward-kill-word")
-                               (editor-prompt-label prompt) input cursor previous)))
-            ((equal key "delete") (when (< cursor (length input)) (replace-text cursor (1+ cursor) "")))
-            ((equal key "C-k") (replace-text cursor (length input) ""))
-            ((member key '("C-f" "right") :test #'equal)
-             (setf (editor-prompt-cursor prompt) (min (length input) (1+ cursor))))
-            ((member key '("C-b" "left") :test #'equal)
-             (setf (editor-prompt-cursor prompt) (max 0 (1- cursor))))
-            ((member key '("C-a" "home") :test #'equal) (setf (editor-prompt-cursor prompt) 0))
-            ((member key '("C-e" "end") :test #'equal) (setf (editor-prompt-cursor prompt) (length input)))
-            ((equal key "escape") (editor-cancel))))))
+  (when (or (not (some #'editor-unsaved-p *el-buffers*))
+            (editor-confirm "Discard unsaved changes and quit? (yes or no) "))
+    (setq *editor-quit* t)))
 
 ;; Use the resolved function as the key. Redefining a primitive in Elisp
 ;; must replace its interactive spec, including through aliases.
@@ -298,7 +249,7 @@
                     "set-frame-width")
                    (,(read-elisp "(set-frame-property--interactive \"Frame height: \" (frame-height))")
                     "set-frame-height")
-                   ("" "undo" "newline" "kill-line" "yank" "beginning-of-buffer" "end-of-buffer" "eval-buffer"
+                   ("" "undo" "newline" "yank" "beginning-of-buffer" "end-of-buffer" "eval-buffer"
                     "widen" "do-auto-save")
                    ("r" "kill-region" "kill-ring-save" "copy-region-as-kill" "delete-region" "eval-region"
                     "narrow-to-region" "base64-encode-region" "base64url-encode-region" "base64-decode-region")
@@ -544,37 +495,24 @@
                    (when (and primitive (member command (mapcar #'el-intern '("save-buffer" "write-file"))))
                      (el-funcall (el-intern "mirimacs--save-message"))))))
              (finish (args)
-               ;; Resume through the display's confirmation prompt.
                (let* ((target (and primitive
                                    (member command (mapcar #'el-intern '("rename-file" "copy-file"
                                                                         "add-name-to-file" "make-symbolic-link")))))
                       (path (cond (target (editor-rename-target (first args) (second args)
                                                                 (eq command (el-intern "rename-file"))))
                                   ((and primitive (eq command (el-intern "write-region"))) (third args)))))
-                 (if (and path (editor-entry-exists-p path))
-                     (editor-confirm (format nil "File ~A already exists, overwrite anyway? (yes or no) " path)
-                                     (lambda ()
-                                       (if target (setf (third args) t) (setf (car (last args)) nil))
-                                       (invoke args)))
-                     (invoke args))))
-             (accept (type text next)
-               (setq record t)
-               (cond ((char= type #\x)
-                      (multiple-value-bind (datum pos eof) (read-elisp text)
-                        (when (or eof (/= (el-skip-space text pos (length text)) (length text)))
-                          (el-error "Expected one expression"))
-                        (funcall next datum)))
-                     ((char= type #\b)
-                      (let ((buffer (el-live-buffer (if (equal text "") *el-buffer* text))))
-                        (if (and (eq command (el-intern "kill-buffer")) (editor-unsaved-p buffer))
-                            (editor-confirm "Discard unsaved changes? (yes or no) "
-                                            (lambda () (funcall next buffer)))
-                            (funcall next (el-buffer-name buffer)))))
-                     ((and (char= type #\B) (equal text "")) (funcall next (el-buffer-name (el-other-buffer))))
-                     ((find type "fFG")
-                      (when (equal text "") (el-error "File name required"))
-                      (funcall next (editor-expand-file-name text)))
-                     (t (funcall next text))))
+                 (cond ((and path (editor-entry-exists-p path))
+                        (when (editor-confirm (format nil "File ~A already exists, overwrite anyway? (yes or no) " path))
+                          (if target (setf (third args) t) (setf (car (last args)) nil))
+                          (invoke args)))
+                       ((and primitive *editor-dispatching* (eq command (el-intern "kill-buffer")))
+                        ;; A minibuffer hook can reassign the name during confirmation.
+                        (let ((buffer (el-live-buffer (first args))))
+                          (if (editor-unsaved-p buffer)
+                              (when (editor-confirm "Discard unsaved changes? (yes or no) ")
+                                (invoke (list buffer)))
+                              (invoke args))))
+                       (t (invoke args)))))
              (arguments (start args)
                (if (>= start (length spec)) (finish (nreverse args))
                    (let ((kind (char spec start))
@@ -616,39 +554,19 @@
                                      (more key)))
                                   ((and arg (char= kind #\N)) (more (editor-prefix-number arg)))
                                   ((and (not arg) (char= kind #\Z)) (more nil))
-                                  ((or (find kind "zZ") (not *editor-dispatching*)
-                                       (not (or primitive (eq command (el-intern "eval-expression")))))
+                                  (t
                                    (setq record t)
                                    (more (el-funcall (el-intern "mirimacs--read-argument")
-                                                     (char-code kind) label)))
-                                  (t (display-prompt kind label #'more)))))
+                                                     (char-code kind) label (and primitive *editor-dispatching*)))))))
                          (otherwise
                           (let ((code (char-code kind)))
                             (el-signal
                              "error" (list (el-format-message
                                             "Invalid control letter `%c' (#o%03o, #x%04x) in interactive calling string"
-                                            code code code))))))))))
-             (display-prompt (kind label next)
-               (let (prompt)
-                 (editor-prompt
-                  label
-                  (lambda (text)
-                    (if (and (char= kind #\f)
-                             (or (equal text "") (not (editor-entry-exists-p text))))
-                        (editor-set-prompt prompt 1)
-                        (accept kind text next)))
-                  (case kind
-                    ((#\f #\F #\G) (el-intern "mirimacs--complete-file"))
-                    ((#\B #\b) (el-intern "mirimacs--complete-buffer"))
-                    (#\x (el-intern "mirimacs--complete-expression"))))
-                 (setq prompt *editor-prompt*)
-                 nil)))
+                                            code code code)))))))))))
       (cond ((and primitive (eq command (el-intern "save-buffer")) (not (el-buffer-file *el-buffer*)))
-             (editor-prompt "File to save in: "
-                            (lambda (path)
-                              (editor-save path)
-                              (el-funcall (el-intern "mirimacs--save-message")))
-                            (el-intern "mirimacs--complete-file")))
+             (editor-save (el-string (el-funcall (el-intern "mirimacs--read-file-name") "File to save in: ")))
+             (el-funcall (el-intern "mirimacs--save-message")))
             ((not (stringp spec))
              (let* ((before *editor-input-count*) (args (and spec (editor-eval-interactive fn spec readers))))
                (when (/= before *editor-input-count*) (setq record t))
@@ -1441,8 +1359,7 @@
         while (editor-execute-sequence nil recursive)))
 
 (def-el "mirimacs--command-loop" ()
-  ;; Nested reads must resume on the calling command's stack. The outer
-  ;; display's callback prompts would return before reading any input.
+  ;; Nested command loops use the ordinary Elisp command definitions.
   (let ((*editor-dispatching* nil) (*editor-redisplaying* nil))
     (editor-set "prefix-arg" nil)
     (editor-command-loop t)))
@@ -1528,11 +1445,8 @@
 
 (defun editor-handle-key (event key)
   (when (equal key "C-g") (editor-cancel))
-  (if *editor-prompt*
-      (editor-prompt-key *editor-prompt* key)
-      (progn
-        (editor-set "last-input-event" event)
-        (editor-call-with-input (lambda () (editor-execute-sequence event))))))
+  (editor-set "last-input-event" event)
+  (editor-call-with-input (lambda () (editor-execute-sequence event))))
 
 (defvar *editor-touch-events*
   '("touchscreen-begin" "touchscreen-update" "touchscreen-end" "touchscreen-cancel"))
@@ -1790,7 +1704,7 @@
          ;; A native window close must reach the same unsaved-buffer
          ;; check even during a prefix or after rebinding C-x C-c.
          (editor-cancel)
-         (el-funcall (el-intern "mirimacs--quit")))
+         (editor-call-with-input (lambda () (el-funcall (el-intern "mirimacs--quit")))))
         ((equal kind "key") (editor-key value))
         ((member kind *editor-touch-events* :test #'equal) (editor-touch kind value))
         ((equal kind "echo-keys")
@@ -1804,18 +1718,17 @@
          (when (plusp (length value))
            (editor-handle-key (list (el-intern "xterm-paste") value) nil)))
         ((equal kind "text")
-         (if *editor-prompt* (editor-prompt-key *editor-prompt* value t)
-             (when (plusp (length value))
-               (editor-cancel)
-               (setq *editor-echo* "")
-               (el-undo-boundary)
-               (editor-set "this-command" (el-intern "yank"))
-               (when (and (editor-variable "delete-selection-mode")
-                          (el-funcall (el-intern "use-region-p")))
-                 (el-funcall (el-intern "delete-active-region")))
-               (el-insert value)
-               (editor-post-command)
-               (editor-set "last-command" (el-intern "yank")))))
+         (when (plusp (length value))
+           (editor-cancel)
+           (setq *editor-echo* "")
+           (el-undo-boundary)
+           (editor-set "this-command" (el-intern "yank"))
+           (when (and (editor-variable "delete-selection-mode")
+                      (el-funcall (el-intern "use-region-p")))
+             (el-funcall (el-intern "delete-active-region")))
+           (el-insert value)
+           (editor-post-command)
+           (editor-set "last-command" (el-intern "yank"))))
         ((member kind *editor-mouse-events* :test #'equal)
          (when (or (not *editor-composing*) (editor-reading-keys-p))
            ;; The resumable key reader runs on another thread. Share the

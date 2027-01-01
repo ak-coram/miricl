@@ -8,7 +8,7 @@
          (loop for name in '("eval-expression" "eval-last-sexp"
                              "save-buffers-kill-terminal"
                              "keyboard-quit" "next-line" "previous-line" "undo" "write-file"
-                             "save-buffer" "find-file" "kill-line" "delete-backward-char"
+                             "save-buffer" "find-file" "delete-backward-char"
                              "backward-delete-char-untabify" "set-mark-command")
                for symbol = (el-intern name)
                collect (cons symbol (el-function symbol)))))
@@ -104,11 +104,9 @@
   (el-funcall (el-intern "tty-register-default-colors"))
   (editor-enable-file-visits)
   (setq *editor-display-commands* (make-hash-table :test 'eq))
-  ;; These display commands call the installed GNU definitions.
-  (dolist (name '("set-input-method" "toggle-input-method" "emacs-version"))
-    (push (cons (el-intern name)
-                (el-function (el-intern (concatenate 'string "mirimacs--" name))))
-          display))
+  ;; The display adds the running build revision to GNU's version.
+  (push (cons (el-intern "emacs-version") (el-function (el-intern "mirimacs--emacs-version")))
+        display)
   (dolist (entry display)
     (let ((fn (el-function (car entry))) (adapter (cdr entry)))
       (unless (eq fn adapter)

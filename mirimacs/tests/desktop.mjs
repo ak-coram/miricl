@@ -69,6 +69,7 @@ async function testAdapter() {
   await writeFile(file, 'original');
   const attach = desktop({args: ['--chdir', directory, 'notes.txt'], program: path.join(site, 'node.mjs')});
   let frame, error, colors, copied = '';
+  let compilingInit = false;
   const clipboard = {
     set(text, type) {assert.equal(type, 'text'); copied = text;},
     get(type) {assert.equal(type, 'text'); return copied;},
@@ -77,12 +78,16 @@ async function testAdapter() {
     if (data.error) error = data.error;
     if (data.frame) frame = data.frame;
     if (data.frame?.colors) colors = data.frame.colors;
+    if (data.kind === 'redisplay' && /^Compiling .*\/init\.el\W*$/u.test(data.frame.echo))
+      compilingInit = true;
   }});
   async function input(kind, value = '') {
     await send({kind, value, columns: 84, rows: 24});
     assert.ifError(error);
   }
   await input('start');
+  // The earlier launches used ~/.mirimacs, so ~/.mirimacs.d/init.el is still cold.
+  assert.ok(compilingInit, 'Show compilation of init.el before startup finishes');
   assert.equal(await readFile(trace, 'utf8'), initTrace('.mirimacs.d'));
   assert.match(frame.mode, /notes\.txt/u);
   assert.equal(frame.lines[0], 'original');

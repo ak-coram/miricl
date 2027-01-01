@@ -99,11 +99,23 @@ try {
   await command('C-f');
   assert.equal(minibufferDepth(), 1);
   await send('text', '../');
+  // An existing directory is an exact match. GNU completion offers
+  // its children on the second TAB.
+  assert.match((await send('key', 'TAB')).echo, /^Find file: \.\.\/ .*not unique/iu);
   const choices = await send('key', 'TAB');
-  assert.equal(choices.echo, 'Find file: ../');
   assert.ok(choices.windows?.some(win => win.mode.includes('*Completions*') &&
     win.lines.some(line => line.includes('one.txt')) && win.lines.some(line => line.includes('sub/'))));
   assert.ok(!(await send('key', 'C-g')).windows);
+  // A partial prefix with no further common characters needs just one TAB.
+  await command('C-f');
+  await send('text', '../o');
+  const partial = await send('key', 'TAB');
+  assert.equal(partial.echo, 'Find file: ../o');
+  assert.ok(partial.windows?.some(win => win.mode.includes('*Completions*') &&
+    win.lines.some(line => line.includes('one.txt')) && win.lines.some(line => line.includes('other-link'))));
+  assert.ok(!(await send('key', 'C-g')).windows);
+  // The generated list must not prompt to discard unsaved changes.
+  await command('k', '*Completions*');
   assert.equal(minibufferDepth(), 0);
   assert.equal(visited(), '/sub/one.txt');
   await command('C-f');
@@ -113,16 +125,23 @@ try {
   assert.equal(minibufferDepth(), 0);
   assert.equal(visited(), '/sub/one.txt');
   await command('C-w');
-  assert.equal(await complete('~/on'), 'Write file: ~/one.txt');
+  assert.equal(await complete('~'), 'Write file: ~/');
+  assert.equal(await complete('on'), 'Write file: ~/one.txt');
+  assert.equal((await send('key', 'M-p')).echo, 'Write file: ../sub/one.txt');
+  assert.equal((await send('key', 'M-n')).echo, 'Write file: ~/one.txt');
   await send('key', 'C-g');
   await command('b');
   assert.equal(await complete('*scr'), 'Switch to buffer: *scratch*');
   await send('key', 'RET');
   await save();
+  assert.equal((await send('key', 'up')).echo, 'File to save in: ../sub/one.txt');
+  assert.equal((await send('key', 'down')).echo, 'File to save in: ');
   assert.equal(await complete('/su'), 'File to save in: /sub/');
   await send('key', 'C-g');
   await command('k');
   assert.equal(await complete('one.t'), 'Kill buffer: one.txt');
+  assert.equal((await send('key', 'M-p')).echo, 'Kill buffer: *scratch*');
+  assert.equal((await send('key', 'M-n')).echo, 'Kill buffer: one.txt');
   await send('key', 'C-g');
   await command('b', 'one.txt');
   await send('key', 'M-:');
@@ -133,6 +152,11 @@ try {
 
   await send('text', '界\n');
   assert.equal(await disk(file), original);
+  await command('k');
+  assert.match((await send('key', 'RET')).echo, /Discard unsaved changes/u);
+  await send('key', 'C-g');
+  assert.equal(visited(), '/sub/one.txt');
+  assert.equal(modified(), true);
   await save();
   const written = '\ufeff界\r\nα😀\r\nend';
   assert.equal(await disk(file), written);
@@ -268,6 +292,17 @@ try {
   const listing = await send('key', 'RET');
   assert.match(listing.mode, /Dired by name/u);
   assert.ok(listing.lines.some(line => line.endsWith('entry.txt') && !line.includes('Unk  0  0000')));
+  await send('key', 'C-u');
+  await command('4');
+  await send('key', 'd');
+  await send('text', '-al');
+  await send('key', 'RET');
+  assert.equal((await send('key', 'M-p')).echo, 'Dired in other window (directory): listing/');
+  await send('key', 'C-g');
+  await send('key', 'C-u');
+  await command('d');
+  assert.equal((await send('key', 'up')).echo, 'Dired listing switches: -al');
+  await send('key', 'C-g');
   const entry = '/listing/entry.txt';
   assert.ok(editor.vm.elispFunction('dired-goto-file')(entry));
   await send('key', 'm');
@@ -320,6 +355,15 @@ try {
   assert.equal(editor.vm.elispFunction('window-hscroll')(), columns + 30 - wide.column);
   await send('key', 'C-a');
   assert.equal(editor.vm.elispFunction('window-hscroll')(), 0);
+
+  // Another buffer can claim the name while the discard prompt is open.
+  assert.match((await command('k', 'wide.txt')).echo, /Discard unsaved changes/u);
+  editor.vm.elispFunction('rename-buffer')('renamed');
+  editor.vm.elispFunction('append-to-buffer')('wide.txt', 1, 2);
+  await send('text', 'yes');
+  await send('key', 'RET');
+  assert.equal(visitedName('/wide.txt'), false);
+  assert.equal(editor.vm.elispFunction('kill-buffer')('wide.txt'), true);
 
   // C-x C-s must preserve the bytes of a binary visit, including CRLF.
   const binary = Buffer.of(0x61, 0, 0xc3, 0xa9, 13, 10, 0xff);

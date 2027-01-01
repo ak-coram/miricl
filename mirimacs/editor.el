@@ -274,98 +274,43 @@
             (:browser "Saved %s for this session. Use Download to keep a copy."))
            (buffer-file-name)))
 
-;; A prompt is resumed by the display on each keystroke.  Complete its
-;; text up to point without entering a recursive minibuffer read.
-(defvar mirimacs--completion-window nil)
-(defvar completion-show-help)
-(defvar completions-highlight-face)
-
-(defun mirimacs--prompt-backward-kill-word (label text cursor previous)
-  ;; Callback prompts store only their input string and cursor.  Run
-  ;; the ordinary kill command on the editable text, keeping consecutive
-  ;; kills together without changing the enclosing command's state.
-  (let ((last-command previous) (this-command 'backward-kill-word) (deactivate-mark nil))
-    (with-temp-buffer
-      (insert text)
-      (goto-char (1+ cursor))
-      (backward-kill-word 1)
-      (mirimacs--minibuffer-view label (buffer-string) (1- (point)))
-      this-command)))
-
-(defun mirimacs--hide-completions ()
-  (let ((window mirimacs--completion-window))
-    (setq mirimacs--completion-window nil)
-    (when (and (window-live-p window) (window-parent window)
-               (eq (window-buffer window) (get-buffer "*Completions*")))
-      (delete-window window))))
-
-(defun mirimacs--show-completions (matches prefix)
-  ;; Use the standard list mode and layout. Its usual navigation help
-  ;; assumes a recursive minibuffer with its own keymap.
-  (let ((standard-output (get-buffer-create "*Completions*"))
-        (inhibit-read-only t)
-        (completion-show-help nil)
-        (completions-highlight-face nil))
-    (unless (get-buffer-window standard-output)
-      (setq mirimacs--completion-window
-            (condition-case nil (split-window-below) (error nil)))
-      (when mirimacs--completion-window
-        (set-window-buffer mirimacs--completion-window standard-output)))
-    (when (get-buffer-window standard-output)
-      (with-current-buffer standard-output
-        (setq buffer-undo-list t)
-        (erase-buffer))
-      (display-completion-list (sort matches #'string-lessp) prefix)
-      (with-current-buffer standard-output
-        (goto-char (point-min))
-        (set-buffer-modified-p nil)
-        (setq buffer-read-only t)))))
-
-(defun mirimacs--try-completion (input table &optional predicate)
-  (let ((result (try-completion input table predicate)))
-    (when (and completion-auto-help (equal result input) (> (minibuffer-depth) 0))
-      (let ((matches (all-completions input table predicate)))
-        (when (cdr matches)
-          (mirimacs--show-completions matches
-                                      (if (eq table #'completion-file-name-table)
-                                          (file-name-nondirectory input)
-                                        input)))))
-    result))
-
-(defun mirimacs--complete-file (input)
-  ;; Only the connected user's home is available for tilde expansion.
+;; The display starts with an empty file name.  Keep the connected
+;; user's home as the only completion for a bare tilde.
+(defvar completion-fail-discreetly)
+(defvar minibuffer-completing-file-name)
+(defun mirimacs--file-name-table (input predicate action)
   (if (and (string-prefix-p "~" input) (not (file-name-directory input)))
-      (and (equal input "~") "~/")
-    (let ((completion-ignore-case read-file-name-completion-ignore-case))
-      (mirimacs--try-completion input #'completion-file-name-table))))
+      (complete-with-action action '("~/") input predicate)
+    (completion-file-name-table input predicate action)))
 
-(defun mirimacs--dired-directory (command label switches)
-  (let ((dir default-directory))
-    (mirimacs--prompt
-     label
-     (lambda (value)
-       (funcall command (if (equal value "") dir (substitute-in-file-name value))
-                (unless (equal switches "") switches)))
-     #'mirimacs--complete-file)))
+(defun mirimacs--read-file-name (prompt &optional existing)
+  (let ((completion-ignore-case read-file-name-completion-ignore-case)
+        (minibuffer-completing-file-name t)
+        (completion-fail-discreetly existing)
+        ;; A dangling symlink is a valid source for rename-file.
+        (require-match (and existing (lambda (path) (or (file-symlink-p path) (file-exists-p path)))))
+        name)
+    (while (or (null name) (and existing (equal name "")))
+      (setq name (completing-read prompt #'mirimacs--file-name-table nil require-match
+                                  nil 'file-name-history)))
+    name))
 
-(defun mirimacs--read-dired (command label prefix)
-  ;; Follow dired-read-dir-and-switches without a recursive minibuffer.
-  (if prefix
-      (mirimacs--prompt
-       "Dired listing switches: "
-       (lambda (switches) (mirimacs--dired-directory command label switches)))
-    (mirimacs--dired-directory command label nil)))
+(defun mirimacs--read-dired (label)
+  (let* ((switches (when current-prefix-arg (read-string "Dired listing switches: ")))
+         (dir (mirimacs--read-file-name label)))
+    (list (if (equal dir "") default-directory (substitute-in-file-name dir))
+          (unless (equal switches "") switches))))
 
-(defun mirimacs--dired (&optional prefix)
-  (interactive "P")
-  (mirimacs--read-dired #'dired "Dired (directory): " prefix))
+(defun mirimacs--dired (directory switches)
+  (interactive (mirimacs--read-dired "Dired (directory): "))
+  (dired directory switches))
 
-(defun mirimacs--dired-other-window (&optional prefix)
-  (interactive "P")
-  (mirimacs--read-dired #'dired-other-window "Dired in other window (directory): " prefix))
+(defun mirimacs--dired-other-window (directory switches)
+  (interactive (mirimacs--read-dired "Dired in other window (directory): "))
+  (dired-other-window directory switches))
 
-;; Count only command loops. Search and callback prompts also display
-;; text in the echo area, but have no recursive edit to return from.
+;; Count only command loops. Isearch also displays text in the echo
+;; area, but has no recursive edit to return from.
 (defvar mirimacs--recursive-edits nil)
 
 (defun recursion-depth ()
@@ -546,9 +491,9 @@
           (when (window-live-p origin-window)
             (select-window origin-window t))
           (when read-minibuffer-restore-windows
-            (let ((mirimacs--completion-window (get-buffer-window "*Completions*")))
-              (unless (memq mirimacs--completion-window windows)
-                (mirimacs--hide-completions)))))))))
+            (let ((window (get-buffer-window "*Completions*")))
+              (when (and (window-live-p window) (window-parent window) (not (memq window windows)))
+                (delete-window window)))))))))
 
 (defun mirimacs--read-batch-line (prompt)
   ;; Only the Node launcher supplies stdin. An embedded batch editor
@@ -647,8 +592,18 @@
       (setq name (completing-read prompt coding-system-alist nil t nil 'coding-system-history)))
     (intern name)))
 
-(defun mirimacs--read-argument (code prompt)
-  (cond ((eq code ?a) (intern (completing-read prompt obarray #'fboundp t)))
+(defun mirimacs--read-argument (code prompt &optional display)
+  (cond ((and display (memq code '(?f ?F ?G)))
+         (let ((name (mirimacs--read-file-name prompt (eq code ?f))))
+           (when (equal name "") (error "File name required"))
+           (expand-file-name name)))
+        ((and display (memq code '(?b ?B)) (not read-buffer-function))
+         ;; Supply the default without adding it to the display prompt.
+         (let ((completion-ignore-case read-buffer-completion-ignore-case)
+               (buffer (if (eq code ?b) (current-buffer) (other-buffer))))
+           (completing-read prompt #'internal-complete-buffer nil (eq code ?b) nil
+                            'buffer-name-history (buffer-name buffer))))
+        ((eq code ?a) (intern (completing-read prompt obarray #'fboundp t)))
         ((eq code ?b) (read-buffer prompt (if (minibufferp) (other-buffer) (current-buffer)) t))
         ((eq code ?B) (read-buffer prompt (other-buffer)))
         ((eq code ?C) (read-command prompt))
@@ -666,57 +621,6 @@
         ((eq code ?x) (read-minibuffer prompt))
         ((eq code ?X) (eval-minibuffer prompt))))
 
-(defun mirimacs--complete-buffer (input)
-  (let ((completion-ignore-case read-buffer-completion-ignore-case))
-    (mirimacs--try-completion input (mapcar #'buffer-name (buffer-list))
-                              (when (equal input "")
-                                (lambda (name) (not (string-prefix-p " " name)))))))
-
-(defun mirimacs--complete-expression (input)
-  (with-syntax-table emacs-lisp-mode-syntax-table
-    (let ((start (length input)))
-      (while (and (> start 0)
-                  (memq (char-syntax (aref input (1- start))) '(?w ?_)))
-        (setq start (1- start)))
-      (when (< start (length input))
-        (let ((match (mirimacs--try-completion
-                      (substring input start) obarray
-                      (when (and (> start 0) (eq (aref input (1- start)) ?\())
-                        #'fboundp))))
-          (when (stringp match) (concat (substring input 0 start) match)))))))
-
-(defun mirimacs--read-input-method (label default callback)
-  (mirimacs--prompt
-   (format-prompt label default)
-   (lambda (input)
-     (let* ((name (if (equal input "") default input))
-            (method (and name (car (assoc-string name input-method-alist t)))))
-       (unless method (error "No valid input method is specified"))
-       (add-to-history 'input-method-history method)
-       (funcall callback method)))
-   (lambda (input)
-     (let ((completion-ignore-case t))
-       (mirimacs--try-completion input input-method-alist)))))
-
-(defun mirimacs--set-input-method ()
-  (interactive)
-  (mirimacs--read-input-method
-   "Select input method" (or (car input-method-history) default-input-method)
-   (lambda (method) (set-input-method method t))))
-
-(defun mirimacs--toggle-input-method (&optional arg)
-  (interactive "P")
-  (let ((default (or (car input-method-history) default-input-method)))
-    (if (and (not arg) (or current-input-method default))
-        (toggle-input-method nil t)
-      (when (and (equal current-input-method default) (cdr input-method-history))
-        (setq default (cadr input-method-history)))
-      (mirimacs--read-input-method
-       "Input method" default
-       (lambda (method)
-         (if default-input-method (activate-input-method method)
-           (set-input-method method t)))))))
-
 (defun mirimacs--emacs-version (&optional here)
   (interactive "P")
   ;; Put the image revision before the target so it fits in the echo area.
@@ -725,7 +629,8 @@
     (funcall-interactively #'emacs-version here)))
 
 (defun eval-expression (expression &optional insert-value)
-  (interactive "xEval: ")
+  ;; Use GNU's reader and history, but send the value to the display.
+  (interactive (list (read--expression "Eval: ")))
   (let ((value (eval expression t)))
     (if insert-value (insert (prin1-to-string value))
       (message "%S" value))

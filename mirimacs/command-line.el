@@ -269,7 +269,10 @@
           inhibit-startup-screen t
           command-line-args (cons (concat invocation-directory invocation-name)
                                   (append script (nreverse actions) (when kill '("--kill")))))
-    (unless (or batch no-init) (mirimacs--initialize-user init-dir))
+    (unless (or batch no-init)
+      ;; Only the desktop has attached its display during initialization.
+      (let ((mirimacs--compilation-progress (and graphical t)))
+        (mirimacs--initialize-user init-dir)))
     (let ((inhibit-startup-buffer-menu t))
       (if batch
           (let ((mirimacs--batch-sigint (mirimacs--sigint-handler)))
