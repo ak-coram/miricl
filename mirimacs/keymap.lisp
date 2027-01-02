@@ -222,7 +222,7 @@
                     (lambda (item) (when (el-string-p item) (return-from prompt item))))
     nil))
 
-(defun el-map-keymap-entries (function keymap &optional local)
+(defun el-keymap-entries (keymap &optional local)
   ;; Save entries before invoking user callbacks. substitute-key-definition
   ;; can modify the very map it is visiting.
   (let (entries tail)
@@ -236,7 +236,11 @@
                      ((el-char-table-p item) (el-map-char-table #'record item))
                      ((and (vectorp item) (not (el-string-p item)))
                       (loop for v across item for i from 0 do (record i v))))))))
-    (dolist (pair (nreverse entries))
+    (values (nreverse entries) tail)))
+
+(defun el-map-keymap-entries (function keymap &optional local)
+  (multiple-value-bind (entries tail) (el-keymap-entries keymap local)
+    (dolist (pair entries)
       (el-funcall function (car pair) (cdr pair)))
     tail))
 
@@ -763,6 +767,13 @@
                      "mouse-1" "mouse-2" "mouse-3" "mouse-4" "mouse-5")
               :test #'equal))))
 
+(defun el-keymap-search-child (binding)
+  ;; Most command symbols name functions. Read the live first cell as
+  ;; EL-INDIRECT would, then let EL-KEYMAP resolve aliases without loading.
+  (let ((value (if (and binding (symbolp binding)) (el-symbol-function binding) binding)))
+    (unless (or (null value) (functionp value))
+      (el-keymap value))))
+
 (defun el-keymap-search (maps initial &optional (definition nil matchp) noindirect no-menus)
   ;; Visit prefixes in increasing length within each map. A shared
   ;; submap can have several prefixes, so detect cycles per path.
@@ -773,25 +784,27 @@
           (unless level (setq level (nreverse next) next nil))
           (let* ((frame (pop level)) (prefix (car frame)) (path (cdr frame)))
             (unless matchp (push (cons (coerce (reverse prefix) 'vector) (car path)) found))
-            (el-map-keymap-entries
-             (lambda (key raw)
-               (let* ((binding (el-key-element raw nil))
-                      (child (el-keymap binding))
-                      (value (if noindirect raw binding))
-                      (match (and matchp (or (el-eq value definition)
-                                            (and (consp definition) (el-equal value definition))))))
-                 (when (or child match)
-                   (let* ((fold (and (not (eq initial prefix)) (integerp key) (eql (car prefix) meta)))
-                          (keys (if fold (cons (logior key (ash 1 27)) (cdr prefix))
-                                    (cons key prefix))))
-                     (when match (push (reverse keys) found))
-                     (when (and child (not (member child path :test #'eq))
-                                (not (and no-menus (null prefix) (el-mouse-prefix-p key))))
-                       ;; After combining ESC and an event, ESC itself
-                       ;; is no longer a prefix of the resulting sequence.
-                       (let ((entry (cons keys (cons child (if (and fold (not matchp)) (cdr path) path)))))
-                         (if fold (push entry level) (push entry next))))))))
-             (car path))))))
+            (dolist (pair (el-keymap-entries (car path)))
+              (let* ((key (car pair)) (raw (cdr pair))
+                     (binding (if (consp raw) (el-key-element raw nil) raw))
+                     (child (el-keymap-search-child binding))
+                     (value (if noindirect raw binding))
+                     (match (and matchp
+                                 (or (if (and (symbolp value) (symbolp definition))
+                                         (eq value definition)
+                                         (el-eq value definition))
+                                     (and (consp definition) (el-equal value definition))))))
+                (when (or child match)
+                  (let* ((fold (and (not (eq initial prefix)) (integerp key) (eql (car prefix) meta)))
+                         (keys (if fold (cons (logior key (ash 1 27)) (cdr prefix))
+                                   (cons key prefix))))
+                    (when match (push (reverse keys) found))
+                    (when (and child (not (member child path :test #'eq))
+                               (not (and no-menus (null prefix) (el-mouse-prefix-p key))))
+                      ;; After combining ESC and an event, ESC itself
+                      ;; is no longer a prefix of the resulting sequence.
+                      (let ((entry (cons keys (cons child (if (and fold (not matchp)) (cdr path) path)))))
+                        (if fold (push entry level) (push entry next))))))))))))
     (nreverse found)))
 
 (defun el-where-is-candidates (definition maps noindirect no-menus)

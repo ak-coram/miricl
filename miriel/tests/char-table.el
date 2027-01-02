@@ -40,6 +40,13 @@
    (and (not (aref table #x10000)) (eq (aref table #x10001) 'wide)
         (eq (aref table #x1ffff) 'middle) (eq (aref table #x20001) 'wide)
         (eq (aref table (max-char)) 'wide)) 'range)
+  (dolist (index (list 'bad (1+ most-positive-fixnum) -1 (1+ (max-char))))
+    (miriel-char-table-check
+     (and (condition-case err (progn (aref table index) nil)
+            (wrong-type-argument
+             (equal err (list 'wrong-type-argument (if (fixnump index) 'characterp 'fixnump) index))))
+          (eq (aref table (max-char)) 'wide))
+     'invalid-index))
   (set-char-table-extra-slot table 0 parent)
   (let ((copy (copy-sequence table)))
     (aset copy #x1ffff nil)

@@ -131,13 +131,59 @@
   #@(global.set $value-count (local.get $count))
   #@(throw $transfer))
 
-;; Matching packed integer lanes and file elements have the same little-endian
-;; two's complement representation. Charge actual bytes, bounding even 128-bit
-;; lanes; partial final file elements do not advance the stream.
+;; Transfer a checked region of a general vector. Return the length of the
+;; completed prefix. A non-scalar or out-of-range value must reach ordinary
+;; WRITE-BYTE with all preceding elements committed to the stream.
+(define-runtime-function $file-vector-strip
+    (($vector (ref $vector)) ($first i32) ($data :digits) ($position i32)
+     ($count i32) ($width i32) ($bits i32) ($write i32)) (i32)
+  (:locals ($done i32) ($item :nullable-object) ($lo i64) ($hi i64)
+           ($i i32) ($byte i32) ($signed i32))
+  #@(local.set $signed (i32.lt_s (local.get $bits) (i32.const 0)))
+  #@(block $stop (loop $next
+    (if (local.get $write)
+      (then
+        (local.set $item (array.get $vector (local.get $vector) (i32.add (local.get $first) (local.get $done))))
+        ,(wat-decode-scalar-integer '$item '$lo '$stop)
+        (br_if $stop (i32.and (i32.eqz (local.get $signed)) (i64.lt_s (local.get $lo) (i64.const 0))))
+        (if (i32.lt_u (local.get $width) (i32.const 8))
+          (then (br_if $stop (i64.ne (local.get $lo) (call $array-extend-lane (local.get $lo) (local.get $bits))))))
+        (local.set $i (i32.const 0))
+        (loop $put
+          (array.set $digits (local.get $data) (i32.add (local.get $position) (local.get $i))
+            (i32.and (i32.wrap_i64 (local.get $lo)) (i32.const 255)))
+          (local.set $lo (i64.shr_s (local.get $lo) (i64.const 8)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $put (i32.lt_u (local.get $i) (local.get $width)))))
+      (else
+        ;; Start at the sign byte and extend through both halves. The file
+        ;; region contains whole elements of at most 128 bits.
+        (local.set $i (local.get $width))
+        (local.set $lo (i64.const 0))
+        (local.set $hi (i64.const 0))
+        (loop $get
+          (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+          (local.set $byte (array.get $digits (local.get $data) (i32.add (local.get $position) (local.get $i))))
+          ,(wat-fail-when #@(i32.gt_u (local.get $byte) (i32.const 255)) :malformed-form)
+          (if (i32.and (i32.and (local.get $signed) (i32.ge_u (local.get $byte) (i32.const 128)))
+                (i32.eq (i32.add (local.get $i) (i32.const 1)) (local.get $width)))
+            (then (local.set $lo (i64.const -1)) (local.set $hi (i64.const -1))))
+          (local.set $hi (i64.or (i64.shl (local.get $hi) (i64.const 8)) (i64.shr_u (local.get $lo) (i64.const 56))))
+          (local.set $lo (i64.or (i64.shl (local.get $lo) (i64.const 8)) (i64.extend_i32_u (local.get $byte))))
+          (br_if $get (local.get $i)))
+        (array.set $vector (local.get $vector) (i32.add (local.get $first) (local.get $done))
+          (call $array-box-wide (local.get $lo) (local.get $hi) (local.get $signed)))))
+    (local.set $position (i32.add (local.get $position) (local.get $width)))
+    (local.set $done (i32.add (local.get $done) (i32.const 1)))
+    (br_if $next (i32.lt_u (local.get $done) (local.get $count)))))
+  #@(local.get $done))
+
+;; Charge actual bytes, bounding even 128-bit lanes. Partial final file
+;; elements do not advance the stream. Resolve both sides after each grant.
 (define-runtime-function $file-sequence
     (($sequence :nullable-object) ($stream :nullable-object) ($first i32) ($stop i32) ($write i32)) (i32)
   (:locals ($bounds (ref null $digits)) ($entry (ref null $source-entry)) ($buffer (ref null $text-stream))
-           ($data (ref null $digits)) ($blocks (ref null $array-blocks)) ($kind i32) ($width i32)
+           ($data :digits) ($storage :nullable-object) ($blocks (ref null $array-blocks)) ($kind i32) ($width i32)
            ($signed i32) ($strip i32) ($offset i32) ($position i32) ($end i32) ($n i32) ($i i32) ($byte i32))
   #@(block $ordinary
     (br_if $ordinary (i32.ne (call $tag (local.get $stream)) (i32.const 44)))
@@ -155,13 +201,17 @@
       (br_if $ordinary (i32.ne (local.get $width) (array.get $digits (local.get $bounds) (i32.const 1))))
       (br_if $ordinary (i32.eqz (i32.and (array.get $digits (local.get $bounds) (i32.const 0))
         (select (i32.const 2) (i32.const 1) (local.get $write)))))
-      (call $packed-region (local.get $sequence) (local.get $first) (local.get $strip) (i32.const 1))
-      (local.set $kind) (local.set $offset) (local.set $blocks)
-      (br_if $ordinary (ref.is_null (local.get $blocks)))
+      (call $array-region (local.get $sequence) (local.get $first) (local.get $strip) (i32.const 1))
+      (local.set $kind) (local.set $offset) (local.set $storage)
+      (br_if $ordinary (ref.is_null (local.get $storage)))
       (local.set $signed (i32.mul (local.get $width) (select (i32.const -8) (i32.const 8)
         (array.get $digits (local.get $bounds) (i32.const 2)))))
-      (br_if $ordinary (i32.ne (local.get $signed) (array.get $digits (global.get $array-widths) (local.get $kind))))
-      (br_if $ordinary (i32.gt_u (i32.add (local.get $offset) (local.get $strip)) (i32.div_u (i32.const -1) (local.get $width))))
+      (if (local.get $kind)
+        (then
+          ;; Only matching packed lanes have the file's byte representation.
+          (br_if $ordinary (i32.ne (local.get $signed) (array.get $digits (global.get $array-widths) (local.get $kind))))
+          (br_if $ordinary (i32.gt_u (i32.add (local.get $offset) (local.get $strip)) (i32.div_u (i32.const -1) (local.get $width))))
+          (local.set $blocks (ref.cast (ref $array-blocks) (local.get $storage)))))
       (local.set $entry (ref.cast (ref $source-entry) (struct.get $obj $a
         (ref.cast (ref $obj) (struct.get $obj $a (ref.cast (ref $obj) (local.get $stream)))))))
       (local.set $buffer (ref.cast (ref null $text-stream) (struct.get $source-entry $buffer (local.get $entry))))
@@ -181,19 +231,27 @@
         (if (i32.eqz (local.get $n))
           (then (br_if $one (local.get $write)) (return (local.get $first))))
         (local.set $strip ,(wat-unsigned-min '(local.get $strip) '(local.get $n)))
-        (local.set $n (i32.mul (local.get $strip) (local.get $width)))
-        (local.set $offset (i32.mul (local.get $offset) (local.get $width)))
-        (local.set $i (i32.const 0))
-        (loop $copy
-          (if (local.get $write)
-            (then (array.set $digits (local.get $data) (i32.add (local.get $position) (local.get $i))
-              (i32.wrap_i64 (call $array-slot-get (ref.as_non_null (local.get $blocks)) (i32.add (local.get $offset) (local.get $i)) (i32.const 3)))))
-            (else
-              (local.set $byte (array.get $digits (local.get $data) (i32.add (local.get $position) (local.get $i))))
-              ,(wat-fail-when #@(i32.gt_u (local.get $byte) (i32.const 255)) :malformed-form)
-              (call $array-slot-set (ref.as_non_null (local.get $blocks)) (i32.add (local.get $offset) (local.get $i))
-                (i32.const 3) (i64.extend_i32_u (local.get $byte)))))
-          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $copy (i32.lt_u (local.get $i) (local.get $n))))
+        (if (i32.eqz (local.get $kind))
+          (then
+            (local.set $strip (call $file-vector-strip (ref.cast (ref $vector) (local.get $storage))
+              (local.get $offset) (local.get $data) (local.get $position) (local.get $strip)
+              (local.get $width) (local.get $signed) (local.get $write)))
+            (br_if $one (i32.eqz (local.get $strip)))
+            (local.set $n (i32.mul (local.get $strip) (local.get $width))))
+          (else
+            (local.set $n (i32.mul (local.get $strip) (local.get $width)))
+            (local.set $offset (i32.mul (local.get $offset) (local.get $width)))
+            (local.set $i (i32.const 0))
+            (loop $copy
+              (if (local.get $write)
+                (then (array.set $digits (local.get $data) (i32.add (local.get $position) (local.get $i))
+                  (i32.wrap_i64 (call $array-slot-get (ref.as_non_null (local.get $blocks)) (i32.add (local.get $offset) (local.get $i)) (i32.const 3)))))
+                (else
+                  (local.set $byte (array.get $digits (local.get $data) (i32.add (local.get $position) (local.get $i))))
+                  ,(wat-fail-when #@(i32.gt_u (local.get $byte) (i32.const 255)) :malformed-form)
+                  (call $array-slot-set (ref.as_non_null (local.get $blocks)) (i32.add (local.get $offset) (local.get $i))
+                    (i32.const 3) (i64.extend_i32_u (local.get $byte)))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $copy (i32.lt_u (local.get $i) (local.get $n))))))
         (local.set $position (i32.add (local.get $position) (local.get $n)))
         (struct.set $obj $n (ref.cast (ref $obj) (local.get $stream)) (local.get $position))
         (if (local.get $write)
@@ -585,6 +643,6 @@
   ($stream-sequence-transfer-cl) ($stream-broadcast-sequence-cl)
   ($stream-sequence-arguments) ($stream-forward-overlap) ($read-string-sequence) ($stream-sequence-bounds)
   ($stream-sequence-text-body) ($stream-sequence-text) ($stream-sequence-transfer)
-  ($file-sequence) ($check-output-string) ($try-buffered-string-write) ($write-stream-sequence-leaf) ($stream-sequence-metadata)
+  ($file-vector-strip) ($file-sequence) ($check-output-string) ($try-buffered-string-write) ($write-stream-sequence-leaf) ($stream-sequence-metadata)
   ($stream-sequence-metadata-primitive) ($stream-sequence-metadata-value)
   ($write-stream-sequence) ($stream-sequence-apply) ($fixed-stream-write))

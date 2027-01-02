@@ -154,6 +154,7 @@
 (setf *clos-primitives* (append *clos-primitives* '(%%javascript-pretty)))
 (setf *clos-primitives* (append *clos-primitives*
                                '(%%set-slot-value %%slot-boundp %%slot-exists-p %%slot-makunbound)))
+(setf *clos-primitives* (append *clos-primitives* '(%%simple-string-flags)))
 
 (defun clos-primitive-op (name) (position name *clos-primitives*))
 

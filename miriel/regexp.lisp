@@ -363,6 +363,21 @@
           when (or pair data) do (push (cdr pair) data) (push (car pair) data))
     (list* start end data)))
 
+(defun el-regexp-retry-position (pc cont s i low fold)
+  (declare (type vector s) (type (integer 0 *) i low))
+  ;; Only a greedy single-character repeat saves a range of positions.
+  ;; Closing captures cannot affect a following literal. Skip mismatches
+  ;; in retry order and let the matcher close the groups at the chosen
+  ;; position, including LOW when the range is exhausted.
+  (let ((literal (loop for item = (car pc)
+                       do (cond ((and (null pc) cont) (setq pc (pop cont)))
+                                ((and (consp item) (eq (car item) :capture)) (pop pc))
+                                (t (return item))))))
+    (when (integerp literal)
+      (loop while (and (> i low) (not (el-regexp-literal-p literal s i fold)))
+            do (decf i)))
+    i))
+
 (defun el-regexp-at (pc captures s start i high point fold table properties longest)
   ;; PC is the current sequence. CONT holds the tails to resume after
   ;; nested groups. Each choice saves a cursor into the register undo log,
@@ -444,8 +459,15 @@
               (loop until (eq log (third choice)) for entry = (pop log)
                     do (setf (aref captures (car entry)) (cdr entry)))
               (unless choice (return best))
-              (setq pc (first choice) cont (second choice) i (fourth choice))
-              (if (> i (fifth choice)) (decf (fourth choice)) (pop choices)))))))))
+              ;; Scan only after a literal failed at the end of the run.
+              ;; If it matched and the suffix failed, looking ahead on
+              ;; every retry could double the work of case folding.
+              (let ((next (fourth choice)) (low (fifth choice)))
+                (setq pc (first choice) cont (second choice)
+                      i (if (and (> next low) (integerp item) (= i (1+ next)))
+                            (el-regexp-retry-position pc cont s next low fold)
+                            next))
+                (if (> i low) (setf (fourth choice) (1- i)) (pop choices))))))))))
 
 (defun el-regexp-branch-literal (branch)
   ;; Only direct literals are mandatory. Walk nested groups and repeats
@@ -529,8 +551,7 @@
   (and (consp item) (eq (car item) :repeat) (eq (second item) :any)
        (null (fourth item)) :line))
 
-(defun el-match-string-indices (regexp string start &optional backward (low start)
-                                (high (length string)) point longest properties)
+(defun el-match-string-indices (regexp string start backward low high point longest properties)
   (unless (el-string-p regexp) (el-wrong-type "stringp" regexp))
   (multiple-value-bind (program groups syntax minimum leading) (el-regexp-parse regexp)
     (el-match-regexp-program program groups syntax minimum leading
@@ -671,7 +692,7 @@
   (when (and start (not (integerp start))) (el-wrong-type "fixnump" start))
   (let ((pos (cond ((null start) 0) ((minusp start) (+ (length string) start)) (t start))))
     (unless (<= 0 pos (length string)) (el-signal "args-out-of-range" (list string start)))
-    (let ((data (el-match-string-indices regexp string pos nil pos (length string) nil longest)))
+    (let ((data (el-match-string-indices regexp string pos nil pos (length string) nil longest nil)))
       (when (and data (not inhibit-modify)
                  (not (el-value (el-intern-literal "inhibit-changing-match-data"))))
         (setq *el-match-data* data *el-match-buffer* nil))

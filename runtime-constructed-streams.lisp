@@ -338,7 +338,8 @@
       #@(return (local.get $other)))
     (write-byte
       (wat-arity 2)
-      #@(drop (call $require-integer (local.get $stream)))
+      ;; The file writer reads magnitude limbs after a scalar fast-path miss.
+      #@(drop (call $require-bit-integer (local.get $stream)))
       #@(call $write-byte-stream (local.get $stream) (call $car (call $cdr (local.get $args))))
       #@(return (local.get $stream)))
     ((file-length file-position file-string-length stream-external-format)

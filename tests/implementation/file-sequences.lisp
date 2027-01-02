@@ -21,4 +21,6 @@
            (delete-file path))))
   (check-transfer '(signed-byte 8) -128 127 128)
   (check-transfer '(unsigned-byte 8) 128 255 :invalid)
+  ;; Both signs cross the signed 64-bit boundary without filling a 128-bit lane.
+  (check-transfer '(signed-byte 128) (- (1+ (ash 1 63))) (ash 1 64) (ash 1 127))
   t)

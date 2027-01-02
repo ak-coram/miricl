@@ -121,14 +121,7 @@
           (call $fasl-text-bytes (local.get $value) (i32.const 0))
           (br $string-done))
         (call $fasl-byte (i32.const 11)) (call $fasl-uleb (call $simple-string-length (local.get $chars)))
-        (call $reserve (call $simple-string-length (local.get $chars)))
-        (local.set $i (i32.const 0))
-        (block $copy-done (loop $copy
-          (br_if $copy-done (i32.eq (local.get $i) (call $simple-string-length (local.get $chars))))
-          (i32.store8 (i32.add (global.get $cursor) (local.get $i))
-            (call $simple-string-code (local.get $chars) (local.get $i)))
-          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $copy)))
-        (global.set $cursor (i32.add (global.get $cursor) (call $simple-string-length (local.get $chars)))))
+        (global.set $cursor (i32.add (global.get $cursor) (call $simple-string-octets (local.get $chars)))))
       (struct.set $cons $cdr (ref.cast (ref $cons) (local.get $strings)) (local.get $value))
       (return)))
   #@(if (call $keywordp (local.get $value))
@@ -439,10 +432,8 @@
         (i32.sub (struct.get $fasl-reader $end (local.get $state)) (local.get $position))) :reader-syntax)
       (if (i32.eq (local.get $tag) (i32.const 11))
         (then
-          (local.set $chars (array.new_default $digits (local.get $size)))
-          (array.copy $digits $digits (local.get $chars) (i32.const 0)
-            (struct.get $fasl-reader $data (local.get $state)) (local.get $position) (local.get $size))
-          (local.set $value (call $text (ref.as_non_null (local.get $chars)))))
+          (local.set $value (call $slice (struct.get $fasl-reader $data (local.get $state))
+            (local.get $position) (local.get $size))))
         (else
           (local.set $start (global.get $cursor)) (call $reserve (local.get $size))
           (block $done (loop $copy (br_if $done (i32.eq (local.get $i) (local.get $size)))

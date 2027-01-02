@@ -2857,7 +2857,7 @@
  ((seq) (vectorp seq) (length (el-string-data seq))))
 (el-guarded-entries
  (el-register "aref" '(array index) #'el-aref)
- ((array index) (vectorp array) (el-aref array index)))
+ ((array index) (or (vectorp array) (el-char-table-p array)) (el-aref array index)))
 (el-primitives
  ("aset" (array index value) el-aset)
  ("cl-subseq" (sequence start &optional end) el-subseq))

@@ -123,6 +123,29 @@
   #@(return_call $array-checked-character-code (i32.wrap_i64
     (call $array-slot-get (call $packed-blocks (local.get $text)) (local.get $index) (i32.const 5)))))
 
+;; Native modules and raw FASL strings hold one byte per character.
+;; Check the storage once, then validate each live lane before narrowing.
+;; Leave the scratch cursor in place for the caller.
+(define-runtime-function $simple-string-octets (($text :nullable-object)) (i32)
+  (:locals ($size i32) ($blocks (ref $array-blocks)) ($i i32) ($chunk v128) ($byte i32))
+  #@(local.set $size (call $simple-string-length (local.get $text)))
+  #@(local.set $blocks (call $packed-blocks (local.get $text)))
+  #@(call $reserve (local.get $size))
+  #@(block $tail (loop $copy
+    (br_if $tail (i32.gt_u (i32.add (local.get $i) (i32.const 4)) (local.get $size)))
+    (local.set $chunk (array.get $array-blocks (local.get $blocks) (i32.shr_u (local.get $i) (i32.const 2))))
+    ,(wat-fail-when #@(v128.any_true (i32x4.gt_u (local.get $chunk) (i32x4.splat (i32.const 255)))) :malformed-form)
+    (i32.store align=1 (i32.add (global.get $cursor) (local.get $i))
+      (i32x4.extract_lane 0
+        (i8x16.shuffle 0 4 8 12 0 0 0 0 0 0 0 0 0 0 0 0 (local.get $chunk) (local.get $chunk))))
+    (local.set $i (i32.add (local.get $i) (i32.const 4))) (br $copy)))
+  #@(block $done (loop $last (br_if $done (i32.eq (local.get $i) (local.get $size)))
+    (local.set $byte (call $packed-word32-get (local.get $blocks) (local.get $i)))
+    ,(wat-fail-when #@(i32.gt_u (local.get $byte) (i32.const 255)) :malformed-form)
+    (i32.store8 (i32.add (global.get $cursor) (local.get $i)) (local.get $byte))
+    (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $last)))
+  #@(local.get $size))
+
 (define-runtime-function $simple-string-set-code (($text :nullable-object) ($index i32) ($code i32)) ()
   (wat-fail-when #@(i32.ge_u (local.get $index) (call $simple-string-length (local.get $text))) :malformed-form)
   #@(call $array-slot-set (call $packed-blocks (local.get $text)) (local.get $index) (i32.const 5)
@@ -466,6 +489,45 @@
     (then (return (call $text (array.new_default $digits (i32.const 0))))))
   #@(local.get $result))
 
+;; OR the caller's small flags indexed by the live character codes. NIL
+;; means no answer, including an out-of-alphabet character or an unlabelled
+;; entry. Simple storage has fixed bounds, but neither input is frozen
+;; across a checkpoint. Callers needing a single observation must verify it.
+(define-runtime-function $simple-string-flags
+    (($text :nullable-object) ($labels :nullable-object)) (:nullable-object)
+  (:locals ($flags i32) ($code i32) ($n i32) ($limit i32) ($i i32) ($start i32)
+           ($blocks (ref $array-blocks)) ($table (ref $vector)) ($size i32) ($item :nullable-object))
+  #@(if (i32.ne (call $tag (local.get $text)) (i32.const 10))
+    (then
+      (if (call $stringp-native (local.get $text)) (then (return (ref.null eq))))
+      (call $type-fail (local.get $text) (call $symbol (i32.const ,(runtime-symbol-id 'string)))
+        (i32.const ,(runtime-error-code :expected-designator)))))
+  #@(local.set $n (call $simple-string-length (local.get $text)))
+  #@(local.set $blocks (call $packed-blocks (local.get $text)))
+  #@(call $vector-checked-data-length (local.get $labels))
+  #@(local.set $size) #@(local.set $table)
+  #@(block $done (loop $next
+    (br_if $done (i32.eq (local.get $i) (local.get $n)))
+    (local.set $start (local.get $i))
+    (local.set $limit (call $sequence-strip-limit (i32.sub (local.get $n) (local.get $i)) (i32.const 1)))
+    (if (i32.eqz (local.get $limit)) (then (return (ref.null eq))))
+    (local.set $limit (i32.add (local.get $i) (local.get $limit)))
+    (block $unknown (loop $scan
+      (local.set $code (call $array-checked-character-code
+        (i32.wrap_i64 (call $array-slot-get (local.get $blocks) (local.get $i) (i32.const 5)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $unknown (i32.ge_u (local.get $code) (local.get $size)))
+      (local.set $item (array.get $vector (local.get $table) (local.get $code)))
+      (br_if $unknown (i32.eqz (ref.test (ref i31) (local.get $item))))
+      (local.set $flags (i32.or (local.get $flags) (i31.get_s (ref.cast (ref i31) (local.get $item)))))
+      (br_if $unknown (i32.lt_s (local.get $flags) (i32.const 0)))
+      (br_if $scan (i32.lt_u (local.get $i) (local.get $limit)))
+      (call $sequence-strip-complete (i32.sub (local.get $i) (local.get $start)) (i32.const 1))
+      (br $next)))
+    (call $sequence-strip-complete (i32.sub (local.get $i) (local.get $start)) (i32.const 1))
+    (return (ref.null eq))))
+  #@(ref.i31 (local.get $flags)))
+
 (define-runtime-section string-runtime-wat ()
   #@(global $cl-kernel-functions-ready (mut i32) (i32.const 0))
   ($bootstrap-string-equal)
@@ -476,8 +538,9 @@
     (string-case-table-values *string-downcase-ranges*)
     (runtime-word-table '$string-downcase-ranges *string-downcase-ranges*))
   ($string-case-code) ($unicode-case-code) ($string-upcase-code) ($string-fold-equal-cl) ($string-fold-equal)
-  ($simple-string-length) ($simple-string-code) ($simple-string-set-code)
+  ($simple-string-length) ($simple-string-code) ($simple-string-octets) ($simple-string-set-code)
   ($simple-string-new) ($simple-string-slice) ($copy-string-digits) ($simple-string-digits) ($text)
   ($string-equal)
   ($string-designator-cl) ($string-designator) ($string-element) ($compare-character-regions-cl) ($string-comparison)
-  ($character-bag-contains-cl) ($character-bag-contains) ($string-trim-native-cl) ($trim-singleton-end) ($string-trim-native))
+  ($character-bag-contains-cl) ($character-bag-contains) ($string-trim-native-cl) ($trim-singleton-end) ($string-trim-native)
+  ($simple-string-flags))

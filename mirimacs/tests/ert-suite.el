@@ -313,6 +313,32 @@
         (equal output (concat "sh: cannot set terminal process group (-1): Inappropriate ioctl for device\n"
                               "sh: no job control in this shell\n" stdout))))
 
+  ;; A failed send can see an exit before the separate stderr pipe has
+  ;; delivered its bytes. Match the connection in the failing call, since
+  ;; a later child can reuse the same name. Poll only that pipe, without
+  ;; waiting or running timers, and recheck identities after callbacks.
+  (defun mirimacs-ert--collect-eglot-stderr (result name buffer)
+    (and-let* ((frame (cl-find 'jsonrpc-connection-send
+                               (ert-test-result-with-condition-backtrace result)
+                               :key #'backtrace-frame-fun))
+               (connection (car-safe (backtrace-frame-args frame)))
+               (child (get-process name))
+               ((eq (process-type child) 'real))
+               ((eq (process-status child) 'exit))
+               ((= (process-exit-status child) 1))
+               ((eq (process-get child 'jsonrpc-connection) connection))
+               ((eq (process-get child 'jsonrpc-stderr) buffer))
+               (pipe (get-buffer-process buffer))
+               ((eq (process-type pipe) 'pipe))
+               ((eq (process-status pipe) 'open))
+               ((equal (process-name pipe) (concat name " stderr"))))
+      (and (ignore-errors (accept-process-output pipe 0 nil 1))
+           (eq child (get-process name))
+           (eq connection (process-get child 'jsonrpc-connection))
+           (eq buffer (process-get child 'jsonrpc-stderr))
+           (eq buffer (process-buffer pipe))
+           (eq buffer (get-buffer (format " *%s stderr*" name))))))
+
   ;; The CPerl test deletes the child inside its watchdog. Once the
   ;; child starts the indentation check it prints a progress message.
   (defun mirimacs-ert--record-cperl-child (&optional proc)
@@ -467,9 +493,11 @@
                            log)
              (let ((process (match-string 2 log))
                    (buffer (get-buffer (match-string 1 log))))
-               (and (or (equal condition '(error "[eglot] -1: Server died"))
-                        (equal condition (list 'error (format "Process %s input is closed" process))))
-                    buffer
+               (and buffer
+                    (or (equal condition '(error "[eglot] -1: Server died"))
+                        (and (equal condition (list 'error (format "Process %s input is closed" process)))
+                             (or (> (buffer-size buffer) 0)
+                                 (mirimacs-ert--collect-eglot-stderr result process buffer))))
                     (with-current-buffer buffer
                       (save-excursion
                         (goto-char (point-min))

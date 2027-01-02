@@ -256,7 +256,7 @@
     ;; backwards jumps and estimates outside the range of source offsets.
     (dotimes (i (length sites))
       (setf (svref sites i)
-            (case (mod i 8)
+            (case (mod i 9)
               (0 (point 0 limit 1 1))
               (1 (point 37 0 2 2))
               (2 (point 117 3 4 2))
@@ -264,14 +264,20 @@
               (4 nil)
               (5 (vector 5 nil nil nil nil nil nil nil nil "var" nil nil))
               (6 (point limit 0 limit limit))
-              (7 (point 0 0 1 2)))))
+              (7 (point 0 0 1 2))
+              ;; The estimate is negative. An explicit zero residual
+              ;; keeps the previous start when the column moves back.
+              (8 (point 0 0 1 1)))))
     (let* ((table (miricl-compiler::pack-location-map 0 sites (length sites) nil nil))
-           (copy (miricl-compiler::copy-location-map table 0))
            (bad (copy-seq (svref table 1))))
       (setf (char bad 0) (code-char (logxor 1 (char-code (char bad 0)))))
       (and ;; No implicit line is available after a leading hole.
            (reject '(0 6 0 0 1) 2)
            (reject '(0 7 0 0 1) 2)
+           ;; A new run cannot inherit the first run's source position.
+           (reject (append '(39 0 0 4 81 2 0 1) (make-list 32 :initial-element 0) '(5 0 1)) 34)
+           ;; A zero width cannot use an overlong encoding.
+           (reject '(4 81 2 128 0 1) 1)
            ;; A backwards same-line column change cannot produce a negative start.
            (reject '(4 83 2 0 2 5 0 1) 2)
            (handler-case
@@ -279,9 +285,10 @@
                         (vector 0 bad (svref table 2) (svref table 3)) 0)
                       nil)
              (program-error () t))
-           (equalp (miricl-compiler::unpack-location-map copy) sites)
-           (loop for i below (length sites) always
-             (equalp (miricl-compiler::location-entry copy (1+ i)) (svref sites i)))))))
+           (let ((copy (miricl-compiler::copy-location-map table 0)))
+             (and (equalp (miricl-compiler::unpack-location-map copy) sites)
+                  (loop for i below (length sites) always
+                    (equalp (miricl-compiler::location-entry copy (1+ i)) (svref sites i)))))))))
 
 ;;; detached-locations
 ;; A callback can emit mutable code or request a listing during file load.

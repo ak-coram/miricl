@@ -32,6 +32,18 @@
          (names (all-completions "" obarray filter)))
     (unless (member (symbol-name entry) names)
       (error "Missing command matching the completion regexps"))
+    ;; Alternatives can share no letters, and having all the letters
+    ;; need not imply matching their order or their case.
+    (setq completion-regexp-list '("X\\|FORWARD" "A"))
+    (let ((matches (all-completions "" obarray filter)))
+      (unless (and (member "forward-char" matches) (not (member "backward-char" matches)))
+        (error "Wrong command matches for alternative patterns")))
+    (setq completion-regexp-list '("df"))
+    (when (member "forward-char" (all-completions "" obarray filter))
+      (error "Command matched out-of-order letters"))
+    (setq completion-ignore-case nil completion-regexp-list '("F"))
+    (when (member "forward-char" (all-completions "" obarray filter))
+      (error "Command matched with the wrong case"))
     ;; Reaching the bad regexp must signal even on a non-command.
     (setq completion-regexp-list (list (symbol-name unbound) "["))
     (unless (condition-case nil (progn (all-completions "" obarray filter) nil)

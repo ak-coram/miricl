@@ -21,6 +21,7 @@
 (defvar *el-definitions* (make-hash-table :test 'equal))
 (defvar *el-catch-targets* nil)
 (defvar *el-deferred-functions* nil)
+(defvar *el-deferred-template* nil)
 (defvar *el-compiling-library* nil)
 (defvar *el-library-initializer* nil)
 (defvar *el-literal-initializer* nil)
@@ -2085,8 +2086,8 @@
         (let ((*el-lowering-path* (cons form *el-lowering-path*)))
           (el-hir-at-source form environment (lambda () (el-lower-expanded expanded environment sequence)))))))
 
-(defun el-compile-form (expanded debug &optional pending)
-  (el-hir-payload
+(defun el-form-unit (expanded debug pending)
+  (el-hir-unit
    (mapcar #'cdr *el-eval-bindings*)
    (lambda ()
      (let ((environment (el-bind-eval-cells)))
@@ -2094,6 +2095,133 @@
                          (lambda () (if pending (el-lower-expression expanded environment)
                                         (el-lower-expanded expanded environment))))))
    debug))
+
+(defun el-compile-form (expanded debug &optional pending)
+  (miricl-compiler:emit-hir-code (el-form-unit expanded debug pending)))
+
+(defun el-make-deferred-template ()
+  ;; One native APPLY per source load. Its transient location markers
+  ;; keep the Elisp call visible to the debugger even at DEBUG 0.
+  (let ((miricl-compiler::*hir-transient-locations* t))
+    (multiple-value-bind (bytes literals debug)
+        (miricl-compiler:emit-native-module
+         (el-hir-unit '(fn args)
+                      (lambda () (el-hir-call 'apply (el-hir-argument 0) (el-hir-argument 1)))
+                      nil))
+      (when (and debug (svref debug 3) (svref (svref debug 3) 0))
+        (multiple-value-bind (fn native) (miricl-compiler::compiler-primitive 17 bytes literals 'submission)
+          (when native (cons (miricl-compiler::compiler-primitive 30 fn 2) debug)))))))
+
+(defun el-deferred-entry (site)
+  ;; Keep the executable and marker numbers. Attach a fresh validated
+  ;; map to a private entry before any lookup can signal or reenter.
+  (when (eq *el-deferred-template* :fresh)
+    (setq *el-deferred-template* (el-make-deferred-template)))
+  (when *el-deferred-template*
+    (let* ((debug (copy-seq (cdr *el-deferred-template*)))
+           (maps (copy-seq (svref debug 3)))
+           (map (svref maps 0)) (count (svref map 3)))
+      (setf (svref maps 0)
+            (miricl-compiler::pack-location-map (svref map 0) (make-array count :initial-element site)
+                                                count nil nil)
+            (svref debug 3) maps)
+      (miricl-compiler::compiler-primitive 34 (car *el-deferred-template*) debug 0))))
+
+(defun el-deferred-invocation (invoke resolver child)
+  ;; A single operand receives the preceding call's primary result.
+  ;; Keep the literal objects and reserve that slot in a fresh argument list.
+  (multiple-value-bind (name inputs lookup) (el-hir-invocation invoke)
+    (when (and name (eq lookup resolver)
+               (eq (miricl-compiler::hir-instruction-origin invoke)
+                   (miricl-compiler::hir-instruction-origin resolver)))
+      (let ((args (copy-list inputs)) slot)
+        (loop for tail on args for input = (car tail) do
+          (cond ((el-hir-origin input :constant)
+                 (setf (car tail) (miricl-compiler::hir-primary-constant input)))
+                ((and (not slot) (eq child (el-hir-call-origin input)))
+                 (setq slot tail)
+                 (setf (car slot) nil))
+                (t (return-from el-deferred-invocation nil))))
+        (when slot (list (el-hir-operation resolver) name args slot resolver))))))
+
+(defun el-deferred-entries (description defer calls)
+  ;; The resolver and its invocation share a source location. Generated
+  ;; operands often share their enclosing call's location too.
+  (let (previous entry)
+    (flet ((prepare (op)
+             (let ((origin (miricl-compiler::hir-instruction-origin op)))
+               (when (and origin (not (miricl-compiler::hir-location-p origin)))
+                 (return-from el-deferred-entries nil))
+               (unless (and entry (or (eq previous origin)
+                                      (and previous origin
+                                           (miricl-compiler::adjacent-location-p
+                                            (cddr previous) (cddr origin)))))
+                 (setq previous origin entry (if origin (el-deferred-entry (cddr origin)) #'apply))
+                 (unless entry (return-from el-deferred-entries nil)))
+               entry)))
+      (dolist (call calls) (setf (fifth call) (prepare (fifth call))))
+      (list description (prepare defer) calls))))
+
+(defun el-deferred-call-plan (unit)
+  ;; Only the fresh, private nullary submission from EL-FORM-UNIT.
+  ;; Match all effects in order, from the outermost operator lookup
+  ;; through one deferred definition and back out through its callers.
+  (let* ((functions (miricl-compiler:hir-unit-functions unit))
+         (root (first functions))
+         (block (miricl-compiler::hir-function-entry root))
+         (body (miricl-compiler::hir-block-instructions block))
+         (end (miricl-compiler::hir-block-terminator block))
+         (check (first body))
+         reference resolvers description defer child calls)
+    (unless (and (null (cdr functions)) (null (miricl-compiler::hir-function-parameters root))
+                 (< (miricl-compiler::hir-function-debug-level root) 2)
+                 (null (cdr (miricl-compiler::hir-function-blocks root)))
+                 (eq (el-hir-operation check) :check-arguments)
+                 (equal (miricl-compiler::hir-instruction-attributes check) '(0 0))
+                 (eq (el-hir-operation end) :return))
+      (return-from el-deferred-call-plan nil))
+    (dolist (op (cdr body))
+      (let ((opcode (miricl-compiler::hir-instruction-opcode op)))
+        ;; Never move a function reference across another lookup or call.
+        (when (and reference (not (eq opcode :call))) (return-from el-deferred-call-plan nil))
+        (case opcode
+          ((:constant :primary :values))
+          (:function-reference (setq reference op))
+          (:call
+           (unless (and (null (miricl-compiler::hir-instruction-attributes op))
+                        (eq reference (el-hir-origin (second (miricl-compiler::hir-instruction-inputs op))
+                                                     :function-reference)))
+             (return-from el-deferred-call-plan nil))
+           (cond (child
+                  (let ((call (and (not reference) (el-deferred-invocation op (pop resolvers) child))))
+                    (unless call (return-from el-deferred-call-plan nil))
+                    (push call calls)
+                    (setq child op)))
+                 ((eq (el-hir-operation op) 'el-defer-definition)
+                  (let ((args (el-hir-call-args op)))
+                    (unless (and (null (cdr args)) (el-hir-origin (car args) :constant))
+                      (return-from el-deferred-call-plan nil))
+                    (setq description (miricl-compiler::hir-primary-constant (car args)) defer op child op)))
+                 (t (push op resolvers)))
+           (setq reference nil))
+          (t (return-from el-deferred-call-plan nil)))))
+    (let* ((result (el-hir-origin (miricl-compiler::hir-forwarded-result end) :values))
+           (inputs (and result (miricl-compiler::hir-instruction-inputs result))))
+      (when (and child (not reference) (not resolvers) (null (cdr inputs))
+                 (eq child (el-hir-call-origin (car inputs))))
+        (el-deferred-entries description defer calls)))))
+
+(defun el-invoke-deferred (plan)
+  ;; Resolve before evaluating operands. An inner call can replace an
+  ;; outer binding. Once resolution starts there is no fallback or retry.
+  (destructuring-bind (description entry calls) plan
+    (dolist (call calls)
+      (setf (car call) (funcall (fifth call) (first call) (list (second call)))))
+    (let ((value (funcall entry 'el-defer-definition (list description))))
+      (loop for (fn nil args slot invoke) in (nreverse calls) do
+        (setf (car slot) value)
+        (setq value (funcall invoke fn args)))
+      value)))
 
 (defun el-literal-form-p (form)
   ;; FUNCTION of a lambda still has to construct a closure in this
@@ -2529,10 +2657,18 @@
          (multiple-value-bind (value handled)
              (el-native-call-form expanded op (and (eq form (car *el-eval-factory*)) *el-eval-factory*))
            (when handled (return-from el-run-expanded value))))
-       (let ((code (let ((*el-inspect-source* (and inspect (not *el-compiling-library*)
-                                                   (not *el-deferred-functions*))))
-                     (el-compile-form expanded debug (and pending (eq form expanded))))))
-         (values (apply (el-load-code code) cells)))))))
+       ;; Lower once, including any operand macro effects. A closed
+       ;; deferred definition need not compile a one-use submission.
+       (let* ((plan nil)
+              (code (let* ((*el-inspect-source* (and inspect (not *el-compiling-library*)
+                                                      (not *el-deferred-functions*)))
+                           (unit (el-form-unit expanded debug (and pending (eq form expanded)))))
+                      (when (and *el-deferred-functions* *el-compiling-library* *el-source-file*
+                                 *el-allow-compilation* (eq *el-evaluation-mode* :native)
+                                 (not (or debug inspect pending cells *el-eval-bindings* *el-file-expander*)))
+                        (setq plan (el-deferred-call-plan unit)))
+                      (unless plan (miricl-compiler:emit-hir-code unit)))))
+         (if plan (el-invoke-deferred plan) (values (apply (el-load-code code) cells))))))))
 
 (defun eval-form (form &optional lexical)
   "Evaluate a guest datum. Non-nil LEXICAL selects lexical binding.
@@ -2598,6 +2734,7 @@ INCLUDE optionally selects raw top-level forms from a mixed library."
                (typep column '(integer 1 *)))
     (el-error "Invalid source, mode or source position"))
   (let ((*el-evaluation-mode* mode) (*el-lexical* lexical)
+        (*el-deferred-template* :fresh)
         (*el-source-strings* (and (eq mode :native) (not (equal file "<repl>"))
                                  (cons (make-hash-table :test 'eq) (make-hash-table :test 'eql))))
         (*el-source-file* file) (*el-source-revision* revision)

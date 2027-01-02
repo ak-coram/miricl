@@ -281,7 +281,11 @@ class WeakHashTables {
       const state = this.state(table);
       const bucket = state.buckets.get(hash);
       if (bucket) for (const record of bucket) {
-        const pair = this.pair(state, record);
+        // A live weak key can read its own entry without a WeakRef dereference.
+        // Keep the ordinary scan for collisions, including EQUALP callbacks.
+        const hit = bucket.length === 1 && state.mode === 1 && record.active && record.weak
+          && state.ephemerons.get(key)?.get(record);
+        const pair = hit || this.pair(state, record);
         if (!pair) {
           this.remove(state, record);
           continue;

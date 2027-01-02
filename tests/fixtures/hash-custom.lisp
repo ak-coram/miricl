@@ -123,21 +123,23 @@
   (assert (eq (miricl-js:hash-table-weakness (miricl-js:make-weak-hash-table :weakness :key))
               :key))
   ;; A weak EQUALP key comparison reaches an ordinary table's custom predicate.
-  (let ((weak (miricl-js:make-weak-hash-table :weakness :value :test 'equalp))
-        (first nil) (second nil) (mutate nil) (ran nil))
-    (let ((predicate (lambda (left right)
-                       (when mutate
-                         (setf mutate nil ran t)
-                         (clrhash weak)
-                         (setf (gethash first weak) :replacement))
-                       (eql left right))))
+  (dolist (weakness '(:key :value))
+    (let* ((weak (miricl-js:make-weak-hash-table :weakness weakness :test 'equalp))
+           (first nil) (second nil) (mutate nil) (ran nil)
+           (predicate (lambda (left right)
+                        (when mutate
+                          (setf mutate nil ran t)
+                          (clrhash weak)
+                          (setf (gethash first weak) :replacement))
+                        (eql left right))))
       (setf first (make-hash-table :test predicate :hash-function 'identity)
             second (make-hash-table :test predicate :hash-function 'identity))
       (setf (gethash 1 first) :value (gethash 1 second) :value)
       (setf (gethash second weak) :stale)
       (setf mutate t)
       (assert (eq (gethash first weak) :replacement))
-      (assert ran))))
+      (assert ran)
+      (assert (eq (gethash second weak) :replacement)))))
 
 (defparameter *hash-custom-native-caller*
   '(lambda (table)

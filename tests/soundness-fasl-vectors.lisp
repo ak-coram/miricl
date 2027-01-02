@@ -42,6 +42,22 @@
              (with-open-file (out path :element-type '(unsigned-byte 8) :direction :output :if-exists :supersede)
                (write-binary-chunk records out base))
              (equalp records (read-chunk))))
+    ;; Module strings contain arbitrary octets. Check partial copies and
+    ;; the switch to Unicode without depending on the chosen encoding.
+    (let* ((text (map 'string #'code-char '(255 128 65 0 254 1 127 253 256)))
+           (rows (map 'vector (lambda (n) (list 3 (subseq text 0 n))) '(0 7 3 6 1 8 2 4 5 9))))
+      (assert (round-trip rows 0))
+      (let ((decoded (read-chunk)))
+        (assert (every #'equal rows decoded))
+        (when (nth-value 1 (compiler-primitive 10 1 "%FASL-RECORDS"))
+          (progv (mapcar (lambda (name) (compiler-primitive 10 1 name))
+                         '("%FASL-RECORDS" "%FASL-VALUES" "%FASL-STATES"))
+                 (list decoded (make-array (length rows)) (make-array (length rows) :initial-element 0))
+            (dotimes (i (length rows))
+              (let ((value (compiler-primitive 27 i)))
+                (assert (equal value (second (aref rows i))))
+                (when (plusp (length value)) (setf (char value 0) #\x))))
+            (assert (every #'equal rows decoded))))))
     ;; Repeated, self, forward and cross-block IDs keep their order and type.
     ;; Both a scalar and a multidimensional array use the general record form.
     (let ((records #((6 (1) 0 (0)) (6 (2) 0 (0 1)) (6 (0) 300 ())

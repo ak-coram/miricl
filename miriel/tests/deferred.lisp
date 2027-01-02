@@ -98,6 +98,42 @@
                  (list (car deferred-test-cells) (funcall (nth 1 deferred-test-cells) 2)
                        (funcall (nth 2 deferred-test-cells)) (deferred-test-dynamic 10) deferred-test-special (deferred-test-hir 5))")))
 
+;; The outer operator is resolved before its deferred operand. A missing
+;; operator leaves nothing queued and a replacement affects the next call.
+(dolist (lexical '(nil t))
+  (let ((*el-compiling-library* t) (*el-deferred-functions* (list nil))
+        (source "(deferred-test-outer (deferred-test-inner #'(lambda () 42)) 7)"))
+    (flet ((run (text) (eval-source text :mode :native :file "calls.el" :lexical lexical)))
+      (run "(fmakunbound 'deferred-test-outer)
+            (defun deferred-test-inner (fn) (fset 'deferred-test-outer #'cons) fn)
+            (setq deferred-test-expansions 0)
+            (defmacro deferred-test-once ()
+              (setq deferred-test-expansions (1+ deferred-test-expansions))
+              '(function (lambda () 42)))")
+      (el-finish-definitions)
+      (let ((missing "(list (deferred-test-outer #'(lambda () 42)))") report)
+        (assert (handler-case
+                    (handler-bind ((elisp-error
+                                     (lambda (c)
+                                       (setq report (miricl-debugger:condition-diagnostic c :provisional t)))))
+                      (run missing) nil)
+                  (elisp-error (c) (eq (el-error-symbol c) (el-intern "void-function")))))
+        (assert (loop for frame in (getf report :frames) for site = (getf frame :site)
+                      thereis (and (eq (getf site :language) :elisp) (equal (getf site :source) "calls.el")
+                                   (= (getf site :start) (search "(deferred-test-outer" missing))
+                                   (= (getf site :end) (1- (length missing)))))))
+      (assert (null (car *el-deferred-functions*)))
+      (run "(fset 'deferred-test-outer #'list)")
+      (let* ((first (run source)) (next (run source))
+             ;; A second computed operand needs ordinary compilation.
+             (pair (run "(list (deferred-test-once) (1+ 26))")))
+        (assert (and (equal '(7) (cdr first)) (eql 7 (cdr next))
+                     (equal '(27) (cdr pair)) (= 1 (el-value (el-intern "deferred-test-expansions")))))
+        (el-finish-definitions)
+        (let ((*el-allow-compilation* nil))
+          (dolist (fn (list (car first) (car next) (car pair)))
+            (assert (and (el-native-entry-p (el-compiled-body fn)) (= 42 (el-funcall fn))))))))))
+
 ;; Save both a deferred command and a command with a captured binding.
 ;; The first interactive call happens only after restoring the image.
 (let ((*el-compiling-library* t) (*el-deferred-functions* (list nil)))

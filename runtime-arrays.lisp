@@ -304,7 +304,10 @@
         (then (return_call $int64 (local.get $lo))))
       (local.set $hi (i64.add (i64.xor (local.get $hi) (i64.const -1)) (i64.extend_i32_u (i64.eqz (local.get $lo)))))
       (local.set $lo (i64.sub (i64.const 0) (local.get $lo)))))
-  #@(local.set $digits (array.new_default $digits (i32.const 9)))
+  ;; The magnitude has at least 64 bits. Allocate ceil(bit-length / 15)
+  ;; limbs so INTEGER never trims or polls inside a file transfer strip.
+  #@(local.set $digits (array.new_default $digits
+    (i32.div_u (i32.sub (i32.const ,(+ 128 14)) (i32.wrap_i64 (i64.clz (local.get $hi)))) (i32.const 15))))
   #@(loop $limbs
     (array.set $digits (local.get $digits) (local.get $i) (i32.and (i32.wrap_i64 (local.get $lo)) (i32.const 32767)))
     (local.set $lo (i64.or (i64.shr_u (local.get $lo) (i64.const 15)) (i64.shl (local.get $hi) (i64.const 49))))

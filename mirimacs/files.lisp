@@ -338,7 +338,8 @@
               (and (consp entry)
                    (if (el-string-p target)
                        (and (el-string-p (car entry))
-                            (el-match-string-indices (car entry) target 0))
+                            (el-match-string-indices (car entry) target 0 nil 0 (length target)
+                                                     nil nil nil))
                        (and (typep target 'fixnum) (eql target (car entry))))))
             t)))))
 

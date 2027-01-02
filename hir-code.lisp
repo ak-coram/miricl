@@ -311,42 +311,64 @@
          (single (integerp destination))
          (first (if single (logandc2 (1- destination) 31) 0))
          (header (* 3 (ash (1- count) -5)))
-         (pc header) (start 0) (line 0) (column 0))
-    (labels ((invalid () (hir-code-error map "invalid packed source location"))
-             (octet (i)
-               (unless (< i (length bytes)) (invalid))
-               (let ((n (char-code (char bytes i)))) (when (> n 255) (invalid)) n))
-             (word ()
-               ;; Keep the cursor local to this word. Publish it only
-               ;; after a complete canonical unsigned 31-bit operand.
-               (loop with n = 0 for i from pc for shift from 0 to 28 by 7 do
-                 (unless (< i (length bytes)) (invalid))
-                 (let ((b (char-code (char bytes i))))
-                   (when (or (> b 255) (and (= shift 28) (>= b 8))
-                             (and (plusp shift) (zerop b))) (invalid))
-                   (when (< b 128)
-                     (setq pc (1+ i))
-                     (return (if (zerop shift) b (logior n (ash b shift)))))
-                   (setq n (logior n (ash (- b 128) shift))))
-                 finally (invalid)))
-             (delta ()
-               (let ((n (word))) (if (oddp n) (lognot (ash n -1)) (ash n -1)))))
+         (size (length bytes)) (pc header) (start 0) (line 0) (column 0))
+    (block malformed
       (loop for i from first below (if single destination count) do
         (when (and (plusp i) (zerop (logand i 31)))
-          (let* ((at (* 3 (1- (ash i -5))))
-                 (offset (+ (octet at) (ash (octet (1+ at)) 8) (ash (octet (+ at 2)) 16))))
-            (unless (or single (= pc offset)) (invalid))
-            (setq pc offset start 0 line 0 column 0)))
-        (let* ((tag (word)) (id (ash tag -2)) (mode (logand tag 3))
-               (description (and (plusp id) (if (<= id (length descriptions))
-                                                (svref descriptions (1- id)) (invalid))))
-               (source (and description (svref description 1)))
-               (end nil))
-          (when (and (plusp mode) (or (not source) (zerop line))) (invalid))
+          (let ((at (* 3 (1- (ash i -5)))))
+            (unless (< (+ at 2) size) (return-from malformed))
+            (let ((a (char-code (char bytes at)))
+                  (b (char-code (char bytes (1+ at))))
+                  (c (char-code (char bytes (+ at 2)))))
+              (when (> (logior a b c) 255) (return-from malformed))
+              (let ((offset (+ a (ash b 8) (ash c 16))))
+                (unless (or single (= pc offset)) (return-from malformed))
+                (setq pc offset start 0 line 0 column 0)))))
+        ;; The tag (field 0) selects which fields follow. Read the signed
+        ;; residual (1) and signed line delta (2) when present, then the
+        ;; width (3) and column (4) for every site with source.
+        (let ((field 0) description source end residual lines width next)
+          ;; Read one canonical unsigned 31-bit word per field. Keeping the
+          ;; cursor local avoids a closure and a shared cell on every read.
+          (loop
+            (unless (< pc size) (return-from malformed))
+            (let ((n (char-code (char bytes pc))))
+              (incf pc)
+              (when (>= n 128)
+                (when (> n 255) (return-from malformed))
+                (setq n
+                      (loop with value = (- n 128) for shift from 7 to 28 by 7 do
+                        (unless (< pc size) (return-from malformed))
+                        (let ((b (char-code (char bytes pc))))
+                          (incf pc)
+                          (when (or (zerop b) (> b 255) (and (= shift 28) (>= b 8)))
+                            (return-from malformed))
+                          (when (< b 128) (return (logior value (ash b shift))))
+                          (setq value (logior value (ash (- b 128) shift))))
+                        finally (return-from malformed))))
+              (cond
+                ((zerop field)
+                 (let ((id (ash n -2)) (mode (logand n 3)))
+                   (when (> id (length descriptions)) (return-from malformed))
+                   (setq description (and (plusp id) (svref descriptions (1- id)))
+                         source (and description (svref description 1)))
+                   (when (and (plusp mode) (or (not source) (zerop line))) (return-from malformed))
+                   (unless source (return))
+                   ;; Mode 1 only needs width and column. Modes 2 and 3
+                   ;; imply one or two new lines, but still need a residual.
+                   (setq lines (and (plusp mode) (1- mode))
+                         field (if (= mode 1) 3 1))))
+                ((< field 3)
+                 (let ((signed (if (oddp n) (lognot (ash n -1)) (ash n -1))))
+                   (if (= field 1)
+                       (setq residual signed field (if lines 3 2))
+                       (setq lines signed field 3))))
+                ((= field 3) (setq width n field 4))
+                (t (setq next n) (return)))))
           (when source
-            (let* ((residual (unless (= mode 1) (delta)))
-                   (lines (if (zerop mode) (delta) (1- mode)))
-                   (width (word)) (next (word)) (columns (- next column)))
+            ;; Only an omitted residual (NIL) requires an exact position.
+            ;; An explicit zero still allows the predictor to fall back.
+            (let ((columns (- next column)))
               (setq start (if residual (+ (predict-location-start start lines columns) residual)
                               (+ start columns)))
               (incf line lines)
@@ -355,7 +377,7 @@
                          (or (= (length description) 3) (not (svref description 3))
                              (<= (svref description 4) start
                                  (+ (svref description 4) (length (svref description 3))))))
-              (invalid)))
+              (return-from malformed)))
           (when (and (or destination temporary) (or (not single) (= i (1- destination))))
             (let ((extra (and temporary (svref temporary i))))
               ;; Only a retained guest site can carry a request token.
@@ -365,13 +387,14 @@
                                    (if description
                                        (and (logbitp 2 (svref description 0)) (zerop (length extra)))
                                        (<= 12 (length extra) 13)))))
-                (invalid))
+                (return-from malformed))
               (when destination
                 (let ((site (if description (expand-location description start end line column extra) extra)))
                   (if single (return-from decode-location-map site)
                       (setf (svref destination i) site))))))))
-      (unless (= pc (length bytes)) (invalid))
-      destination)))
+      (unless (= pc size) (return-from malformed))
+      (return-from decode-location-map destination))
+    (hir-code-error map "invalid packed source location")))
 
 (defun copy-location-map (map owner &optional session pool (level 3))
   ;; Slot zero binds the local marker namespace to its owning function.

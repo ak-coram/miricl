@@ -1508,7 +1508,8 @@
         (%%optimize-debug-level 2 $optimize-debug-level (0 1))
         (%%compiler-list-length 2 $checked-compiler-list-length (0 1))
         (%%clos-list-snapshot 2 $clos-list-snapshot (0 (:truth 1)))
-        (%%nth 2 $public-nth-cl (0 1)))))
+        (%%nth 2 $public-nth-cl (0 1))
+        (%%simple-string-flags 2 $simple-string-flags (0 1)))))
 
 (defun list-primitive-operand-wat (operand argument)
   (if (integerp operand) (funcall argument operand)

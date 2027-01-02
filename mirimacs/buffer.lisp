@@ -171,9 +171,9 @@
     (incf (el-text-bytes text) (- limit byte))
     (setf (el-text-gap text) (+ offset size) (el-text-byte-gap text) limit)))
 
-(defun el-text-delete (text start end &optional extract)
+(defun el-text-delete (text start end &optional buffer)
   (let* ((from (el-byte-offset text start)) (to (el-byte-offset text end))
-         (old (when extract (el-text-slice text from to t)))
+         (old (when buffer (el-output-slice buffer text from to (- end start))))
          (gap (el-text-gap text)))
     ;; Move only the surviving text between the gap and the nearer edge.
     (cond ((< gap start) (el-move-gap text start from 0))
@@ -1302,11 +1302,6 @@
     (setf (el-buffer-file *el-buffer*) file))
   nil)
 
-(defun el-buffer-string ()
-  ;; File export always uses the complete text, even when narrowed.
-  (let ((text (el-current-text)))
-    (el-buffer-output (el-text-slice text 0 (el-text-bytes text) t) *el-buffer*)))
-
 ;; Keep one decoded slice per text so a line-by-line search can visit
 ;; another buffer without copying the remaining text on every return.
 ;; Indirect buffers share the weak key and character tick, but have
@@ -1357,8 +1352,60 @@
            (lambda (c) (logand (if (characterp c) (char-code c) c) 255))
            string)))
 
+(defun el-output-slice (buffer text start end count &optional tick)
+  ;; Even raw high bytes occupy two bytes in the gap store. Equal byte
+  ;; and character counts prove the entire span is ASCII in either mode.
+  (let* ((size (- end start)) (ascii (= count size))
+         (data (el-text-data text)) (gap (el-text-byte-gap text)) (skip (el-space-at-gap text)))
+    ;; Deletion excludes interrupts and can decode directly from the gap.
+    (when (and (not tick) (not ascii))
+      (return-from el-output-slice (el-buffer-output (el-text-slice text start end t) buffer)))
+    (when (and tick (or (not (eq text (el-buffer-text buffer))) (/= tick (el-text-tick text))))
+      (return-from el-output-slice nil))
+    (let* ((wide (and ascii (gethash (el-intern-literal "enable-multibyte-characters")
+                                     (el-buffer-locals buffer))))
+           (out (make-array size :element-type (if wide '(unsigned-byte 32) '(unsigned-byte 8)))))
+      (when (< start gap)
+        (replace out data :start2 start :end2 (min end gap)))
+      (when (> end gap)
+        (let ((right (max start gap)))
+          (replace out data :start1 (- right start) :start2 (+ right skip) :end2 (+ end skip))))
+      ;; An interleaved edit could split a multibyte character. Decode
+      ;; only after verifying the private copy belongs to one revision.
+      (cond (ascii out)
+            ((= tick (el-text-tick text))
+             (el-buffer-output (el-decode-gap-part out 0 size t) buffer))))))
+
+(defun el-buffer-slice (buffer properties &optional (start nil region) end)
+  ;; Keep large reads interruptible. An edit through any indirect buffer
+  ;; invalidates both byte offsets. Retry from the original positions.
+  ;; Switching an ASCII buffer's representation need not change its tick.
+  (loop
+    (let* ((text (el-buffer-text buffer)) (tick (el-text-tick text)))
+      (multiple-value-bind (a b)
+          (if region (el-region-bounds start end buffer) (values 1 (1+ (el-text-size text))))
+        (let ((out (el-output-slice buffer text (el-byte-offset text (1- a))
+                                    (el-byte-offset text (1- b)) (- b a) tick)))
+          (when (and out (= tick (el-text-tick text)))
+            (when (and properties (el-text-properties text))
+              (el-copy-buffer-properties text a b out))
+            (when (and (eq text (el-buffer-text buffer))
+                       (eq (el-byte-string-p out)
+                           (not (gethash (el-intern-literal "enable-multibyte-characters")
+                                         (el-buffer-locals buffer))))
+                       (or (not region) (<= (el-point-min buffer) a b (el-point-max buffer)))
+                       (= tick (el-text-tick text)))
+              (return out))))))))
+
+(defun el-buffer-string ()
+  ;; File export always uses the complete text, even when narrowed.
+  (el-buffer-slice *el-buffer* nil))
+
 (defun el-buffer-value (start end &optional (buffer *el-buffer*))
-  (el-buffer-output (el-buffer-substring start end buffer t) buffer))
+  (el-buffer-slice buffer nil start end))
+
+(defun el-copy-buffer-substring (start end &optional (buffer *el-buffer*))
+  (el-buffer-slice buffer t start end))
 
 (defun el-comparison-span (name start end)
   (let ((buffer (cond ((null name) *el-buffer*)
@@ -1394,13 +1441,6 @@
                   (unless (= a b) (return (if (< a b) (- index) index))))
                 (setq i next-i j next-j)))
             finally (return (cond ((= m n) 0) ((< m n) (- (1+ m))) (t (1+ n))))))))))
-
-(defun el-copy-buffer-substring (start end &optional (buffer *el-buffer*))
-  (let ((text (el-buffer-text buffer)))
-    (if (el-text-properties text)
-        (multiple-value-bind (a b) (el-region-bounds start end buffer)
-          (el-copy-buffer-properties text a b (el-buffer-value a b buffer)))
-        (el-buffer-value start end buffer))))
 
 (defun el-check-writable (&optional position)
   (when (and (el-value (el-intern-literal "buffer-read-only"))
@@ -1792,8 +1832,8 @@
     ;; live undo list need a copy of the deleted text and its properties.
     (if string
         (el-text-insert text (1- start) string)
-        (let ((old (el-text-delete text (1- start) (1- end) (or extract (not (eq undo t))))))
-          (when old (setq deleted (el-buffer-output old *el-buffer*)))))
+        (setq deleted (el-text-delete text (1- start) (1- end)
+                                      (when (or extract (not (eq undo t))) *el-buffer*))))
     (el-damage text line last)
     (when properties
       (when deleted (el-copy-buffer-properties text start end deleted))

@@ -16,7 +16,13 @@
   (dolist (search '(string-match posix-string-match))
     (unless (and (eql (funcall search "\\(x\\|\\(?2:a\\)\\(?2:b\\)\\)\\2c" "abxbcabbc!") 5)
                  (equal (match-data) '(5 9 5 7 6 7)))
-      (error "Stale capture across candidate starts in %S" search)))
+      (error "Stale capture across candidate starts in %S" search))
+    ;; The rightmost B fails at the next literal. Retry through the
+    ;; closing groups, all the way to the empty match without folding.
+    (unless (and (= (funcall search "\\(\\(?:\\(.*\\)\\)\\)B!" "B!xxb!xxB?") 0)
+                 (equal (match-data)
+                        (if case-fold-search '(0 6 0 4 0 4) '(0 2 0 0 0 0))))
+      (error "Wrong greedy captures in %S (fold %S)" search case-fold-search)))
   (let ((pattern "f\\|\\(\\<foo\\)"))
     (unless (and (= (string-match pattern "xf foo") 1)
                  (= (string-match pattern "xf foo" 2) 3)

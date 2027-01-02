@@ -207,11 +207,36 @@
           (setf (cdr part) (map 'string (lambda (k) (schar codes k)) (cdr part))))
         (list codes word props parts (cond ((not canon) :exact) (normal :fold)))))))
 
-(defun el-completion-ascii-name-p (name)
-  (declare (type simple-string name))
-  (dotimes (i (length name) t)
-    (let ((c (char-code (char name i))))
-      (when (or (>= c 128) (= c 10)) (return nil)))))
+;; Resolve the private string operation when compiling the frontend.
+;; Its table and answers belong to one walk, never to the symbols.
+(defmacro el-completion-flags (text labels)
+  (list (miricl-compiler::compiler-primitive 10 1 "%%SIMPLE-STRING-FLAGS") text labels))
+
+;; Use the same fresh list as DO-SYMBOLS so the walk can rewind.
+(defmacro el-completion-symbols (table)
+  (list (miricl-compiler::compiler-primitive 10 1 "%%PACKAGE-SYMBOL-LIST") table 0))
+
+(defun el-completion-letters ()
+  (let ((labels (make-array 128 :initial-element 0)))
+    (dotimes (c 26)
+      (setf (svref labels (+ 65 c)) (ash 1 c)
+            (svref labels (+ 97 c)) (ash 1 c)))
+    ;; Newline affects dot matching. As with non-ASCII, use the full engine.
+    (setf (svref labels 10) nil)
+    labels))
+
+;; Every alternative must require a letter before its absence can rule
+;; out the pattern. Presence proves a match only when a folded literal
+;; consisting of that letter is itself an unanchored alternative.
+(defun el-completion-required (plan labels)
+  (when (fifth plan)
+    (let ((bits (1- (ash 1 26))) single)
+      (dolist (part (fourth plan))
+        (let ((mask (el-completion-flags (cdr part) labels)))
+          (unless mask (return-from el-completion-required nil))
+          (setq bits (logand bits mask))
+          (when (and (not (car part)) (= 1 (length (cdr part)))) (setq single t))))
+      (values bits (and single (eq (fifth plan) :fold) (plusp bits))))))
 
 ;; With no newline or backreferences, taking the earliest eligible
 ;; character always leaves at least as much room for the rest.
@@ -223,7 +248,7 @@
       (dotimes (j n)
         (let* ((c (char-code (schar name j))) (class (and word (svref word c))))
           (when (and (or (not word) (and class (not prev)))
-                     (char= (schar codes c) (schar needle i)))
+                     (= (char-code (char codes c)) (char-code (char needle i))))
             (when (= (incf i) m) (return t)))
           (setq prev class))))))
 
@@ -241,15 +266,9 @@
                      (search needle flat)))
           (return t))))))
 
-(defun el-completion-filter-name (name patterns plans fold answer epoch)
-  (declare (inline el-completion-ascii-name-p))
-  (unless (and (simple-string-p name) (eq name (el-string-data name)) (el-completion-ascii-name-p name))
-    (return-from el-completion-filter-name :unknown))
-  ;; Once all expressions have been reached, a negative symbol test
-  ;; suffices on plain names. Syntax properties can still signal.
-  (when (and (not answer) (svref plans (1- (length plans)))
-             (or (not (svref plans 0)) (not (el-string-runs name))))
-    (return-from el-completion-filter-name nil))
+(defun el-completion-filter-name (name patterns plans fold epoch labels)
+  ;; Slot zero summarizes the reached prefix of the conjunction. No
+  ;; later expression, even a malformed one, matters until it is reached.
   (loop for pattern in patterns for i from 1
         for plan = (svref plans i) do
     (unless plan
@@ -258,44 +277,100 @@
       (unless (eql epoch (miricl-threads::%thread 18)) (return :unknown))
       (setq plan (el-completion-compiled-pattern pattern fold))
       (unless plan (return :unknown))
-      (when (third plan) (setf (svref plans 0) t))
+      (let ((summary (svref plans 0)))
+        (multiple-value-bind (bits enough) (el-completion-required plan labels)
+          (when bits (setf (first summary) (logior (first summary) bits)))
+          (unless enough (setf (second summary) nil)))
+        (when (third plan) (setf (third summary) t)))
       (setf (svref plans i) plan))
     (when (and (third plan) (el-string-runs name)) (return :unknown))
     (unless (el-completion-pattern-match-p name plan) (return nil))
     finally (return t)))
 
+(defun el-completion-match-plans (name plans)
+  (loop for i from 1 below (length plans) always
+    (el-completion-pattern-match-p name (svref plans i))))
+
 ;; Only compiler-created unary predicate wrappers can supply a tested
 ;; necessary condition. Never run guest predicates ahead of the regexps.
 ;; Drop the shared state at each call into Lisp or scheduler handoff.
 (defun el-completion-filter-symbols (table predicate guard)
-  (let (state plans epoch fold patterns out)
-    (flet ((original (name sym)
-             (setq epoch nil)
-             (multiple-value-bind (ignore-case regexps) (el-completion-settings)
-               (when (and (or (not regexps) (el-completion-regexp-p name regexps ignore-case))
+  (let (labels state plans epoch fold patterns out complete enough props (required 0))
+    (declare (type (unsigned-byte 26) required))
+    (dolist (sym '(nil t))
+      (let ((name (el-symbol-name sym)))
+        (multiple-value-bind (ignore-case regexps) (el-completion-settings)
+          (when (and (or (not regexps) (el-completion-regexp-p name regexps ignore-case))
+                     (el-funcall predicate sym))
+            (push (copy-seq name) out)))))
+    (loop with tail = (el-completion-symbols table) and resume-at
+          for flags = nil while tail do
+      (when (eq tail resume-at) (setq resume-at nil))
+      (unless epoch
+        (setq epoch (miricl-threads::%thread 18)
+              state (and epoch (el-predicate-state guard))
+              complete nil enough nil props nil required 0)
+        (when state
+          (multiple-value-setq (fold patterns) (el-completion-settings))
+          (when patterns
+            (unless labels (setq labels (el-completion-letters)))
+            (setq plans (make-array (1+ (length patterns)) :initial-element nil))
+            (setf (svref plans 0) (list 0 t nil)))))
+      ;; Missing required letters can reject a run without any callbacks.
+      ;; If control changed hands, check the whole run individually before
+      ;; trying again. This keeps retries linear even with repeated switches.
+      (when (and (plusp required) (not props) (not resume-at) (not *el-cleared-strings*))
+        (let ((start tail))
+          (loop while tail do
+            (let ((bits (el-completion-flags (symbol-name (car tail)) labels)))
+              (when (or (not bits) (eql required (logand bits required)))
+                (setq flags bits)
+                (return))
+              (setq tail (cdr tail))))
+          (unless (or (eq tail start) (eql epoch (miricl-threads::%thread 18)))
+            (setq resume-at (or tail :end) tail start state nil epoch nil flags nil))))
+      (unless tail (return))
+      (let* ((sym (pop tail))
+             (name (symbol-name sym))
+             (known (and state (eq (symbol-package sym) table)))
+             (mask (or flags (and known patterns (simple-string-p name)
+                                  (or (not *el-cleared-strings*) (eq name (el-string-data name)))
+                                  (not (and props (el-string-runs name)))
+                                  (el-completion-flags name labels))))
+             (miss (and mask (not (eql required (logand mask required)))))
+             (answer (unless miss (if known (funcall (first state) sym) :unknown)))
+             (match (cond ((not known) :unknown)
+                          ((not patterns) t)
+                          ((not mask) :unknown)
+                          (miss nil)
+                          (complete (and answer (or enough (el-completion-match-plans name plans))))
+                          (t
+                           (prog1 (el-completion-filter-name name patterns plans fold epoch labels)
+                             (let ((summary (svref plans 0)))
+                               (setq required (first summary) enough (second summary) props (third summary)
+                                     complete (svref plans (1- (length plans)))))))))
+             ;; Only matching commands need the optional property check.
+             (accept (and (eq match t) (eq answer t) (second state)
+                          (not (and (third state) (gethash sym *el-plists*) (el-get sym (third state)))))))
+        (cond ((or (eq match :unknown) (not (eql epoch (miricl-threads::%thread 18))))
+               (setq epoch nil)
+               (multiple-value-setq (fold patterns) (el-completion-settings))
+               (when (and (or (not patterns) (el-completion-regexp-p name patterns fold))
                           (el-funcall predicate sym))
-                 (push (copy-seq name) out)))))
-      (original "nil" nil)
-      (original "t" t)
-      (do-symbols (sym table)
-        (unless epoch
-          (setq epoch (miricl-threads::%thread 18)
-                state (and epoch (el-predicate-state guard)))
-          (when state
-            (multiple-value-setq (fold patterns) (el-completion-settings))
-            (setq plans (and patterns (make-array (1+ (length patterns)) :initial-element nil)))))
-        (let* ((name (symbol-name sym))
-               (answer (if (and state (eq (symbol-package sym) table))
-                           (el-symbol-test-result state sym) :unknown))
-               (match (cond ((not state) :unknown)
-                            ((not patterns) t)
-                            (t (el-completion-filter-name name patterns plans fold answer epoch)))))
-          (cond ((or (eq match :unknown) (not (eql epoch (miricl-threads::%thread 18))))
-                 (original name sym))
-                ((and match answer)
-                 (when (or (eq answer t) (progn (setq epoch nil) (el-funcall predicate sym)))
-                   (push (copy-seq name) out)))))))
+                 (push (copy-seq name) out)))
+              ((and match answer (or accept (progn (setq epoch nil) (el-funcall predicate sym))))
+               (push (copy-seq name) out)))))
     (nreverse out)))
+
+;; Editor strings can use wide storage even for ASCII. Only copy names
+;; that have an exact CL spelling. High unibyte codes denote raw bytes,
+;; distinct from the corresponding Latin-1 characters.
+(defun el-completion-lookup-name (text)
+  (let ((bytes (el-byte-string-p text)) (key (make-string (length text))))
+    (dotimes (i (length key) key)
+      (let ((code (aref text i)))
+        (when (if bytes (>= code 128) (el-nonscalar-p code)) (return nil))
+        (setf (schar key i) (code-char code))))))
 
 (defun el-complete (input table predicate action)
   (unless (el-string-p input) (el-wrong-type "stringp" input))
@@ -357,17 +432,24 @@
       (cond ((and symbols test)
              ;; Look up the exact spelling first. Intern-soft would expand
              ;; shorthands and cannot distinguish a hit on nil from a miss.
-             (let ((text (el-string-data input)))
-               (when (stringp text)
-                 (multiple-value-bind (symbol present) (el-find-symbol text (el-obarray table))
-                   (when present (test-symbol symbol)))
-                 (unless fold (return-from el-complete nil)))
-               ;; Folded misses, raw bytes and wide strings still need the
-               ;; live Emacs character comparison.
-               (el-map-completion-symbols
-                input (lambda (name symbol)
-                        (when (= (length name) (length text)) (test-symbol symbol)))
-                table fold)))
+             (let* ((plain (and (stringp input) (eq input (el-string-data input))))
+                    (epoch (unless plain (miricl-threads::%thread 18)))
+                    (key (if plain input (and epoch (el-completion-lookup-name (el-string-data input))))))
+               (flet ((scan (ignore-case)
+                        (el-map-completion-symbols
+                         input (lambda (name symbol)
+                                 (when (= (length name) (el-length input)) (test-symbol symbol)))
+                         table ignore-case)))
+                 (multiple-value-bind (symbol present) (when key (el-find-symbol key (el-obarray table)))
+                   (cond ((or plain (and epoch (eql epoch (miricl-threads::%thread 18))))
+                          (when present (test-symbol symbol))
+                          (when (and key (not fold)) (return-from el-complete nil)))
+                         (t
+                          ;; A peer can replace the input storage or obarray
+                          ;; during conversion, even if conversion failed.
+                          (multiple-value-setq (fold patterns) (el-completion-settings))
+                          (when fold (scan nil)))))
+                 (scan fold))))
             (symbols (el-map-obarray (lambda (s) (candidate s s)) table))
             ((hash-table-p table)
              (el-maphash (lambda (key value) (candidate key key value)) table))
