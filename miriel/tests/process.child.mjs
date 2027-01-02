@@ -7,7 +7,11 @@ const [status, ...args] = process.argv.slice(2);
 const split = status === 'stream' && Buffer.from('out\n😀');
 writeSync(1, split ? split.subarray(0, -2) : 'out\n');
 writeSync(2, 'err\n');
-if (status === 'stdin' || split) {
+if (status === 'send') {
+  const {createConnection} = await import('node:net');
+  const socket = createConnection({host: '127.0.0.1', port: Number(args[0])});
+  socket.end(args[1], () => socket.destroy());
+} else if (status === 'stdin' || split) {
   const input = readFileSync(0);
   if (args.length && input.toString() !== args[0]) process.exitCode = 1;
   if (split) writeSync(1, split.subarray(-2));

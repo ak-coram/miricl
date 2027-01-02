@@ -12,15 +12,29 @@
 (when (gnutls-available-p)
   (error "Unexpected GnuTLS backend"))
 ;; Resolve handlers before validating a local PID. Standalone miriel has
-;; no file name handlers, while the editor may redirect either operation.
+;; no file name handlers, while the editor may redirect these operations.
 (when (fboundp 'find-file-name-handler)
   (let ((default-directory "/virtual/")
         (file-name-handler-alist '(("\\`/virtual/" . list))))
-    (unless (and (equal (list-system-processes) '(list-system-processes))
+    (unless (and (equal (memory-info) '(memory-info))
+                 (equal (list-system-processes) '(list-system-processes))
                  (equal (process-attributes 'remote) '(process-attributes remote)))
       (error "System processes ignored the selected file handler"))))
 (let ((host (js-global "process")))
   (when (equal (js-get host "platform") "linux")
+    ;; A PID-only procfs mount omits system-wide memory information.
+    (let* ((fs (js-invoke host "getBuiltinModule" "node:fs"))
+           (os (js-invoke host "getBuiltinModule" "node:os"))
+           (available (condition-case nil (js-invoke fs "readFileSync" "/proc/meminfo" "utf8")
+                        (js-error nil)))
+           (memory (memory-info)))
+      (unless (if available
+                  (and (= (length memory) 4)
+                       (<= 0 (nth 1 memory) (nth 0 memory))
+                       (<= 0 (nth 3 memory) (nth 2 memory))
+                       (= (car memory) (/ (js-invoke os "totalmem") 1024)))
+                (null memory))
+        (error "Incorrect system memory information")))
     (unless (condition-case err (progn (process-attributes "self") nil)
               (wrong-type-argument (eq (cadr err) 'numberp)))
       (error "Accepted a non-numeric process ID"))
@@ -107,6 +121,23 @@
           (error "The final reply or EOF was lost")))
     (dolist (p (list client peer listener))
       (when (process-live-p p) (delete-process p)))))
+;; This synchronous sender exits before Node can dispatch the connection.
+;; A zero-time poll must pick up data already waiting in the OS.
+(let* ((default-directory "/work/") (message "x") (reply "") peer
+       (listener (make-network-process
+                  :name "poll-receiver" :server t :local [127 0 0 1 0] :noquery t
+                  :log (lambda (_listener p _msg) (setq peer p))
+                  :filter (lambda (_p text) (setq reply (concat reply text))))))
+  (unwind-protect
+      (progn
+        (unless (zerop (call-process "node" nil nil nil "child.mjs" "send"
+                                     (number-to-string (process-contact listener :service)) message))
+          (error "Loopback sender failed"))
+        (accept-process-output listener 0 nil t)
+        (unless (and peer (accept-process-output peer 0 nil t) (equal reply message))
+          (error "Zero-time poll missed pending loopback data")))
+    (when peer (delete-process peer))
+    (delete-process listener)))
 ;; A failed nonblocking connection stays registered until deleted.  Closing
 ;; it inside its sentinel must deliver "deleted" to the replacement sentinel.
 (dolist (automatic '(t nil))

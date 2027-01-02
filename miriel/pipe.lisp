@@ -645,18 +645,40 @@
         (setq any t)
         (when (or (not target) (eq target process)) (setq output t))))))
 
+(defun el-poll-process-host (target)
+  ;; A zero timeout must also see data still in the OS. Give Node one
+  ;; nonblocking I/O poll when its event queue had no matching output.
+  (declare (ignorable target))
+  (miricl:target-case
+    (:browser)
+    (:wasi)
+    (t
+     (flet ((eligible (p)
+              (and (el-process-handle p) (not (el-local-process-p p))
+                   (el-process-readable-p p))))
+       (when (and *el-process-available* (js:can-await-p)
+                  (if target (eligible target) (some #'eligible *el-processes*)))
+         (el-thread-wait
+          (lambda ()
+            ;; From an I/O callback the first immediate can run in the
+            ;; same turn. The second runs after the next I/O poll.
+            (let ((timers (js:invoke (js:global "process") "getBuiltinModule" "node:timers/promises")))
+              (js:await-invoke (js:invoke timers "setImmediate") "then"
+                               (js:property timers "setImmediate")))))
+         t)))))
+
 (defun el-accept-process-output (&optional process seconds millisec just-this-one)
   (when process (el-check-process process))
   (when (and millisec (not (typep millisec 'fixnum))) (el-wrong-type "fixnump" millisec))
   (when (and millisec seconds (not (typep seconds 'fixnum))) (el-wrong-type "fixnump" seconds))
   (when (and seconds (not (realp seconds))) (el-wrong-type "numberp" seconds))
   (when (or (el-infinite-p seconds) (el-nan-p seconds)) (el-error "Invalid process timeout"))
-  (let ((duration (cond (millisec (+ (or seconds 0) (/ millisec 1000)))
-                        (seconds seconds) ((not process) 0)))
+  (let ((end (el-wait-deadline (cond (millisec (+ (or seconds 0) (/ millisec 1000)))
+                                     (seconds seconds) ((not process) 0))))
         (only (and process just-this-one))
         (acquired nil))
     (unwind-protect
-         (eq t (el-wait-for-events duration
+         (eq t (el-wait-for-events end
                  (lambda ()
                    (when process
                      (miricl-threads:without-interrupts
@@ -666,8 +688,18 @@
                        (unless (el-process-waiter process)
                          (setf (el-process-waiter process) *el-thread* acquired t))))
                    (multiple-value-bind (output any) (el-dispatch-process-output process only)
-                     ;; GNU polls again after a read, even at timeout zero.
-                     (when (and any (not (integerp only))) (el-check-timers))
+                     (when (and (eql end 0) (not output)
+                                (or (not process) (el-process-live-p process))
+                                (el-poll-process-host (and only process)))
+                       (multiple-value-bind (received more) (el-dispatch-process-output process only)
+                         (setq output received any (or any more))))
+                     ;; Like process.c, check a timed wait's deadline before
+                     ;; running timers again. Reading the requested process
+                     ;; switches to polling, which still runs due timers.
+                     (when (and any (not (integerp only))
+                                (or (and process output) (not end) (zerop end)
+                                    (< (get-internal-real-time) end)))
+                       (el-check-timers))
                      (or output (and process (not (el-process-live-p process)) :closed))))
                  (integerp only)))
       (when acquired

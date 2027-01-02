@@ -865,6 +865,7 @@
     ("type-mismatch" "Types do not match")
     ("file-error" "File error")
     ("file-missing" "File is missing" "file-error")
+    ("file-notify-error" "File notification error" "file-error")
     ("remote-file-error" "Remote file error" "file-error")
     ("end-of-file" "End of file during parsing")
     ("invalid-read-syntax" "Invalid read syntax")

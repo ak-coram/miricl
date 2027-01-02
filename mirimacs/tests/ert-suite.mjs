@@ -46,7 +46,7 @@ export function runSuite(site, image, mode, file, report) {
     };
     record({event: 'start', file});
     const worker = fork(new URL('ert-file.mjs', import.meta.url), [site, image, mode, file], {
-      timeout: fileTimeout(file), killSignal: 'SIGKILL',
+      timeout: fileTimeout(file, 'browser'), killSignal: 'SIGKILL',
     });
     worker.on('message', record);
     worker.on('error', error => record({event: 'failure', file, phase: 'worker', details: diagnostic(error)}));
@@ -60,15 +60,17 @@ export function runSuite(site, image, mode, file, report) {
 }
 
 // Scanning Unicode and loading every Custom dependency can each exceed
-// GNU's per-file timeout on hosted runners. Use the Actions job timeout
-// for these two files and keep explicit local timeouts for every file.
+// GNU's per-file timeout on hosted runners.
 const jobTimeout = new Set([
   'test/misc/test-custom-deps.el',
   'test/lisp/international/ucs-normalize-tests.el',
 ]);
 
-export function fileTimeout(file) {
-  if (process.env.GITHUB_ACTIONS === 'true' && jobTimeout.has(file)) return 0;
+export function fileTimeout(file, target) {
+  // Only Node runs Tramp's mock shell for every quoted and unquoted
+  // filename in the language samples. Let the Actions job bound this run.
+  const mockShell = target === 'node' && file === 'test/lisp/net/tramp-tests.el';
+  if (process.env.GITHUB_ACTIONS === 'true' && (jobTimeout.has(file) || mockShell)) return 0;
   return Number(process.env.EMACS_TEST_TIMEOUT ?? 0) * 1000;
 }
 

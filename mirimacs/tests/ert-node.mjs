@@ -55,7 +55,7 @@ await runShard(shard, async file => {
         cwd: join(directory, 'test'),
         env: {PATH: process.env.PATH, HOME: '/nonexistent', TMPDIR: directory, LANG: 'C'},
         stdio: ['ignore', fd, fd],
-        timeout: fileTimeout(file), killSignal: 'SIGKILL',
+        timeout: fileTimeout(file, 'node'), killSignal: 'SIGKILL',
       });
       const [code, signal] = await once(child, 'close');
       if (code !== 0) {

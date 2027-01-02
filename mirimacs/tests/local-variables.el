@@ -2,6 +2,25 @@
 
 (defvar mirimacs-reset-variable 'default)
 
+(with-temp-buffer
+  (let* ((outer (current-buffer))
+         (handler (make-symbol "handler"))
+         (file-name-handler-alist (list (cons "^/virtual/" handler))))
+    (fset handler #'ignore)
+    (put handler 'operations '(write-region))
+    (setq buffer-file-name "/virtual/original")
+    (let ((buffer-file-name "/virtual/temporary"))
+      (unless (and (equal (buffer-file-name) buffer-file-name)
+                   (with-temp-buffer
+                     (and (null (buffer-file-name))
+                          (equal (buffer-file-name outer) "/virtual/temporary"))))
+        (error "File name lookup missed a buffer-local binding"))
+      (write-region nil nil "/virtual/written" nil t)
+      (unless (equal buffer-file-name "/virtual/written")
+        (error "A visiting write missed the temporary file name")))
+    (unless (equal (buffer-file-name) "/virtual/original")
+      (error "A visiting write replaced the saved file name"))))
+
 ;; Both names start void. A watcher can redirect the transfer to a
 ;; built-in variable, which must keep its binding.
 (let ((alias (make-symbol "alias")) (base (make-symbol "base"))

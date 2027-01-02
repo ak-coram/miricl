@@ -297,6 +297,13 @@
 (miriel-target-case
  (:browser nil)
  (:node
+  ;; /bin/sh can be dash or Bash. Match the complete diagnostic and
+  ;; any expected stdout, so extra output still fails the test.
+  (defun mirimacs-ert--tramp-tty-warning-p (output &optional stdout)
+    (or (equal output (concat "/bin/sh: 0: can't access tty; job control turned off\n" stdout))
+        (equal output (concat "sh: cannot set terminal process group (-1): Inappropriate ioctl for device\n"
+                              "sh: no job control in this shell\n" stdout))))
+
   ;; The CPerl test deletes the child inside its watchdog. Once the
   ;; child starts the indentation check it prints a progress message.
   (defun mirimacs-ert--record-cperl-child (&optional proc)
@@ -514,6 +521,33 @@
                  ((should (eq (and (process-tty-name proc ',(if output 'stdout 'stdin)) t)
                               (nth ,(if output 1 0) ttys)))
                   :form (eq nil t) :value nil)))))
+     ((eq name 'tramp-test29-start-file-process)
+      (equal condition '(ert-test-failed ((should (stringp (process-tty-name proc)))
+                                         :form (stringp nil) :value nil))))
+     ;; Tramp's interactive mock shell writes its tty warning to the
+     ;; same buffer as stdout. The warning alone ends the wait for "foo".
+     ((memq name '(tramp-test29-start-file-process-direct-async
+                   tramp-test30-make-process-direct-async))
+      (pcase condition
+        (`(ert-test-failed ((should (string-match-p "foo" (buffer-string)))
+                           :form (string-match-p "foo" ,output) :value nil))
+         (mirimacs-ert--tramp-tty-warning-p output))))
+     ;; The shell command checks wait for completion. Require the exact
+     ;; expected output after the warning, including the final newline.
+     ((memq name '(tramp-test32-shell-command-direct-async
+                   tramp-test33-environment-variables-direct-async))
+      (pcase condition
+        (`(ert-test-failed ((should ,check) :form (string-equal ,expected ,actual)
+                           :value nil . ,_))
+         (and (equal check
+                     (if (eq name 'tramp-test32-shell-command-direct-async)
+                         '(string-equal (format "%s\n" (file-name-nondirectory tmp-name))
+                                        (buffer-string))
+                       '(string-equal (format "%s,tramp:%s\n" emacs-version tramp-version)
+                                      (funcall this-shell-command-to-string
+                                               "echo \"${INSIDE_EMACS:-bla}\""))))
+              (stringp expected) (string-suffix-p "\n" expected)
+              (mirimacs-ert--tramp-tty-warning-p actual expected)))))
      ;; The same limitation leaves Eshell's test -t probe silent.
      ((and (eq (car-safe condition) 'ert-test-failed)
            (bound-and-true-p esh-proc-test--detect-pty-cmd))

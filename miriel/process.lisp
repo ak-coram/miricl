@@ -347,15 +347,15 @@ In an explicit nonempty ENV, return t for a name with no value."
   (values))
 
 ;; System processes are independent of the editor's child process registry.
+(defun el-system-process-handler (operation)
+  (let ((find (el-intern "find-file-name-handler")))
+    (when (el-fboundp find)
+      (el-funcall find (el-value (el-intern "default-directory")) operation))))
+
 (miricl:target-case
   (:browser)
   (:wasi)
   (t
-   (defun el-system-process-handler (operation)
-     (let ((find (el-intern "find-file-name-handler")))
-       (when (el-fboundp find)
-         (el-funcall find (el-value (el-intern "default-directory")) operation))))
-
    (defun el-linux-procfs ()
      (when (and *el-process-available* (miricl:node-p)
                 (equal (js:from-js (js:property (js:global "process") "platform")) "linux"))
@@ -379,6 +379,18 @@ In an explicit nonempty ENV, return t for a name with no value."
      (handler-case
          (js:from-js (js:invoke fs "readFileSync" (js:to-js path) (js:to-js "utf8")))
        (js:javascript-error () nil)))
+
+   (defun el-linux-memory-info ()
+     ;; MemFree matches GNU's sysinfo.freeram. MemAvailable includes
+     ;; memory the kernel could reclaim.
+     (let* ((fs (el-linux-procfs))
+            (text (and fs (el-proc-read fs "/proc/meminfo"))))
+       (when text
+         (loop for field in '("MemTotal:" "MemFree:" "SwapTotal:" "SwapFree:")
+               for pos = (search field text)
+               for value = (and pos (parse-integer text :start (+ pos (length field)) :junk-allowed t))
+               unless (and value (not (minusp value))) return nil
+               collect value))))
 
    (defun el-proc-clock-rate ()
      ;; Node has no sysconf. Query the kernel's clock tick frequency once
@@ -483,6 +495,13 @@ In an explicit nonempty ENV, return t for a name with no value."
        (if handler (el-funcall handler op pid)
            (let ((fs (el-linux-procfs)))
              (when fs (el-linux-process-attributes fs pid))))))))
+
+(def-el "memory-info" ()
+  "Return total and free RAM followed by total and free swap, in KiB.
+Use the host of `default-directory'. Return nil when unavailable."
+  (let* ((op (el-intern "memory-info")) (handler (el-system-process-handler op)))
+    (if handler (el-funcall handler op)
+        (miricl:target-case (:browser) (:wasi) (t (el-linux-memory-info))))))
 
 (defun el-require-process-host (program args)
   ;; A detached JS session has no executables. Let libraries probing

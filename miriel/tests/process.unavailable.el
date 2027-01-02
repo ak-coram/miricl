@@ -3,6 +3,8 @@
   (error "A detached session inherited host group names"))
 (unless (and (null (network-interface-list)) (null (network-interface-list t 'ipv4)))
   (error "A detached session inherited host interfaces"))
+(when (memory-info)
+  (error "A detached session exposed host memory information"))
 (when (or (and (fboundp 'list-system-processes) (list-system-processes))
           (and (fboundp 'process-attributes) (process-attributes (emacs-pid))))
   (error "A detached session exposed system processes"))

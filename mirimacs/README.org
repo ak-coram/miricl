@@ -462,7 +462,10 @@ The four weak hash table removal tests also count a retained dead key
 or value as an expected browser failure. The browser report retains
 the original condition. On Node, tests that require a pseudoterminal
 or the GNU =emacsclient= executable can report an expected failure for
-the missing terminal or executable. The batch backtrace test expects
+the missing terminal or executable. In Tramp's direct async tests the
+mock shell's missing-terminal warning can arrive before =cat= replies.
+For completed shell commands, the runner accepts that warning only
+when the remaining output matches exactly. The batch backtrace test expects
 GNU's =normal-top-level= frame. Node accepts its absence only when
 the trace shows the failing function followed by =mirimacs--startup=.
 For WDired, the runner checks that =ls --dired= counted a file type
@@ -504,8 +507,10 @@ of the 16 jobs per target runs up to one file per available CPU in CI.
 Workers take the next file as they finish. Each file has its own process
 and fixtures. In GitHub Actions the Unicode normalization and Custom
 dependency scans use the job timeout because each can exceed the
-one-hour file limit. Other files retain that limit. Local runs remain
-serial and honor =EMACS_TEST_TIMEOUT= for every file.
+one-hour file limit. The Node Tramp suite also uses the job timeout
+to finish its mock shell tests across language samples. Other files
+retain the one-hour limit. Local runs remain serial and honor
+=EMACS_TEST_TIMEOUT= for every file.
 
 The Node launcher can access host files and run external programs.
 Run the whole Node suite only on disposable runners. The local

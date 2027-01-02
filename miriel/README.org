@@ -284,7 +284,9 @@ lists PIDs visible in =/proc=. Use =(process-attributes (emacs-pid))=
 to inspect the current process. The result includes available command,
 ownership, scheduling and memory information. User names are available
 for the current account. CPU times and usage require =getconf CLK_TCK=.
-Both operations honor file name handlers for =default-directory=.
+=memory-info= returns total RAM, free RAM, total swap and free swap in
+KiB, or =nil= if unavailable. All three operations honor file name
+handlers for =default-directory=.
 
 On Node, =make-process= and =start-process= create [[file:pipe.lisp][asynchronous processes]]
 with UTF-8 pipes by default. Pass =:coding 'binary= to =make-process=

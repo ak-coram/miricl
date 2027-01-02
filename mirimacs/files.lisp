@@ -1281,8 +1281,11 @@
                 (el-set-marker marker (+ start (floor (* count (- p start)) (- end start))))))))
         count))))
 
+(defun editor-inserted-count-p (value)
+  (and (typep value 'fixnum) (<= 0 value (- (el-point-max) (el-point)))))
+
 (defun editor-inserted-count (value)
-  (unless (and (typep value 'fixnum) (<= 0 value (- (el-point-max) (el-point))))
+  (unless (editor-inserted-count-p value)
     (el-wrong-type "inserted-chars" value))
   value)
 
@@ -1408,9 +1411,14 @@
          (literal (eq (gethash (editor-variable "coding-system-for-read") *el-codings*)
                       (el-coding (el-intern "no-conversion")))))
     (when handler
-      (return-from editor-insert-file
-        (prog1 (el-funcall handler operation path visit beg end replace)
-          (when visit (editor-note-saved)))))
+      ;; A handler can report a byte count larger than the decoded text.
+      ;; Keep its result, but only pass an accessible character count to
+      ;; the hooks. Mule records the handler's coding even for zero.
+      (let* ((result (el-funcall handler operation path visit beg end replace))
+             (size (and (consp result) (consp (cdr result)) (second result))))
+        (when visit (editor-note-saved))
+        (let ((count (editor-after-file-read (if (editor-inserted-count-p size) size 0) visit replace)))
+          (return-from editor-insert-file (or result (list path count))))))
     (when visit
       (when (or beg end) (el-error "Attempt to visit less than an entire file"))
       (when (and (not replace) (plusp (el-text-size (el-current-text))))

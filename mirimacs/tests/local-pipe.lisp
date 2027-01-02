@@ -46,22 +46,35 @@
        (pipe (el-local-pipe "timer-output" #'identity))
        (silent (el-local-pipe "timer-silent" #'identity)))
   (unwind-protect
-       (dolist (wait (list nil t 1 silent))
-         (let (state)
-           (el-funcall (el-intern "set-process-filter") pipe
-                       (lambda (process text)
-                         (declare (ignore process text))
-                         (setq state :read)
-                         (el-funcall (el-intern "run-at-time") 0 nil (lambda () (setq state :timer)))))
-           (el-process-send-string pipe "x")
-           ;; Reading another process runs its filter and timer without
-           ;; satisfying a targeted wait for the silent pipe.
-           (if (eq wait silent)
-               (assert (not (el-accept-process-output silent 0)))
-               (assert (el-accept-process-output (and wait pipe) 0 nil wait)))
-           (assert (eq state (if (integerp wait) :read :timer)))
-           (el-accept-process-output nil 0)
-           (assert (eq state :timer))))
+       (flet ((check (target duration only expected)
+                (let (state)
+                  (el-funcall (el-intern "set-process-filter") pipe
+                              (lambda (process text)
+                                (declare (ignore process text))
+                                (setq state :read)
+                                (el-funcall (el-intern "run-at-time") 0 nil (lambda () (setq state :timer)))
+                                ;; Cross a clock tick without entering another
+                                ;; Elisp wait. The input is already queued.
+                                (when (plusp duration)
+                                  (loop with start = (get-internal-real-time)
+                                        while (= start (get-internal-real-time))
+                                        do (sleep duration)))))
+                  (el-process-send-string pipe "x")
+                  (assert (eq (el-accept-process-output target duration nil only) (not (eq target silent))))
+                  (assert (eq state expected))
+                  (el-accept-process-output nil 0)
+                  (assert (eq state :timer)))))
+         (check nil 0 nil :timer)
+         (check pipe 0 t :timer)
+         (check pipe 0 1 :read)
+         (check silent 0 nil :timer)
+         ;; An expired wait returns before processing more timers unless
+         ;; the read came from the requested process.
+         (let ((tick (/ internal-time-units-per-second)))
+           (check nil tick nil :read)
+           (check silent tick nil :read)
+           (check pipe tick nil :timer)
+           (check pipe tick 1 :read)))
     (el-delete-process silent)
     (el-delete-process pipe)))
 (in-package #:cl-user)

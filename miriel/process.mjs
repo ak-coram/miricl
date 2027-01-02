@@ -268,8 +268,19 @@ function watchChild(command, child, requests, ready, wake, separate, merged) {
   let events = [], disposed = false, exited = false, finished = false, stderrClosed = false;
   function enqueue(event, stream) {
     if (disposed || finished) return;
-    events.push({event, stream});
-    notify();
+    // Collect consecutive writes until Lisp reads them or the stream
+    // reaches its normal buffer size. Keep one pending batch per stream
+    // and never move a write across output from another descriptor.
+    const last = events.at(-1);
+    if (!exited && stream && last?.stream === stream) {
+      last.event.output += event.output;
+    } else {
+      if (!exited) last?.stream?.pause();
+      events.push({event, stream});
+      notify();
+    }
+    if (!exited && stream && events.at(-1).event.output.length >= stream.readableHighWaterMark)
+      stream.pause();
   }
   function closeStderr() {
     if (separate && !stderrClosed) {
@@ -281,10 +292,8 @@ function watchChild(command, child, requests, ready, wake, separate, merged) {
   function listen(stream, errorStream) {
     // Keep octets intact until Lisp selects a decoder at the wait point.
     // Latin1 carries one byte per JS character through the string bridge.
-    // Hold one chunk per stream for read backpressure.
     stream.on('data', output => {
       if (errorStream && stderrClosed) return;
-      if (!exited) stream.pause();
       enqueue({output: output.toString('latin1'), stderr: errorStream, fromError: stream === stderr}, stream);
     });
     stream.on('error', () => stream.destroy());

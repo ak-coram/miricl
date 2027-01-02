@@ -294,10 +294,14 @@
 (defun el-point-max (&optional (buffer *el-buffer*))
   (or (cdr (el-buffer-restriction buffer)) (1+ (el-text-size (el-buffer-text buffer)))))
 (defun el-clip-position (pos) (max (el-point-min) (min (el-point-max) pos)))
+;; Both buffer-file-name and a visiting write-region use the active
+;; binding in this buffer, even while LET hides its saved file name.
 (defun el-buffer-file (buffer)
-  (values (gethash (el-intern "buffer-file-name") (el-buffer-locals buffer))))
+  (let ((*el-locals* (el-buffer-locals buffer)))
+    (el-value (el-intern-literal "buffer-file-name"))))
 (defun (setf el-buffer-file) (file buffer)
-  (setf (gethash (el-intern "buffer-file-name") (el-buffer-locals buffer)) file))
+  (let ((*el-locals* (el-buffer-locals buffer)))
+    (el-set (el-intern-literal "buffer-file-name") file nil)))
 (defun el-buffer-modified (buffer) (el-text-modified (el-buffer-text buffer)))
 (defun el-buffer-auto-saved-p (buffer)
   (eql (el-buffer-auto-save-tick buffer) (el-text-tick (el-buffer-text buffer))))

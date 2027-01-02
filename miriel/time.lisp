@@ -145,12 +145,16 @@
               (progv (list mark) (list (el-binding-value mark (el-cell mark)))
                 (el-funcall (el-intern "timer-event-handler") timer)))))))))
 
-(defun el-wait-for-events (duration ready &optional inhibit-timers)
-  ;; Use one deadline for the entire wait, including filters and timers.
-  ;; Nil means no deadline. Zero polls once, without parking the thread.
-  (let ((end (when duration
-               (+ (get-internal-real-time) (ceiling (* duration internal-time-units-per-second)))))
-        (gate (when (and (or (not duration) (plusp duration))
+(defun el-wait-deadline (duration)
+  ;; Filters and timers count toward the same deadline. Nil means no
+  ;; deadline and zero requests a poll without parking the thread.
+  (when duration
+    (if (plusp duration)
+        (+ (get-internal-real-time) (ceiling (* duration internal-time-units-per-second)))
+        0)))
+
+(defun el-wait-for-events (end ready &optional inhibit-timers)
+  (let ((gate (when (and (or (not end) (plusp end))
                          (or *el-process-available* (some #'el-local-process-p *el-processes*)))
                 (miricl-threads:make-semaphore))))
     (unwind-protect
@@ -174,7 +178,7 @@
           (setq *el-process-waiters* (delete gate *el-process-waiters*)))))))
 
 (defun el-wait-with-timers (duration &optional ready)
-  (el-wait-for-events duration
+  (el-wait-for-events (el-wait-deadline duration)
     (lambda ()
       (el-dispatch-process-output)
       (and ready (funcall ready)))))
