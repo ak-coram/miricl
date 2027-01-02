@@ -837,20 +837,25 @@
                     (pop work))))))))
     mapping))
 
-(defun pool-record-less-p (records left right)
-  (declare (type vector records) (type (unsigned-byte 32) left right))
-  (let* ((a (aref records left)) (b (aref records right)) (kind (first a)))
-    (unless (= kind (first b)) (return-from pool-record-less-p (< kind (first b))))
-    (case kind
-      ((1 3 8) (if (equal (second a) (second b)) (< left right) (string< (second a) (second b))))
-      (2 (< (second a) (second b)))
-      (4
-       (let ((ap (or (third a) "")) (bp (or (third b) "")))
-         (cond ((not (equal ap bp)) (string< ap bp))
-               ((not (equal (second a) (second b))) (string< (second a) (second b)))
-               ((/= (fourth a) (fourth b)) (< (fourth a) (fourth b)))
-               (t (< left right)))))
-      (otherwise (< left right)))))
+(defun order-record-pool (group records)
+  (declare (type list group) (type vector records))
+  (sort group
+    (lambda (left right)
+      (declare (type (unsigned-byte 32) left right))
+      (let* ((a (aref records left)) (b (aref records right)) (kind (first a)))
+        (cond
+          ((/= kind (first b)) (< kind (first b)))
+          ((= kind 2) (< (second a) (second b)))
+          ((= kind 4)
+           (let ((ap (or (third a) "")) (bp (or (third b) "")))
+             (cond ((not (equal ap bp)) (string< ap bp))
+                   ((not (equal (second a) (second b))) (string< (second a) (second b)))
+                   ((/= (fourth a) (fourth b)) (< (fourth a) (fourth b)))
+                   (t (< left right)))))
+          ;; Admit equal names exactly when the ID would break the tie.
+          ((member kind '(1 3 8))
+           (if (< left right) (string<= (second a) (second b)) (string< (second a) (second b))))
+          (t (< left right)))))))
 
 (defun layout-records (records live canonical roots)
   (declare (type vector records) (type simple-vector live canonical) (type list roots))
@@ -859,9 +864,10 @@
   ;; the binary stream. This changes addresses, never sharing or literal identities.
   (let* ((count (length records)) (frequency (make-array count :initial-element 0))
          (cars (make-array count :initial-element 0)) (nil-id nil) (edges 0)
+         (buckets (make-hash-table)) (ranks nil)
          (mapping (make-array count :initial-element nil)) (pool nil) (next 0))
     (declare (type (unsigned-byte 32) count next) (type (integer 0 *) edges)
-             (type simple-vector frequency cars mapping) (type list pool)
+             (type simple-vector frequency cars mapping) (type list pool ranks) (type hash-table buckets)
              (type (or null (unsigned-byte 32)) nil-id))
     (dotimes (i count)
       (when (and (aref live i) (= i (aref canonical i)))
@@ -879,23 +885,24 @@
                          (or (and (= uses (aref cars i)) (> uses 7)) (> uses 11))))
             ;; Moving a shared list tail can split a run. Discount its extra
             ;; header/edge cost instead of pooling every twice-used cons.
-            (when (= kind 5) (decf (aref frequency i) (if (> uses (aref cars i)) 11 7)))
-            (push i pool)))))
-    (setq pool (sort pool (lambda (left right)
-      (let ((a (aref frequency left)) (b (aref frequency right)))
-        (if (= a b) (< left right) (> a b))))))
+            (when (= kind 5) (decf uses (if (> uses (aref cars i)) 11 7)))
+            (let ((ids (gethash uses buckets)))
+              (unless ids (push uses ranks))
+              (setf (gethash uses buckets) (cons i ids)))))))
+    ;; Rank the distinct frequencies only. Each bucket holds descending
+    ;; IDs. Reverse and prepend to break ties by ascending ID.
+    (dolist (uses (sort ranks #'<))
+      (setq pool (nreconc (gethash uses buckets) pool)))
     ;; Preserve frequency ranks between both raw and tagged reference-width
-    ;; tiers, but group
-    ;; similar names within each wider tier for prefix encoding. No reference
-    ;; acquires a wider absolute ID merely to save symbol-name bytes.
+    ;; tiers. Group similar names within each wider tier for prefix encoding.
+    ;; No reference acquires a wider absolute ID merely to save name bytes.
     (let ((rest pool) (groups nil) (position 0))
       (declare (type list rest groups) (type (unsigned-byte 32) position))
       (dolist (limit (list 64 128 8192 16384 1048576 2097152 134217728 268435456 count))
         (when rest
           (let ((group nil))
             (loop while (and rest (< position limit)) do (push (pop rest) group) (incf position))
-            (push (if (= limit 64) (nreverse group)
-                      (sort group (lambda (left right) (pool-record-less-p records left right)))) groups))))
+            (push (if (= limit 64) (nreverse group) (order-record-pool group records)) groups))))
       (setq pool (apply #'nconc (nreverse groups))))
     (dolist (i pool) (setf (aref mapping i) next) (incf next))
     (let ((work (copy-list roots)))

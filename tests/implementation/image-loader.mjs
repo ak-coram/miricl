@@ -700,6 +700,27 @@ function fixtureValue(vm, variable) {
   return vm.javascript.link(3, lookup);
 }
 
+function rejectMisalignedSerial(vm) {
+  const core = vm.vm;
+  const readRoots = core[Object.keys(core).find(name => name.startsWith('core-roots:'))];
+  // Placing a fresh key in an identity table advances the allocation
+  // serial. Find that root without depending on the order of the globals.
+  const table = fixtureValue(vm, '*embedded-image-weak-key*');
+  const key = vm.javascript.makeText('new key');
+  const before = readRoots();
+  core['weak-hash-bridge'](1, table, key, null);
+  const roots = readRoots();
+  const changed = roots.flatMap((x, i) => Object.is(x, before[i]) ? [] : [i]);
+  assert.equal(changed.length, 1);
+  const [slot] = changed;
+  const incoming = roots.slice();
+  incoming[slot] |= 1;
+  assert.equal(core['core-set-roots'](...incoming), slot + 1);
+  assert.equal(readRoots()[slot], roots[slot]);
+  assert.equal(vm.evaluate('(eq (gethash *embedded-image-key* *embedded-image-weak-key*) *embedded-image-graph*)').output,
+    'T\n', 'A rejected serial leaves identity table lookups intact.');
+}
+
 function checkNativeEntries(vm) {
   const hidden = fixtureValue(vm, '(svref *embedded-image-bytes* 0)');
   assert.equal(vm.vm['native-call0'](hidden), null, 'A competing export cannot replace the saved entry.');
@@ -1194,6 +1215,7 @@ for (const filename of [image, scripting]) {
       const fixture = await fs.readFile(new URL('../fixtures/fasl-load-context.lisp', import.meta.url), 'utf8');
       assert.equal((await vm.evaluateAsync(fixture, {eof: true})).output, 'T\n',
         'Nested compiled LOAD preserves the outer reconstruction context and shared literal graph.');
+      rejectMisalignedSerial(vm);
       await rejectMalformedFunctionIndexes(vm, original);
       await rejectAliasedHashImages(vm);
       await rejectMalformedInstanceImages(vm);

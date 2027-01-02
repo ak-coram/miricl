@@ -91,8 +91,8 @@
 ;; lookup and reading must agree, including for names containing '*'.
 (defvar *el-source-file-p* #'probe-file)
 (defvar *el-source-reader* #'el-source-text)
-;; Standalone images index packaged libraries by absolute source paths.
-;; The editor additionally reserves an entire private source directory.
+;; Standalone images keep native units or loaders by absolute
+;; source path. The editor reserves an entire private source directory.
 (defvar *el-native-libraries* nil)
 ;; A static image starts with exactly the libraries from its build. User
 ;; mounts and load-path overrides take effect after this bootstrap.
@@ -259,8 +259,14 @@
 ;; intervening provide, but a fifth active occurrence signals a cycle.
 (defvar *el-requiring* nil)
 
+(defun el-library-unit (library)
+  ;; A native loader links the selected file on demand. No Lisp source is
+  ;; read here. Keep this separate so the image audit can check every
+  ;; initializer without executing the guest's top-level forms.
+  (if (functionp library) (funcall library) library))
+
 (defun el-initialize-library (path library)
-  (destructuring-bind (lexical shorthands . entries) library
+  (destructuring-bind (lexical shorthands . entries) (el-library-unit library)
     ;; Entries already contain native code. An interactive hook evaluating
     ;; new forms during PROVIDE still needs the caller's evaluation mode.
     (let ((*el-lexical* lexical)

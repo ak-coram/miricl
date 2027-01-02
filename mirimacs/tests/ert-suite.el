@@ -404,12 +404,8 @@
       (pcase condition
         (`(ert-test-failed ("Mismatch" :expected ,_ :buffer-string ""))
          (let ((log (ert-test-result-messages result)))
-           (and log
-                (or (string-search (format "ERC batch child %s still running at buffer cleanup" name) log)
-                    ;; The precompiled library inventory interns the name
-                    ;; before the pcomplete module itself initializes.
-                    (and (eq name 'erc--update-modules/realistic)
-                         (string-search "(should-not (intern-soft \"erc-pcomplete-mode\"))" log))))))))
+           (and log (string-search
+                     (format "ERC batch child %s still running at buffer cleanup" name) log))))))
      ;; The reconnect probe expires after half a second. A restored
      ;; connection can be closed before its debug notice is delivered.
      ((eq name 'erc-scenarios-base-auto-recon-check/reuse)

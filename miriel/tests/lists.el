@@ -48,6 +48,16 @@
                (null (car tail)))
     (error "assoc lost a live predicate, list link or matched pair")))
 
+(let* ((key (copy-sequence "λ")) (other (copy-sequence "λ"))
+       (tail (list key)) (pair (cons key key)) (alist (list pair)))
+  (clear-string key)
+  (clear-string other)
+  (aset key 0 ?x)
+  (unless (and (not (member other tail)) (not (assoc other alist)) (not (rassoc other alist))
+               (progn (aset other 0 ?x) (eq (member other tail) tail))
+               (eq (assoc other alist) pair) (eq (rassoc other alist) pair))
+    (error "List searches lost edits to cleared strings or result identity")))
+
 (let* ((sym (make-symbol "key"))
        (pos (position-symbol sym 1))
        (copy (position-symbol sym 1))

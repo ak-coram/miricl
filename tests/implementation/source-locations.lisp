@@ -420,6 +420,8 @@
            (child (position-if (lambda (map) (and map (/= owner (svref map 0)))) maps))
            (table (svref maps child))
            (forged (copy-seq table))
+           (parent-descriptions (svref (svref maps id) 2))
+           (child-descriptions (svref table 2))
            (initializer (vector :native (cons code 0) (first literals) debug id)))
       (setf (svref debug 0) code (svref forged 0) owner)
       (flet ((reject (map)
@@ -431,6 +433,15 @@
                  (setf (svref maps child) table))))
         (and (null (svref (svref debug 1) child))
              (reject forged)
+             ;; Only the listed parent may use this DEBUG 2 location.
+             ;; A shared description must pass each owner's policy.
+             (let ((a (svref parent-descriptions 0)) (b (svref child-descriptions 0))
+                   (shared (vector 2 "source.lisp" 7)))
+               (unwind-protect
+                    (progn (setf (svref parent-descriptions 0) shared
+                                 (svref child-descriptions 0) shared)
+                           (reject table))
+                 (setf (svref parent-descriptions 0) a (svref child-descriptions 0) b)))
              (reject nil)
              (zerop *factory-calls*)
              (= 6 (funcall (funcall execute initializer) 5))

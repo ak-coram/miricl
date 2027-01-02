@@ -25,11 +25,16 @@
   (let* ((*el-allow-compilation* nil)
          (name (el-intern "cl--generic-t-generalizer"))
          (original (gethash name *el-globals*))
+         (loader (editor-native-loader path output (editor-preloaded-callbacks t)))
          (callback (el-funcall (el-intern "cl--generic-generalizer-specializers-function") original)))
     ;; Refuse an incompatible checkpoint, then retry with the right one.
     (unwind-protect
          (progn
            (setf (gethash name *el-globals*) (editor-variable "cl--generic-eql-generalizer"))
+           ;; A packaged loader keeps the callback from the checkpoint
+           ;; even after the constant used by the macro has changed.
+           (let ((unit (el-library-unit loader)))
+             (assert (and (cddr unit) (every #'test-mirimacs-native-p (cddr unit)))))
            (progv '(*editor-library-entries*) (list (make-array 1 :adjustable t :fill-pointer 0))
              (assert (handler-case (progn (load output) nil)
                        (error (c) (search "Missing native library callback" (princ-to-string c)))))))

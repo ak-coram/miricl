@@ -576,13 +576,15 @@
 (defun el-emit-lambda (name parameters body environment)
   ;; Preserve repeated guest bindings but give duplicate HIR slots distinct names.
   ;; Also give the metadata producer the normal body value, excluding
-  ;; the separate arity error path. Do not retain HIR on the closure.
-  (let (result)
+  ;; the separate arity error path, and the block after the argument
+  ;; checks. Do not retain HIR on the closure.
+  (let (result start)
     (values
      (el-hir-closure
       name (loop for tail on parameters for arg = (car tail)
                  collect (if (member arg (cdr tail)) (make-symbol (symbol-name arg)) arg))
       (lambda ()
+        (setq start miricl-compiler::*hir-block*)
         (let ((index 0) (rest nil) (pairs nil)
               (*el-open-bindings* *el-open-bindings*))
           (dolist (parameter parameters)
@@ -594,7 +596,7 @@
                 (el-hir-bind-variables (nreverse pairs) environment
                                        (lambda (local) (el-body (copy-list body) local)) :parameter))))
       (or *el-lexical* (remove '&rest (remove '&optional parameters)) t))
-     result)))
+     result start)))
 
 (defun el-load-code (wire)
   (let ((miricl-compiler::*hir-transient-locations* t))
@@ -1165,6 +1167,121 @@
         (el-hir-call 'el-note-open-lambda fn doc env
                      (el-hir-constant (or body '(nil))) (el-hir-lambda-info info environment))))))
 
+;; Inspect only freshly emitted anonymous closures. A known result must
+;; bypass no other guest calls, writes, dynamic bindings or checkpoints.
+;; The runtime constructor owns the new callable and rechecks the live
+;; primitives. The original closure handles every other invocation.
+(defun el-hir-predicate-block-p (block &rest calls)
+  (dolist (op (miricl-compiler::hir-block-instructions block) (null calls))
+    (case (miricl-compiler::hir-instruction-opcode op)
+      ((:argument :constant :function-reference :primary :values :cell-new :cell-read :capture))
+      (:call (unless (eq op (pop calls)) (return nil)))
+      (t (return nil)))))
+
+(defun el-hir-predicate-arm (block positive &optional next)
+  ;; Check the short-circuit arm through its join to the return, or to
+  ;; an enclosing join that has already passed the same checks.
+  (let ((end (miricl-compiler::hir-block-terminator block)))
+    (when (eq :branch (miricl-compiler::hir-instruction-opcode end))
+      (let* ((arms (miricl-compiler::hir-instruction-attributes end))
+             (arm (if positive (first arms) (second arms)))
+             (test (el-hir-forwarded-test arm t)))
+        (when (and test (el-hir-predicate-block-p arm))
+          (let* ((jump (miricl-compiler::hir-block-terminator arm))
+                 (join (first (miricl-compiler::hir-instruction-attributes jump)))
+                 (exit (miricl-compiler::hir-block-terminator join))
+                 (value (el-hir-input (miricl-compiler::hir-forwarded-result exit) :values)))
+            (when (and (eq (miricl-compiler::hir-instruction-opcode exit) (if next :jump :return))
+                       (eq next (first (miricl-compiler::hir-instruction-attributes exit)))
+                       (eq (el-hir-input value :primary) (first (miricl-compiler::hir-block-parameters join)))
+                       (el-hir-predicate-block-p join))
+              (values (el-hir-call-origin test) (if positive (second arms) (first arms)) join))))))))
+
+(defun el-hir-predicate-argument-p (value)
+  (let ((arg (el-hir-origin (el-hir-input (el-hir-input value :cell-read) :cell-new) :argument)))
+    (and arg (eql (first (miricl-compiler::hir-instruction-attributes arg)) 0))))
+
+(defun el-hir-predicate-capture (value)
+  ;; An open lexical binding or EVAL cell needs an accessor and cannot
+  ;; pass this direct read of an enclosing lexical variable.
+  (let ((cell (el-hir-input value :cell-read)))
+    (when (el-hir-origin cell :capture)
+      (let ((binding (miricl-compiler::hir-lexical-identity cell)))
+        (unless (miricl-compiler::hir-binding-special-p binding) binding)))))
+
+(defun el-hir-predicate-call (op role arity)
+  (multiple-value-bind (name args resolver) (el-hir-invocation op)
+    (when (and name (eq name (el-predicate-operator role)) (= (length args) arity))
+      (values args resolver))))
+
+(defun el-hir-predicate-null (block join)
+  ;; A true NULL test on a free variable can finish a successful test.
+  (let ((op (el-hir-predicate-arm block t join)))
+    (multiple-value-bind (args resolver) (el-hir-predicate-call op :null 1)
+      (let* ((read (el-hir-call-origin (first args)))
+             (name (and (eq 'el-value (el-hir-operation read))
+                        (miricl-compiler::hir-primary-constant (first (el-hir-call-args read))))))
+        (and name (symbolp name) (el-hir-predicate-block-p block resolver read op) name)))))
+
+(defun el-hir-predicate-property (block join get)
+  ;; Either an equal name or the absence of the previously read property
+  ;; suffices. Require both successful arms to return T.
+  (multiple-value-bind (op rest inner) (el-hir-predicate-arm block t join)
+    (multiple-value-bind (args resolver) (el-hir-predicate-call op :equal 2)
+      (let ((string (el-hir-predicate-capture (first args)))
+            (name (el-hir-call-origin (second args))))
+        (multiple-value-bind (items lookup) (el-hir-predicate-call name :symbol-name 1)
+          (when (and string (el-hir-predicate-argument-p (first items))
+                     (el-hir-predicate-block-p block resolver lookup name op))
+            (let ((negate (el-hir-predicate-arm rest t inner)))
+              (multiple-value-bind (inputs resolve) (el-hir-predicate-call negate :not 1)
+                (let ((cell (el-hir-input (first inputs) :cell-read)))
+                  (and (eq get (el-hir-call-origin (el-hir-input cell :cell-new)))
+                       (el-hir-predicate-block-p rest resolve negate)
+                       string))))))))))
+
+(defun el-hir-predicate (start)
+  (multiple-value-bind (test rest join) (el-hir-predicate-arm start nil)
+    (multiple-value-bind (name args resolver) (el-hir-invocation test)
+      (cond
+        ((and name (= (length args) 1) (el-hir-predicate-argument-p (first args))
+              (el-symbol-test-p name) (el-hir-predicate-block-p start resolver test))
+         (values name nil nil (el-hir-predicate-null rest join)))
+        ((and name (eq name (el-predicate-operator :funcall)) (= (length args) 2)
+              (el-hir-predicate-argument-p (second args)))
+         (let ((delegate (el-hir-predicate-capture (first args))))
+           (when delegate
+             (when (el-hir-predicate-block-p start resolver test)
+               (return-from el-hir-predicate (values name delegate)))
+             (let ((get (loop for op in (miricl-compiler::hir-block-instructions start)
+                              when (and (eq :call (miricl-compiler::hir-instruction-opcode op))
+                                        (eq (el-hir-invocation op) (el-predicate-operator :get)))
+                                return op)))
+               (multiple-value-bind (inputs lookup) (el-hir-predicate-call get :get 2)
+                 (let ((key (miricl-compiler::hir-primary-constant (second inputs))))
+                   (when (and key (symbolp key) (el-hir-predicate-argument-p (first inputs))
+                              (el-hir-predicate-block-p start lookup get resolver test))
+                     (values name delegate key nil (el-hir-predicate-property rest join get)))))))))))))
+
+(defun el-hir-note-predicate (fn parameters start)
+  (multiple-value-bind (test delegate property free compared) (el-hir-predicate start)
+    (when test
+      (let ((absent (el-hir-constant nil)))
+        (flet ((capture (binding tail)
+                 (if (null binding) (cons absent tail)
+                     (let* ((cell (miricl-compiler::hir-cell-for-binding binding))
+                            (read (miricl-compiler::hir-emit :cell-read (list cell) :single nil :read))
+                            (slot (cons read tail)))
+                       ;; EL-HIR-UNIT finalizes each operand independently.
+                       ;; Without a delegate a FUNCALL cannot be accelerated.
+                       (push (list binding slot absent) *el-predicate-captures*)
+                       slot))))
+          (el-hir-invoke
+           (miricl-compiler::hir-function-reference 'el-note-unary-predicate nil)
+           (list* fn parameters (el-hir-constant test)
+                  (capture delegate (list* (el-hir-constant property) (el-hir-constant free)
+                                           (capture compared nil))))))))))
+
 (defun el-lower-lambda (name arguments body environment)
   (let* ((parameters (el-lambda-parameters arguments :invalid t))
          (positioned (and (not (eq parameters :invalid)) (some #'el-symbol-with-pos-p arguments)))
@@ -1253,9 +1370,14 @@
             ;; Commands defined after startup need an interactive spec too.
             (info (el-hir-call 'el-note-lambda (el-emit-lambda name parameters body environment)
                                (el-hir-lambda-info info environment)))
-            (t (let ((fn (el-emit-lambda name parameters body environment)))
+            (t (multiple-value-bind (fn value start) (el-emit-lambda name parameters body environment)
+                 (declare (ignore value))
                  (if (eq *el-evaluation-mode* :native)
-                     (el-hir-call 'el-note-native-parameters fn (el-hir-constant parameters))
+                     (let ((args (el-hir-constant parameters)))
+                       (or (and (not name) *el-lexical* (not miricl-compiler::*hir-debug-info-enabled*)
+                                parameters (null (cdr parameters)) (not (member (car parameters) '(&optional &rest)))
+                                (el-hir-note-predicate fn args start))
+                           (el-hir-call 'el-note-native-parameters fn args)))
                      fn)))))))
 
 (defun el-lower-condition-case (form environment)

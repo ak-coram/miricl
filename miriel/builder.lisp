@@ -81,11 +81,13 @@
     function))
 
 (defvar *el-allow-compilation* t)
+(defvar *el-predicate-captures* nil)
 
 (defun el-hir-unit (parameters emitter debug)
   (unless *el-allow-compilation*
     (error "Unexpected Elisp compilation while loading ~A" *el-source-file*))
-  (let ((miricl-compiler::*hir-unit* (miricl-compiler::make-hir-unit-record))
+  (let ((*el-predicate-captures* nil)
+        (miricl-compiler::*hir-unit* (miricl-compiler::make-hir-unit-record))
         (miricl-compiler::*hir-specials* nil)
         (miricl-compiler::*hir-location-budget* miricl-compiler::*hir-location-budget*)
         (miricl-compiler::*hir-debug-info-enabled* debug)
@@ -99,6 +101,12 @@
         (miricl-compiler::*hir-named-definition* nil)
         (miricl-compiler::*hir-inline-policy* nil))
     (el-hir-function nil 'submission parameters emitter)
+    ;; A later SETQ, sibling closure or generated accessor can write the
+    ;; same cell. Withhold its value from the constructor in that case.
+    (dolist (entry *el-predicate-captures*)
+      (destructuring-bind (binding operand absent) entry
+        (when (miricl-compiler::hir-binding-assigned-p binding)
+          (setf (car operand) absent))))
     (setf (miricl-compiler::hir-unit-functions miricl-compiler::*hir-unit*)
           (nreverse (miricl-compiler::hir-unit-functions miricl-compiler::*hir-unit*)))
     miricl-compiler::*hir-unit*))

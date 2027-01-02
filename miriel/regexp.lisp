@@ -258,8 +258,9 @@
 
 (defun el-regexp-syntax (i code table properties)
   (let ((entry (and properties (funcall properties i))))
-    (el-syntax-class (if (consp entry) entry
-                         (el-char-ref (if (el-syntax-table-p entry) entry table) code)))))
+    (el-syntax-class
+     (if (consp entry) entry
+         (el-char-ref (if (and entry (el-syntax-table-p entry)) entry table) code)))))
 
 (defun el-regexp-category-p (set category)
   (and (typep category '(integer 32 126)) set
@@ -295,6 +296,7 @@
       different)))
 
 (defun el-regexp-assert (op s i table properties point)
+  (declare (inline el-multibyte-code))
   (case op
     (:start (zerop i)) (:end (= i (length s))) (:point (eql i point))
     (:bol (or (zerop i) (= 10 (el-string-code s (1- i)))))
@@ -331,6 +333,7 @@
                (otherwise (and (< code #x110000) (el-skip-class-p class code table))))))))
 
 (defun el-regexp-literal-p (item s i fold)
+  (declare (inline el-multibyte-code))
   ;; A malformed mapping can signal. Only a mismatch consults the live
   ;; table, first for the input character and then for the pattern.
   (let ((code (el-multibyte-code s i)))

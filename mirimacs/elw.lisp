@@ -1,7 +1,53 @@
-;;;; Native initializers for user files. Keep the editor's live bindings,
-;;;; closures and source reader out of the saved object graph.
+;;;; Load native editor libraries and cache user files.
 (in-package #:miriel)
 
+;; Files can contain quoted functions from preloaded constants. Resolve
+;; those paths against the original checkpoint, even if a user changes
+;; the constant or one of its components before requesting the library.
+(defvar *editor-loading-callbacks* nil)
+
+(defun editor-preloaded-callbacks (&optional by-path)
+  ;; A macro can quote a function extracted from a preloaded constant.
+  ;; Index the checkpoint before any compile-time forms change its bindings.
+  ;; Each object needs just one path, including in shared and cyclic data.
+  (let ((callbacks (make-hash-table :test (if by-path 'equal 'eq)))
+        (seen (make-hash-table :test 'eq)) work)
+    (maphash (lambda (name value)
+               (let ((definition (gethash (cons :variable (el-symbol-name name)) *el-definitions*)))
+                 (when (eq (getf definition :kind) :defconst)
+                   (push (list value name) work))))
+             *el-globals*)
+    (loop while work for (value name . path) = (pop work)
+          unless (or (symbolp value) (numberp value) (gethash value seen)) do
+      (setf (gethash value seen) t)
+      (cond ((functionp value)
+             (let ((reference (cons name (reverse path))))
+               (if by-path (setf (gethash reference callbacks) value)
+                   (setf (gethash value callbacks) reference))))
+            ((consp value)
+             (push (list* (car value) name :car path) work)
+             (push (list* (cdr value) name :cdr path) work))
+            ((or (simple-vector-p value) (el-record-object-p value))
+             (loop for element across (if (vectorp value) value (el-record-components value))
+                   for index from 0 do (push (list* element name index path) work)))))
+    callbacks))
+
+(defun editor-native-loader (path file callbacks)
+  ;; Only REQUIRE caches features. An explicit LOAD must intern literals
+  ;; against the current obarray and reconstruct fresh objects every time.
+  (lambda ()
+    (let ((entries (make-array 1 :adjustable t :fill-pointer 0))
+          (*editor-loading-callbacks* callbacks))
+      (progv '(*editor-library-entries*) (list entries)
+        (load file :verbose nil :print nil))
+      (destructuring-bind (actual lexical shorthands) (aref entries 0)
+        (unless (equal actual path)
+          (error "Expected native library ~A in ~A, found ~A" path file actual))
+        (list* lexical shorthands
+               (loop for i from 1 below (length entries) collect (aref entries i)))))))
+
+;; Keep the editor's live bindings, closures and source reader out of
+;; the saved object graph of a user file.
 (defun editor-elw-symbol (name)
   (miricl-compiler::compiler-primitive 10 1 name))
 

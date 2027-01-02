@@ -9,37 +9,16 @@
 
 (defvar *editor-library-callbacks* nil)
 
-(defun editor-preloaded-callbacks ()
-  ;; A macro can quote a function extracted from a preloaded constant.
-  ;; Index the checkpoint before any compile-time forms change its bindings.
-  ;; Each object needs just one path, including in shared and cyclic data.
-  (let ((callbacks (make-hash-table :test 'eq))
-        (seen (make-hash-table :test 'eq)) work)
-    (maphash (lambda (name value)
-               (let ((definition (gethash (cons :variable (el-symbol-name name)) *el-definitions*)))
-                 (when (eq (getf definition :kind) :defconst)
-                   (push (list value name) work))))
-             *el-globals*)
-    (loop while work for (value name . path) = (pop work)
-          unless (or (symbolp value) (numberp value) (gethash value seen)) do
-      (setf (gethash value seen) t)
-      (cond ((functionp value)
-             (setf (gethash value callbacks) (cons name (reverse path))))
-            ((consp value)
-             (push (list* (car value) name :car path) work)
-             (push (list* (cdr value) name :cdr path) work))
-            ((or (simple-vector-p value) (el-record-object-p value))
-             (loop for element across (if (vectorp value) value (el-record-components value))
-                   for index from 0 do (push (list* element name index path) work)))))
-    callbacks))
-
 (defun editor-library-callback (object reference)
-  ;; Resolve only while installing the bundle into the clean target. The
-  ;; quoted function keeps its identity across later variable rebindings.
+  ;; The detached compiler can also load its output directly, before
+  ;; the editor has captured the preloaded functions for the image.
   (let ((info (el-lambda-info object)))
-    `(let ((fn (gethash ',(car reference) *el-globals*)))
-       (dolist (step ',(cdr reference))
-         (setq fn (case step (:car (car fn)) (:cdr (cdr fn)) (t (el-aref fn step)))))
+    `(let ((fn (if *editor-loading-callbacks*
+                   (gethash ',reference *editor-loading-callbacks*)
+                   (let ((value (gethash ',(car reference) *el-globals*)))
+                     (dolist (step ',(cdr reference) value)
+                       (setq value (case step (:car (car value)) (:cdr (cdr value))
+                                         (t (el-aref value step)))))))))
        (let ((metadata (el-lambda-info fn)))
          (unless (and (functionp fn)
                       (equal (getf metadata :file) ,(getf info :file))

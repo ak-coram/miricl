@@ -184,11 +184,17 @@ if (!isMainThread) {
       await mountLibraryCompilerSources(vm);
       await stage('library-compiler');
     }
+    const manifest = new Map();
     for (const {name, index} of files) {
       const bundle = path.join(directory, index + '.wasm');
       if (target) {
-        vm.mountFile('/mirimacs/library.wasm', await readFile(bundle));
-        await stage('install-library', name);
+        // Keep Lisp subdirectories and retain etc/ for bundled themes.
+        const relative = name.startsWith(dataRoot) ? path.posix.relative(path.posix.dirname(dataRoot), name) : name;
+        const file = '/.mirimacs/native/' + relative.replace(/\.el$/, '.wasm');
+        if (!relative.endsWith('.el') || relative.split('/').some(part => !part || part === '.' || part === '..') ||
+            manifest.has(file)) throw Error('Invalid or duplicate native library path ' + name);
+        vm.mountFile(file, await readFile(bundle));
+        manifest.set(file, name);
       } else {
         vm.mountFile('/mirimacs/library', Buffer.from(name + '\n'));
         await stage('emit-library', name);
@@ -198,6 +204,8 @@ if (!isMainThread) {
     if (!target) {
       parentPort.postMessage(files.length);
     } else {
+      vm.mountFile('/mirimacs/install', Buffer.from([...manifest].flat().join('\n') + '\n'));
+      await stage('install-library');
       await stage('install-sessions');
       phase = 'save';
       const image = vm.saveImage();

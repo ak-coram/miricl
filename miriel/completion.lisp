@@ -4,6 +4,92 @@
 (el-defvar (el-intern "completion-ignore-case") nil)
 (el-defvar (el-intern "completion-regexp-list") nil)
 
+;; An anonymous predicate can reject an unbound name before running
+;; the rest of its body. The closure and the obarray walker share this
+;; decision. A non-boolean answer or any uncertainty runs the original.
+(setq *el-predicate-operators*
+      (loop for role in '(:get :null :not :equal :symbol-name :funcall)
+            for name = (el-intern (string-downcase (symbol-name role)))
+            for fn = (gethash name *el-functions*)
+            collect (list role name fn (gethash fn *el-unary-entries*) (gethash fn *el-binary-entries*))))
+(el-register-symbol-test (el-intern "fboundp") #'el-fboundp)
+
+(defun el-predicate-operator-p (role)
+  (destructuring-bind (key symbol wrapper unary binary) (assoc role *el-predicate-operators*)
+    (let ((fn (gethash symbol *el-functions*)))
+      (and (eq (symbol-package symbol) *el-standard-obarray*)
+           (or (and (eq fn wrapper) (functionp fn)
+                    (eq (gethash fn *el-unary-entries*) unary)
+                    (eq (gethash fn *el-binary-entries*) binary))
+               (and (eq key :not) (eq fn (el-predicate-operator :null))
+                    (el-predicate-operator-p :null)))))))
+
+(defun el-predicate-state (guard)
+  ;; A positioned property key can consult this variable. Do not intern
+  ;; it speculatively after UNINTERN or follow a variable alias.
+  (let ((positions (find-symbol "symbols-with-pos-enabled" *el-standard-obarray*)))
+    (unless (or (not positions) (gethash positions *el-aliases*)
+                *el-allocation-observer* *el-plist-overrides*
+                (and *el-frames* (not (eq (caar *el-frames*) t))))
+      (let ((accept t) (property nil))
+        (loop
+          (destructuring-bind (original test delegate key free compared) guard
+            (declare (ignore original))
+            (cond
+              (delegate
+               (unless (and (eq test (el-predicate-operator :funcall))
+                            (el-predicate-operator-p :funcall)
+                            (or (not key) (el-predicate-operator-p :get)))
+                 (return nil))
+               ;; One missing property can settle the true arm, even if
+               ;; the preceding comparison with SYMBOL-NAME fails.
+               (unless (and key (not property) (stringp compared)
+                            (el-predicate-operator-p :equal) (el-predicate-operator-p :symbol-name)
+                            (el-predicate-operator-p :not))
+                 (setq accept nil))
+               (setq property key guard delegate))
+              (t
+               (let ((probe (el-symbol-test-p test)))
+                 (return
+                   (and probe
+                        (list probe
+                              (and accept free (eq (symbol-package free) *el-standard-obarray*)
+                                   (el-predicate-operator-p :null) (not (gethash free *el-aliases*))
+                                   (null (el-cell free)))
+                              property))))))))))))
+
+(defun el-symbol-test-result (state sym)
+  (let ((ok (funcall (first state) sym)))
+    (cond ((null ok) nil)
+          ((and (eq ok t) (second state)
+                (not (and (third state) (el-get sym (third state))))) t)
+          (t :unknown))))
+
+(defun el-symbol-predicate (guard)
+  (lambda (&rest args)
+    (let* ((sym (first args))
+           (epoch (and sym (symbolp sym) (not (cdr args)) (miricl-threads::%thread 18)))
+           (state (and epoch (eq (symbol-package sym) *el-standard-obarray*) (el-predicate-state guard)))
+           (value (if state (el-symbol-test-result state sym) :unknown)))
+      (if (and (not (eq value :unknown)) (eql epoch (miricl-threads::%thread 18)))
+          value
+          (apply (car guard) args)))))
+
+(defun el-note-unary-predicate (fn parameters test delegate property free-var compared)
+  ;; Only the freshly constructed callable implements these decisions.
+  ;; Never attach a claim about an arbitrary function to that function.
+  (let ((child (and *el-unary-predicates* delegate (gethash delegate *el-unary-predicates*))))
+    (when (and (functionp fn) test (symbolp test) (symbolp property) (symbolp free-var)
+               (if (eq test (el-predicate-operator :funcall))
+                   (and child (not free-var))
+                   (and (not delegate) (not property) (not compared) (el-symbol-test-p test))))
+      (let ((guard (list fn test child property free-var compared)))
+        (setq fn (el-symbol-predicate guard))
+        (unless *el-unary-predicates*
+          (setq *el-unary-predicates* (miricl-js:make-weak-hash-table :test 'eq :weakness :key)))
+        (setf (gethash fn *el-unary-predicates*) guard))))
+  (el-note-native-parameters fn parameters))
+
 ;; The REPL and LSP must be able to enumerate live names without invoking
 ;; guest completion tables, resolving aliases or interning the query.
 (defun el-completion-prefix-p (prefix name &optional fold)
@@ -64,6 +150,12 @@
                                                       (and fold (el-current-cases))
                                                       text 0 nil 0 end nil nil nil)
                        (return nil))))))
+             (test-symbol (symbol)
+               ;; GNU tests the input spelling and returns the predicate's
+               ;; value, even when the lookup found a case variant.
+               (return-from el-complete
+                 (and (or (not patterns) (matches-patterns-p input))
+                      (if predicate (el-funcall predicate symbol) t))))
              (candidate (key object &optional value)
                (when (or (el-string-p key) (symbolp key))
                  (let ((text (if (symbolp key) (el-symbol-name key) key)))
@@ -74,9 +166,25 @@
                                   (if (hash-table-p table) (el-funcall predicate key value)
                                       (el-funcall predicate object))))
                      (cond (test (return-from el-complete t))
-                           (action (push text matches))
+                           ;; As in symbol-name, don't expose a package or
+                           ;; obarray key to destructive string operations.
+                           (action (push (if (or symbols (symbolp key)) (copy-seq text) text) matches))
                            (t (merge-match text))))))))
-      (cond (symbols (el-map-completion-symbols input #'candidate table fold))
+      (cond ((and symbols test)
+             ;; Look up the exact spelling first. Intern-soft would expand
+             ;; shorthands and cannot distinguish a hit on nil from a miss.
+             (let ((text (el-string-data input)))
+               (when (stringp text)
+                 (multiple-value-bind (symbol present) (el-find-symbol text (el-obarray table))
+                   (when present (test-symbol symbol)))
+                 (unless fold (return-from el-complete nil)))
+               ;; Folded misses, raw bytes and wide strings still need the
+               ;; live Emacs character comparison.
+               (el-map-completion-symbols
+                input (lambda (name symbol)
+                        (when (= (length name) (length text)) (test-symbol symbol)))
+                table fold)))
+            (symbols (el-map-completion-symbols input #'candidate table fold))
             ((hash-table-p table)
              (el-maphash (lambda (key value) (candidate key key value)) table))
             ((and table (el-function-p table))

@@ -1,4 +1,4 @@
-;;;; Check each shipping image before running any test that loads a library.
+;;;; Audit the compiled files in a disposable restore of each shipping image.
 (in-package #:miriel)
 
 (defun test-mirimacs-callable-p (fn)
@@ -17,6 +17,11 @@
 ;; The build supplies the actual input names, including generated files.
 ;; Load history only records initialization, so it cannot be the inventory.
 (let ((*el-allow-compilation* nil) (files 0) (initializers 0) (gaps nil))
+  ;; AOT code for a later library must not intern its private names
+  ;; before the first load. This is also observable through completion.
+  (let ((name "erc-pcomplete-mode"))
+    (assert (and (not (el-funcall (el-intern "intern-soft") name))
+                 (not (el-complete name *el-standard-obarray* nil (el-intern "lambda"))))))
   (let* ((main (editor-expand "loaddefs.el" *editor-root*))
          (boot (editor-expand "ldefs-boot.el" *editor-root*)))
     (unless (and (eq (gethash main *el-library-files*) :external)
@@ -26,12 +31,14 @@
   (with-open-file (in "/mirimacs/tests/libraries")
     (loop for name = (read-line in nil) while name
           for path = (editor-expand name *editor-root*)
-          for unit = (gethash path *el-native-libraries*) do
+          for loader = (gethash path *el-native-libraries*)
+          for unit = (and (test-mirimacs-native-p loader) (el-library-unit loader)) do
       (incf files)
       (unless (eq (if (editor-absolute-p name) :embedded :external)
                   (gethash path *el-library-files*))
         (push (format nil "Unregistered library ~A" path) gaps))
-      ;; Even a file with no executable forms has a header.
+      ;; Link the actual file through its saved loader. Even a file
+      ;; with no executable forms has a header.
       (if (and (consp unit) (consp (cdr unit)))
           (loop for init in (cddr unit) for index from 1 do
             (incf initializers)

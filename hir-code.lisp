@@ -317,11 +317,17 @@
                (unless (< i (length bytes)) (invalid))
                (let ((n (char-code (char bytes i)))) (when (> n 255) (invalid)) n))
              (word ()
-               (loop with n = 0 for shift from 0 to 28 by 7 for b = (octet pc) do
-                 (incf pc)
-                 (when (or (and (= shift 28) (>= b 8)) (and (plusp shift) (zerop b))) (invalid))
-                 (setq n (logior n (ash (logand b 127) shift)))
-                 (when (< b 128) (return n))
+               ;; Keep the cursor local to this word. Publish it only
+               ;; after a complete canonical unsigned 31-bit operand.
+               (loop with n = 0 for i from pc for shift from 0 to 28 by 7 do
+                 (unless (< i (length bytes)) (invalid))
+                 (let ((b (char-code (char bytes i))))
+                   (when (or (> b 255) (and (= shift 28) (>= b 8))
+                             (and (plusp shift) (zerop b))) (invalid))
+                   (when (< b 128)
+                     (setq pc (1+ i))
+                     (return (if (zerop shift) b (logior n (ash b shift)))))
+                   (setq n (logior n (ash (- b 128) shift))))
                  finally (invalid)))
              (delta ()
                (let ((n (word))) (if (oddp n) (lognot (ash n -1)) (ash n -1)))))
@@ -380,22 +386,34 @@
       (hir-code-error map "invalid source location map or owner"))
     (when (and pool (minusp (decf (car pool) (svref map 3))))
       (hir-code-error map "too many source locations in one unit"))
-    (let* ((dictionary (or (cdr pool) *location-dictionary* (make-hash-table :test 'equal)))
+    ;; A pool belongs to one validation or export. The packing dictionary
+    ;; may contain the input vectors themselves, so coalesce only within
+    ;; this copy. Keep references to caller data in the EQ table alone.
+    (let* ((dictionary (or (cadr pool) (make-hash-table :test 'equal)))
+           (snapshots (and pool (or (cddr pool) (make-hash-table :test 'eq))))
            (descriptions (copy-seq (svref map 2))) (count (svref map 3))
            (copy (vector owner (copy-seq (svref map 1)) descriptions count))
            (temporary (and session (compiler-primitive 57 map nil))))
-      (when pool (setf (cdr pool) dictionary))
+      (when (and pool (null (cdr pool))) (setf (cdr pool) (cons dictionary snapshots)))
       (dotimes (i (length descriptions))
         (let* ((description (svref descriptions i))
-               (full (and (simple-vector-p description) (= (length description) 9)))
-               (base (or (and full (svref description 4)) 0)))
+               (full (and (simple-vector-p description) (= (length description) 9))))
           (unless (or full (and (simple-vector-p description) (= (length description) 3)))
             (hir-code-error description "invalid source location description"))
-          (let* ((site (copy-location-entry (expand-location description base base 1 1) nil dictionary))
-                 (flags (svref site 0)))
-            (when (or (> (logand flags 3) level) (and (logbitp 2 flags) (= (length site) 13)))
-              (hir-code-error description "invalid retention policy or request token"))
-            (setf (svref descriptions i) (location-description site dictionary)))))
+          (let ((owned (and snapshots (gethash description snapshots))))
+            ;; Reuse only the private snapshot. Each owner must still
+            ;; permit the description's DEBUG level.
+            (if owned
+                (when (> (logand (svref owned 0) 3) level)
+                  (hir-code-error description "invalid retention policy or request token"))
+                (let* ((base (or (and full (svref description 4)) 0))
+                       (site (copy-location-entry (expand-location description base base 1 1) nil dictionary))
+                       (flags (svref site 0)))
+                  (when (or (> (logand flags 3) level) (and (logbitp 2 flags) (= (length site) 13)))
+                    (hir-code-error description "invalid retention policy or request token"))
+                  (setq owned (location-description site dictionary))
+                  (when snapshots (setf (gethash description snapshots) owned))))
+            (setf (svref descriptions i) owned))))
       (when temporary
         (unless (and (simple-vector-p temporary) (= count (length temporary)))
           (hir-code-error map "source location session size mismatch"))

@@ -1,5 +1,5 @@
 ;;;; Run only in the detached library compiler. Each native file exports
-;;;; its load forms as closures. Loading that file in the clean editor must
+;;;; its load forms as closures. Loading that file in the editor must
 ;;;; neither initialize a package nor transplant the compiler's live state.
 (in-package #:miriel)
 
@@ -179,7 +179,7 @@
 
 (defun editor-library-unit (emit)
   ;; The same receiver accepts the file header and each native initializer.
-  ;; It is bound only while installing the file in a build VM.
+  ;; It is bound when loading the compiled file.
   (el-hir-unit nil
     (lambda ()
       (let ((entry (funcall emit)))

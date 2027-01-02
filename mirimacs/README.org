@@ -390,11 +390,14 @@ CUA bindings.
 
 * Compatibility
 
-Startup initializes the editor and its preloaded libraries. Other
-libraries run their saved initializers when =load=, =require= or an
-autoload requests them. This runs the library's top-level forms, updates
-=load-history= and runs load hooks without reading or compiling the
-bundled source. Platform-specific code still depends on host facilities.
+Startup initializes the editor and its preloaded libraries. The image
+keeps other compiled libraries in its virtual filesystem under
+=/.mirimacs/native/=, with paths such as =org/org.wasm=. When =load=,
+=require= or an autoload requests a library, miricl loads its native
+code and interns its symbols in the current editor. Mirimacs runs the
+library's top-level forms, updates =load-history= and runs load hooks
+without reading or compiling the bundled source. Platform-specific code
+still depends on host facilities.
 Emacs =.elc= bytecode and =.eln= modules are unsupported. The editor
 compiles Bovine grammar actions to Wasm. GNU's parser recognizes them
 through =compiled-function-p=.
@@ -456,10 +459,10 @@ node mirimacs/tests/browser-benchmark.mjs > build/mirimacs-browser-benchmark.jso
 node mirimacs/tests/browser-benchmark.mjs build/mirimacs --highlight
 #+end_src
 
-The build restores each image and checks the installed native initializers
-against the complete library inventory. It exercises first use with
-compilation disabled. The test output reports initialization separately
-using =load-history=.
+The build loads every compiled library in a disposable restore of each
+image. It checks the native initializers against the complete library
+inventory and exercises first use with compilation disabled. The test
+output reports initialization separately using =load-history=.
 
 =just test-mirimacs= also runs the [[file:tests/ert-suite.mjs][GNU ERT suites]] one file at a time
 in fresh browser-target VMs. To run just those suites against a built

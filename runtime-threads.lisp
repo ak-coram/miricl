@@ -184,6 +184,7 @@
   (:locals ($thread (ref $green-thread)) ($context (ref $thread-context)))
   #@(local.set $thread (call $thread-find (local.get $id)))
   #@(call $poll-epoch-advance)
+  #@(global.set $thread-observation (global.get $poll-epoch-base))
   #@(global.set $current-thread (local.get $thread))
   #@(local.set $context (ref.as_non_null (struct.get $green-thread $context (local.get $thread))))
   (runtime-wat-forms
@@ -207,6 +208,7 @@
   ;; reader state or scratch buffers. THREAD-ENTER restores that saved state
   ;; after the host has converted the callback's result and output.
   #@(call $poll-epoch-advance)
+  #@(global.set $thread-observation (global.get $poll-epoch-base))
   #@(local.set $id (call $thread-id))
   (runtime-wat-forms
     (loop for (name type initial) in *thread-state* collect
@@ -632,15 +634,18 @@
     (then (local.set $old (global.get $thread-mask))
       (global.set $thread-mask (i32.or (local.get $old) (call $natural-count (local.get $a))))
       (return (call $int (local.get $old)))))
-  ;; Read-only observation for otherwise callback-free scans. A pending
-  ;; interrupt can run without advancing the epoch. This grants no credit.
+  ;; A callback-free scan can span a budget refill if control stayed
+  ;; with the caller. Debug hooks and queued interrupts can run in the
+  ;; current thread, so decline when either could intervene. This grants
+  ;; no poll credit and must not survive calls into user code.
   #@(if (i32.eq (local.get $operation) (i32.const 18))
     (then
-      (if (i32.or (global.get $debug-evaluating)
+      (if (i32.or (i32.or (global.get $debug-evaluating)
+                          (i32.eqz (ref.is_null (global.get $debug-frames))))
             (i32.or (i32.eqz (ref.is_null (global.get $thread-pending)))
                     (i64.eq (global.get $poll-epoch-base) (i64.const ,+poll-epoch-exhausted+))))
         (then (return (ref.null eq))))
-      (return (call $int64 (global.get $poll-epoch-base)))))
+      (return (call $int64 (global.get $thread-observation)))))
   #@(if (i32.eq (local.get $operation) (i32.const 19))
     (then (return_call $thread-interrupt-scope (local.get $a) (i32.eqz (ref.is_null (local.get $b))) (i32.const 0))))
   #@(if (i32.ge_u (local.get $operation) (i32.const 20))
@@ -681,6 +686,7 @@
       (if (ref.eq (local.get $thread) (global.get $current-thread))
         (then
           (call $poll-epoch-advance)
+          (global.set $thread-observation (global.get $poll-epoch-base))
           (global.set $thread-pending (struct.get $green-thread $interrupts (local.get $thread)))))
       (if (i32.eq (struct.get $green-thread $state (local.get $thread)) (i32.const 1))
         (then (call $thread-set-state (local.get $thread) (i32.const 0))))
@@ -729,6 +735,9 @@
   ;; immutable ordinary bindings always run the real observation via token 0.
   #@(global $poll-epoch-base (export "poll-epoch-base") (mut i64)
     (i64.const ,+poll-epoch-stride+))
+  ;; Private across threads. Track reentry and interruptions independently
+  ;; of the budget clock used to invalidate outstanding native grants.
+  #@(global $thread-observation (mut i64) (i64.const ,+poll-epoch-stride+))
   #@(global $poll-epoch-ordinary (export "poll-epoch-ordinary") i64 (i64.const 0))
   #@(global $poll-active-ordinary (export "poll-active-ordinary") i32 (i32.const 1))
   ;; Credit belongs to the active epoch. Never save it in a thread or image.

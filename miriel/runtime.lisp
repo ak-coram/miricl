@@ -871,6 +871,24 @@
     ("invalid-read-syntax" "Invalid read syntax")
     ("quit" "Quit" nil)))
 
+(defun el-primitive-error (condition)
+  (if (typep condition 'arithmetic-error)
+      (el-signal "arith-error" nil)
+      (let ((expected (type-error-expected-type condition)))
+        (el-wrong-type
+         (case expected
+           (integer "integerp") ((number real) "numberp")
+           (cons "consp") (list "listp") (symbol "symbolp")
+           (string "stringp") (vector "arrayp") (hash-table "hash-table-p")
+           (otherwise (princ-to-string expected)))
+         (type-error-datum condition)))))
+
+(defmacro el-primitive-result (form)
+  ;; Translate after unwinding and preserve only the single Elisp result.
+  `(values
+    (handler-case (values ,form)
+      ((or arithmetic-error type-error) (c) (el-primitive-error c)))))
+
 (defun el-primitive-entry (sym args fn)
   ;; Native bodies share argument checks and Elisp condition translation
   ;; whether installed as primitives or attached to a library definition.
@@ -881,30 +899,18 @@
       (let ((n (length values)))
         (unless (and (>= n minimum) (or (null maximum) (<= n maximum)))
           (el-signal "wrong-number-of-arguments" (list sym n))))
-      ;; Install one handler per call and distinguish errors after unwinding.
-      ;; Both APPLY and HANDLER-CASE need only the single Elisp result.
-      (values
-       (handler-case (values (apply fn values))
-         ((or arithmetic-error type-error) (c)
-           (if (typep c 'arithmetic-error)
-               (el-signal "arith-error" nil)
-               (let ((expected (type-error-expected-type c)))
-                 (el-wrong-type
-                  (case expected
-                    (integer "integerp") ((number real) "numberp")
-                    (cons "consp") (list "listp") (symbol "symbolp")
-                    (string "stringp") (vector "arrayp") (hash-table "hash-table-p")
-                    (otherwise (princ-to-string expected)))
-                  (type-error-datum c))))))))))
+      (el-primitive-result (apply fn values)))))
 
-(defun el-register (name args fn &optional doc)
-  (let* ((sym (el-intern name))
-         (signature (mapcar (lambda (x) (el-intern (string-downcase (symbol-name x)))) args))
-         (function (el-primitive-entry sym args fn)))
+(defun el-install-primitive (sym args function &optional doc)
+  (let ((signature (mapcar (lambda (x) (el-intern (string-downcase (symbol-name x)))) args)))
     (el-fset sym function doc signature)
     (setf (gethash function *el-primitives*) (cons sym signature))
     (when doc (setf (gethash function *el-documents*) doc))
     function))
+
+(defun el-register (name args fn &optional doc)
+  (let ((sym (el-intern name)))
+    (el-install-primitive sym args (el-primitive-entry sym args fn) doc)))
 
 ;; Only a call site with the matching arity may bypass the &rest wrapper.
 ;; Key by the wrapper itself so even two registrations of the same symbol
@@ -912,6 +918,27 @@
 ;; wrapper, including for aliases, saved subrs and indirect calls.
 (defvar *el-unary-entries* (make-hash-table :test 'eq))
 (defvar *el-binary-entries* (make-hash-table :test 'eq))
+
+;; Lowering can recognize a test, but its result always depends on live
+;; function cells. Record the public wrapper and its exact arity entry
+;; when the runtime installs them, before loading any guest code.
+(defvar *el-symbol-tests* nil)
+(defvar *el-predicate-operators* nil)
+(defvar *el-unary-predicates* nil)
+
+(defun el-register-symbol-test (symbol probe)
+  (let ((fn (gethash symbol *el-functions*)))
+    (push (list symbol fn (gethash fn *el-unary-entries*) probe) *el-symbol-tests*)))
+
+(defun el-symbol-test-p (name)
+  (let ((entry (assoc name *el-symbol-tests*)))
+    (and entry (eq (symbol-package name) *el-standard-obarray*)
+         (eq (gethash name *el-functions*) (second entry))
+         (eq (gethash (second entry) *el-unary-entries*) (third entry))
+         (fourth entry))))
+
+(defun el-predicate-operator (role)
+  (second (assoc role *el-predicate-operators*)))
 
 (defun el-unary-function (symbol)
   (let ((fn (el-resolve-function symbol)))
@@ -1136,8 +1163,24 @@
  ("put" (symbol propname value) el-put)
  ("plist-put" (plist prop val &optional predicate) el-plist-put)
  ("documentation" (function &optional raw) el-documentation)
- ("funcall" (function &rest arguments) el-funcall "Call FUNCTION with ARGUMENTS.")
  ("number-to-string" (number) print-elisp))
+
+;; FUNCALL receives evaluated arguments. Resolve its target here, after
+;; any operand could have changed the binding. Use the same live entries
+;; as named calls without packing and spreading the arguments twice.
+(let ((sym (el-intern "funcall")))
+  (el-install-primitive
+   sym '(function &rest arguments)
+   (lambda (&rest args)
+     (unless args (el-signal "wrong-number-of-arguments" (list sym 0)))
+     (el-primitive-result
+      (let ((fn (car args)) (arguments (cdr args)))
+        (cond ((null arguments) (funcall (el-function fn)))
+              ((null (cdr arguments)) (funcall (el-unary-function fn) (first arguments)))
+              ((null (cddr arguments))
+               (funcall (el-binary-function fn) (first arguments) (second arguments)))
+              (t (apply (el-function fn) arguments))))))
+   "Call FUNCTION with ARGUMENTS."))
 
 (def-el "apply" (function &rest arguments)
   "Call FUNCTION, spreading the final list argument. A sole list also supplies the function."
@@ -1156,7 +1199,13 @@
  (el-register "cdr" '(list) #'cdr "Return the tail of LIST, or nil if LIST is empty.")
  ((x) (listp x) (cdr x)))
 
-(el-register-list "list" 'objects #'copy-list)
+;; Every arity is valid. Both the public wrapper and APPLY may receive
+;; shared argument lists, so only the fixed entries can build directly.
+(let ((fn (el-install-primitive (el-intern "list") '(&rest objects)
+                                (lambda (&rest objects) (copy-list objects)))))
+  (setf (gethash fn *el-list-entries*) #'copy-list
+        (gethash fn *el-unary-entries*) (lambda (x) (list x))
+        (gethash fn *el-binary-entries*) (lambda (x y) (list x y))))
 (el-register-list "vector" 'objects
                   (lambda (objects) (el-sampled-sequence "vector" (coerce objects 'vector))))
 (def-el "eval" (form &optional lexical) (eval-form form lexical))
@@ -1687,6 +1736,8 @@
 
 (defun el-string-less (a b)
   (setq a (el-string-data a) b (el-string-data b))
+  (when (and (stringp a) (stringp b))
+    (return-from el-string-less (not (null (string< a b)))))
   (if (or (el-wide-string-p a) (el-wide-string-p b))
       (let ((left (el-string-name a)) (right (el-string-name b)))
         (loop for i below (min (length left) (length right))
@@ -2663,6 +2714,9 @@
                       ((and (symbolp key) (symbolp value)) (eq key value))
                       ((eq test :eq) (el-eq key value))
                       ((eq test :eql) (el-eql key value))
+                      ;; Compare strings directly while following clear-string redirects.
+                      ((and (stringp key) (stringp value))
+                       (or (eq key value) (el-string-equal key value)))
                       (part (el-equal value key))
                       (t (el-equal key value)))
             ;; A successful predicate may have replaced (car tail).
@@ -2750,8 +2804,10 @@
 (defun el-sort-vector (values less key reverse)
   ;; As in sort.c, evaluate each key once. Reversing both before and
   ;; after the stable sort keeps ties in their original relative order.
-  (let ((less (if less (el-function less) #'el-value-less))
-        (key (and key (el-function key))))
+  ;; Both call sites have a fixed arity. Resolve each designator once,
+  ;; selecting a direct entry only for the actual registered function.
+  (let ((less (if less (el-binary-function less) #'el-value-less))
+        (key (and key (el-unary-function key))))
     (when reverse (setq values (nreverse values)))
     (let ((sorted
             (if key
@@ -2991,7 +3047,9 @@
              (make-array length :element-type '(unsigned-byte 32) :initial-element code))
             (t (el-repeated-character length code))))))
 (def-el "string=" (s1 s2) (el-string-equal s1 s2))
-(def-el "string<" (s1 s2) (el-string-less s1 s2))
+(el-guarded-entries
+ (el-register "string<" '(s1 s2) #'el-string-less)
+ ((s1 s2) (and (stringp s1) (stringp s2)) (el-string-less s1 s2)))
 (defun el-compare-ranges (str1 a b str2 x y ignore-case)
   (loop with cases = (and ignore-case (el-current-cases))
         for i from a for j from x for n from 1

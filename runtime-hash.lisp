@@ -525,13 +525,49 @@
 (define-runtime-function $strong-placement-hash (($test i32) ($key :nullable-object)) (i32)
   #@(return_call $strong-hash-placement-code (local.get $test) (local.get $key)))
 
+;; Weak inserts, including restore, compute placement before publishing.
+;; If the test compares this key by identity and its serial is still
+;; unassigned, neither adapter mode can have a matching entry. A serial
+;; can also come from some other use and never establishes membership.
+(define-runtime-function $weak-hash-probe
+    (($operation i32) ($table (ref $hash-table)) ($key :nullable-object)) (:nullable-object)
+  (:locals ($test i32) ($identity i32) ($vector (ref $vector)))
+  #@(block $adapter
+    (br_if $adapter (i32.lt_s (struct.get $obj $n (local.get $table)) (i32.const -2)))
+    (br_if $adapter (ref.is_null (table.get $javascript-services (i32.const 0))))
+    (local.set $test (struct.get $hash-table $hash-test-kind (local.get $table)))
+    (local.set $identity (i32.or (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eq)))
+      (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'eql)))))
+    (br_if $adapter (i32.eqz (i32.or (local.get $identity)
+      (i32.eq (local.get $test) (i32.const ,(runtime-symbol-id 'equal))))))
+    (block $miss
+      (if (ref.test (ref $packed-vector) (local.get $key))
+        (then
+          (br_if $adapter (struct.get $packed-vector $hash (ref.cast (ref $packed-vector) (local.get $key))))
+          (br_if $adapter (i32.eqz (call $packed-valid-p (local.get $key))))
+          ;; EQUAL descends into strings and bit vectors.
+          (br_if $miss (i32.or (local.get $identity) (i32.gt_u (call $packed-kind (local.get $key)) (i32.const 3))))
+          (br $adapter)))
+      (if (ref.test (ref $cons) (local.get $key))
+        (then
+          (br_if $adapter (struct.get $cons $hash (ref.cast (ref $cons) (local.get $key))))
+          (br_if $miss (local.get $identity))
+          (br $adapter)))
+      (br_if $adapter (i32.eqz (call $vector-shape-p (local.get $key))))
+      (local.set $vector (ref.cast (ref $vector) (local.get $key)))
+      (br_if $adapter (i32.eqz (ref.is_null
+        (array.get $vector (local.get $vector) (call $vector-length (local.get $vector)))))))
+    (call $clear-values)
+    (return (ref.null eq)))
+  #@(return_call $javascript (local.get $operation) (local.get $table) (local.get $key) (ref.null eq)))
+
 (define-runtime-function $hash-lookup
     (($key :nullable-object) ($table :nullable-object) ($default :nullable-object)) (:nullable-object i32)
   (:locals ($typed (ref $hash-table)) ($entry :nullable-object))
   #@(local.set $typed (call $require-hash-table (local.get $table)))
   #@(if (i32.eqz (call $weak-hash-p (local.get $typed)))
     (then (return_call $strong-hash-lookup (local.get $key) (local.get $typed) (local.get $default))))
-  #@(local.set $entry (call $javascript (i32.const 17) (local.get $typed) (local.get $key) (ref.null eq)))
+  #@(local.set $entry (call $weak-hash-probe (i32.const 17) (local.get $typed) (local.get $key)))
   #@(if (ref.is_null (local.get $entry))
     (then (return (local.get $default) (i32.const 0))))
   #@(call $cdr (local.get $entry))
@@ -569,7 +605,7 @@
   #@(local.set $typed (call $require-hash-table (local.get $table)))
   #@(if (call $weak-hash-p (local.get $typed))
     (then (call $strong-hash-edited (local.get $typed))
-          (return (call $javascript (i32.const 19) (local.get $typed) (local.get $key) (ref.null eq)))))
+          (return (call $weak-hash-probe (i32.const 19) (local.get $typed) (local.get $key)))))
   #@(return_call $strong-hash-remove (local.get $key) (local.get $typed)))
 
 ;; Image restoration calls this after populating the graph and before publishing roots.
@@ -946,7 +982,7 @@
   ($hash-test-function-id) ($fasl-canonical-builtin) ($fasl-builtin-function-code) ($fasl-builtin-function)
   ($hash-packed-characters) ($hash-character-region) ($hash-string-code) ($hash-float-code) ($hash-code)
   ($strong-placement-hash) ($require-hash-table)
-  ($hash-lookup) ($hash-lookup-value) ($hash-key-present)
+  ($weak-hash-probe) ($hash-lookup) ($hash-lookup-value) ($hash-key-present)
   ($puthash-native) ($remhash-native) ($clear-hash-native)
   ($hash-restored-lisp-value-p) ($hash-function-value-p) ($hash-descriptor-valid-p)
   ($hash-nonnegative-integer-p) ($hash-metadata-valid-p) ($check-hash-metadata) ($hash-restored-weak-spine-p)

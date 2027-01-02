@@ -91,6 +91,7 @@
   (let* ((roots (reverse *core-roots*))
          (types (mapcar #'second roots))
          (canonical (position '$canonical-builtin-functions roots :key #'first :test #'string-equal))
+         (serial (position '$object-serial roots :key #'first :test #'string-equal))
          (next-symbol (position '$next-symbol roots :key #'first :test #'string-equal))
          (bank-sizes (mapcar #'length (list *runtime-symbols* *loop-library-symbols* *clos-library-symbols*)))
          (bindings (mapcar (lambda (name) (position name roots :key #'first :test #'string-equal))
@@ -197,6 +198,10 @@
                 collect `(if (i32.eqz (ref.test ,type (any.convert_extern
                                            (local.get ,(core-field-variable index)))))
                            (then (return (i32.const ,(1+ index))))))
+        ;; Object allocation ORs the tag into the low six bits. Identity
+        ;; hashing also relies on aligned increments to skip serial zero.
+        (if (i32.and (local.get ,(core-field-variable serial)) (i32.const 63))
+          (then (return (i32.const ,(1+ serial)))))
         ;; The library reader resolves private operands by bank and offset.
         ;; Check their dense bootstrap IDs before publishing any root.
         ;; Uninterned operands need not have entries in the symbol pages.

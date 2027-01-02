@@ -315,12 +315,10 @@
                 (list :interactive (list (el-intern "interactive") spec)
                       :interactive-spec (and entry spec) :interactive-entry entry)))))))
 
-(defun editor-interactive-form (command &optional modes primitive)
-  (let* ((fn (el-indirect command))
-         (info (and (functionp fn) (el-lambda-info fn)))
-         (tag (getf info :doc))
-         (property (el-intern (if modes "command-modes" "interactive-form"))))
-    (when fn
+(defun editor-interactive-form (command &optional modes primitive (fn (el-indirect command)))
+  (when fn
+    (let ((property (if modes (el-intern-literal "command-modes")
+                        (el-intern-literal "interactive-form"))))
       (or (loop for sym = command then (el-symbol-function sym)
                 while (and sym (symbolp sym)) thereis (el-get sym property))
           ;; A resumable prompt can supply arguments to an upstream command.
@@ -335,7 +333,9 @@
                     (when (symbolp command)
                       (el-load-autoload command fn)
                       (editor-interactive-form command))))
-              (let* ((declared (getf info :interactive))
+              (let* ((info (and (functionp fn) (el-lambda-info fn)))
+                     (declared (getf info :interactive))
+                     (tag (getf info :doc))
                      (reader (if declared info (gethash fn *editor-commands*)))
                      (form (or declared (getf reader :interactive)
                                (when (el-guest-form-p fn "lambda")
@@ -355,12 +355,52 @@
 
 (def-el "command-modes" (command) (editor-interactive-form command t))
 
+(defun editor-direct-command-p (command fn)
+  ;; A computed interactive spec, including an OClosure method, can
+  ;; call Lisp. Keep it out of speculative completion decisions.
+  (if *el-interactive-readers* :unknown
+      (let* ((info (el-lambda-info fn))
+             (form (getf info :interactive))
+             (tag (and (not form) (getf info :doc))))
+        (cond ((and (consp form) (listp (cdr form))) t)
+              ((or form (and tag (symbolp tag)) (gethash fn *editor-commands*)) :unknown)
+              ((and (symbolp command) (or *el-plist-overrides* (gethash command *el-plists*)))
+               (let ((key (find-symbol "interactive-form" *el-standard-obarray*)))
+                 (if key (not (null (el-get command key))) :unknown)))))))
+
+(defun editor-command-test (symbol)
+  (let ((fn (gethash symbol *el-functions*)))
+    (cond ((not fn) nil)
+          ((functionp fn) (editor-direct-command-p symbol fn))
+          ((vectorp fn) t)
+          ((consp fn)
+           ;; Read each link of an ordinary (autoload FILE DOC INTERACTIVE
+           ;; TYPE) once. A different shape needs normal validation.
+           (let* ((head (car fn)) (file (cdr fn)) (doc (and (consp file) (cdr file)))
+                  (spec (and (consp doc) (cdr doc))) (type (and (consp spec) (cdr spec))))
+             (if (and (consp type) (null (cdr type)) head
+                      (eq head (find-symbol "autoload" *el-standard-obarray*)))
+                 (not (null (car spec))) :unknown)))
+          (t :unknown))))
+
 (defun editor-command-p (command &optional interactive)
-  (let ((fn (el-indirect command)))
-    ;; Checking candidates for M-x must not load their libraries.
-    (cond ((el-autoload-p fn) (el-list-length fn) (not (null (fourth fn))))
+  ;; M-x tests every symbol. Inspect the first cell before chasing aliases
+  ;; so that an unbound name needs only the live function lookup.
+  (let* ((cell (if (and command (symbolp command))
+                   (gethash (el-check-symbol-package command) *el-functions*)
+                   command))
+         (fn (if (or (null cell) (functionp cell)) cell (el-indirect cell))))
+    (cond ((null fn) nil)
+          ;; Check the live declaration without loading its library.
+          ((and (consp fn) (el-eq (car fn) (el-intern-literal "autoload")))
+           (el-list-length fn) (not (null (fourth fn))))
           ((vectorp fn) (not interactive))
-          (t (not (null (editor-interactive-form command)))))))
+          ;; A direct definition needs no copy of its interactive form.
+          ;; Keep the full lookup for computed specs and reader collection.
+          ((functionp cell)
+           (let ((answer (editor-direct-command-p command fn)))
+             (if (eq answer :unknown) (not (null (editor-interactive-form command nil nil fn))) answer)))
+          (t (not (null (editor-interactive-form command nil nil fn)))))))
 
 (defun editor-prefix-number (arg)
   (cond ((integerp arg) arg) ((eq arg (el-intern "-")) -1)
@@ -589,9 +629,14 @@
                (invoke args)))
             (t (arguments (editor-interactive-start spec (or keys *editor-keys*)) nil))))))
 
+(el-primitives ("interactive-form" (command) editor-interactive-form))
+;; A void symbol cannot run a callback. Keep the condition-translating
+;; wrapper for user-supplied forms and OClosure methods.
+(el-guarded-entries
+ (el-register "commandp" '(object &optional for-call-interactively) #'editor-command-p)
+ ((object) (and (symbolp object) (null (gethash (el-check-symbol-package object) *el-functions*))) nil))
+(el-register-symbol-test (el-intern "commandp") #'editor-command-test)
 (el-primitives
- ("interactive-form" (command) editor-interactive-form)
- ("commandp" (object &optional for-call-interactively) editor-command-p)
  ("call-interactively" (command &optional record-flag keys) editor-call)
  ("prefix-numeric-value" (arg) editor-prefix-number))
 (def-el "funcall-interactively" (fn &rest args)

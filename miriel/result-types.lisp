@@ -276,17 +276,21 @@
       (let ((end (miricl-compiler::hir-block-terminator (car ps))))
         (and (eq :branch (miricl-compiler::hir-instruction-opcode end)) end)))))
 
-(defun el-hir-forwarded-test (block)
-  ;; AND forwards the false input, OR the true one.
+(defun el-hir-forwarded-test (block &optional boolean)
+  ;; AND forwards the false input, OR the true one. For a boolean test
+  ;; an IF can also supply the corresponding literal on that arm.
   (let* ((branch (el-hir-incoming-branch block))
          (arms (and branch (miricl-compiler::hir-instruction-attributes branch)))
          (end (miricl-compiler::hir-block-terminator block)))
     (when (and (member block arms) (not (eq (second arms) (first arms)))
                (eq :jump (miricl-compiler::hir-instruction-opcode end)))
-      (let ((op (el-hir-origin (miricl-compiler::hir-forwarded-result end) :values))
+      (let ((value (el-hir-input (miricl-compiler::hir-forwarded-result end) :values))
+            (positive (eq block (first arms)))
             (test (first (miricl-compiler::hir-instruction-inputs branch))))
-        (when (and op (eq test (first (miricl-compiler::hir-instruction-inputs op))))
-          (values test (eq block (first arms))))))))
+        (when (or (eq test value)
+                  (and boolean (el-hir-origin value :constant)
+                       (eq positive (miricl-compiler::hir-primary-constant value))))
+          (values test positive))))))
 
 (defun el-hir-false-input (block)
   (multiple-value-bind (test positive) (el-hir-forwarded-test block)
