@@ -372,6 +372,43 @@
                        (process-live-p child) (not events)
                        (equal (match-data) '(1 2)))
             (error "Child failed to produce output while waiting on stdin"))
+          ;; Poll only the child waiting on stdin until Node has reaped a
+          ;; second process. Signal zero checks its PID without signalling it.
+          (dolist (code '(7 0))
+            (let* ((output "") calls
+                   (errors (make-pipe-process :name "errors" :buffer nil :filter #'ignore))
+                   (other (make-process
+                           :name "other" :noquery t :stderr errors
+                           :command (list "node" "child.mjs" (number-to-string code))
+                           :filter (lambda (_p text) (setq output (concat output text)))
+                           :sentinel (lambda (p _message)
+                                       (push (list (process-status p) (process-exit-status p) output) calls)
+                                       (delete-process p)))))
+              (unwind-protect
+                  (progn
+                    (while (condition-case err
+                               (js-invoke (js-global "process") "kill" (process-id other) 0)
+                             (js-error
+                              (unless (equal (js-get (cadr err) "code") "ESRCH")
+                                (signal (car err) (cdr err)))))
+                      (accept-process-output child 0 nil t))
+                    (if (zerop code)
+                        ;; Deletion must preserve exit even without a prior status query.
+                        (delete-process other)
+                      (unless (and (= (process-exit-status other) code)
+                                   (eq (process-status (process-name other)) 'exit)
+                                   (not (process-live-p other)) (eq (process-status errors) 'open)
+                                   (equal output "") (not calls))
+                        (error "Child exit was stale or delivered output during a targeted wait"))
+                      (while (accept-process-output other nil nil t))
+                      (while (accept-process-output errors nil nil t)))
+                    (delete-process other)
+                    (unless (and (not (accept-process-output other 0))
+                                 (equal calls (list (list 'exit code (if (zerop code) "" "out\n"))))
+                                 (eq (process-status errors) 'closed))
+                      (error "Incorrect terminal notification %S" calls)))
+                (delete-process other)
+                (delete-process errors))))
           (process-send-string child literal)
           (process-send-eof child)
           (while (accept-process-output child 5))

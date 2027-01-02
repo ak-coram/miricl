@@ -2714,9 +2714,10 @@
                       ((and (symbolp key) (symbolp value)) (eq key value))
                       ((eq test :eq) (el-eq key value))
                       ((eq test :eql) (el-eql key value))
+                      ((eq key value) t)
+                      ((numberp key) (eql key value))
                       ;; Compare strings directly while following clear-string redirects.
-                      ((and (stringp key) (stringp value))
-                       (or (eq key value) (el-string-equal key value)))
+                      ((and (stringp key) (stringp value)) (el-string-equal key value))
                       (part (el-equal value key))
                       (t (el-equal key value)))
             ;; A successful predicate may have replaced (car tail).
@@ -3051,6 +3052,8 @@
  (el-register "string<" '(s1 s2) #'el-string-less)
  ((s1 s2) (and (stringp s1) (stringp s2)) (el-string-less s1 s2)))
 (defun el-compare-ranges (str1 a b str2 x y ignore-case)
+  (declare (inline el-multibyte-code) (type vector str1 str2)
+           (type (integer 0 *) a b x y))
   (loop with cases = (and ignore-case (el-current-cases))
         for i from a for j from x for n from 1
         do (cond ((= i b) (return (if (= j y) t (- n))))

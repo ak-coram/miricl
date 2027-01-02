@@ -25,6 +25,7 @@ try {
   await check(`(with-open-file (s "/archive/space λ.bin" :element-type '(unsigned-byte 8))
     (loop for byte = (read-byte s nil nil) while byte collect byte))`, '(0 255 128 65)');
   await check('(with-open-file (s "/archive/empty") (null (read-char s nil nil)))');
+  await check(await fs.readFile(new URL('./file-sequences.lisp', import.meta.url), 'utf8'));
   await check(`(progn
     (with-open-file (s "/archive/space λ.bin" :element-type '(unsigned-byte 8)
                      :direction :output :if-exists :append) (write-byte 7 s))

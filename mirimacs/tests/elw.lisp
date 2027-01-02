@@ -6,14 +6,20 @@
        (count (el-intern "mirimacs-test-initializations"))
        (fn (el-intern "mirimacs-test-package"))
        (later (el-intern "mirimacs-test-later"))
+       (forward (el-intern "mirimacs-test-forward"))
+       (lookup (el-intern "intern-soft"))
+       (name "bb-outside-box")
        (argument (el-intern "argument"))
        (closure (list (el-intern "lambda") (list argument) (list (el-intern "list") argument))))
   (assert *editor-elw-abi*)
+  (assert (and (not (el-funcall lookup name))
+               (el-autoload-p (el-symbol-function (el-intern "blackbox")))))
   (progv (list (el-intern "user-emacs-directory") count (el-intern "load-history")
                (el-intern "mirimacs--compilation-progress") (el-intern "inhibit-redisplay")
                (el-intern "message-log-max"))
       (list home 0 (editor-variable "load-history") t t nil)
-    (loop for lexical in '(nil t) for result in '(41 42) for n from 0 by 4 do
+    (loop for lexical in '(nil t) for result in '(41 42) for n from 0 by 4
+          for target = (el-intern name) do
       (flet ((check (initializations &optional *el-allow-compilation*)
                ;; Cold and repaired entries announce compilation. Loading an
                ;; existing initializer leaves the echo area alone.
@@ -41,9 +47,25 @@
                                                (list (el-intern "list") (list (el-intern "1+") 39)))
                                          (list (el-intern "list") (list later argument) closure closure))) out)
           (write-line (print-elisp (list (el-intern "defun") later (list argument)
-                                         (list (el-intern "+") argument (- result 40)))) out))
+                                         (list (el-intern "+") argument (- result 40)))) out)
+          (write-line (print-elisp (list (el-intern "defun") forward (list argument)
+                                         (list (el-intern "if") argument (list target argument 1)
+                                               (el-quote target)))) out))
         (check (+ n 1) t)
-        (check (+ n 2))
+        ;; The cache must recreate the name on its own. Its literal and
+        ;; forward call must then share the native library's symbol.
+        (let ((old (el-function forward)) (*el-allow-compilation* nil))
+          (assert (el-funcall (el-intern "unintern") target *el-standard-obarray*))
+          (assert (not (el-funcall lookup name)))
+          (check (+ n 2))
+          (let ((current (el-funcall lookup name)))
+            (assert (and current (not (eq current target)) (not (el-fboundp current))
+                         (eq target (el-funcall old nil))
+                         (eq current (el-funcall forward nil))))
+            ;; REQUIRE caches the feature. Explicit LOAD must relink it.
+            (if lexical (el-load "blackbox" nil t) (el-require (el-intern "blackbox")))
+            (assert (and (eq current (el-funcall lookup name)) (el-fboundp current)
+                         (el-funcall forward -1) (not (el-funcall forward 1))))))
         (let* ((key (editor-elw-identity file (editor-read-source file t)))
                (dir (editor-directory-file home)))
           (assert (plusp (length (editor-elw-store dir key))))

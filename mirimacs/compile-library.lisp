@@ -191,6 +191,29 @@
                      (el-hir-call 'symbol-value (el-hir-constant '*editor-library-entries*)))))
     nil))
 
+(defun editor-closed-library-entry-p (pair)
+  ;; QUEUE-NATIVE-FILE-ENTRY stores (literal-vector root functions...).
+  ;; Only the registration of a single closed child can be shared.
+  (let ((root (second pair)) (child (third pair)))
+    (and child (eq (miricl-compiler::hir-function-parent child) root)
+         (null (miricl-compiler::hir-function-captures child))
+         (loop for other in (cdddr pair)
+               never (eq (miricl-compiler::hir-function-parent other) root)))))
+
+(defun editor-library-registration-unit (pairs)
+  ;; Compile-time actions have finished using the original units. Drop
+  ;; just their private registration roots. Each child keeps its nested
+  ;; functions, source sites and literal bank. EMIT-NATIVE-FILE-ENTRIES
+  ;; replaces the reserved vectors in place with native descriptors.
+  (let ((entries (make-array (length pairs))) (*el-current-range* nil))
+    (loop for pair in pairs for i from 0 do
+      (setf (svref entries i) (car pair)
+            (miricl-compiler::hir-function-parent (third pair)) nil
+            (cdr pair) (cddr pair)))
+    (el-hir-unit nil
+      (lambda () (el-hir-call 'editor-register-library-entries (el-hir-constant entries)))
+      nil)))
+
 (defun editor-menu-callbacks (kind value)
   ;; Follow only menu and submenu positions. Properties like :selected
   ;; and :help can themselves hold expressions, vectors or whole lists.
@@ -528,7 +551,7 @@
            (records (make-array 32 :adjustable t :fill-pointer 0))
            (seen (make-hash-table :test 'eq))
            (batch (list nil (make-hash-table) (make-hash-table :test 'eq)))
-           (roots nil)
+           (roots nil) (pending nil)
            (miricl-compiler::*location-dictionary* (make-hash-table :test 'equal)))
       ;; Use the same literal graph and ordered native emission as COMPILE-FILE.
       ;; Resolve the file compiler's private bootstrap symbols in this VM.
@@ -536,10 +559,29 @@
         (let ((dump (file-symbol "%FASL-DUMP")))
           (progv (mapcar #'file-symbol '("%FASL-RECORDS" "%FASL-SEEN" "%FILE-COLLECT-OBJECT-REFERENCES"))
               (list records seen nil)
-            (labels ((queue (unit)
-                       (let ((entry (miricl-compiler::queue-native-file-entry batch unit nil nil)))
+            (labels ((reserve (unit)
+                       (let* ((entry (miricl-compiler::queue-native-file-entry batch unit nil nil))
+                              (pair (caar batch)))
                          (unless entry (error "Cannot compile native initializer for ~A" path))
-                         (push (editor-dump-library-entry entry batch records seen dump) roots)))
+                         (values (editor-dump-library-entry entry batch records seen dump) pair)))
+                     (flush ()
+                       (when pending
+                         (push (if (cdr pending)
+                                   (reserve (editor-library-registration-unit (nreverse pending)))
+                                   (gethash (caar pending) seen))
+                               roots)
+                         (setq pending nil)))
+                     (queue (unit)
+                       ;; Registration may follow reconstruction of passive
+                       ;; literals only. Keep CCL installs, nested factories
+                       ;; and executable recipes at their original positions.
+                       (let ((start (length records)))
+                         (multiple-value-bind (id pair) (reserve unit)
+                           (if (and (null *editor-ccl-programs*) (eq (caar batch) pair)
+                                    (editor-closed-library-entry-p pair)
+                                    (editor-elw-data-p records start))
+                               (push pair pending)
+                               (progn (flush) (push id roots))))))
                      (emit (form)
                        ;; Macros such as define-compilation-mode look up
                        ;; earlier file declarations before their initializers
@@ -602,12 +644,14 @@
                                   (editor-run-library-form unit action expanded)))))))
                        ;; EVAL-SOURCE owns the reader, dialect and source ranges.
                        nil))
-              (queue (editor-library-unit (lambda () (el-hir-constant (list path lexical shorthands)))))
+              (push (reserve (editor-library-unit (lambda () (el-hir-constant (list path lexical shorthands)))))
+                    roots)
               (let ((names (el-intern "read-symbol-shorthands")))
                 (progv (cons names (mapcar #'el-intern '("current-load-list" "load-file-name"
                                                         "load-in-progress" "noninteractive")))
                     (list (el-binding-value names shorthands) (list path) path t t)
                   (eval-source source :mode :native :file path :lexical lexical :include #'emit)))
+              (flush)
               (setq roots (nreverse roots))
               (miricl-compiler::emit-native-file-entries batch roots)
               (miricl-compiler::write-compact-file output roots (coerce records 'simple-vector))))))))

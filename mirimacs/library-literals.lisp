@@ -12,20 +12,19 @@
 (defun editor-library-callback (object reference)
   ;; The detached compiler can also load its output directly, before
   ;; the editor has captured the preloaded functions for the image.
-  (let ((info (el-lambda-info object)))
+  (let ((signature (editor-callback-signature object)))
     `(let ((fn (if *editor-loading-callbacks*
                    (gethash ',reference *editor-loading-callbacks*)
-                   (let ((value (gethash ',(car reference) *el-globals*)))
-                     (dolist (step ',(cdr reference) value)
-                       (setq value (case step (:car (car value)) (:cdr (cdr value))
-                                         (t (el-aref value step)))))))))
-       (let ((metadata (el-lambda-info fn)))
-         (unless (and (functionp fn)
-                      (equal (getf metadata :file) ,(getf info :file))
-                      (eq (getf metadata :name) ',(getf info :name))
-                      (equal (getf metadata :args) ',(getf info :args))
-                      (el-native-entry-p fn) (el-native-entry-p (el-compiled-body fn)))
-           (error "Missing native library callback at ~S" ',reference)))
+                   (let* ((name (find-symbol ,(car reference) *el-standard-obarray*))
+                          (value (and name (gethash name *el-globals*))))
+                     (when value
+                       (dolist (step ',(cdr reference) value)
+                         (setq value (case step (:car (car value)) (:cdr (cdr value))
+                                           (t (el-aref value step))))))))))
+       (unless (and (functionp fn)
+                    (equal (editor-callback-signature fn) ',signature)
+                    (el-native-entry-p fn) (el-native-entry-p (el-compiled-body fn)))
+         (error "Missing native library callback at ~S" ',reference))
        fn)))
 
 (defun editor-library-factory-source (info)

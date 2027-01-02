@@ -333,7 +333,7 @@
                     (when (symbolp command)
                       (el-load-autoload command fn)
                       (editor-interactive-form command))))
-              (let* ((info (and (functionp fn) (el-lambda-info fn)))
+              (let* ((info (and (functionp fn) (el-callable-info fn)))
                      (declared (getf info :interactive))
                      (tag (getf info :doc))
                      (reader (if declared info (gethash fn *editor-commands*)))
@@ -355,33 +355,95 @@
 
 (def-el "command-modes" (command) (editor-interactive-form command t))
 
-(defun editor-direct-command-p (command fn)
-  ;; A computed interactive spec, including an OClosure method, can
-  ;; call Lisp. Keep it out of speculative completion decisions.
-  (if *el-interactive-readers* :unknown
-      (let* ((info (el-lambda-info fn))
-             (form (getf info :interactive))
-             (tag (and (not form) (getf info :doc))))
-        (cond ((and (consp form) (listp (cdr form))) t)
-              ((or form (and tag (symbolp tag)) (gethash fn *editor-commands*)) :unknown)
-              ((and (symbolp command) (or *el-plist-overrides* (gethash command *el-plists*)))
-               (let ((key (find-symbol "interactive-form" *el-standard-obarray*)))
-                 (if key (not (null (el-get command key))) :unknown)))))))
+;; Like EL-CACHED-SYMBOL, refresh after UNINTERN or obarray replacement.
+;; Speculative tests must leave missing names for ordinary dispatch to intern.
+(defun editor-command-symbol (name slot)
+  (let ((symbol (car slot)))
+    (if (and symbol (eq (symbol-package symbol) *el-standard-obarray*))
+        symbol
+        (setf (car slot) (find-symbol name *el-standard-obarray*)))))
+
+(defun editor-interactive-form-key ()
+  (editor-command-symbol "interactive-form" (load-time-value (list nil))))
+
+(defun editor-command-property (symbol)
+  (when (and (symbolp symbol) (or *el-plist-overrides* (gethash symbol *el-plists*)))
+    (let ((key (editor-interactive-form-key)))
+      (if key (not (null (el-get symbol key))) :unknown))))
+
+(defun editor-direct-command-p (command fn speculative)
+  (when *el-interactive-readers* (return-from editor-direct-command-p :unknown))
+  ;; Read the first occurrence of each key in the runtime's private
+  ;; metadata in one pass. An OClosure may compute its spec by calling Lisp.
+  (let (declared tag seen-doc)
+    (loop for tail on (el-callable-info fn) by #'cddr do
+      (case (car tail)
+        (:doc (unless seen-doc (setq tag (cadr tail) seen-doc t)))
+        (:interactive
+         (setq declared (cadr tail))
+         (unless (or declared seen-doc) (setq tag (getf (cddr tail) :doc)))
+         (return))))
+    (cond ((and (consp declared) (listp (cdr declared))) t)
+          ((or declared (and tag (symbolp tag))) :unknown)
+          (t
+           (let ((primitive (gethash fn *editor-commands*)))
+             (cond ((not primitive) (editor-command-property command))
+                   ;; A primitive's form can be exposed and modified.
+                   ;; Only a guarded probe can skip the property lookup.
+                   ((and speculative (editor-interactive-form-key)
+                         (let ((form (getf primitive :interactive)))
+                           (and (consp form) (listp (cdr form))))) t)
+                   (t :unknown)))))))
+
+(defun editor-indirect-command-test (symbol fn)
+  (let (inherited)
+    ;; Resolve bare aliases only. Properties along the chain never make
+    ;; a void target or a noninteractive autoload into a command.
+    (when (symbolp fn)
+      (unless (and (not *el-interactive-readers*) (editor-interactive-form-key))
+        (return-from editor-indirect-command-test :unknown))
+      (let ((slow symbol) (advance nil))
+        (loop while (and fn (symbolp fn)) do
+          (let ((home (symbol-package fn)))
+            (unless (or (eq fn t) (null home) (eq home *el-standard-obarray*))
+              (return-from editor-indirect-command-test :unknown)))
+          (unless inherited (setq inherited (editor-command-property symbol)))
+          (setq symbol fn fn (gethash fn *el-functions*))
+          (when advance
+            (setq slow (gethash slow *el-functions*))
+            (when (eq slow symbol) (return-from editor-indirect-command-test :unknown)))
+          (setq advance (not advance)))))
+    (cond
+      ((not fn) nil)
+      ((vectorp fn) t)
+      ((functionp fn) (or inherited (editor-direct-command-p symbol fn t)))
+      ((consp fn)
+       (let ((head (car fn))
+             (autoload (editor-command-symbol "autoload" (load-time-value (list nil)))))
+         (cond
+           ((not autoload) :unknown)
+           ((eq head autoload)
+            ;; Validate each link before reading the live fourth field.
+            (let* ((file (cdr fn)) (doc (and (consp file) (cdr file)))
+                   (spec (and (consp doc) (cdr doc))) (type (and (consp spec) (cdr spec))))
+              (if (and (consp type) (null (cdr type))) (not (null (car spec))) :unknown)))
+           ;; A macro's expander and a keymap's bindings do not confer
+           ;; command status. Positioned heads and raw lambdas need Lisp.
+           ((and (symbolp head)
+                 (let ((key (editor-command-symbol "lambda" (load-time-value (list nil)))))
+                   (and key (not (eq head key))))
+                 (editor-interactive-form-key))
+            (or inherited (editor-command-property symbol)))
+           (t :unknown))))
+      ((and (el-special-form-p fn) (editor-interactive-form-key))
+       (or inherited (editor-command-property symbol)))
+      (t :unknown))))
 
 (defun editor-command-test (symbol)
   (let ((fn (gethash symbol *el-functions*)))
     (cond ((not fn) nil)
-          ((functionp fn) (editor-direct-command-p symbol fn))
-          ((vectorp fn) t)
-          ((consp fn)
-           ;; Read each link of an ordinary (autoload FILE DOC INTERACTIVE
-           ;; TYPE) once. A different shape needs normal validation.
-           (let* ((head (car fn)) (file (cdr fn)) (doc (and (consp file) (cdr file)))
-                  (spec (and (consp doc) (cdr doc))) (type (and (consp spec) (cdr spec))))
-             (if (and (consp type) (null (cdr type)) head
-                      (eq head (find-symbol "autoload" *el-standard-obarray*)))
-                 (not (null (car spec))) :unknown)))
-          (t :unknown))))
+          ((functionp fn) (editor-direct-command-p symbol fn t))
+          (t (editor-indirect-command-test symbol fn)))))
 
 (defun editor-command-p (command &optional interactive)
   ;; M-x tests every symbol. Inspect the first cell before chasing aliases
@@ -398,7 +460,7 @@
           ;; A direct definition needs no copy of its interactive form.
           ;; Keep the full lookup for computed specs and reader collection.
           ((functionp cell)
-           (let ((answer (editor-direct-command-p command fn)))
+           (let ((answer (editor-direct-command-p command fn nil)))
              (if (eq answer :unknown) (not (null (editor-interactive-form command nil nil fn))) answer)))
           (t (not (null (editor-interactive-form command nil nil fn)))))))
 

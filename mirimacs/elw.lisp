@@ -6,6 +6,17 @@
 ;; the constant or one of its components before requesting the library.
 (defvar *editor-loading-callbacks* nil)
 
+(defun editor-callback-signature (fn)
+  ;; Compare the recorded source and signature without interning names
+  ;; used only to identify a function that already exists in the image.
+  (let* ((info (el-lambda-info fn)) (name (getf info :name)) (args (getf info :args)))
+    (el-list-length args)
+    (flet ((spelling (item)
+             (if (el-symbol-with-pos-p item)
+                 (cons (el-symbol-name (el-remove-pos item)) (el-symbol-with-pos-pos item))
+                 (el-symbol-name item))))
+      (list* (getf info :file) (and name (spelling name)) (mapcar #'spelling args)))))
+
 (defun editor-preloaded-callbacks (&optional by-path)
   ;; A macro can quote a function extracted from a preloaded constant.
   ;; Index the checkpoint before any compile-time forms change its bindings.
@@ -21,7 +32,9 @@
           unless (or (symbolp value) (numberp value) (gethash value seen)) do
       (setf (gethash value seen) t)
       (cond ((functionp value)
-             (let ((reference (cons name (reverse path))))
+             ;; A user can unintern the variable before the file is loaded.
+             ;; Identify the original constant independently of the obarray.
+             (let ((reference (cons (el-symbol-name name) (reverse path))))
                (if by-path (setf (gethash reference callbacks) value)
                    (setf (gethash value callbacks) reference))))
             ((consp value)
@@ -70,11 +83,24 @@
         (when debug (setf (svref debug 0) code))
         (miricl-compiler::native-file-entry code debug 0 (first pools))))))
 
-(defun editor-elw-link (entry debug)
+(defun editor-elw-link (entry debug &optional (name 'submission))
   (multiple-value-bind (fn native)
-      (miricl-compiler::compiler-primitive 17 (svref entry 1) (svref entry 2) 'submission)
+      (miricl-compiler::compiler-primitive 17 (svref entry 1) (svref entry 2) name)
     (unless native (error "Cannot install native Elisp initializer."))
     (if debug (miricl-compiler::compiler-primitive 34 fn debug (svref entry 4)) fn)))
+
+(defun editor-register-library-entries (entries)
+  ;; A detached library links closed initializers here. They keep their
+  ;; anonymous frames and run later, under the file's Elisp bindings.
+  (unless (simple-vector-p entries) (error "Invalid native Elisp initializer vector."))
+  (let ((check (editor-elw-symbol "%CHECK-NATIVE-INITIALIZER")))
+    (loop for entry across entries do
+      (let* ((miricl-debugger::*phase* :validate)
+             (debug (funcall check entry)))
+        (setq miricl-debugger::*phase* :link)
+        (let ((fn (editor-elw-link entry debug nil)))
+          (setq miricl-debugger::*phase* :initialize)
+          (vector-push-extend fn (symbol-value '*editor-library-entries*)))))))
 
 (defun editor-elw-dump (entry records seen)
   ;; Preserve shared and circular data, including text properties held in
@@ -100,7 +126,7 @@
         (list records seen nil)
       (funcall (editor-elw-symbol "%FASL-DUMP") (cons entry properties)))))
 
-(defun editor-elw-data-p (records)
+(defun editor-elw-data-p (records &optional (start 0))
   ;; The file reader checks record shapes and edges. Restrict its general
   ;; reconstruction machinery to passive data. The numeric reader must not
   ;; see dispatch syntax, nor may an array type refer back into its array
@@ -114,7 +140,7 @@
                       (and (= (first tail) 5)
                            (member (aref records (second tail)) '((1 "8") (1 "32")) :test #'equal)
                            (= (first (aref records (third tail))) 0)))))))
-    (loop for record across records always
+    (loop for i from start below (length records) for record = (aref records i) always
       (case (first record)
         ((0 2 3 4 5) t)
         (1 (every (lambda (c) (find c "0123456789.+-eEdDfF")) (second record)))

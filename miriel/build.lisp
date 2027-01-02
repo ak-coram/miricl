@@ -10,8 +10,13 @@
                                 "coding" "ccl" "json" "json-reader"
                                 "char-table" "case-table" "category" "syntax" "regexp"
                                 "completion" "threads" "process" "pipe" "time") terminal)))))
+  ;; The implementation is compiled once. Keep the enclosing compiler's
+  ;; policy for Elisp, including code compiled after restoring the image.
   (multiple-value-bind (hir warnings failed)
-      (compile-file files :block-compile t :output-file "/miriel/frontend-hir.wasm")
+      (progv (list (miricl-compiler::compiler-primitive 10 1 "%SIZE-DEFAULT-POLICY"))
+          (list (miricl-compiler::native-size-policy '((declare (optimize (speed 3) (space 0))))
+                                                    (miricl-compiler::compiler-primitive 52 nil)))
+        (compile-file files :block-compile t :output-file "/miriel/frontend-hir.wasm"))
     (declare (ignore warnings))
     (unless (and hir (not failed)) (error "Failed to compile the miriel frontend."))
     (miricl-compiler:compile-native-bundle hir "/miriel/frontend.wasm")

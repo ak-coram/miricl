@@ -364,7 +364,8 @@
     (local.set $i (i32.add (local.get $i) (local.get $run))) (br $next))))
 
 (define-runtime-function $fasl-encode (($value :nullable-object) ($base :nullable-object)) (:nullable-object)
-  (:locals ($start i32) ($size i32) ($i i32) ($bytes (ref $vector)) ($strings :nullable-object))
+  (:locals ($start i32) ($size i32) ($i i32) ($bytes :object) ($blocks (ref $array-blocks))
+           ($strings :nullable-object))
   #@(local.set $start (global.get $cursor))
   #@(local.set $strings (call $cons
     (call $make-scratch-hash-table (call $symbol (i32.const ,(runtime-symbol-id 'equal)))) (ref.null eq)))
@@ -372,10 +373,19 @@
     (then (call $fasl-encode-value (local.get $value) (local.get $strings) (i32.const 0)))
     (else (call $fasl-encode-records (local.get $value) (call $natural-count (local.get $base)) (local.get $strings))))
   #@(local.set $size (i32.sub (global.get $cursor) (local.get $start)))
-  #@(local.set $bytes (call $vector-allocate (local.get $size)))
+  ;; Return an octet vector so WRITE-SEQUENCE can use the packed file
+  ;; transfer, including its ordinary stream checks and scheduling.
+  (wat-fail-when #@(i32.gt_u (local.get $size) (i32.const 536870910)) :allocation)
+  #@(local.set $bytes (call $packed-new (i32.const 6) (local.get $size) (i64x2.splat (i64.const 0))))
+  #@(local.set $blocks (call $packed-blocks (local.get $bytes)))
+  #@(block $tail (loop $full
+    (br_if $tail (i32.gt_u (i32.add (local.get $i) (i32.const 16)) (local.get $size)))
+    (array.set $array-blocks (local.get $blocks) (i32.shr_u (local.get $i) (i32.const 4))
+      (v128.load align=1 (i32.add (local.get $start) (local.get $i))))
+    (local.set $i (i32.add (local.get $i) (i32.const 16))) (br $full)))
   #@(block $done (loop $copy (br_if $done (i32.eq (local.get $i) (local.get $size)))
-    (array.set $vector (local.get $bytes) (local.get $i)
-      (call $int (i32.load8_u (i32.add (local.get $start) (local.get $i)))))
+    (call $array-slot-set (local.get $blocks) (local.get $i) (i32.const 3)
+      (i64.load8_u (i32.add (local.get $start) (local.get $i))))
     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $copy)))
   #@(global.set $cursor (local.get $start))
   #@(call $clear-values)

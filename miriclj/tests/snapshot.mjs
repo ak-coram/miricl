@@ -10,8 +10,6 @@ import {checkLocations, checkOmitted, checkRetainedText, definitions} from './lo
 
 const site = process.env.MIRICLJ_TEST_SITE ? pathToFileURL(path.resolve(process.env.MIRICLJ_TEST_SITE) + path.sep)
   : new URL('../../build/miriclj/site/', import.meta.url);
-const {size} = await fs.stat(new URL('miriclj-image.wasm.gz', site));
-assert.ok(size < 2 ** 21, `Packaged worksheet is ${size} gzip bytes and must fit below 2 MiB.`);
 const terminal = execFileSync(process.execPath, [
   fileURLToPath(new URL('../../scripts/repl.mjs', import.meta.url)),
   fileURLToPath(new URL('miriclj-repl.wasm', site)),

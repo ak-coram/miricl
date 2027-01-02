@@ -27,6 +27,33 @@
                  (wrong-number-of-arguments t))
                (let ((case-fold-search t)) (eq (funcall test entry) 'keep)))
     (error "Wrong short-circuit result or arity"))
+  (let* ((completion-ignore-case t)
+         (completion-regexp-list '("FORWARD-CHAR\\|\\(\\<f\\).*\\(\\<c\\)" "ward-cha"))
+         (names (all-completions "" obarray filter)))
+    (unless (member (symbol-name entry) names)
+      (error "Missing command matching the completion regexps"))
+    ;; Reaching the bad regexp must signal even on a non-command.
+    (setq completion-regexp-list (list (symbol-name unbound) "["))
+    (unless (condition-case nil (progn (all-completions "" obarray filter) nil)
+              (invalid-regexp t))
+      (error "Predicate masked an invalid regexp")))
+  ;; Reuse the predicate through changes to an alias target and to the
+  ;; existing autoload declaration. Its library must stay unloaded.
+  (let ((target (make-symbol "target"))
+        (autoload-form (list 'autoload "mirimacs-test-missing" nil t nil)))
+    (unwind-protect
+        (progn
+          (fset unbound target)
+          (fset target autoload-form)
+          (unless (funcall filter unbound) (error "Missing autoloaded command"))
+          (setcar (nthcdr 3 autoload-form) nil)
+          (when (funcall filter unbound) (error "Stale autoload declaration"))
+          (fset target (cons 'macro (symbol-function entry)))
+          (when (funcall filter unbound) (error "Macro mistaken for its expander"))
+          (fset target entry)
+          (unless (funcall filter unbound) (error "Lost replacement command")))
+      (fmakunbound unbound)
+      (fmakunbound target)))
   (let* ((delegate test)
          (outer (lambda (item) (and (funcall delegate item) 'accepted)))
          (replace (lambda () (setq delegate #'symbolp))))
@@ -127,6 +154,18 @@
 ;; string also occurs inside its own properties and again in the vector.
 (defconst mirimacs-test-styled-strings
   ["note" #1=#("note" 0 4 (face bold owner #1#)) #("note" 0 4 (face italic)) #1#])
+
+;; The detached compiler freezes each object on first use. Later
+;; compile-time code can still change its own copy before the next form.
+(defconst mirimacs-test-frozen
+  (eval-when-compile (setq mirimacs-test-cell (list 41))))
+(defconst mirimacs-test-shared
+  (eval-when-compile
+    (setcar mirimacs-test-cell 42)
+    mirimacs-test-cell))
+(unless (and (eq mirimacs-test-frozen mirimacs-test-shared)
+             (equal mirimacs-test-frozen '(41)))
+  (error "Shared library literal changed after its first use"))
 
 ;; Like GNU's prefilled dispatchers, quote a callback from a record
 ;; created before the detached compiler started.

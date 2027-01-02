@@ -168,6 +168,35 @@
       (assert (= 8 (el-funcall dynamic 42)))
       (assert (= 1 (editor-variable "mirimacs-test-expansions"))))))
 
+;; A library can quote a preloaded function. Removing its original names
+;; must neither invalidate that reference nor bring the names back.
+(let* ((path "/mirimacs/tests/callback.el") (output "/mirimacs/tests/callback.wasm")
+       (*el-evaluation-mode* :native)
+       (name (el-intern "mirimacs-test-original-function"))
+       (arg (el-intern "mirimacs-test-original-parameter"))
+       (owner (el-intern "mirimacs-test-original-constant"))
+       (result (el-intern "mirimacs-test-loaded-callback")))
+  (eval-source (print-elisp (list (el-intern "defun") name (list arg) arg)) :mode :native)
+  (eval-source (print-elisp (list (el-intern "defconst") owner
+                                  (list (el-intern "symbol-function") (el-quote name)))) :mode :native)
+  (with-open-file (out path :direction :output :if-exists :supersede)
+    (write-line (print-elisp (list (el-intern "defconst") result
+                                   (list (el-intern "eval-when-compile") owner))) out))
+  (let ((*editor-library-callbacks* (editor-preloaded-callbacks)))
+    (editor-compile-library path output))
+  (delete-file path)
+  (let* ((*el-allow-compilation* nil)
+         (fn (el-function name))
+         (loader (editor-native-loader path output (editor-preloaded-callbacks t))))
+    (dolist (sym (list owner name arg))
+      (assert (el-funcall (el-intern "unintern") sym *el-standard-obarray*)))
+    (el-initialize-library path loader)
+    (assert (eq fn (el-value result)))
+    (assert (= 42 (el-funcall (el-value result) 42)))
+    (dolist (sym (list owner name arg))
+      (assert (not (el-funcall (el-intern "intern-soft") (el-symbol-name sym))))))
+  (delete-file output))
+
 ;; Validate the data actually passed to EVAL, even after a replacement
 ;; has changed the expression. A rejected form must leave the producer usable.
 (let* ((*el-allow-compilation* nil) (*el-evaluation-mode* :native)

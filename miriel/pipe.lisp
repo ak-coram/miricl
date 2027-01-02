@@ -286,10 +286,29 @@
        (if (eq value js:+null+) :closed value)))))
 
 (defun el-process-live-p (process)
+  ;; A child can have exited with output and a sentinel still to deliver.
+  ;; Keep waiting until EL-FINISH-PROCESS publishes the terminal event.
   (let ((status (el-process-status process)))
     (or (eq status (el-intern "run")) (eq status (el-intern "open"))
         (eq status (el-intern "connect")) (eq status (el-intern "listen"))
         (eq status (el-intern "stop")))))
+
+(defun el-process-exit-result (process &optional event)
+  ;; Without a queued event, observe only a real child's exit. Its stderr
+  ;; pipe shares the handle but has its own independent EOF and sentinel.
+  (declare (ignorable process event))
+  (miricl:target-case
+    (:browser)
+    (:wasi)
+    (t
+     (unless event
+       (let ((handle (el-process-handle process)))
+         (when (and handle (el-process-pid process))
+           (setq event (js:from-js (js:property handle "exit"))))))
+     (when event
+       (let ((signal (js:from-js (js:property event "signal"))))
+         (values (el-from-js (js:property event "status"))
+                 (when (stringp signal) signal)))))))
 
 (defun el-process-reason (code signal)
   (format nil "~A~%"
@@ -318,6 +337,9 @@
             (when (or (el-process-live-p process)
                       (and delete network (eq (el-process-status process) (el-intern "failed"))))
               (when (and (or delete network) (el-process-handle process))
+                (when delete
+                  (multiple-value-bind (status cause) (el-process-exit-result process)
+                    (when status (setq code status signal cause))))
                 (el-process-control process (if (and pipe (not (el-local-process-p process)))
                                                 "discardStderr" "dispose"))
                 (setq errors (el-process-stderr process)))
@@ -608,9 +630,7 @@
                  ((and network (not (eq js:+undefined+ (js:from-js (js:property event "client")))))
                   (el-accept-network-client process event)
                   :partial)
-                 (t (let ((signal (js:from-js (js:property event "signal"))))
-                      (values (el-from-js (js:property event "status"))
-                              (when (stringp signal) signal)))))))))))
+                 (t (el-process-exit-result process event)))))))))
 
 (defun el-read-process-output (process)
   ;; Drain the events pending on entry. A continuously writing child
@@ -853,10 +873,14 @@
             (t (list (el-option contact ":host") (el-option contact ":service")))))))
 (def-el "process-status" (process)
   (let ((p (if (el-string-p process) (el-get-process process) (el-resolve-process process))))
-    (and p (el-process-status p))))
+    (when p
+      (multiple-value-bind (code signal) (el-process-exit-result p)
+        (if code (el-intern (if signal "signal" "exit")) (el-process-status p))))))
 (def-el "process-command" (process) (el-process-command (el-check-process process)))
 (def-el "process-id" (process) (el-process-pid (el-check-process process)))
-(def-el "process-exit-status" (process) (el-process-exit-status (el-check-process process)))
+(def-el "process-exit-status" (process)
+  (el-check-process process)
+  (or (el-process-exit-result process) (el-process-exit-status process)))
 (def-el "process-thread" (process) (el-process-owner (el-check-process process)))
 (def-el "set-process-thread" (process thread)
   (el-check-process process)

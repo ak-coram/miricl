@@ -265,21 +265,21 @@ export function startProcess(directory, requests, ready, name, program, args, en
 function watchChild(command, child, requests, ready, wake, separate, merged) {
   const {stdin, stderr, pid} = child;
   const stdout = merged ?? child.stdout;
-  let events = [], disposed = false, exited = false, finished = false, stderrClosed = false;
+  let events = [], disposed = false, exit = false, finished = false, stderrClosed = false;
   function enqueue(event, stream) {
     if (disposed || finished) return;
     // Collect consecutive writes until Lisp reads them or the stream
     // reaches its normal buffer size. Keep one pending batch per stream
     // and never move a write across output from another descriptor.
     const last = events.at(-1);
-    if (!exited && stream && last?.stream === stream) {
+    if (!exit && stream && last?.stream === stream) {
       last.event.output += event.output;
     } else {
-      if (!exited) last?.stream?.pause();
+      if (!exit) last?.stream?.pause();
       events.push({event, stream});
       notify();
     }
-    if (!exited && stream && events.at(-1).event.output.length >= stream.readableHighWaterMark)
+    if (!exit && stream && events.at(-1).event.output.length >= stream.readableHighWaterMark)
       stream.pause();
   }
   function closeStderr() {
@@ -305,9 +305,7 @@ function watchChild(command, child, requests, ready, wake, separate, merged) {
     // Empty chunks flush incomplete characters before the sentinel.
     enqueue({output: ''});
     if (!separate && stderr) enqueue({output: '', fromError: true});
-    const signal = child.signalCode;
-    const status = child.exitCode ?? command.builtin('node:os').constants.signals[signal];
-    enqueue({status, signal});
+    enqueue(exit);
     finished = true;
     stdout.destroy();
     stderr?.destroy();
@@ -315,9 +313,11 @@ function watchChild(command, child, requests, ready, wake, separate, merged) {
   // ChildProcess doesn't track inherited descriptors. Its close event
   // can precede the last read on the shared socket.
   if (!merged) child.on('close', finish);
-  child.on('exit', () => {
+  child.on('exit', (code, signal) => {
     if (disposed) return;
-    exited = true;
+    // Status queries can observe death before a wait drains the streams
+    // and delivers this same result to the sentinel.
+    exit = {status: code ?? command.builtin('node:os').constants.signals[signal], signal};
     stdout.resume();
     stderr?.resume();
     // A descendant can inherit the descriptors indefinitely. Drain
@@ -325,13 +325,13 @@ function watchChild(command, child, requests, ready, wake, separate, merged) {
     setImmediate(() => setImmediate(finish));
   });
   function writable() {
-    return disposed || exited || !stdin.writable ? null : !stdin.writableNeedDrain;
+    return disposed || exit || !stdin.writable ? null : !stdin.writableNeedDrain;
   }
   function kill(signal = 'SIGKILL') {
     if (disposed) return false;
     // Lisp can still have output and the exit notification to read.
     // Don't signal a reaped PID, but keep rejecting unknown signal names.
-    if (exited) {
+    if (exit) {
       if (typeof signal === 'string' && !Object.hasOwn(command.builtin('node:os').constants.signals, signal))
         return false;
       return null;
@@ -352,6 +352,7 @@ function watchChild(command, child, requests, ready, wake, separate, merged) {
   }
   const handle = {
     pid, writable, kill, dispose,
+    get exit() {return exit;},
     pending() {return events.length;},
     write(bytes) {return writable() === null ? null : stdin.write(bytes, 'latin1');},
     end() {
@@ -381,7 +382,7 @@ function watchChild(command, child, requests, ready, wake, separate, merged) {
         }
         events.splice(i, 1);
         if (finished && !events.length) dispose();
-        if (stream && !exited) stream.resume();
+        if (stream && !exit) stream.resume();
         if (discard && event.output !== undefined) continue;
         return event;
       }

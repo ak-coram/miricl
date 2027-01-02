@@ -5,7 +5,7 @@
                   el-thread-run el-condition-change el-key-character-event el-key-character-sequence
                   el-key-parser-state-p
                   editor-dispatch editor-visit editor-save editor-call
-                  editor-load-user-library editor-read-elw editor-write-elw
+                  editor-load-user-library editor-read-elw editor-write-elw editor-register-library-entries
                   editor-window-event editor-drag-edge editor-window-click editor-window-indicators
                   editor-help-echo editor-display-patch el-map-display-runs el-overlay-display-runs
                   el-local-pipe el-read-process-output editor-lsp-writer editor-lsp-frame editor-connect-lsp

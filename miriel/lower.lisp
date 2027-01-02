@@ -613,11 +613,15 @@
      (:metaclass miricl-mop:funcallable-standard-class)))
   (t))
 
-(defun el-lambda-info (function)
-  (when (el-guest-form-p function "macro") (setq function (cdr function)))
+(defun el-callable-info (function)
   (miricl:target-case
     (:wasi (when (typep function 'el-hir-lambda) (slot-value function 'info)))
     (t (when *el-lambda-metadata* (gethash function *el-lambda-metadata*)))))
+
+(defun el-lambda-info (function)
+  (declare (inline el-callable-info))
+  (when (el-guest-form-p function "macro") (setq function (cdr function)))
+  (el-callable-info function))
 
 (defvar *el-generics*)
 ;; FUNC-ARITY describes the public Elisp arguments. The private CLOS
@@ -767,19 +771,25 @@
     (unless (el-positions-enabled-p) (el-signal "invalid-function" (list function)))
     (apply entry args)))
 
+(defun el-lambda-entry (info)
+  ;; A deferred or replaced body can change in place after installation.
+  (or (if (eq (car info) :entry) (cadr info) (getf info :entry))
+      (el-force-definition info)))
+
 (defun el-install-lambda (info)
+  (declare (inline el-lambda-entry))
   ;; A named Lisp frame is visible even after compilation, including through
   ;; an existing reference after the definition has been replaced. The
   ;; native body remains a direct call, with no compiler on the hot path.
   (let (function)
     (setq function
           (lambda (&rest args)
-            (let ((*el-frames* (cons (list* t (or (getf info :name) function) args) *el-frames*)))
-              ;; Most wrappers put :ENTRY first. Read it on each call,
-              ;; since a deferred or replaced body can change in place.
-              (apply (or (if (eq (car info) :entry) (cadr info) (getf info :entry))
-                         (el-force-definition info))
-                     args))))
+            ;; DEFALIAS can give a closure its first name after creation.
+            ;; Open closures can have additional fields before :NAME.
+            (let* ((fields (and (eq (car info) :entry) (cddr info)))
+                   (name (if (eq (car fields) :name) (cadr fields) (getf info :name)))
+                   (*el-frames* (cons (list* t (or name function) args) *el-frames*)))
+              (apply (el-lambda-entry info) args))))
     (miricl:target-case
       (:wasi
        (let ((object (make-instance 'el-hir-lambda :info info)))
@@ -944,9 +954,13 @@
 (defun el-defer-definition (description &optional wire)
   ;; A reference obtained through symbol-function must keep its identity
   ;; across compilation, redefinition and image restore.
-  (let ((info (list* :entry nil :expanding wire (copy-list description))))
-    ;; Reserve the slot before the queue and wrapper share this plist.
-    (when (getf info :interactive-spec) (setf (getf info :interactive-entry) nil))
+  ;; Copy the description and reserve the linker slots before the queue
+  ;; and wrapper share this plist. Keep the leading fields together.
+  (let ((info (list* :entry nil
+                     (append description
+                             (if (getf description :interactive-spec)
+                                 (list :expanding wire :interactive-entry nil)
+                                 (list :expanding wire))))))
     (unless wire (push info (car *el-deferred-functions*)))
     (el-install-lambda info)))
 
@@ -1104,11 +1118,14 @@
                  (push (pop body) declarations)))
     (values body doc interactive (nreverse declarations))))
 
-(defun el-lambda-description (name arguments doc interactive declarations positioned)
-  (let ((info (list :name name :args arguments :doc doc :interactive interactive
-                    :declarations declarations :mode *el-evaluation-mode*
-                    :lexical *el-lexical* :file *el-source-file*)))
-    (if positioned (list* :positioned-arguments t info) info)))
+(defun el-lambda-description (name arguments doc interactive declarations positioned &optional native-arity)
+  ;; Frames and command completion read the leading fields repeatedly.
+  ;; Keep the common file metadata at the end for literal sharing.
+  (let ((fields (list :args arguments :declarations declarations :mode *el-evaluation-mode*
+                      :lexical *el-lexical* :file *el-source-file*)))
+    (when positioned (setq fields (list* :positioned-arguments t fields)))
+    (when native-arity (setq fields (list* :native-arity native-arity fields)))
+    (list* :name name :doc doc :interactive interactive fields)))
 
 (defun el-source-specials (context)
   ;; Reconstructing a factory must also restore declarations used only
@@ -1329,23 +1346,22 @@
                            (miricl:target-case (:wasi (eq *el-evaluation-mode* :native)) (t nil))
                            file-command
                            (and *el-lambda-metadata* (or closed interactive)))
-                   (el-lambda-description name arguments doc interactive declarations positioned))))
-      (when subr
-        (setf (getf info :native-arity) (el-argument-arity name parameters)))
+                   (el-lambda-description name arguments doc interactive declarations positioned
+                                          (and subr (el-argument-arity name parameters))))))
       ;; As in cconv-make-interpreted-closure, a lone keyword is a
       ;; return value. Edebug puts this marker before the real body.
       (when preserve (pop body))
       ;; Keep the public declaration for interactive-form. A replacement
       ;; installed by the user may still need the original lexical scope.
       (when (and file-command argument-form)
-        (setf (getf info :interactive-spec) argument-form)
         ;; A closed command needs no retained body, but advice can still
         ;; ask for the environment of its argument reader. Reserve the
         ;; slot here, while we know there are no enclosing lexical cells.
-        (unless (or environment *el-eval-bindings* computed)
-          (setf (getf info :env) nil)))
+        (nconc info (if (or environment *el-eval-bindings* computed)
+                        (list :interactive-spec argument-form)
+                        (list :interactive-spec argument-form :env nil))))
       (when (and *el-lexical* argument-form info *el-local-specials* (or computed (not defer)))
-        (setf (getf info :specials) *el-local-specials*))
+        (nconc info (list :specials *el-local-specials*)))
       (cond ((eq parameters :invalid)
              (el-hir-call 'el-invalid-lambda (el-hir-lambda-info info environment)))
             ((or computed source *el-inspect-source*
@@ -1363,10 +1379,10 @@
              (let ((wire (el-hir-payload
                           nil (lambda () (el-emit-command name parameters body nil argument-form))
                           miricl-compiler::*hir-debug-info-enabled*)))
-               (el-hir-constant (el-defer-definition (list* :body nil info) wire))))
+               (el-hir-constant (el-defer-definition (nconc info (list :body nil)) wire))))
             (defer
              (el-hir-call 'el-defer-definition
-                          (el-hir-constant (list* :body body :specials *el-local-specials* info))))
+                          (el-hir-constant (nconc info (list :body body :specials *el-local-specials*)))))
             ;; Commands defined after startup need an interactive spec too.
             (info (el-hir-call 'el-note-lambda (el-emit-lambda name parameters body environment)
                                (el-hir-lambda-info info environment)))
@@ -1526,11 +1542,12 @@
     (cons (list* state (car form) (cdr form)) *el-frames*)))
 
 (defun el-apply-frame-body (function arguments)
+  (declare (inline el-lambda-entry))
   ;; A frame is already in place. Enter the selected definition without
   ;; also pushing the definition's first installed name via its wrapper.
   (let ((info (el-lambda-info function))
         (list-entry (gethash function *el-list-entries*)))
-    (cond (info (apply (or (getf info :entry) (el-force-definition info)) arguments))
+    (cond (info (apply (el-lambda-entry info) arguments))
           (list-entry (funcall list-entry arguments))
           (t (apply function arguments)))))
 

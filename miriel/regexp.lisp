@@ -296,7 +296,7 @@
       different)))
 
 (defun el-regexp-assert (op s i table properties point)
-  (declare (inline el-multibyte-code))
+  (declare (inline el-multibyte-code) (type vector s) (type (integer 0 *) i))
   (case op
     (:start (zerop i)) (:end (= i (length s))) (:point (eql i point))
     (:bol (or (zerop i) (= 10 (el-string-code s (1- i)))))
@@ -333,7 +333,8 @@
                (otherwise (and (< code #x110000) (el-skip-class-p class code table))))))))
 
 (defun el-regexp-literal-p (item s i fold)
-  (declare (inline el-multibyte-code))
+  (declare (inline el-multibyte-code) (type vector s) (type (integer 0 *) i)
+           (type (unsigned-byte 32) item))
   ;; A malformed mapping can signal. Only a mismatch consults the live
   ;; table, first for the input character and then for the pattern.
   (let ((code (el-multibyte-code s i)))
@@ -571,6 +572,8 @@
 
 (defun el-match-regexp-program (program groups syntax minimum leading fold
                                 string start backward low high point longest properties)
+  (declare (type vector string) (type list program) (type (integer 0 255) groups)
+           (type (integer 0 *) start low high))
   ;; Limit candidate starts only. HIGH still bounds consumption.
   ;; Folded and context-dependent matches may inspect live tables,
   ;; signal or call a property accessor even on a short tail.

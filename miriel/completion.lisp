@@ -43,7 +43,7 @@
                  (return nil))
                ;; One missing property can settle the true arm, even if
                ;; the preceding comparison with SYMBOL-NAME fails.
-               (unless (and key (not property) (stringp compared)
+               (unless (and key (not property) (el-string-p compared)
                             (el-predicate-operator-p :equal) (el-predicate-operator-p :symbol-name)
                             (el-predicate-operator-p :not))
                  (setq accept nil))
@@ -93,6 +93,7 @@
 ;; The REPL and LSP must be able to enumerate live names without invoking
 ;; guest completion tables, resolving aliases or interning the query.
 (defun el-completion-prefix-p (prefix name &optional fold)
+  (declare (type vector prefix name))
   (setq prefix (el-string-data prefix) name (el-string-data name))
   (let ((n (length prefix)))
     (or (zerop n)
@@ -109,16 +110,204 @@
          (funcall visit name symbol))))
    table))
 
+(defun el-completion-settings ()
+  (let ((patterns (el-value (el-intern "completion-regexp-list"))))
+    (el-list-length patterns)
+    (values (el-value (el-intern "completion-ignore-case")) (copy-list patterns))))
+
+(defun el-completion-regexp-p (name patterns fold)
+  ;; Like match_regexps in minibuf.c, only check each expression if all
+  ;; previous ones matched. Pass the live case table directly.
+  (dolist (pattern patterns t)
+    (unless (el-string-p pattern) (el-wrong-type "stringp" pattern))
+    (let* ((text (el-string-data name)) (end (length text)))
+      (multiple-value-bind (program groups syntax minimum leading) (el-regexp-parse pattern)
+        (unless (el-match-regexp-program program groups syntax minimum leading
+                                         (and fold (el-current-cases))
+                                         text 0 nil 0 end nil nil nil)
+          (return nil))))))
+
+;; Boolean-only alternatives. Without references, capture groups have no
+;; effect. Flatten single-path groups iteratively and keep alternatives at
+;; the root. Either a contiguous literal or single characters separated by
+;; arbitrarily many non-newlines can be checked without backtracking.
+(defun el-completion-branch (branch)
+  (let ((work nil) (pending nil) (first t) (gap nil)
+        (anchor nil) (boundary nil) (letters nil))
+    (loop
+      (unless branch
+        (unless work (return))
+        (setq branch (pop work)))
+      (when branch
+        (let ((op (pop branch)))
+          (cond ((and (consp op) (eq (car op) :group) (null (cdr (third op))))
+                 (when branch (push branch work))
+                 (setq branch (car (third op))))
+                ((and (consp op) (eq (car op) :repeat) (eq (second op) :any)
+                      (eql (third op) 0) (null (fourth op)) (not pending) (not anchor) letters)
+                 (setq pending t))
+                ((and (eq op :word-start) (not anchor))
+                 (setq anchor op))
+                ((typep op '(integer 0 127))
+                 (when letters
+                   (when (or (not (eq anchor boundary))
+                             (and (not first) (not (eq gap pending)))
+                             (and anchor (not pending)))
+                     (return-from el-completion-branch nil))
+                   (setq first nil))
+                 (push op letters)
+                 (setq boundary anchor anchor nil gap pending pending nil))
+                (t (return-from el-completion-branch nil))))))
+    (and letters (not pending) (not anchor)
+         (cons (or boundary (and gap :spaced)) (coerce (nreverse letters) 'simple-vector)))))
+
+(defun el-completion-alternatives (program)
+  (let ((branches (if (and (not (cdr program)) (consp (car program))
+                           (eq (caar program) :group))
+                      (third (car program)) (list program))) (result nil))
+    (dolist (branch branches result)
+      (let ((part (el-completion-branch branch)))
+        (unless part (return nil))
+        (push part result)))))
+
+;; Each non-nil point shadows ranges, parent and default. Only specialize
+;; when every ASCII character has a valid mapping. Otherwise the ordinary
+;; matcher must decide which entries to visit, and which errors to signal.
+(defun el-completion-compiled-pattern (pattern fold)
+  (unless (el-string-p pattern) (el-wrong-type "stringp" pattern))
+  (multiple-value-bind (program groups syntax) (el-regexp-parse pattern)
+    (declare (ignore groups))
+    (let ((parts (el-completion-alternatives program)))
+      (unless parts (return-from el-completion-compiled-pattern nil))
+      (let* ((cases (and fold (el-current-cases)))
+             (canon (and cases (el-cases-canon cases)))
+             (table (and syntax (el-syntax-table)))
+             (props (and (eq syntax :properties)
+                         (el-value (el-intern-literal "parse-sexp-lookup-properties"))))
+             (codes (make-string 128))
+             (word (and syntax (make-array 128)))
+             (normal (not (null canon))))
+        (when (and cases (not (el-char-table-p canon)))
+          (return-from el-completion-compiled-pattern nil))
+        (let ((mappings (and canon (el-char-table-entries canon)))
+              (entries (and table (el-char-table-entries table))))
+          (dotimes (c 128)
+            (let ((mapped (if mappings (gethash c mappings) c)))
+              (unless (typep mapped '(integer 0 127))
+                (return-from el-completion-compiled-pattern nil))
+              (setf (schar codes c) (code-char mapped))
+              (unless (char= (schar codes c) (char-downcase (code-char c)))
+                (setq normal nil)))
+            (when entries
+              (let* ((entry (gethash c entries))
+                     (class (and (consp entry) (typep (car entry) 'fixnum) (logand (car entry) #xffff))))
+                (unless (and class (<= class 15)) (return-from el-completion-compiled-pattern nil))
+                (setf (svref word c) (= class 2))))))
+        (dolist (part parts)
+          (setf (cdr part) (map 'string (lambda (k) (schar codes k)) (cdr part))))
+        (list codes word props parts (cond ((not canon) :exact) (normal :fold)))))))
+
+(defun el-completion-ascii-name-p (name)
+  (declare (type simple-string name))
+  (dotimes (i (length name) t)
+    (let ((c (char-code (char name i))))
+      (when (or (>= c 128) (= c 10)) (return nil)))))
+
+;; With no newline or backreferences, taking the earliest eligible
+;; character always leaves at least as much room for the rest.
+(defun el-completion-in-order-p (name needle codes word)
+  (declare (type simple-string name needle codes))
+  (let ((n (length name)) (m (length needle)) (i 0) prev)
+    (declare (type fixnum n m i))
+    (when (<= m n)
+      (dotimes (j n)
+        (let* ((c (char-code (schar name j))) (class (and word (svref word c))))
+          (when (and (or (not word) (and class (not prev)))
+                     (char= (schar codes c) (schar needle i)))
+            (when (= (incf i) m) (return t)))
+          (setq prev class))))))
+
+(defun el-completion-pattern-match-p (name plan)
+  (declare (type simple-string name))
+  (let ((codes (first plan)) (word (second plan)) (fold (fifth plan)) flat)
+    (dolist (part (fourth plan))
+      (let ((needle (cdr part)))
+        (when (cond ((car part)
+                     (el-completion-in-order-p name needle codes (and (eq (car part) :word-start) word)))
+                    ((eq fold :exact) (search needle name))
+                    ((eq fold :fold) (search needle name :test #'char-equal))
+                    (t
+                     (unless flat (setq flat (map 'string (lambda (c) (schar codes (char-code c))) name)))
+                     (search needle flat)))
+          (return t))))))
+
+(defun el-completion-filter-name (name patterns plans fold answer epoch)
+  (declare (inline el-completion-ascii-name-p))
+  (unless (and (simple-string-p name) (eq name (el-string-data name)) (el-completion-ascii-name-p name))
+    (return-from el-completion-filter-name :unknown))
+  ;; Once all expressions have been reached, a negative symbol test
+  ;; suffices on plain names. Syntax properties can still signal.
+  (when (and (not answer) (svref plans (1- (length plans)))
+             (or (not (svref plans 0)) (not (el-string-runs name))))
+    (return-from el-completion-filter-name nil))
+  (loop for pattern in patterns for i from 1
+        for plan = (svref plans i) do
+    (unless plan
+      ;; An invalid later pattern may be unreachable after a thread
+      ;; switch. Check before parsing it, as well as before accepting.
+      (unless (eql epoch (miricl-threads::%thread 18)) (return :unknown))
+      (setq plan (el-completion-compiled-pattern pattern fold))
+      (unless plan (return :unknown))
+      (when (third plan) (setf (svref plans 0) t))
+      (setf (svref plans i) plan))
+    (when (and (third plan) (el-string-runs name)) (return :unknown))
+    (unless (el-completion-pattern-match-p name plan) (return nil))
+    finally (return t)))
+
+;; Only compiler-created unary predicate wrappers can supply a tested
+;; necessary condition. Never run guest predicates ahead of the regexps.
+;; Drop the shared state at each call into Lisp or scheduler handoff.
+(defun el-completion-filter-symbols (table predicate guard)
+  (let (state plans epoch fold patterns out)
+    (flet ((original (name sym)
+             (setq epoch nil)
+             (multiple-value-bind (ignore-case regexps) (el-completion-settings)
+               (when (and (or (not regexps) (el-completion-regexp-p name regexps ignore-case))
+                          (el-funcall predicate sym))
+                 (push (copy-seq name) out)))))
+      (original "nil" nil)
+      (original "t" t)
+      (do-symbols (sym table)
+        (unless epoch
+          (setq epoch (miricl-threads::%thread 18)
+                state (and epoch (el-predicate-state guard)))
+          (when state
+            (multiple-value-setq (fold patterns) (el-completion-settings))
+            (setq plans (and patterns (make-array (1+ (length patterns)) :initial-element nil)))))
+        (let* ((name (symbol-name sym))
+               (answer (if (and state (eq (symbol-package sym) table))
+                           (el-symbol-test-result state sym) :unknown))
+               (match (cond ((not state) :unknown)
+                            ((not patterns) t)
+                            (t (el-completion-filter-name name patterns plans fold answer epoch)))))
+          (cond ((or (eq match :unknown) (not (eql epoch (miricl-threads::%thread 18))))
+                 (original name sym))
+                ((and match answer)
+                 (when (or (eq answer t) (progn (setq epoch nil) (el-funcall predicate sym)))
+                   (push (copy-seq name) out)))))))
+    (nreverse out)))
+
 (defun el-complete (input table predicate action)
   (unless (el-string-p input) (el-wrong-type "stringp" input))
-  (let ((fold (el-value (el-intern "completion-ignore-case")))
-        (patterns (el-value (el-intern "completion-regexp-list")))
-        (test (eq action (el-intern "lambda")))
-        (symbols (el-obarray-p table)) (unique t) best size matches)
-    (el-list-length patterns)
-    (setq patterns (copy-list patterns))
-    (dolist (pattern patterns)
-      (unless (el-string-p pattern) (el-wrong-type "stringp" pattern)))
+  (let ((test (eq action (el-intern "lambda")))
+        (symbols (el-obarray-p table)) (unique t) best size matches fold patterns refresh)
+    (when (and table (not symbols) (not (hash-table-p table)) (el-function-p table))
+      (return-from el-complete (el-funcall table input predicate action)))
+    (when (and symbols (eq action t) (eq table *el-standard-obarray*) (not *el-cleared-obarray*)
+               (zerop (el-length input)) predicate *el-unary-predicates*)
+      (let ((guard (gethash predicate *el-unary-predicates*)))
+        (when guard (return-from el-complete (el-completion-filter-symbols table predicate guard)))))
+    (multiple-value-setq (fold patterns) (el-completion-settings))
     ;; Keep guest strings for callbacks and results. A predicate can
     ;; clear a string, changing its storage and length between matches.
     (labels ((merge-match (name)
@@ -140,31 +329,26 @@
                                          (not (el-completion-prefix-p input old)))
                                     (= size (length text))))
                        (setq best name)))))
-             (matches-patterns-p (name)
-               ;; Pass the case table directly as in GNU match_regexps.
-               ;; A predicate can change the table or a pattern between candidates.
-               (dolist (pattern patterns t)
-                 (let* ((text (el-string-data name)) (end (length text)))
-                   (multiple-value-bind (program groups syntax minimum leading) (el-regexp-parse pattern)
-                     (unless (el-match-regexp-program program groups syntax minimum leading
-                                                      (and fold (el-current-cases))
-                                                      text 0 nil 0 end nil nil nil)
-                       (return nil))))))
              (test-symbol (symbol)
                ;; GNU tests the input spelling and returns the predicate's
                ;; value, even when the lookup found a case variant.
                (return-from el-complete
-                 (and (or (not patterns) (matches-patterns-p input))
+                 (and (or (not patterns) (el-completion-regexp-p input patterns fold))
                       (if predicate (el-funcall predicate symbol) t))))
              (candidate (key object &optional value)
-               (when (or (el-string-p key) (symbolp key))
+               (when refresh
+                 (multiple-value-setq (fold patterns) (el-completion-settings))
+                 (setq refresh nil))
+               (when (or (symbolp key) (el-string-p key))
                  (let ((text (if (symbolp key) (el-symbol-name key) key)))
                    (when (and (or (not test) (= (el-length input) (el-length text)))
-                              (or symbols (el-completion-prefix-p input text fold))
-                              (or (not patterns) (matches-patterns-p text))
+                              (el-completion-prefix-p input text fold)
+                              (or (not patterns) (el-completion-regexp-p text patterns fold))
                               (or (null predicate)
-                                  (if (hash-table-p table) (el-funcall predicate key value)
-                                      (el-funcall predicate object))))
+                                  (progn
+                                    (setq refresh (eq action t))
+                                    (if (hash-table-p table) (el-funcall predicate key value)
+                                        (el-funcall predicate object)))))
                      (cond (test (return-from el-complete t))
                            ;; As in symbol-name, don't expose a package or
                            ;; obarray key to destructive string operations.
@@ -184,11 +368,9 @@
                 input (lambda (name symbol)
                         (when (= (length name) (length text)) (test-symbol symbol)))
                 table fold)))
-            (symbols (el-map-completion-symbols input #'candidate table fold))
+            (symbols (el-map-obarray (lambda (s) (candidate s s)) table))
             ((hash-table-p table)
              (el-maphash (lambda (key value) (candidate key key value)) table))
-            ((and table (el-function-p table))
-             (return-from el-complete (el-funcall table input predicate action)))
             (t
              (el-list-length table)
              ;; Callbacks can modify the collection while it is being traversed.
