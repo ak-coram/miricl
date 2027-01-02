@@ -40,7 +40,7 @@ export function characterAt(text, position, tabWidth = 8, origin = 0, whole = fa
 // Window controls occupy whole cells. Preserve the fractional coordinate
 // for text hits, where the nearest character boundary matters instead.
 export function windowTarget(view, column, row) {
-  const bottom = view?.screen.length - 2;
+  const bottom = view?.rows;
   column = Math.floor(column);
   if (!view || column < 0 || column >= view.columns || row < 0 || row > bottom ||
       view.row > bottom) return;
@@ -86,7 +86,7 @@ export function startWindowDrag(target, send, button) {
 }
 
 function textWindow(view, column, row) {
-  if (!view || column < 0 || column >= view.columns || row < 0 || row >= view.screen.length - 2) return;
+  if (!view || column < 0 || column >= view.columns || row < 0 || row >= view.rows) return;
   const win = view.windows ? view.windows.find(w => w.x <= column && column < w.x + w.columns &&
     w.y <= row && row < w.y + w.rows) : view;
   if (!win?.raw.length) return;
@@ -107,7 +107,7 @@ const pointers = new Map([
 // the second cell of a wide character and the visible part of a tab.
 export function bufferTarget(view, column, row) {
   const win = textWindow(view, column, row);
-  if (!win?.hover || view.row > view.screen.length - 2) return;
+  if (!win?.hover || view.row > view.rows) return;
   const {x = 0, y = 0, tabWidth, leftMargin, textColumns} = win;
   const line = row - y, runs = win.hover[line];
   if (!runs?.length) return;
@@ -312,8 +312,56 @@ export function previousRow(i, rows, scroll) {
 }
 
 export function layout(frame, columns, rows, previous) {
-  if (frame.windows) return layoutWindows(frame, columns, rows, previous);
-  return layoutWindow(frame, columns, rows, previous?.windows ? undefined : previous);
+  // The host reserves one echo row. A taller minibuffer borrows whole
+  // rows from the body, even when the frame has several windows.
+  const height = Math.min(rows, Math.max(1, frame.echoHeight ?? 1));
+  const body = rows + 1 - height;
+  if (previous?.rows !== body) previous = undefined;
+  const view = frame.windows ? layoutWindows(frame, columns, body, previous) :
+    layoutWindow(frame, columns, body, previous?.windows ? undefined : previous);
+  const prompt = frame.windows ? frame.row === frame.height : frame.row >= body;
+  if (prompt) layoutPrompt(view, frame, height, previous);
+  else {
+    view.screen.push(visible(frame.echo, 0, columns));
+    while (view.screen.length < rows + 2) view.screen.push('');
+  }
+  return view;
+}
+
+function layoutPrompt(view, {echo, echoFaces: faces, column}, height, previous) {
+  const {columns, screen} = view;
+  const lines = echo.split('\n'), starts = [];
+  let point = 0, offset = 0;
+  for (const [i, line] of lines.entries()) {
+    starts.push(offset);
+    if (offset <= column) point = i;
+    for (const char of line) ++offset;
+    ++offset; // newline
+  }
+  const first = Math.max(0, point + 1 - height);
+  let run = 0;
+  for (let i = first; i < first + height; ++i) {
+    const raw = lines[i] ?? '', base = starts[i] ?? offset;
+    const cursor = i === point ? cells(raw, column - base) : 0;
+    const left = Math.max(0, cursor + 1 - columns);
+    const row = screen.length;
+    if (i === point) {
+      view.row = row;
+      view.column = cursor - left;
+    }
+    const runs = [], limit = (starts[i + 1] ?? offset) - 1;
+    while (run < faces?.length && faces[run] < limit) {
+      const end = faces[run + 1];
+      if (end > base) runs.push(Math.max(0, faces[run] - base), Math.min(end, limit) - base, faces[run + 2]);
+      if (end > limit) break;
+      run += 3;
+    }
+    const offsets = runs.length ? [] : undefined;
+    const text = visible(raw, left, left + columns, 8, offsets);
+    screen.push(text);
+    const styles = offsets && visibleFaces(runs, offsets, left, text.length, 0);
+    if (styles) view.faces[row] = sameRuns(styles, previous?.faces[row]) ? previous.faces[row] : styles;
+  }
 }
 
 function boundary(frame, row, side) {
@@ -329,18 +377,17 @@ function boundary(frame, row, side) {
 }
 
 function layoutWindow(frame, columns, rows, previous, active = true) {
-  const {lines, faces, top, row, column, mode, echo, region, clips, overflow, fringe, emptyLines, tabWidth = 8} = frame;
+  const {lines, faces, top, row, column, mode, region, clips, overflow, fringe, emptyLines, tabWidth = 8} = frame;
   // The host can shrink before a resized frame arrives. Leave a text cell.
   const leftMargin = Math.min(frame.leftMargin ?? 0, Math.max(0, columns - 1));
   const textColumns = Math.max(1, columns - leftMargin - (frame.rightMargin ?? 0));
   const padding = ' '.repeat(leftMargin);
   // A scrolled row can start part-way through a tab or wide glyph.
   // Lisp supplies the glyph's original column and the first visible cell.
-  const cursor = row < rows ? cells(lines[row] ?? '', column, tabWidth, clips?.[row]?.[0]) : cells(echo, column);
+  const cursor = row < rows ? cells(lines[row] ?? '', column, tabWidth, clips?.[row]?.[0]) : 0;
   const left = row < rows && clips?.[row] ? clips[row][1] :
     Math.max(0, cursor - (row < rows ? textColumns : columns) + 1);
   const start = row < rows ? left : 0;
-  const bottom = row < rows ? 0 : left;
   const caret = row < rows ? Math.min(textColumns - 1, Math.max(0, cursor - left)) : cursor - left;
   const point = active && !frame.cursorHidden && row < rows ? caret : -1;
   const atRight = point >= 0 && (point === textColumns - 1 || (point === textColumns - 2 &&
@@ -348,7 +395,7 @@ function layoutWindow(frame, columns, rows, previous, active = true) {
   // Several patches can update the row vector between paints. Align to
   // the last painted snapshot independently of any one Worker message.
   const reuse = !clips && !previous?.clips && previous?.start === start && previous.columns === columns && previous.tabWidth === tabWidth &&
-    previous.leftMargin === leftMargin && previous.textColumns === textColumns && previous.screen.length === rows + 2;
+    previous.leftMargin === leftMargin && previous.textColumns === textColumns && previous.rows === rows;
   const scroll = reuse ? scrollRows(previous.raw, lines, top - previous.top) : 0;
   const trim = [], styles = [];
   const screen = Array.from({length: rows}, (_, i) => {
@@ -399,7 +446,7 @@ function layoutWindow(frame, columns, rows, previous, active = true) {
       styles[i] = sameRuns(runsOnScreen, previous?.faces?.[j]) ? previous.faces[j] : runsOnScreen;
     return line;
   });
-  screen.push(visible(mode, 0, columns), visible(echo, bottom, bottom + columns));
+  screen.push(visible(mode, 0, columns));
   const ranges = [];
   if (region) {
     const {fromRow, from, toRow, to} = region;
@@ -422,7 +469,7 @@ function layoutWindow(frame, columns, rows, previous, active = true) {
 // Lisp supplies rectangles in cells. Compose printable strings from left
 // to right, translating face and region offsets only after clipping.
 function layoutWindows(frame, columns, rows, previous) {
-  const screen = Array(rows + 2).fill(''), faces = [], ranges = [], windows = [];
+  const screen = Array(rows + 1).fill(''), faces = [], ranges = [], windows = [];
   let row, column;
   for (const pane of [frame, ...frame.windows].sort((a, b) => a.x - b.x)) {
     const {x, y, width, height} = pane;
@@ -438,7 +485,7 @@ function layoutWindows(frame, columns, rows, previous) {
       row = y + view.row;
       column = x + view.column;
     }
-    for (let i = 0; i < height; ++i) {
+    for (let i = 0; i < height && y + i <= rows; ++i) {
       const r = y + i, offset = screen[r].length, mode = i === body;
       const line = view.screen[i], runs = view.faces?.[i];
       screen[r] += line + ' '.repeat(view.columns - cells(line));
@@ -456,19 +503,9 @@ function layoutWindows(frame, columns, rows, previous) {
       }
     }
   }
-  // The minibuffer spans the frame, including when its prompt is wider
-  // than the selected window.
-  let start = 0;
-  if (frame.row === frame.height) {
-    row = rows + 1;
-    column = cells(frame.echo, frame.column);
-    start = Math.max(0, column - columns + 1);
-    column -= start;
-  }
-  screen[rows + 1] = visible(frame.echo, start, start + columns);
   if (previous?.windows) for (const [i, runs] of faces.entries())
     if (sameRuns(runs, previous.faces[i])) faces[i] = previous.faces[i];
-  return {screen, ranges, faces, row, column, columns, windows, scroll: 0};
+  return {screen, ranges, faces, row, rows, column, columns, windows, scroll: 0};
 }
 
 // The display owns the input queue. Return a wakeup through the same

@@ -69,6 +69,15 @@
        (signal (car err) (cdr err))))))
 
 (defun mirimacs-ert-batch-load ()
+  ;; Let ert-x register Tramp's mock shell, then keep remote watches
+  ;; out of the directory where Tramp and Node stage local files.
+  ;; The Node runner removes the whole temporary tree after each suite.
+  (with-eval-after-load 'ert-x
+    (when (and (not (getenv "REMOTE_TEMPORARY_FILE_DIRECTORY"))
+               (equal ert-remote-temporary-file-directory
+                      (concat "/mock::" temporary-file-directory)))
+      (setq ert-remote-temporary-file-directory
+            (concat "/mock::" (file-name-as-directory (make-temp-file "ert-remote-" t))))))
   (let* ((file (pop command-line-args-left))
          (result (mirimacs-ert--load file)))
     (when (ert-test-boundp 'cperl-test-bug-10483)
@@ -445,24 +454,26 @@
            (string-search "CPerl watchdog stopped the editor before its first message"
                           (or (ert-test-result-messages result) ""))))
      ;; A rustup proxy satisfies executable-find even when its toolchain
-     ;; has no language server. Eglot logs the name of the stderr buffer
-     ;; for this test and leaves it available after a failed connection.
+     ;; has no language server. It can exit before Eglot sends initialize
+     ;; or while Eglot waits for the reply. Match the process against
+     ;; the stderr buffer Eglot logs for this test.
      ((memq name '(eglot-test-project-wide-diagnostics-rust-analyzer
                    eglot-test-rust-analyzer-hover-after-edit
                    eglot-test-rust-analyzer-watches-files
                    eglot-test-rust-completion-exit-function
                    eglot-test-rust-on-type-formatting))
       (let ((log (ert-test-result-messages result)) (case-fold-search nil))
-        (and (or (equal condition '(error "[eglot] -1: Server died"))
-                 (and (eq name 'eglot-test-rust-analyzer-watches-files)
-                      (equal condition
-                             '(error "Process EGLOT (watch-project/(rust-ts-mode rust-mode)) input is closed"))))
-             (stringp log)
+        (and (stringp log)
              (string-match (rx "[eglot-tests] contents of `"
-                               (group " *EGLOT (" (+ (not (any "\n*"))) "rust-mode)) stderr*") "'")
+                               (group " *" (group "EGLOT (" (+ (not (any "\n*/"))) "/("
+                                                  (opt "rust-ts-mode ") "rust-mode))")
+                                      " stderr*") "'")
                            log)
-             (let ((buffer (get-buffer (match-string 1 log))))
-               (and buffer
+             (let ((process (match-string 2 log))
+                   (buffer (get-buffer (match-string 1 log))))
+               (and (or (equal condition '(error "[eglot] -1: Server died"))
+                        (equal condition (list 'error (format "Process %s input is closed" process))))
+                    buffer
                     (with-current-buffer buffer
                       (save-excursion
                         (goto-char (point-min))

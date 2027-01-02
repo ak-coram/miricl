@@ -57,8 +57,10 @@
 
 ;; A recursive read interrupts the outer command without sharing its
 ;; buffer, input or local keymap. Quitting the inner read restores them too.
-(let ((enable-recursive-minibuffers t) (map (make-sparse-keymap))
-      (start (selected-window)) outer inner seen)
+(let* ((enable-recursive-minibuffers t) (map (make-sparse-keymap))
+       (resize-mini-windows nil) (mini (minibuffer-window)) (height (window-body-height mini))
+       (minibuffer-setup-hook (cons (lambda () (window-resize mini 2)) minibuffer-setup-hook))
+       (start (selected-window)) outer inner seen)
   (set-keymap-parent map minibuffer-local-map)
   (define-key map "!"
     (lambda ()
@@ -67,20 +69,43 @@
       (let ((minibuffer-setup-hook
              (list (lambda ()
                      (setq inner (current-buffer))
+                     (window-resize mini 1)
                      (push (list (minibuffer-depth) (minibufferp outer t)
                                  (innermost-minibuffer-p outer)
-                                 (eq start (minibuffer-selected-window))) seen)))))
+                                 (eq start (minibuffer-selected-window))
+                                 (= (window-body-height mini) (+ height 3))) seen)))))
         (condition-case nil (push (read-string "Inner: " nil t) seen)
           (minibuffer-quit (push 'quit seen))))
       (push (list (minibuffer-depth) (eq outer (current-buffer))
-                  (minibufferp inner t) (minibuffer-contents-no-properties)) seen)))
+                  (minibufferp inner t) (minibuffer-contents-no-properties)
+                  (= (window-body-height mini) (+ height 2))) seen)))
   (unless (and (equal (mirimacs-test-read "a!x\r!\C-gb\r"
                                           (lambda () (read-from-minibuffer "Outer: " nil map nil t)))
                       "ab")
-               (equal (nreverse seen) '((2 t nil t) "x" (1 t nil "a")
-                                        (2 t nil t) quit (1 t nil "a")))
+               (equal (nreverse seen) '((2 t nil t t) "x" (1 t nil "a" t)
+                                        (2 t nil t t) quit (1 t nil "a" t)))
+               (= height (window-body-height mini))
                (minibufferp inner) (zerop (minibuffer-depth)) (eq start (selected-window)))
     (error "Recursive minibuffer read failed")))
+
+;; Window restoration also covers a nonlocal exit from a setup hook.
+;; When disabled, explicitly sized windows keep their dimensions.
+(dolist (restore '(t nil))
+  (save-window-excursion
+    (let* ((read-minibuffer-restore-windows restore) (resize-mini-windows nil)
+           (mini (minibuffer-window)) (height (window-body-height mini))
+           (below (split-window-below)) (windows (list (selected-window) below mini))
+           (edges (mapcar #'window-edges windows))
+           (minibuffer-setup-hook
+            (list (lambda ()
+                    (window-resize mini 2)
+                    (delete-window below)
+                    (throw 'leave 'done)))))
+      (unless (and (eq (catch 'leave (mirimacs-test-read "" (lambda () (read-string "Resize: ")))) 'done)
+                   (if restore
+                       (and (window-live-p below) (equal edges (mapcar #'window-edges windows)))
+                     (and (not (window-live-p below)) (= (window-body-height mini) (+ height 2)))))
+        (error "Minibuffer window restoration failed with %S" restore)))))
 
 ;; An explicit recursive edit in a minibuffer doesn't start another
 ;; minibuffer. Only the original command loop can exit using RET.

@@ -73,6 +73,18 @@ browser editor uses a virtual home at =/= with an empty =/.emacs.d/=.
 Open a trusted configuration file there and use =M-x eval-buffer= to
 apply it to the current session.
 
+On the desktop, set the initial grid font in your init file using CSS
+font shorthand. Include the size and a fixed-width family.
+
+#+begin_src emacs-lisp
+(add-to-list 'default-frame-alist '(font . "16px 'Cascadia Mono', monospace"))
+#+end_src
+
+Use =M-x set-frame-font= or =(set-frame-font "18px monospace")= to
+change the desktop or browser grid. The window keeps its pixel size
+and adjusts the number of rows and columns. The terminal uses its own
+font settings.
+
 ** Web buffers
 
 On the desktop, use =M-x browse-url= or follow an HTTP(S)
@@ -153,8 +165,12 @@ clients, releases links and leaves the REPL transcript available.
 Opening an Emacs Lisp or Common Lisp file starts GNU Eglot automatically.
 Each language gets its own server in the editor VM. It sees live
 definitions and the current contents of open files across directories,
-including unsaved edits. No source tree, project setup, external command
-or TCP port is required. Existing Eglot server entries take priority.
+including unsaved edits. Flymake checks the visible buffer when the file
+opens and again after you pause typing. On the desktop, hover over a
+highlighted name to see its diagnostic.
+
+No source tree, project setup, external command or TCP port is required.
+Existing Eglot server entries take priority.
 An explicit project finder or project override keeps its own scope.
 To disable automatic startup for either language, remove the corresponding
 hook.

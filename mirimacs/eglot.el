@@ -139,7 +139,20 @@ Use nil for both arguments to return to the editor image."
     ;; Preserve explicit project backends and workspace preferences.
     (when (equal project-find-functions '(project-try-vc))
       (add-hook 'project-find-functions #'mirimacs--eglot-project nil t))
-    (eglot-ensure)))
+    ;; eglot-ensure appends a local connector after the global hooks (t).
+    ;; The embedded handshake can finish synchronously and Flymake then
+    ;; appends its first check to the global post-command hook.  Run just
+    ;; the new connector before t so that check runs on the opening command.
+    (let ((before post-command-hook))
+      (eglot-ensure)
+      (when (and (local-variable-p 'post-command-hook)
+                 (listp before) (listp post-command-hook)
+                 (not mirimacs--eglot-page)
+                 (rassq (cdr (eglot--lookup-mode major-mode)) mirimacs--eglot-contacts))
+        (let ((added (cl-set-difference (cdr (memq t post-command-hook)) before)))
+          (when (and added (null (cdr added)))
+            (remove-hook 'post-command-hook (car added) t)
+            (add-hook 'post-command-hook (car added) nil t)))))))
 
 (add-hook 'emacs-lisp-mode-hook #'mirimacs--eglot-ensure)
 (add-hook 'lisp-mode-hook #'mirimacs--eglot-ensure)

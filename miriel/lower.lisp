@@ -773,7 +773,11 @@
     (setq function
           (lambda (&rest args)
             (let ((*el-frames* (cons (list* t (or (getf info :name) function) args) *el-frames*)))
-              (apply (or (getf info :entry) (el-force-definition info)) args))))
+              ;; Most wrappers put :ENTRY first. Read it on each call,
+              ;; since a deferred or replaced body can change in place.
+              (apply (or (if (eq (car info) :entry) (cadr info) (getf info :entry))
+                         (el-force-definition info))
+                     args))))
     (miricl:target-case
       (:wasi
        (let ((object (make-instance 'el-hir-lambda :info info)))

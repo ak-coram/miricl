@@ -9,7 +9,7 @@
       (lambda (i) (el-parse-property-at property (+ i 1 base))))))
 
 (defun el-buffer-match (data &optional (base 0))
-  (when (and data (not (el-value (el-intern "inhibit-changing-match-data"))))
+  (when (and data (not (el-value (el-intern-literal "inhibit-changing-match-data"))))
     (setq *el-match-buffer* *el-buffer*
           *el-match-data* (mapcar (lambda (x) (and x (+ 1 base x))) data))))
 
@@ -42,8 +42,8 @@
     ;; search.c uses literal byte conversion for a trivial regexp on
     ;; unibyte text. looking-at and genuine regexp operators instead
     ;; match the eight-bit charset, distinct from Latin-1.
-    (unless (or (el-value (el-intern "enable-multibyte-characters"))
-                (el-value (el-intern "search-spaces-regexp")))
+    (unless (or (el-value (el-intern-literal "enable-multibyte-characters"))
+                (el-value (el-intern-literal "search-spaces-regexp")))
       (let ((program (el-regexp-parse regexp)))
         (when (every #'integerp program)
           (return-from el-regexp-search

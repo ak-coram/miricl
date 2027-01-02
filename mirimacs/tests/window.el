@@ -162,6 +162,45 @@
     (set-window-margins root nil nil)
     (delete-window right)))
 
+;; A manual minibuffer resize takes rows from the whole window tree.
+;; The last row is a text row, even when the minibuffer is several rows tall.
+(save-window-excursion
+  (let* ((resize-mini-windows nil)
+         (mini (minibuffer-window)) (height (window-total-height mini))
+         (above (selected-window)) (below (split-window-below))
+         (root (frame-root-window)) (lines (frame-text-height)))
+    (window-resize mini 2 nil nil 'pixelwise)
+    (let ((top (window-pixel-top mini)) (last (1+ height))
+          (previous (window-total-height above)))
+      (mirimacs-window-check
+       (and (= (+ height 2) (window-total-height mini) (window-pixel-height mini)
+               (window-text-height mini) (window-body-height mini t))
+            (zerop (window-mode-line-height mini))
+            (= top (+ (window-pixel-top below) (window-total-height below)))
+            (= lines (+ (window-total-height root) (window-total-height mini)))
+            (eq mini (window-at 0 (+ top last)))
+            (equal (coordinates-in-window-p (cons 0 (+ top last)) mini) (cons 0 last)))
+       'resize-minibuffer)
+      (window-resize above 1)
+      (mirimacs-window-check
+       (and (= (window-total-height above) (1+ previous))
+            (= top (window-pixel-top mini)))
+       'resize-split-above-minibuffer))
+    ;; An inconsistent request must leave every window untouched.
+    (let* ((wins (list root above below mini)) (edges (mapcar #'window-edges wins)))
+      (set-window-new-pixel mini (1+ height))
+      (set-window-new-pixel root (1+ (window-total-height root)))
+      (mirimacs-window-check
+       (and (condition-case nil (progn (resize-mini-window-internal above) nil) (error t))
+            (condition-case nil (progn (resize-mini-window-internal mini) nil) (error t))
+            (equal edges (mapcar #'window-edges wins)))
+       'invalid-minibuffer-resize))
+    (window-resize mini (- lines))
+    (mirimacs-window-check
+     (and (= 1 (window-total-height mini))
+          (= (1- lines) (window-total-height root)))
+     'shrink-minibuffer)))
+
 (defvar mirimacs-menu-test nil)
 (defvar mirimacs-menu-untrusted nil)
 (let* ((win (selected-window))

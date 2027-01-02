@@ -6,6 +6,42 @@
 (defvar eglot-server-programs)
 (defvar project-current-directory-override)
 (defvar project-find-functions)
+
+;; The display exercise polls this between edits, without issuing any
+;; command that could itself start a deferred check.
+(defun mirimacs-test-eglot-status ()
+  (cond ((or flymake-timer
+             (and (memq #'eglot-flymake-backend (flymake-running-backends))
+                  (not (memq #'eglot-flymake-backend (flymake-reporting-backends)))))
+         "pending")
+        ((null (flymake-diagnostics)) "clear")
+        ((memq 'eglot-warning (mapcar #'flymake-diagnostic-type (flymake-diagnostics 2)))
+         "warning")
+        (t "other")))
+
+(defun mirimacs-test-eglot-open (mode)
+  ;; Open an existing document during find-file.  The first check must
+  ;; reach Flymake without another command or an explicit flymake-start.
+  (save-window-excursion
+    (switch-to-buffer (current-buffer))
+    (let ((name "mirimacs-unknown-function"))
+      (insert "(" name ")\n")
+      (let ((this-command 'find-file))
+        (funcall mode)
+        (run-hooks 'post-command-hook))
+      (unless (and (eglot-managed-p) flymake-mode
+                   (memq #'eglot-flymake-backend (flymake-running-backends)))
+        (error "Eglot did not start checking %s" (buffer-name)))
+      (unless (flymake-diagnostics 2)
+        (accept-process-output (jsonrpc--process (eglot-current-server))
+                               jsonrpc-default-request-timeout))
+      (let ((diag (car (flymake-diagnostics 2))))
+        (unless (and diag (eq (flymake-diagnostic-type diag) 'eglot-warning)
+                     (equal name (buffer-substring-no-properties
+                                  (flymake-diagnostic-beg diag) (flymake-diagnostic-end diag))))
+          (error "Missing initial warning for %s in %s" name (buffer-name))))
+      (erase-buffer))))
+
 (let ((eglot-sync-connect t)
       ;; These direct table queries bypass the completion session's
       ;; exit hook.  Don't reuse their candidates in another buffer.
@@ -21,9 +57,7 @@
         (with-current-buffer first
           (setq default-directory "/"
                 buffer-file-name (expand-file-name (buffer-name)))
-          (emacs-lisp-mode)
-          ;; GNU eglot-ensure waits for the command opening the file.
-          (run-hooks 'post-command-hook)
+          (mirimacs-test-eglot-open #'emacs-lisp-mode)
           (unless (and (featurep 'eglot) (eglot-managed-p)
                        (setq server (eglot-current-server))
                        (jsonrpc-running-p server))
@@ -68,8 +102,7 @@
         ;; their indexes separate, even when the symbol prefixes coincide.
         (with-current-buffer definition
           (setq default-directory "/" buffer-file-name (expand-file-name (buffer-name)))
-          (lisp-mode)
-          (run-hooks 'post-command-hook)
+          (mirimacs-test-eglot-open #'lisp-mode)
           (unless (and (eglot-managed-p)
                        (setq common-lisp (eglot-current-server))
                        (not (eq server common-lisp)) (jsonrpc-running-p common-lisp)

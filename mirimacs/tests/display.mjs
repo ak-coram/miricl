@@ -96,6 +96,27 @@ assert.equal(echo.screen.at(-1), 'def');
 assert.equal(echo.column, 3);
 assert.equal(echo.screen[0], 'abc');
 {
+  const selected = [false, '#887766'];
+  const menu = {...frame, row: 3, column: 7, echoHeight: 3,
+    echo: '2 M-x 界 \n😀one\ntwo\n', echoFaces: [0, 1, 'shadow', 9, 13, selected]};
+  const view = layout(menu, 12, 4, selection);
+  assert.deepEqual(view.screen.slice(2), ['*scratch*', '2 M-x 界 ', '😀one', 'two']);
+  assert.deepEqual([view.row, view.column], [3, 8]);
+  assert.deepEqual(view.faces[3], [0, 1, 'shadow']);
+  assert.deepEqual(view.faces[4], [0, 5, selected]);
+  assert.equal(mouseTarget(view, 0, 3), undefined);
+  const kept = layout({...frame, echo: 'Quit', echoHeight: 3}, 12, 4, view);
+  assert.deepEqual(kept.screen.slice(2), ['*scratch*', 'Quit', '', '']);
+  assert.deepEqual(layout(frame, 12, 4, view).screen, layout(frame, 12, 4).screen);
+  const scrolled = layout({...menu, column: 16}, 4, 2);
+  assert.deepEqual(scrolled.screen.slice(-2), ['😀on', 'two']);
+  assert.deepEqual([scrolled.row, scrolled.column], [3, 2]);
+  const clipped = layout({...menu, echo: 'ab界c\n\x1b[2J', column: 4, echoFaces: [1, 7, 'error']}, 4, 3);
+  assert.deepEqual(clipped.screen.slice(-3), ['界c', '^[[2', '']);
+  assert.deepEqual(clipped.faces[2], [0, 2, 'error']);
+  assert.deepEqual(clipped.faces[3], [0, 3, 'error']);
+}
+{
   const split = {...frame, x: 8, y: 0, width: 10, height: 3, column: 1, row: 0,
     lines: ['right'], faces: [[0, 5, 'font-lock-keyword-face']], region: {fromRow: 0, toRow: 0, from: 0, to: 5},
     windows: [{...frame, x: 0, y: 0, width: 8, height: 3, column: 0, row: 0, lines: ['界'],
@@ -111,6 +132,9 @@ assert.equal(echo.screen[0], 'abc');
   assert.equal(prompt.screen[3], 'Find file: abc');
   assert.equal(prompt.row, 3);
   assert.equal(prompt.column, 14);
+  const menu = layout({...split, row: 3, column: 3, echoHeight: 2, echo: 'Go: \nCandidate'}, 18, 3);
+  assert.deepEqual(menu.screen.slice(3), ['Go: ', 'Candidate']);
+  assert.deepEqual([menu.row, menu.column], [3, 3]);
   assert.equal(windowTarget(prompt, 7, 0), undefined);
   assert.equal(windowTarget(view, 8, 0), undefined);
   assert.deepEqual(windowTarget(view, 2, 2).highlight, {left: 1, width: 3, row: 2});

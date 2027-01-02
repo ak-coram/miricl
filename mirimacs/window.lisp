@@ -46,7 +46,7 @@
 ;; displays without toolkit scroll bars.
 (el-defvar (el-intern "x-toolkit-scroll-bars") nil)
 (dolist (name '("default-frame-alist" "default-frame-scroll-bars" "default-minibuffer-frame"
-                "other-window-scroll-buffer" "other-window-scroll-default" "track-mouse"
+                "other-window-scroll-buffer" "other-window-scroll-default" "track-mouse" "resize-mini-windows"
                 "window-combination-resize" "window-resize-pixelwise"
                 "window-point-insertion-type" "window-scroll-functions"
                 "window-configuration-change-hook" "buffer-list-update-hook"))
@@ -842,9 +842,12 @@
         (el-store-string-runs text runs)))))
 (el-primitives ("format-mode-line" (format &optional face window buffer) editor-format-mode-line))
 
+(defun editor-mode-line-height (win)
+  ;; Even a multi-line minibuffer uses every row for text.
+  (if (and (editor-live-window-p win) (not (editor-mini-p win)) (> (el-window-height win) 1))
+      1 0))
 (def-el "window-mode-line-height" (&optional window)
-  (let ((win (editor-valid-window window)))
-    (if (and (editor-live-window-p win) (> (el-window-height win) 1)) 1 0)))
+  (editor-mode-line-height (editor-valid-window window)))
 (def-el "window-header-line-height" (&optional window) (editor-window window) 0)
 (def-el "window-tab-line-height" (&optional window) (editor-window window) 0)
 (def-el "window-fringes" (&optional window) (editor-window window) (list 0 0 nil nil))
@@ -1004,7 +1007,7 @@
       (when (and (or (= first last) (zerop max-y)) (> start (el-line-bound first nil)))
         (decf width (el-scan-column start nil first)))
       (when (and (or (eq mode-lines t) (eq mode-lines (el-intern "mode-line")))
-                 (> (el-window-height win) 1)
+                 (plusp (editor-mode-line-height win))
                  (or (not (el-default-boundp (el-intern "mode-line-format")))
                      (editor-variable "mode-line-format")))
         (incf height))
@@ -1055,7 +1058,7 @@
   ;; Text frames reserve the last column for a vertical border.
   (nth-value 3 (editor-display-margins win)))
 (defun editor-body-height (win)
-  (max 1 (1- (el-window-height win))))
+  (- (el-window-height win) (editor-mode-line-height win)))
 
 ;; Redisplay retains only the selected window's text grid. As with an
 ;; outdated GNU glyph matrix, return nil when that grid isn't current.
@@ -1406,10 +1409,18 @@
                (decf minimum need)
                (decf weight normal)))))
 
-(defun editor-arrange-frame (&optional axis)
-  (let ((top (editor-frame-top)) (height (1+ *editor-rows*)))
-    (editor-arrange (el-frame-root *editor-frame*) 0 top *editor-columns* height axis)
-    (editor-set-rectangle (el-frame-minibuffer *editor-frame*) 0 (+ top height) *editor-columns* 1))
+(defun editor-arrange-frame (&optional axis mini-height)
+  ;; A layout inherited from a taller frame must leave space for the
+  ;; host's text and mode rows. An explicit resize in the current frame
+  ;; can still request a single text row without a mode line.
+  (let* ((top (editor-frame-top)) (lines (+ 2 *editor-rows*))
+         (root (el-frame-root *editor-frame*)) (mini (el-frame-minibuffer *editor-frame*))
+         (old (el-window-height mini))
+         (requested (or mini-height (if (< lines (+ (el-window-height root) old))
+                                       (min old (max 1 *editor-rows*)) old)))
+         (height (max (editor-min-cells root nil) (- lines requested))))
+    (editor-arrange root 0 top *editor-columns* height axis)
+    (editor-set-rectangle mini 0 (+ top height) *editor-columns* (- lines height)))
   (el-reset-viewport))
 
 (defun editor-check-resize (win horizontal expected accessor)
@@ -1423,17 +1434,32 @@
                  (every (lambda (c) (editor-check-resize c horizontal expected accessor)) children))
              (>= expected (if horizontal 2 1))))))
 
+(def-el "resize-mini-window-internal" (window)
+  ;; window.el stages the root tree and the minibuffer separately.
+  ;; Validate both before changing a single rectangle.
+  (unless (editor-live-window-p window) (el-wrong-type "window-live-p" window))
+  (unless (editor-mini-p window) (el-error "Not a valid minibuffer window"))
+  (let* ((root (el-frame-root *editor-frame*))
+         (lines (+ (el-window-height root) (el-window-height window)))
+         (height (el-window-new-pixel window)))
+    (unless (and (plusp height)
+                 (editor-check-resize root nil (- lines height) #'el-window-new-pixel))
+      (el-error "Cannot resize mini window"))
+    (editor-arrange-frame :height height)
+    t))
+
 (def-el "window-resize-apply" (&optional frame horizontal)
   (let ((root (el-frame-root (editor-frame-for frame))))
-    (when (editor-check-resize root horizontal (if horizontal *editor-columns* (1+ *editor-rows*))
+    (when (editor-check-resize root horizontal (if horizontal (el-window-width root) (el-window-height root))
                                #'el-window-new-pixel)
       (editor-arrange-frame (if horizontal :width :height))
       t)))
 (def-el "window-resize-apply-total" (&optional frame horizontal)
   ;; window--pixel-to-total assigns these from the already installed
   ;; pixels. No second coordinate conversion on a text frame.
-  (editor-check-resize (el-frame-root (editor-frame-for frame)) horizontal
-                       (if horizontal *editor-columns* (1+ *editor-rows*)) #'el-window-new-total))
+  (let ((root (el-frame-root (editor-frame-for frame))))
+    (editor-check-resize root horizontal (if horizontal (el-window-width root) (el-window-height root))
+                         #'el-window-new-total)))
 
 (defun editor-replace-window (old new)
   (let ((parent (el-window-parent old)))
@@ -1530,13 +1556,14 @@
 
 (defun editor-resize-frame (columns rows)
   (setq *editor-terminal-width* columns *editor-terminal-height* (+ 2 rows))
-  (let ((root (el-frame-root *editor-frame*)))
-    (unless (and (= columns (el-window-width root)) (= (1+ rows) (el-window-height root))
+  (let ((root (el-frame-root *editor-frame*)) (mini (el-frame-minibuffer *editor-frame*)))
+    (unless (and (= columns (el-window-width root))
+                 (= *editor-terminal-height* (+ (el-window-height root) (el-window-height mini)))
                  (= (editor-frame-top) (el-window-y root)))
       (setq *editor-columns* columns *editor-rows* rows)
       (if (and (el-window-children root)
                (or (< columns (editor-min-cells root t)) (< (1+ rows) (editor-min-cells root nil))))
-          (editor-keep-window (editor-window) root)
+          (editor-keep-window (if (editor-mini-p) (first (editor-leaves)) (editor-window)) root)
           (editor-arrange-frame)))))
 
 (defun editor-resize-root (horizontal size)
@@ -1573,10 +1600,15 @@
         (editor-arrange-frame axis)))
     (unless (and (= height (+ 2 *editor-rows*))
                  (= (editor-frame-top) (el-window-y (el-frame-root *editor-frame*))))
-      (let ((axis (editor-resize-root nil (1- height))))
+      (let* ((mini-height (el-window-height (el-frame-minibuffer *editor-frame*)))
+             (root-height (if (= mini-height 1) (1- height)
+                              (max (- height mini-height)
+                                   (el-funcall (el-intern "window-min-size")
+                                               (el-frame-root *editor-frame*) nil nil t))))
+             (axis (editor-resize-root nil root-height)))
         (setq *editor-rows* (- height 2))
         (when terminal (setq *editor-terminal-height* height))
-        (editor-arrange-frame axis))))
+        (editor-arrange-frame axis (- height root-height)))))
   nil)
 
 (def-el "set-frame-width" (frame width &optional pretend pixelwise)

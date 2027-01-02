@@ -105,6 +105,8 @@ function colored(line, faces, start, end) {
 function draw(output, frame, previous, columns, rows) {
   const view = layout(frame, columns, rows, previous);
   const {screen, row, column, scroll} = view;
+  rows = view.rows;
+  if (previous?.rows !== rows) previous = undefined;
   let changes = previous ? '' : '\x1b[2J';
   if (frame.bell) changes += '\x07';
   // Delete or insert whole lines inside the text window. Reset the
@@ -212,7 +214,8 @@ export async function terminal(editor, input = process.stdin, output = process.s
     }
     if (button === 0) {
       right = undefined;
-      if (previous && row === previous.screen.length - 1 && row !== previous.row && column < previous.columns)
+      if (previous && row > previous.rows && row < previous.screen.length &&
+          previous.row < previous.rows && column < previous.columns)
         drag = (x, y, up) => {if (up && column === x && row === y) send('echo-area', '');};
       else drag = startDrag(mouseTarget(previous, column, row), send);
     } else if (button === 2) {

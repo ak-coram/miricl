@@ -6931,9 +6931,9 @@ resolve exact field sources. Commit only after the whole owner is audited."
                    (t (wasm-call "native-attach-direct"))))))
        (when *wasm-debug-closures*
          (wasm-local 0)
-         ;; This stable HIR ordinal is resolved through the retained map after
-         ;; body sharing, function ordering and module pruning have finished.
-         (wasm-integer (position (first attributes) *native-functions* :test #'eq))
+         ;; During emission indices are still HIR ordinals. Relocation
+         ;; rewrites REF.FUNC operands and leaves this ordinal unchanged.
+         (wasm-integer (gethash (first attributes) *native-function-indices*))
          (wasm-call "native-debug-close")))
       (otherwise (error "Native lowering is not implemented for ~S." (hir-instruction-opcode instruction))))
     (when output (wasm-set output))))
@@ -18859,19 +18859,18 @@ the named-entry format for hosts that translate individual Wasm workers."
               (setf (svref live (1- number)) t)))))
       (when live (finish-location-map builder (+ (native-import-count) owner) dictionary live)))))
 
-(defun native-debug-descriptor (bytes entries bodies)
-  (when (or *wasm-debug* *wasm-location-builders*)
+(defun native-debug-descriptor (bytes ordinals bodies)
+  (when ordinals
     (let* ((count (length *native-functions*))
            (indices (make-array count :initial-element nil))
            (site (and *wasm-location-builders* (native-import-position "native-site")))
            (maps (and site (make-array count :initial-element nil)))
            (dictionary (and site (or *location-dictionary* (make-hash-table :test 'equal))))
-           (ordinals (map 'vector (lambda (entry) (position entry *native-functions* :test #'eq)) entries))
            (owners (make-array count :initial-element nil))
            (close (native-import-position "native-debug-close"))
            (markers (and (or site close)
                          (map 'simple-vector (lambda (body) (native-body-locations body site close owners)) bodies))))
-      (if entries
+      (if (plusp (length ordinals))
           (loop for id across ordinals do (setf (svref owners id) t))
           (setf (svref owners 0) t))
       (loop for function in *native-functions* for i from 0
@@ -19068,6 +19067,11 @@ the named-entry format for hosts that translate individual Wasm workers."
          (*wasm-reference-workers* (and *wasm-reference-candidates* (make-hash-table :test 'eq)))
          (*wasm-loop-call-vetoes* (when (native-application-module-p) (make-hash-table)))
          (*wasm-loop-aref-hints* (and *wasm-loop-call-vetoes* (make-hash-table :test 'eq)))
+         ;; Workers append to the validated function list. Save entry
+         ;; ordinals before body sharing replaces the index table.
+         ;; The implicit factory uses an empty vector and ordinal zero.
+         (ordinals (when (or *wasm-debug* *wasm-location-builders*)
+                     (map 'simple-vector (lambda (entry) (gethash entry *native-function-indices*)) entries)))
          (bodies (emit-native-bodies entries))
          (bodies (native-mask-checkpoint-bodies bodies))
          (loop-decisions (and *native-decision-statistics* *wasm-loop-call-vetoes*
@@ -19175,7 +19179,7 @@ the named-entry format for hosts that translate individual Wasm workers."
     (let ((literals (if entries
                         (mapcar (lambda (entry) (coerce (first (gethash entry *wasm-literal-groups*)) 'simple-vector)) entries)
                         (coerce *wasm-literals* 'simple-vector)))
-          (debug (native-debug-descriptor bytes entries bodies)))
+          (debug (native-debug-descriptor bytes ordinals bodies)))
       (when *native-decision-statistics*
         (dolist (entry direct-exports)
           (let ((arity (third entry)))

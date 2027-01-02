@@ -69,7 +69,7 @@ async function testAdapter() {
   await writeFile(file, 'original');
   const attach = desktop({args: ['--chdir', directory, 'notes.txt'], program: path.join(site, 'node.mjs')});
   let frame, error, colors, copied = '';
-  let compilingInit = false;
+  let compilingInit = false, choices;
   const clipboard = {
     set(text, type) {assert.equal(type, 'text'); copied = text;},
     get(type) {assert.equal(type, 'text'); return copied;},
@@ -80,6 +80,7 @@ async function testAdapter() {
     if (data.frame?.colors) colors = data.frame.colors;
     if (data.kind === 'redisplay' && /^Compiling .*\/init\.el\W*$/u.test(data.frame.echo))
       compilingInit = true;
+    if (data.kind === 'redisplay' && data.frame.echo.includes('Choose:')) choices = data.frame;
   }});
   async function input(kind, value = '') {
     await send({kind, value, columns: 84, rows: 24});
@@ -91,6 +92,28 @@ async function testAdapter() {
   assert.equal(await readFile(trace, 'utf8'), initTrace('.mirimacs.d'));
   assert.match(frame.mode, /notes\.txt/u);
   assert.equal(frame.lines[0], 'original');
+  assert.equal(frame.font, '16px monospace');
+  async function command(name) {
+    await input('key', 'M-x');
+    await input('text', name);
+    await input('key', 'RET');
+  }
+  await command('set-frame-font');
+  await input('text', 'bold 18px monospace');
+  await input('key', 'RET');
+  assert.equal(frame.font, 'bold 18px monospace', frame.echo);
+  await command('mirimacs-test-choices');
+  assert.equal(frame.echo, '[2] Choose: One \nOne\nTwo\n');
+  assert.equal(choices?.echo, frame.echo);
+  assert.equal(choices.lines[0], 'original');
+  assert.equal(frame.column, '[2] Choose: One'.length);
+  assert.equal(frame.echoHeight, 3);
+  const choice = frame.echo.indexOf('\n') + 1;
+  assert.ok(frame.echoFaces.some((value, i, runs) =>
+    value === choice && runs[i + 1] === choice + 3 && runs[i + 2][1]));
+  await input('key', 'RET');
+  assert.equal(frame.echo, 'Read One');
+  assert.equal(frame.echoHeight ?? 1, 1);
   const initial = colors;
   assert.equal(colors.text, '#000000');
   assert.equal(colors.background, '#ffffff');
@@ -112,10 +135,8 @@ async function testAdapter() {
   await input('key', 'RET');
   assert.equal(frame.lines.join('\n'), ';; Die Grenzen meiner Sprache bedeuten die Grenzen meiner Welt.\n\n');
   assert.equal(frame.row, 2);
-  async function theme(command) {
-    await input('key', 'M-x');
-    await input('text', command);
-    await input('key', 'RET');
+  async function theme(name) {
+    await command(name);
     await input('text', 'wombat');
     await input('key', 'RET');
   }

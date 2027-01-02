@@ -791,7 +791,7 @@
 ;; in-place changes end a scroll series. Ordinary insertion and deletion
 ;; can shift point without ending it.
 (defun el-end-scroll ()
-  (el-set (el-intern "point-before-scroll") nil nil))
+  (el-set (el-intern-literal "point-before-scroll") nil nil))
 
 (defun el-goto (position)
   (setf (el-buffer-point *el-buffer*) (el-clip-position (el-position position))
@@ -1249,9 +1249,9 @@
 
 (defun el-call-with-excursion (operator thunk)
   (if (eq operator :save-restriction)
-      (let ((saved (el-funcall (el-intern "mirimacs--save-restriction"))))
+      (let ((saved (el-funcall (el-intern-literal "mirimacs--save-restriction"))))
         (unwind-protect (funcall thunk)
-          (el-funcall (el-intern "mirimacs--restore-restriction") saved)))
+          (el-funcall (el-intern-literal "mirimacs--restore-restriction") saved)))
       (let ((saved (cons #'el-swap-excursion
                          (if (eq operator :save-excursion) (el-copy-marker (el-point)) *el-buffer*)))
             (owner (el-frame-state *el-frames*)))

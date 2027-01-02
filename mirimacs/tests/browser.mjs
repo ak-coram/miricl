@@ -484,6 +484,17 @@ try {
     return canvas.width === Math.round(bounds.width * devicePixelRatio) &&
       canvas.height === Math.round(bounds.height * devicePixelRatio);
   })()`));
+  await commandByName('set-frame-font');
+  await wait(prompt);
+  await text('bold 18px/1.5 monospace'); await key('Enter');
+  await wait('document.querySelector("#measure").getBoundingClientRect().height === 27');
+  await wait('document.querySelector("#buffer").getContext("2d").font.includes("18px")');
+  await checkGeometry();
+  await commandByName('set-frame-font');
+  await wait(prompt);
+  await text('invalid'); await key('Enter');
+  await wait('document.querySelector("#echo").textContent.includes("CSS font")');
+  assert.equal(await js('document.querySelector("#measure").getBoundingClientRect().height'), 27);
   // Follow an ordinary URL through the Worker into a real browser tab.
   // Use a same-origin asset to inspect the tab without booting an editor.
   const destination = await js(`(() => {

@@ -99,9 +99,9 @@ function paintRow(ctx, grid, view, row) {
 }
 
 export function paintCanvas(ctx, grid, view, previous) {
-  const {screen, scroll} = view, rows = screen.length - 2;
+  const {screen, scroll, rows} = view;
   const {cell, scale} = grid, surface = ctx.canvas;
-  if (previous?.screen.length !== screen.length) previous = undefined;
+  if (previous?.screen.length !== screen.length || previous.rows !== rows) previous = undefined;
   if (previous && scroll) {
     const step = cell.height * scale;
     // Never resample retained text. For fractional device-pixel rows the
@@ -151,7 +151,7 @@ export function canvasDisplay(surface) {
         if (!palette.has(name)) palette.set(name, color(name) || fallback);
         return palette.get(name);
       }};
-    const font = style.fontSize + ' ' + style.fontFamily;
+    const font = [style.fontStyle, style.fontWeight, style.fontSize, style.fontFamily].join(' ');
     surface.width = width;
     surface.height = height;
     surface.style.width = width / scale + 'px';

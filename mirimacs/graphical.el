@@ -17,6 +17,32 @@
     (when (and mirimacs--clipboard (stringp value))
       (js-invoke mirimacs--clipboard "set" value "text"))))
 
+(defun mirimacs--set-frame-font (original font &optional keep-size frames inhibit-customize)
+  "Use CSS font shorthand for the canvas frame's fixed-width grid."
+  (interactive (list (read-string "CSS font: " nil nil (frame-parameter nil 'font))
+                     current-prefix-arg))
+  ;; The host owns the pixel dimensions. Changing the grid always
+  ;; preserves those dimensions, as with a non-nil KEEP-SIZE.
+  (if (not (stringp font))
+      (funcall original font keep-size frames inhibit-customize)
+    (unless (or (eq frames t) (proper-list-p frames))
+      (signal 'wrong-type-argument (list 'listp frames)))
+    (dolist (frame (if (or (null frames) (eq frames t)) (list (selected-frame)) frames))
+      (set-frame-parameter frame 'font font))
+    (run-hooks 'after-setting-font-hook 'after-setting-font-hooks)))
+
+(defun mirimacs--initial-frame-font ()
+  ;; The desktop connects before it reads the user's frame defaults.
+  (unless (frame-parameter nil 'font)
+    (let ((entry (or (assq 'font initial-frame-alist) (assq 'font default-frame-alist))))
+      (when (stringp (cdr entry))
+        (set-frame-parameter nil 'font (cdr entry))))))
+
+;; The browser image already has a canvas. A Node image can also run
+;; on a terminal, so install the advice there only on desktop attach.
+(when mirimacs--canvas
+  (advice-add 'set-frame-font :around #'mirimacs--set-frame-font))
+
 (defun mirimacs--attach-canvas (&optional clipboard)
   ;; Only the trusted desktop window supplies a synchronous clipboard.
   ;; Let select.el handle user options and recognize our own last kill.
@@ -30,6 +56,8 @@
   ;; as local overrides because they no longer match their face specs.
   (unless mirimacs--canvas
     (setq mirimacs--canvas t)
+    (advice-add 'set-frame-font :around #'mirimacs--set-frame-font)
+    (add-hook 'after-init-hook #'mirimacs--initial-frame-font)
     (let ((frame (selected-frame)))
       (let ((inhibit-frame-set-background-mode t))
         (modify-frame-parameters frame '((foreground-color . "black") (background-color . "white"))))

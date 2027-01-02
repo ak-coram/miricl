@@ -41,19 +41,23 @@
     copy))
 
 (defun el-char-ref (table index)
+  (declare (inline el-check-char-code el-check-char-table))
   (el-check-char-code index)
-  (let (explicit)
-    (loop for owner = (el-check-char-table table) then (el-char-table-parent owner)
-          while owner do
-            (multiple-value-bind (value found) (gethash index (el-char-table-entries owner))
-              (unless found
-                (loop for (lo hi v) in (el-char-table-ranges owner)
-                      when (<= lo index hi) do (setq value v found t) (return)))
-              (when (eq owner table) (setq explicit found))
-              (let ((result (or value (el-char-table-default owner))))
-                (when result (return-from el-char-ref (values result t))))))
-    ;; In a keymap an explicitly bound nil can shadow an inherited command.
-    (values nil explicit)))
+  (let ((owner (el-check-char-table table)) explicit)
+    (loop
+      (multiple-value-bind (value found) (gethash index (el-char-table-entries owner))
+        ;; Even a nil point masks a containing range.
+        (unless found
+          (dolist (span (el-char-table-ranges owner))
+            (when (<= (first span) index (second span))
+              (setq value (third span) found t)
+              (return))))
+        (let ((result (or value (el-char-table-default owner))))
+          (when result (return (values result t))))
+        ;; In a keymap only a local nil can shadow an inherited command.
+        (when (eq owner table) (setq explicit found)))
+      (unless (setq owner (el-char-table-parent owner))
+        (return (values nil explicit))))))
 
 (defun el-char-set (table index value)
   (el-check-char-code index)
@@ -173,7 +177,7 @@
   (cond ((null range) (el-char-table-default (el-check-char-table table)))
         ((consp range) (el-check-char-code (cdr range)) (el-char-ref table (car range)))
         (t (el-char-ref table range))))
-(def-el "char-table-extra-slot" (table n) (aref (el-char-extras table n) n))
+(def-el-direct "char-table-extra-slot" (table n) (aref (el-char-extras table n) n))
 (def-el "set-char-table-extra-slot" (table n value) (setf (aref (el-char-extras table n) n) value))
 
 (def-el "optimize-char-table" (table &optional test)

@@ -67,6 +67,21 @@
           (null (char-table-range table nil)) (not (aref table #x1ffff))
           (eq (aref table 200) 'inherited)) 'fill)))
 
+(let ((outer (make-char-table nil)) (middle (make-char-table nil))
+      (inner (make-char-table nil)) (value (list 'inherited)))
+  (set-char-table-parent inner middle)
+  (set-char-table-parent middle outer)
+  (aset outer 1001 value)
+  (set-char-table-range middle '(1000 . 1999) 'range)
+  (aset middle 1001 nil)
+  (miriel-char-table-check
+   (and (eq (aref inner 1000) 'range)
+        (eq (aref inner 1001) value)
+        (eq (char-table-range inner 1001) value)
+        (eq (aref inner 1002) 'range)) 'inherited-range)
+  (set-char-table-range middle nil 'fallback)
+  (miriel-char-table-check (eq (aref inner 1001) 'fallback) 'inherited-default))
+
 (let ((items (list 'a 'b)))
   (miriel-char-table-check
    (and (condition-case err (progn (fillarray items t) nil)

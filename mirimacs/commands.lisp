@@ -189,19 +189,29 @@
 (def-el "mirimacs--read-in-minibuffer" (prompt text pos map default inherit)
   ;; The host takes its display snapshot on another thread. Publish the
   ;; innermost prompt there too, and restore it even after a throw or quit.
-  (let ((saved *editor-prompt*) (depth *editor-minibuffer-depth*))
+  ;; Save the window layout before switching the shared minibuffer window
+  ;; so a nested read restores the outer buffer and its exact dimensions.
+  (let ((saved *editor-prompt*) (depth *editor-minibuffer-depth*)
+        (windows (when (editor-variable "read-minibuffer-restore-windows")
+                   (el-funcall (el-intern "current-window-configuration")))))
     (unwind-protect
          (progn
            (editor-set-prompt (make-editor-prompt :label (el-display-string prompt)) (1+ depth))
            (el-funcall (el-intern "mirimacs--edit-minibuffer") prompt text pos map default inherit))
-      (editor-set-prompt saved depth))))
+      (editor-set-prompt saved depth)
+      (cond (windows (el-funcall (el-intern "set-window-configuration") windows))
+            ;; Even without a saved configuration an empty minibuffer
+            ;; shrinks on leaving the last read, unless manually sized.
+            ((and (zerop depth) (> (el-window-height (el-frame-minibuffer *editor-frame*)) 1)
+                  (editor-variable "resize-mini-windows"))
+             (editor-arrange-frame nil 1))))))
 
 ;; Only the display snapshot lives here. The minibuffer holds the actual
 ;; text, properties and point while the command awaits another event.
 (def-el "mirimacs--minibuffer-view" (label text position)
   (unless *editor-prompt* (editor-set-prompt (make-editor-prompt) 1))
-  (setf (editor-prompt-label *editor-prompt*) (el-display-string label)
-        (editor-prompt-input *editor-prompt*) (el-display-string text)
+  (setf (editor-prompt-label *editor-prompt*) (el-check-string label)
+        (editor-prompt-input *editor-prompt*) (el-check-string text)
         (editor-prompt-cursor *editor-prompt*) position)
   nil)
 
@@ -1022,6 +1032,15 @@
                (return *editor-display-event*))
               (t (return key)))))))
 
+(defun editor-begin-command-read ()
+  ;; keyboard.c clears these after post-command-hook and before waiting
+  ;; for input.  Timers must already see an idle command loop even when
+  ;; the display supplies the next key in a later dispatch.  Like the
+  ;; direct C assignments, avoid reentering Lisp watchers during recovery.
+  (dolist (name '("this-command" "this-original-command" "real-this-command"
+                  "this-command-keys-shift-translated"))
+    (el-set (el-intern name) nil nil)))
+
 (defun editor-run-input (state function event mode)
   (let ((*editor-reading-input* state) (*el-evaluation-mode* mode) (*editor-dispatching* t)
         (*el-buffer* *el-buffer*) (*el-locals* *el-locals*))
@@ -1032,6 +1051,7 @@
                    (setf (editor-input-result state) (editor-input-events function event nil))
                    (progn
                      (funcall function)
+                     (editor-begin-command-read)
                      ;; Run due timers at the next input wait, while a timer's
                      ;; sit-for can still suspend on this command thread. Waiting
                      ;; until the next input method reads would hide its prompt.
@@ -1422,11 +1442,9 @@
     (editor-enter-command-loop)))
 
 (defun editor-execute-sequence (&optional first recursive)
-  ;; Both displays hand in the first event. A subsequent prefix key
-  ;; uses the command's ordinary resumable reader, as do Lisp commands.
-  (dolist (name '("this-command" "this-original-command" "real-this-command"
-                  "this-command-keys-shift-translated"))
-    (editor-set name nil))
+  ;; Only recursive edits and keyboard macros start their read here.
+  ;; The display has already waited for FIRST.
+  (unless first (editor-begin-command-read))
   (setq *editor-echoing-keys* nil)
   (multiple-value-bind (keys command original) (editor-read-key-sequence t nil nil nil t t first)
     ;; keyboard.c counts each completed read, including the read
@@ -1855,7 +1873,8 @@
              (el-funcall (el-intern "delete-active-region")))
            (el-insert value)
            (editor-post-command)
-           (editor-set "last-command" (el-intern "yank"))))
+           (editor-set "last-command" (el-intern "yank"))
+           (editor-begin-command-read)))
         ((member kind *editor-mouse-events* :test #'equal)
          (when (or (not *editor-composing*) (editor-mouse-reader))
            ;; The resumable key reader runs on another thread. Share the
@@ -2034,6 +2053,26 @@
       (when overflow
         (js:define-data-property frame "overflow" (apply #'js:array (map 'list #'el-to-js overflow)))))))
 
+(defun editor-display-prompt (frame prompt)
+  ;; Property positions in the combined echo string count Emacs
+  ;; characters. The display clips and maps them to its own grid.
+  (let ((mini (el-frame-minibuffer *editor-frame*))
+        (cache (make-hash-table :test 'eq)) (base 0) runs)
+    (el-with-thread-buffer ((editor-window-buffer mini))
+      (dolist (text (list (editor-prompt-label prompt) (editor-prompt-input prompt)))
+        (el-map-property-runs
+         (el-object-runs text) 0 (length text)
+         (lambda (start end plist)
+           (let* ((face (el-lookup-char-property plist (el-intern-literal "face")))
+                  (color (and face (editor-colors face cache mini))))
+             (when color
+               (push (el-to-js (+ base start)) runs)
+               (push (el-to-js (+ base end)) runs)
+               (push (el-to-js color) runs)))))
+        (incf base (length text))))
+    (when runs
+      (js:define-data-property frame "echoFaces" (apply #'js:array (nreverse runs))))))
+
 (defun editor-window-frame (win active export prepare)
   (editor-auto-hscroll win)
   (multiple-value-bind (lines row col line left top offset count clips)
@@ -2061,8 +2100,12 @@
               "mode" (format nil "~A~A  ~A    L~D C~D    (~A)"
                              (editor-mode-field #\* win) (editor-mode-field #\+ win)
                              name line (+ left col) (if (consp mode) (car mode) mode))
-              "echo" (if prompt (concatenate 'string label (editor-prompt-input prompt)) (el-display-string *editor-echo*))
+              "echo" (if prompt
+                         (concatenate 'string (el-display-string label)
+                                      (el-display-string (editor-prompt-input prompt)))
+                         (el-display-string *editor-echo*))
               "quit" *editor-quit*)))
+      (when prompt (editor-display-prompt frame prompt))
       (editor-window-indicators frame win top count offset lines clips)
       (when (el-window-parent win)
         (js:define-data-property frame "x" (el-to-js (el-window-x win)))
@@ -2137,13 +2180,26 @@
 (def-el "redraw-display" () (editor-request-redraw))
 
 (defun editor-frame (export &optional prepare)
-  (el-set-buffer (editor-window-buffer))
   ;; Named faces can also be inherited by arbitrary inline face runs.
   ;; Recompute those runs even when the text itself has not changed.
   (when *editor-faces-changed* (el-reset-viewport))
   (let* ((*editor-redisplaying* t)
-         (selected (editor-window))
-         (frame (editor-window-frame selected t export prepare)))
+         ;; A post-command hook can request redisplay while the minibuffer
+         ;; is still selected. Its raw text (including masked input) must
+         ;; never become the body of the frame.
+         (selected (if (and *editor-prompt* (editor-mini-p))
+                       (let ((origin (editor-variable "mirimacs--prompt-window")))
+                         (if (editor-live-window-p origin) origin (first (editor-leaves))))
+                       (editor-window)))
+         (frame (progn (el-set-buffer (editor-window-buffer selected))
+                       (editor-window-frame selected t export prepare))))
+    (let ((height (el-window-height (el-frame-minibuffer *editor-frame*))))
+      (when (> height 1)
+        (js:define-data-property frame "echoHeight" (el-to-js height))))
+    (when (editor-variable "mirimacs--canvas")
+      (let ((font (editor-frame-parameter nil (el-intern "font"))))
+        (when (el-string-p font)
+          (js:define-data-property frame "font" (el-to-js (el-display-string font))))))
     (when (el-window-parent selected)
       (js:define-data-property
        frame "windows" (apply #'js:array
@@ -2176,6 +2232,9 @@
     (unless (or *editor-redisplaying* (editor-variable "inhibit-redisplay")
                 (editor-variable "noninteractive"))
       (el-with-thread-buffer ((editor-window-buffer))
+        (when (and *editor-prompt* (editor-mini-p) (not (editor-variable "read-hide-char")))
+          (let ((*editor-redisplaying* t))
+            (el-funcall (el-intern "mirimacs--display-minibuffer"))))
         (editor-paint (editor-refresh nil))))
     t))
 
@@ -2236,6 +2295,7 @@
         (handler-case
             (editor-report-command-error c (editor-variable "this-command"))
           (error () (setq *editor-echo* (princ-to-string c))))
+        (unless *editor-composing* (editor-begin-command-read))
         (let ((frame (editor-frame nil)))
           (handler-case (editor-wait-frame frame)
             (error () frame)))))))

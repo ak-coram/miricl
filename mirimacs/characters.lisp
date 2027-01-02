@@ -367,7 +367,7 @@
 (defun el-unicode-slots (table)
   (or (el-char-property-slots (el-check-char-table table))
       (el-error "Invalid Unicode property table")))
-(def-el "get-unicode-property-internal" (table char)
+(def-el-direct "get-unicode-property-internal" (table char)
   (el-unicode-value (el-unicode-slots table) (el-char-ref table char)))
 (def-el "put-unicode-property-internal" (table char value)
   (let ((slots (el-unicode-slots table)))

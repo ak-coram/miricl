@@ -1,6 +1,60 @@
-import {browserKey, bufferTarget, cells, characterAt, layout, mouseTarget, displayTimers,
+import {browserKey, bufferTarget, cells, characterAt, layout, mouseTarget, displayTimers, rgb,
   startDrag, startWindowDrag, windowTarget} from './display.mjs';
 import {canvasDisplay} from './canvas.mjs';
+
+// Validate a single CSS font value with the same engine that will
+// paint it. A proportional font would break cursor and mouse geometry.
+function setGridFont(editor, font) {
+  const {style} = editor;
+  if (font === undefined) {
+    style.removeProperty('font');
+    style.removeProperty('--line');
+    return true;
+  }
+  const probe = document.createElement('span');
+  probe.style.position = 'absolute';
+  probe.style.visibility = 'hidden';
+  probe.style.font = font;
+  if (!probe.style.fontFamily || !probe.style.fontSize) return false;
+  // Resolve relative sizes against the same parent as the editor.
+  editor.parentElement.append(probe);
+  try {
+    const computed = getComputedStyle(probe);
+    probe.textContent = 'i';
+    const width = probe.getBoundingClientRect().width;
+    probe.textContent = 'W';
+    if (!width || probe.getBoundingClientRect().width !== width) return false;
+    const line = computed.lineHeight === 'normal' ? '1.25em' : computed.lineHeight;
+    if (!parseFloat(line)) return false;
+    style.font = probe.style.font;
+    style.fontVariantLigatures = 'none';
+    style.setProperty('--line', line);
+    style.lineHeight = 'var(--line)';
+    return true;
+  } finally { probe.remove(); }
+}
+
+function drawEcho(echo, view) {
+  const {rows, screen, faces} = view;
+  const color = value => rgb(value) ? value : 'var(--' + value + ')';
+  const content = document.createDocumentFragment();
+  for (let i = rows + 1; i < screen.length; ++i) {
+    if (i > rows + 1) content.append('\n');
+    let start = 0;
+    const runs = faces[i];
+    for (let j = 0; j < runs?.length; j += 3) {
+      const face = runs[j + 2], span = document.createElement('span');
+      const [fg, bg] = Array.isArray(face) ? face : [face];
+      if (fg !== false) span.style.color = color(fg);
+      if (bg !== undefined) span.style.backgroundColor = color(bg);
+      span.textContent = screen[i].slice(runs[j], runs[j + 1]);
+      content.append(screen[i].slice(start, runs[j]), span);
+      start = runs[j + 1];
+    }
+    content.append(screen[i].slice(start));
+  }
+  echo.replaceChildren(content);
+}
 
 // One surface per graphical frame. A local driver can reply through
 // receive directly. The browser driver reconstructs full frames first.
@@ -19,7 +73,7 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
   const highlight = document.createElement('span');
   highlight.className = 'mouse-face';
   const canvas = canvasDisplay(byId('buffer'));
-  let columns, rows, cell, view, latest, scheduled, density, revision, hostError, stopped, redraw;
+  let columns, rows, cell, view, latest, scheduled, density, revision, hostError, stopped, redraw, font;
   const schedule = displayTimers(send);
   let wheel = 0, pendingWheel;
 
@@ -54,7 +108,10 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
     }
     canvas.resize(cell);
     const nextColumns = Math.max(1, Math.floor(lines.clientWidth / cell.width));
-    const nextRows = Math.max(1, Math.floor(lines.clientHeight / cell.height));
+    // Measure the full frame. Resizing the minibuffer alone must not
+    // feed back to the editor as a smaller host window.
+    const available = byId('editor').getBoundingClientRect().height - mode.getBoundingClientRect().height;
+    const nextRows = Math.max(1, Math.floor(available / cell.height) - 1);
     if (nextColumns === columns && nextRows === rows) return;
     cancelWindowDrag();
     send(rows === undefined ? 'start' : 'resize', '', nextColumns, nextRows);
@@ -63,12 +120,17 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
 
   function draw() {
     scheduled = undefined;
-    const {frame, columns: width, rows: height} = latest;
-    const previous = !redraw && view?.screen.length === height + 2 ? view : undefined;
+    const {frame, columns: width, rows: total} = latest;
+    let previous = !redraw && view?.screen.length === total + 2 ? view : undefined;
     redraw = false;
     revision = latest.revision;
-    view = layout(frame, width, height, previous);
-    const {screen, row, column} = view;
+    view = layout(frame, width, total, previous);
+    const {screen, row, column, rows: height} = view;
+    if (previous?.rows !== height) {
+      previous = undefined;
+      echo.style.flexBasis = height === total ? '' : 'calc(' + (total + 1 - height) + ' * var(--line))';
+      canvas.resize(cell);
+    }
     canvas.draw(view);
     if (screen[height] !== previous?.screen[height] || view.faces?.[height] !== previous?.faces?.[height]) {
       const runs = view.faces?.[height];
@@ -89,14 +151,22 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
         }
       }
     }
-    if (hostError) screen[height + 1] = hostError;
-    if (screen[height + 1] !== previous?.screen[height + 1]) echo.textContent = screen[height + 1];
+    if (hostError) {
+      screen[height + 1] = hostError;
+      echo.textContent = hostError;
+    } else {
+      for (let i = height + 1; i < screen.length; ++i)
+        if (screen[i] !== previous?.screen[i] || view.faces[i] !== previous?.faces[i]) {
+          drawEcho(echo, view);
+          break;
+        }
+    }
     if (hover && !drag) refreshHover();
     // Point-only motion repositions a single cursor without repainting text.
     const line = row < height ? lines : echo;
     if (cursor.parentNode !== line) line.append(cursor);
     cursor.hidden = !!frame.cursorHidden || (line === echo && !!hostError);
-    cursor.style.top = row < height ? 'calc(' + row + ' * var(--line))' : '';
+    cursor.style.top = 'calc(' + (row < height ? row : row - height - 1) + ' * var(--line))';
     const text = screen[row];
     const glyph = /[^ -~]/u.test(text) && [...text][characterAt(text, column)];
     const left = column * cell.width + 'px';
@@ -104,7 +174,7 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
     cursor.style.width = (glyph ? Math.max(1, cells(glyph)) : 1) * cell.width + 'px';
     input.style.left = 'calc(var(--gutter) + ' + left + ')';
     input.style.top = row < height ? 'calc(' + row + ' * var(--line))' : 'auto';
-    input.style.bottom = row < height ? 'auto' : '0';
+    input.style.bottom = row < height ? 'auto' : 'calc(' + (screen.length - 1 - row) + ' * var(--line))';
     afterDraw?.({frame, view, cell, lines, input});
   }
 
@@ -149,6 +219,15 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
         !['timer', 'echo-keys', 'redisplay', 'resize'].includes(kind)))
       hostError = undefined;
     if (kind !== 'redisplay') schedule(frame);
+    if (frame.font !== font) {
+      font = frame.font;
+      if (setGridFont(byId('editor'), font)) {
+        cell = byId('measure').getBoundingClientRect();
+        redraw = true;
+        // A different family or weight can have identical metrics.
+        canvas.redraw();
+      } else hostError = 'Expected a fixed-width CSS font, e.g. 16px monospace';
+    }
     if (frame.colors) {
       const style = byId('editor').style;
       for (const [face, color] of Object.entries(frame.colors)) {
@@ -196,8 +275,8 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
     const y = event.clientY - box.top;
     // The bottom mode line is a separate DOM row. The viewport above
     // it can have a fractional strip left over below the last full cell.
-    const row = y >= box.height ? rows + Number(event.clientY >= mode.getBoundingClientRect().bottom) :
-      y >= rows * cell.height && !drag ? -1 : Math.floor(y / cell.height);
+    const row = y >= box.height ? view.rows + Number(event.clientY >= mode.getBoundingClientRect().bottom) :
+      y >= view.rows * cell.height && !drag ? -1 : Math.floor(y / cell.height);
     return [(event.clientX - box.left) / cell.width, row];
   }
   function refreshHover(moved = false) {
@@ -231,7 +310,7 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
     const title = drag ? '' : target?.title ?? tooltip?.title ?? '';
     if (lines.title !== title) lines.title = mode.title = title;
     if (!hit) return highlight.remove();
-    const onMode = hit.row === rows;
+    const onMode = hit.row === view.rows;
     const parent = onMode ? mode : lines;
     if (highlight.parentNode !== parent) parent.append(highlight);
     highlight.style.left = hit.left * cell.width + 'px';
@@ -386,14 +465,14 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
     }
   };
   lines.oncontextmenu = mode.oncontextmenu = event => {
-    if (event.button === 2 && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
+    if (view && event.button === 2 && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
         (windowTarget(view, ...pointerCell(event)) || mouseTarget(view, ...pointerCell(event)))) event.preventDefault();
   };
   // Chromium can paste PRIMARY into the focused input after a mode line
   // click. Cancel the mouse actions on controls, preserving text clicks.
   for (const element of [lines, mode]) {
     element.onmousedown = element.onmouseup = element.onauxclick = event => {
-      if (event.button === 1 && windowTarget(view, ...pointerCell(event))) event.preventDefault();
+      if (view && event.button === 1 && windowTarget(view, ...pointerCell(event))) event.preventDefault();
     };
   }
   // Firefox copies the selection in mouseup's default action.
@@ -420,7 +499,7 @@ export function startSurface({dispatch, close, desktop = false, draw: afterDraw}
     if (!view || input.disabled || event.button !== 0 || event.altKey || event.ctrlKey ||
         event.metaKey || event.shiftKey) return;
     input.focus({preventScroll: true});
-    if (view.row !== view.screen.length - 1) send('echo-area');
+    if (view.row < view.rows) send('echo-area');
   };
 
   // Some reserved chords never reach a web page. Generate the same event

@@ -283,7 +283,7 @@ export function webViews(document, webInput, send) {
     for (const [handle, guest] of views) {
       const pane = panes.get(handle);
       if (pane) {
-        const {x = 0, y = 0, width = view.columns, height = view.screen.length - 1} = pane;
+        const {x = 0, y = 0, width = view.columns, height = view.rows + 1} = pane;
         const border = Number(x + width < view.columns);
         Object.assign(guest.style, {
           visibility: 'visible', pointerEvents: pane.webInput ? 'auto' : 'none',

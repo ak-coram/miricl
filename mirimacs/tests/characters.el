@@ -28,8 +28,15 @@
        (entry (cons key table))
        (char-code-property-alist (cons 'ignore (cons entry 'bad-tail))))
   (aset table ?a 'first)
+  (set-char-table-extra-slot table 1
+                             (lambda (char value owner)
+                               (set-char-table-extra-slot owner 1 nil)
+                               (cons char value)))
   (mirimacs-character-check
-   (and (eq (get-char-code-property ?a key) 'first)
+   (and (equal (get-char-code-property ?a key) '(?a . first))
+        (condition-case nil (progn (get-char-code-property -1 key) nil)
+          (wrong-type-argument t))
+        (eq (get-char-code-property ?a key) 'first)
         (condition-case nil (progn (unicode-property-table-internal 'missing) nil)
           (wrong-type-argument t))
         (progn (setcdr entry (copy-sequence table))

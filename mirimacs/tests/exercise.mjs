@@ -279,7 +279,7 @@ export async function exercise({base, target, editorSource, nativeSource, charse
     await send({text: typed}, 'M-TAB');
     // The bare editor has no display to wake it for Eglot's pipe reply
     // and the timer that delivers the JSON-RPC continuation.
-    while (frame.lines[0] === typed && !frame.echo && !frame.bell && frame.timerDelay != null) {
+    async function waitForReply() {
       const {promise, resolve} = Promise.withResolvers();
       const schedule = displayTimers(resolve);
       editor.vm.onProcessReady = resolve;
@@ -292,7 +292,16 @@ export async function exercise({base, target, editorSource, nativeSource, charse
       }
       frame = await editor.dispatch('timer');
     }
+    while (frame.lines[0] === typed && !frame.echo && !frame.bell && frame.timerDelay != null)
+      await waitForReply();
     check(frame.lines[0] === '(buffer-substring-no-properties', 'Complete an Elisp function at point');
+    const diagnostics = editor.vm.elispFunction('mirimacs-test-eglot-status');
+    await send('C-a', 'C-k', {text: '(mirimacs-unknown-function)'});
+    while (frame.timerDelay != null && diagnostics() === 'pending') await waitForReply();
+    check(diagnostics() === 'warning', 'Flymake warns on an unsaved paste without another key');
+    await send('C-a', ';');
+    while (frame.timerDelay != null && diagnostics() === 'pending') await waitForReply();
+    check(diagnostics() === 'clear', 'Flymake clears the warning after a key comments out the call');
     await send('C-a', 'C-k');
     const form = '(defun f (x) (if x 123 "string")) ;; hello';
     await send({text: form});

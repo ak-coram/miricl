@@ -378,8 +378,13 @@
 ;; Do not feed translated events back through the translation map.
 (define-key key-translation-map [f5] [3 116])
 (define-key key-translation-map [f6] (lambda (prompt) (unless prompt "\177")))
+(defun mirimacs-test-watch-next-command (symbol value operation _where)
+  (when (eq operation 'set)
+    (remove-variable-watcher symbol #'mirimacs-test-watch-next-command)
+    (unless value (error "Reentered a watcher during command error recovery"))))
 (defun mirimacs-test-report (data _context caller)
   (setq command-error-function #'command-error-default-function)
+  (add-variable-watcher 'this-command #'mirimacs-test-watch-next-command)
   (message "%s %s" caller (car data)))
 (defun mirimacs-test-signal ()
   (interactive)
